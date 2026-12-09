@@ -1,0 +1,3 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><NuGetAudit>false</NuGetAudit><GameDir>D:\Steam\steamapps\common\RimWorld</GameDir></PropertyGroup>
+<ItemGroup><Reference Include="RimStream" HintPath="../../_Work/asset-02/build/RimStream.dll" Private="false"/><Reference Include="Waylith" HintPath="$(GameDir)/Waylith.dll" Private="false"/><Reference Include="UnityStubs" HintPath="$(GameDir)/UnityStubs.dll" Private="false"/><Reference Include="Brutal.Core.Numerics" HintPath="$(GameDir)/Brutal.Core.Numerics.dll" Private="false"/></ItemGroup></Project>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ModMetaData>
+  <name>RimStream</name>
+  <author>sanguodxj-byte</author>
+  <packageId>sanguodxj.rimstream</packageId>
+  <supportedVersions>
+    <li>1.7</li>
+  </supportedVersions>
+  <description>RimStream 是一款面向 RimWorld 1.7（Waylith 引擎）的非帧同步联机框架。主机端运行全部模拟逻辑与模组，客机端通过渲染指令流与 UI 快照流接收独立视口画面并回传输入事件，从架构层彻底消除 Desync（不同步）问题。</description>
+  <modDependencies>
+    <li>
+      <packageId>brrainz.harmony</packageId>
+      <displayName>Harmony</displayName>
+      <steamWorkshopUrl>steam://url/CommunityFilePage/2009463077</steamWorkshopUrl>
+      <downloadUrl>https://github.com/pardeike/HarmonyRimWorld/releases</downloadUrl>
+    </li>
+  </modDependencies>
+  <loadAfter>
+    <li>brrainz.harmony</li>
+    <li>ludeon.rimworld</li>
+  </loadAfter>
+</ModMetaData>
