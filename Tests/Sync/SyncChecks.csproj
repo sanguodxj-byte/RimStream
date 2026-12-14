@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <RestoreSources>$(MSBuildProjectDirectory)</RestoreSources>
+    <NuGetAudit>false</NuGetAudit>
+    <RimWorldDir Condition="'$(RimWorldDir)' == ''">D:\Steam\steamapps\common\RimWorld</RimWorldDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\..\Source\Sync\ComponentIdentity.cs" />
+    <Compile Include="..\..\Source\Sync\SyncWireCodec.cs" />
+    <Compile Include="..\..\Source\Sync\ThingScribeSerializer.cs" />
+    <Compile Include="..\..\Source\Sync\MirrorPawnInterpolator.cs" />
+    <Compile Include="..\..\Source\Sync\WorldEventProtocol.cs" />
+    <Compile Include="..\..\Source\Sync\SyncPerfTuning.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(RimWorldDir)\Assembly-CSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="RimWorld">
+      <HintPath>$(RimWorldDir)\RimWorld.dll</HintPath>
+    </Reference>
+    <Reference Include="Waylith.UnityCompat">
+      <HintPath>$(RimWorldDir)\Waylith.UnityCompat.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityStubs">
+      <HintPath>$(RimWorldDir)\UnityStubs.dll</HintPath>
+    </Reference>
+    <Reference Include="Brutal.Core.Numerics">
+      <HintPath>$(RimWorldDir)\Brutal.Core.Numerics.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

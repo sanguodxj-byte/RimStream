@@ -1,6 +1,5 @@
 using HarmonyLib;
-using RimStream.Render;
-using RimStream.Sync;
+using RimStream.Core;
 using UnityEngine;
 using Verse;
 
@@ -8,43 +7,20 @@ namespace RimStream.UI;
 
 public sealed class RimStreamSettings : ModSettings
 {
-    public int Port = 27480;
+    public const int DefaultPort = 27480;
+    public int Port = DefaultPort;
     public string HostAddress = "127.0.0.1";
-    public int TargetStreamFps = 30;
-    public int SimLatencyMs = 0;
-    public bool ShowOverlay = true;
+    public bool LoopbackOnly = false;
+    public bool AutoApproveJoin = true;
+    public bool ShowOverlay = false;
 
     public override void ExposeData()
     {
-        Scribe_Values.Look(ref Port, "Port", 27480);
+        Scribe_Values.Look(ref Port, "Port", DefaultPort);
         Scribe_Values.Look(ref HostAddress, "HostAddress", "127.0.0.1");
-        Scribe_Values.Look(ref TargetStreamFps, "TargetStreamFps", 30);
-        Scribe_Values.Look(ref SimLatencyMs, "SimLatencyMs", 0);
-        Scribe_Values.Look(ref ShowOverlay, "ShowOverlay", true);
-    }
-}
-
-public static class RimStreamRuntime
-{
-    public static readonly HostCapturePipeline Host = new();
-    public static readonly ClientReplayPipeline Client = new();
-
-    public static void StopAll()
-    {
-        Host.Stop();
-        Client.Disconnect();
-    }
-
-    public static void StartHost(int port)
-    {
-        Client.Disconnect();
-        Host.Start(port, () => RimStreamMod.Settings.SimLatencyMs);
-    }
-
-    public static void StartClient(string host, int port)
-    {
-        Host.Stop();
-        Client.Connect(host, port, () => RimStreamMod.Settings.SimLatencyMs);
+        Scribe_Values.Look(ref LoopbackOnly, "LoopbackOnly", false);
+        Scribe_Values.Look(ref AutoApproveJoin, "AutoApproveJoin", true);
+        Scribe_Values.Look(ref ShowOverlay, "ShowOverlay", false);
     }
 }
 
@@ -55,21 +31,31 @@ public sealed class RimStreamMod : Mod
     public RimStreamMod(ModContentPack content) : base(content)
     {
         Settings = GetSettings<RimStreamSettings>();
-        HostAssetRegistry.EnsureHooked();
 
         var harmony = new Harmony("sanguodxj.rimstream");
-        MapRenderHooks.ApplyAll(harmony);
+        MirrorClientPatches.ApplyAll(harmony);
+        MainMenuMultiplayerPatch.Apply(harmony);
 
-        TryAutoStartFromCommandLine();
-        Log.Message("[RimStream] Initialized (Phase 1 Render Stream Prototype).");
+        // A large profile can take longer to load than the Hello deadline.
+        // Open the socket only once Root.Update can also pump the handshake.
+        _autoStartPending = GenCommandLine.TryGetCommandLineArg("rimstream-host", out _)
+            || GenCommandLine.TryGetCommandLineArg("rimstream-client", out _);
+        Log.Message("[RimStream] Initialized.");
     }
 
-    private static void TryAutoStartFromCommandLine()
+    private static bool _autoStartPending;
+
+    internal static void TryAutoStartFromCommandLine()
     {
+        if (!_autoStartPending || !PlayDataLoader.Loaded || !UnityData.IsInMainThread || LongEventHandler.AnyEventNowOrWaiting)
+            return;
+        _autoStartPending = false;
+        if (RimStreamSession.Role != RimStreamRole.Off)
+            return;
         if (GenCommandLine.TryGetCommandLineArg("rimstream-host", out string portStr))
         {
             int port = int.TryParse(portStr, out int p) && p > 0 ? p : Settings.Port;
-            RimStreamRuntime.StartHost(port);
+            RimStreamSession.StartHost(port, Settings.LoopbackOnly);
             return;
         }
 
@@ -90,7 +76,7 @@ public sealed class RimStreamMod : Mod
                     host = endpoint;
                 }
             }
-            RimStreamRuntime.StartClient(host, port);
+            RimStreamSession.StartClient(host, port);
         }
     }
 
@@ -100,34 +86,10 @@ public sealed class RimStreamMod : Mod
     {
         var list = new Listing_Standard();
         list.Begin(inRect);
-
-        list.CheckboxLabeled("Show in-game HUD overlay", ref Settings.ShowOverlay);
-        list.Gap(8f);
-
-        Settings.HostAddress = list.TextEntryLabeled("Host IP / Address:", Settings.HostAddress);
-        string portBuf = Settings.Port.ToString();
-        list.TextFieldNumericLabeled("TCP Port:", ref Settings.Port, ref portBuf, 1024, 65535);
-
-        list.Label($"Target Stream FPS: {Settings.TargetStreamFps}");
-        Settings.TargetStreamFps = (int)list.Slider(Settings.TargetStreamFps, 5, 60);
-
-        list.Label($"Simulated One-Way Latency (NetSim): {Settings.SimLatencyMs} ms");
-        Settings.SimLatencyMs = (int)list.Slider(Settings.SimLatencyMs, 0, 250);
-
-        list.Gap(12f);
-        if (list.ButtonText("Start Host"))
-        {
-            RimStreamRuntime.StartHost(Settings.Port);
-        }
-        if (list.ButtonText("Connect as Client"))
-        {
-            RimStreamRuntime.StartClient(Settings.HostAddress, Settings.Port);
-        }
-        if (list.ButtonText("Stop RimStream"))
-        {
-            RimStreamRuntime.StopAll();
-        }
-
+        if (list.ButtonText("RimStream_Multiplayer".Translate()))
+            Dialog_Multiplayer.Open();
+        if (Prefs.DevMode)
+            list.CheckboxLabeled("RimStream_ShowOverlay".Translate(), ref Settings.ShowOverlay);
         list.End();
     }
 }

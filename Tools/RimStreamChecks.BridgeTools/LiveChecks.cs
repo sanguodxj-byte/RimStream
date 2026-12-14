@@ -1,0 +1,254 @@
+using RimBridgeServer.Sdk;
+using RimStream.Commands;
+using RimStream.Core;
+using RimWorld;
+using RimWorld.Planet;
+using RimWorld.QuestGen;
+using Verse;
+using Verse.AI;
+
+namespace RimStreamChecks;
+
+public sealed class LiveChecks
+{
+    [Tool("rimstream/check_live", Description = "Read stack, pawn components, world icons or caravan state. Fixture setup is restricted to the isolated test host.")]
+    public Task<object> Check(IRimBridgeContext ctx, string action, int thingId = -1, int worldId = -1,
+        string wire = "", int x = -1, int z = -1, CancellationToken cancellationToken = default) =>
+        ctx.MainThread.InvokeAsync<object>(() =>
+        {
+            if (Current.ProgramState != ProgramState.Playing || Find.CurrentMap is not { } map ||
+                LongEventHandler.AnyEventNowOrWaiting || Scribe.mode != LoadSaveMode.Inactive)
+                return new { ok = false, error = "World not ready" };
+            var thing = EntityLookup.FindThingOnMap(map, thingId);
+            var world = Find.WorldObjects.AllWorldObjects.SingleOrDefault(o => o.ID == worldId);
+            switch (action)
+            {
+                case "stack":
+                    return new { ok = thing != null, thingId, def = thing?.def.defName,
+                        count = thing?.stackCount, limit = thing?.def.stackLimit, x = thing?.Position.x, z = thing?.Position.z };
+                case "icons": return Icons();
+                case "setup": return Setup(map, x, z);
+                case "quest_setup": return SetupQuest(map);
+                case "rescue_check": return RescueCheck(map, thing as Pawn);
+                case "choose_order": return ChooseOrder(map, thing, wire);
+                case "quests": return Quests();
+                case "stockpile":
+                    var zone = map.zoneManager.AllZones.OfType<Zone_Stockpile>().SingleOrDefault(z => z.ID == thingId);
+                    if (zone == null) return new { ok = false };
+                    Find.Selector.ClearSelection();
+                    Find.Selector.Select(zone, playSound: false);
+                    return new { ok = Find.Selector.SelectedZone == zone, zone.ID, steel = zone.settings.filter.Allows(ThingDefOf.Steel) };
+                case "resolve": return Resolve(wire, map.uniqueID);
+                case "members":
+                    if (thing == null && thingId > 0)
+                    {
+                        var held = new List<Pawn>();
+                        ThingOwnerUtility.GetAllThingsRecursively(map, ThingRequest.ForGroup(ThingRequestGroup.Pawn),
+                            held, alsoGetSpawnedThings: false);
+                        thing = held.FirstOrDefault(x => x.thingIDNumber == thingId) ??
+                            EntityLookup.FindPawnEverywhere(map.uniqueID, thingId);
+                    }
+                    var rows = new List<object>();
+                    if (thing is Pawn p)
+                    {
+                        foreach (var g in p.genes?.GenesListForReading ?? [])
+                            rows.Add(Describe(g, map.uniqueID));
+                        foreach (var h in p.health.hediffSet.hediffs.OfType<HediffWithComps>())
+                            foreach (var c in h.comps ?? []) rows.Add(Describe(c, map.uniqueID));
+                        foreach (var a in p.abilities?.AllAbilitiesForReading ?? [])
+                            foreach (var c in a.comps ?? []) rows.Add(Describe(c, map.uniqueID));
+                    }
+                    if (world != null)
+                        foreach (var part in world.AllComps) rows.Add(Describe(part, map.uniqueID));
+                    var caravan = world as Caravan;
+                    return new { ok = thing is Pawn || world != null, rows, worldId, spawned = thing?.Spawned,
+                        pose = thing is Pawn subject && (subject.Spawned || subject.ParentHolder is Pawn_CarryTracker)
+                            ? new { x = subject.PositionHeld.x, z = subject.PositionHeld.z,
+                                posture = subject.GetPosture().ToString(), rotation = subject.Rotation.AsInt,
+                                angle = subject.Drawer.renderer.BodyAngle(PawnRenderFlags.None),
+                                selected = Find.Selector.IsSelected(subject) } : null,
+                        holder = thing?.ParentHolder?.GetType().FullName, carrier = (thing?.ParentHolder as Pawn_CarryTracker)?.pawn.thingIDNumber,
+                        cost = caravan?.pather.nextTileCostLeft,
+                        total = caravan?.pather.nextTileCostTotal,
+                        draw = caravan?.tweener == null ? null : new[] { caravan.DrawPos.x, caravan.DrawPos.y, caravan.DrawPos.z },
+                        tile = world?.Tile.tileId, destination = caravan?.pather.Destination.tileId,
+                        moving = caravan?.pather.Moving, paused = caravan?.pather.Paused,
+                        pawns = caravan?.PawnsListForReading.Select(x => x.thingIDNumber).ToArray() };
+                default: return new { ok = false, error = "Unknown check" };
+            }
+        }, cancellationToken);
+
+    private const string Probe = "RimStream.CheckLive";
+    private static object RescueCheck(Map map, Pawn? patient)
+    {
+        if (Find.Selector.SingleSelectedThing is not Pawn actor || actor.Map != map || patient?.Map != map)
+            return new { ok = false, error = "Select one rescuer and specify a spawned patient" };
+        var worker = (WorkGiver_RescueDowned)DefDatabase<WorkGiverDef>.GetNamed("DoctorRescue").Worker;
+        var bed = RestUtility.FindBedFor(patient, actor, false, false, patient.GuestStatus);
+        var fallback = RestUtility.FindBedFor(patient, actor, false, true, patient.GuestStatus);
+        return new { ok = true, actor = actor.thingIDNumber, actor.Drafted, job = actor.CurJobDef?.defName,
+            target = actor.CurJob?.targetA.Thing?.thingIDNumber, patient = patient.thingIDNumber, patient.Downed,
+            inBed = patient.InBed(), factionListed = map.mapPawns.SpawnedPawnsInFaction(actor.Faction).Contains(patient),
+            skip = worker.ShouldSkip(actor, true), hasJob = worker.HasJobOnThing(actor, patient, true),
+            wants = HealthAIUtility.WantsToBeRescued(patient), rescue = HealthAIUtility.CanRescueNow(actor, patient, true),
+            bed = bed?.thingIDNumber, fallback = fallback?.thingIDNumber, canReserve = bed != null && patient.CanReserve(bed),
+            reservations = map.reservationManager.ReservationsReadOnly.Where(r => r.Target.Thing == patient ||
+                r.Target.Thing is Building_Bed).Select(r => new { id = r.Target.Thing.thingIDNumber,
+                    actor = r.Claimant?.thingIDNumber, job = r.Job?.def?.defName }).ToArray() };
+    }
+
+    // Exercise the same Chosen entry point as the map menu, including the mirror's intent routing.
+    private static object ChooseOrder(Map map, Thing? target, string label)
+    {
+        if (!Prefs.DevMode || !RimStreamSession.IsClientAuthenticated || !RimStream.Mirror.MirrorWorldBootstrap.IsMirrorWorldReady || !Find.TickManager.Paused ||
+            !GenCommandLine.TryGetCommandLineArg("savedatafolder", out var folder) ||
+            !Path.GetFullPath(folder).Equals(Path.GetFullPath(@"D:\rimmod\RimStream\.verify\client-runtime"), StringComparison.OrdinalIgnoreCase) ||
+            Find.Selector.SingleSelectedThing is not Pawn actor || actor.Map != map || target == null || target.Map != map || string.IsNullOrWhiteSpace(label))
+            return new { ok = false, error = "Requires paused isolated client, selected pawn and target" };
+        var options = FloatMenuMakerMap.GetOptions([actor], target.Position.ToVector3Shifted(), out _);
+        var matching = options.Where(o => o.Label == label && !o.Disabled).ToArray();
+        if (matching.Length != 1) return new { ok = false, error = "Expected one enabled matching option" };
+        matching[0].Chosen(true, null);
+        return new { ok = true, label, actor = actor.thingIDNumber, target = target.thingIDNumber };
+    }
+
+    private static object Describe(object member, int map)
+    {
+        if (!UniversalActionRelay.TryEncodeValue(member, out var value, ref map))
+            return new { ok = false, type = member.GetType().FullName };
+        var envelope = new RelayCallEnvelope(Probe, RelayMode.HostOnly, value, []);
+        string wire = UniversalRelayCodec.EncodeEnvelopeToBase64(envelope);
+        return new { ok = UniversalActionRelay.TryDecodeValue(value, member.GetType(), map, out var resolved)
+                          && ReferenceEquals(member, resolved),
+            kind = value.Kind.ToString(), owner = value.StrA, type = value.StrB, id = value.IntC,
+            state = State(member), wire };
+    }
+
+    private static object? State(object member) => member switch
+    {
+        Gene g => new { g.Active, xenogene = g.pawn.genes.IsXenogene(g) },
+        HediffComp_Disappears h => new { h.parent.Severity, h.ticksToDisappear },
+        HediffComp h => new { h.parent.Severity },
+        AbilityComp a => new { a.parent.CooldownTicksRemaining, a.parent.RemainingCharges },
+        EnterCooldownComp e => new { e.TicksLeft },
+        WorldObjectComp w => new { tile = w.parent.Tile.tileId },
+        _ => null
+    };
+
+    // Only accept the four component reference shapes. Never invoke an encoded method.
+    private static object Resolve(string wire, int map)
+    {
+        if (wire.Length > 4096 || !UniversalRelayCodec.TryDecodeEnvelopeFromBase64(wire, out var env) ||
+            env.MethodKey != Probe || env.Args.Length != 0) return new { ok = false };
+        var type = env.Target.Kind switch
+        {
+            RelayArgKind.Gene => typeof(Gene), RelayArgKind.HediffComp => typeof(HediffComp),
+            RelayArgKind.AbilityComp => typeof(AbilityComp), RelayArgKind.WorldObjectComp => typeof(WorldObjectComp),
+            _ => null
+        };
+        return type != null && UniversalActionRelay.TryDecodeValue(env.Target, type, map, out var member) && member != null
+            ? Describe(member, map) : new { ok = false };
+    }
+
+    private static bool IsTestHost() => Prefs.DevMode && RimStreamSession.IsHost && Find.TickManager.Paused &&
+        GenCommandLine.TryGetCommandLineArg("savedatafolder", out var folder) &&
+        Path.GetFullPath(folder).Equals(Path.GetFullPath(@"D:\rimmod\RimStream\.verify\host-runtime"), StringComparison.OrdinalIgnoreCase);
+
+    private static object SetupQuest(Map map)
+    {
+        if (!IsTestHost() || RimStreamSession.AuthenticatedPeerCount != 1 ||
+            Find.QuestManager.QuestsListForReading.Any(q => q.name == Probe) || TransportShipDefOf.Ship_Shuttle == null)
+            return new { ok = false, error = "Requires isolated paused test host with one peer and no existing probe" };
+        var pawn = PawnGenerator.GeneratePawn(PawnKindDefOf.SpaceRefugee);
+        if (!Find.WorldPawns.Contains(pawn)) Find.WorldPawns.PassToWorld(pawn, PawnDiscardDecideMode.KeepForever);
+        var ship = TransportShipMaker.MakeTransportShip(TransportShipDefOf.Ship_Shuttle, null);
+        var q = new Quest { id = Find.UniqueIDsManager.GetNextQuestID(), root = QuestScriptDefOf.WandererJoins,
+            name = Probe, description = Probe, appearanceTick = Find.TickManager.TicksGame };
+        q.AddPart(new QuestPart_SetupTransportShip { transportShip = ship });
+        q.AddPart(new QuestPart_AddContentsToShuttle { shuttle = ship.shipThing });
+        q.AddPart(new QuestPart_PawnsArrive { pawns = [pawn], mapParent = map.Parent, arrivalMode = PawnsArrivalModeDefOf.EdgeWalkIn });
+        q.AddPart(new QuestPart_Choice { choices = [new QuestPart_Choice.Choice { rewards = [new Reward_Pawn { pawn = pawn }] }] });
+        Find.QuestManager.Add(q);
+        Find.LetterStack.ReceiveLetter(Probe, Probe, LetterDefOf.NeutralEvent, new LookTargets(map.Center, map), quest: q);
+        return new { ok = true, q.id, pawn = pawn.thingIDNumber, ship = ship.loadID, shuttle = ship.shipThing.thingIDNumber };
+    }
+
+    private static object Quests()
+    {
+        var quests = Find.QuestManager.QuestsListForReading;
+        var ships = Find.TransportShipManager.AllTransportShips;
+        var latest = quests.OrderByDescending(q => q.id).Take(6).Select(q => new
+        {
+            q.id, root = q.root?.defName, probe = q.name == Probe,
+            receivers = Find.SignalManager.receivers.OfType<Quest>().Count(x => x.id == q.id),
+            letters = Find.LetterStack.LettersListForReading.OfType<ChoiceLetter>().Where(l => l.quest == q).Select(l => l.ID).ToArray(),
+            rewards = q.PartsListForReading.OfType<QuestPart_Choice>().SelectMany(p => p.choices)
+                .SelectMany(c => c.rewards).OfType<Reward_Pawn>().Select(r => new { id = r.pawn?.thingIDNumber,
+                    live = r.pawn != null && (r.pawn.Spawned || Find.WorldPawns.Contains(r.pawn)) }).ToArray(),
+            arrivals = q.PartsListForReading.OfType<QuestPart_PawnsArrive>().SelectMany(p => p.pawns).Select(p => p?.thingIDNumber).ToArray(),
+            transports = q.PartsListForReading.OfType<QuestPart_SetupTransportShip>().Select(p => new
+                { id = p.transportShip?.loadID, live = ships.Contains(p.transportShip), shuttle = p.transportShip?.shipThing?.thingIDNumber }).ToArray(),
+            shuttles = q.PartsListForReading.OfType<QuestPart_AddContentsToShuttle>().Select(p => new
+                { id = p.shuttle?.thingIDNumber, live = p.shuttle != null && ships.Any(s => s.shipThing == p.shuttle) }).ToArray()
+        }).ToArray();
+        return new { ok = true, count = quests.Count, ships = ships.Count, latest };
+    }
+
+    private static object Setup(Map map, int x, int z)
+    {
+        if (!IsTestHost() || RimStreamSession.HostPeerCount != 0)
+            return new { ok = false, error = "Requires isolated paused test host without peers" };
+        var home = map.mapPawns.FreeColonistsSpawned.FirstOrDefault();
+        var tiles = new List<PlanetTile>();
+        Find.WorldGrid.GetTileNeighbors(map.Tile, tiles);
+        int index = tiles.FindIndex(t => !Find.World.Impassable(t) && !Find.WorldObjects.AnyWorldObjectAt(t));
+        if (home == null || index < 0 || Find.WorldObjects.Caravans.Any(c => c.Name == Probe))
+            return new { ok = false, error = "No suitable fixture location or fixture already exists" };
+        var cell = x == -1 && z == -1 ? CellFinder.RandomSpawnCellForPawnNear(home.Position, map) : new IntVec3(x, 0, z);
+        if (!cell.InBounds(map) || !cell.Standable(map) || cell.GetFirstPawn(map) != null || cell.Fogged(map))
+            return new { ok = false, error = "Invalid fixture cell" };
+        var pawn = PawnGenerator.GeneratePawn(PawnKindDefOf.Colonist, Faction.OfPlayer);
+        GenSpawn.Spawn(pawn, cell, map);
+        if (pawn.genes.GetGene(GeneDefOf.XenogermReimplanter) == null)
+            pawn.genes.AddGene(GeneDefOf.XenogermReimplanter, true);
+        pawn.abilities.GainAbility(AbilityDefOf.ReimplantXenogerm);
+        pawn.abilities.GetAbility(AbilityDefOf.ReimplantXenogerm).StartCooldown(3600);
+        pawn.health.GetOrAddHediff(HediffDefOf.Anesthetic);
+        var traveler = PawnGenerator.GeneratePawn(PawnKindDefOf.Colonist, Faction.OfPlayer);
+        var caravan = CaravanMaker.MakeCaravan([traveler], Faction.OfPlayer, tiles[index], true);
+        caravan.Name = Probe;
+        var destinations = new List<PlanetTile>();
+        Find.WorldGrid.GetTileNeighbors(caravan.Tile, destinations);
+        var route = destinations.Any(t => t != map.Tile && !Find.World.Impassable(t)
+            && !Find.WorldObjects.AnyWorldObjectAt(t) && caravan.pather.StartPath(t, null));
+        var site = Find.WorldObjects.AllWorldObjects.FirstOrDefault(o => o.GetComponent<EnterCooldownComp>() != null);
+        return new { ok = true, pawn = pawn.thingIDNumber, x = pawn.Position.x, z = pawn.Position.z,
+            caravan = caravan.ID, route, site = site?.ID, siteDef = site?.def.defName };
+    }
+
+    private static object Icons()
+    {
+        if (!WorldRendererUtility.WorldSelected) return new { ok = false, error = "Open globe first" };
+        var objects = Find.WorldObjects.AllWorldObjects.Where(o => o.def.expandingIcon && o.VisibleToCameraNow())
+            .Select(o =>
+            {
+                var pos = o.ScreenPos();
+                var icon = o.ExpandingIcon;
+                return new { id = o.ID, def = o.def.defName, tile = o.Tile.tileId, pos.x, pos.y,
+                    faction = o.Faction?.def.defName, expanded = ExpandableWorldObjectsUtility.IsExpanded(o),
+                    path = o is Settlement ? o.Faction?.def.factionIconPath : o.def.expandingIconTexture,
+                    tex = icon?.name, bad = icon == null || icon == BaseContent.BadTex };
+            }).ToArray();
+        var landmarks = new List<object>();
+        foreach (var (tile, landmark) in Find.World.landmarks.landmarks)
+        {
+            if (tile.Layer != PlanetLayer.Selected || Find.WorldObjects.AnyWorldObjectAt(tile)) continue;
+            var center = tile.Layer.Origin + Find.WorldGrid.GetTileCenter(tile);
+            if (WorldRendererUtility.HiddenBehindTerrainNow(center)) continue;
+            var pos = GenWorldUI.WorldToUIPosition(center);
+            if (pos.x >= 0 && pos.x < UI.screenWidth && pos.y >= 0 && pos.y < UI.screenHeight)
+                landmarks.Add(new { tile = tile.tileId, pos.x, pos.y, def = landmark.def.defName });
+        }
+        return new { ok = true, UI.screenWidth, UI.screenHeight, objects, landmarks, Find.PlaySettings.showExpandingLandmarks };
+    }
+}

@@ -6,7 +6,7 @@
   <supportedVersions>
     <li>1.7</li>
   </supportedVersions>
-  <description>RimStream 是一款面向 RimWorld 1.7（Waylith 引擎）的非帧同步联机框架。主机端运行全部模拟逻辑与模组，客机端通过渲染指令流与 UI 快照流接收独立视口画面并回传输入事件，从架构层彻底消除 Desync（不同步）问题。</description>
+  <description>RimWorld 1.7 多人联机模组。房主开启房间后，其他玩家可同步加入同一殖民地共同游玩。</description>
   <modDependencies>
     <li>
       <packageId>brrainz.harmony</packageId>

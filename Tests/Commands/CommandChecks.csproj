@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RimWorldDir Condition="'$(RimWorldDir)' == ''">D:\Steam\steamapps\common\RimWorld</RimWorldDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Source\Net\PacketType.cs" Link="Net\PacketType.cs" />
+    <Compile Include="..\..\Source\Net\CoopProtocol.cs" Link="Net\CoopProtocol.cs" />
+    <Compile Include="..\..\Source\Core\PeerPermissionManager.cs" Link="Core\PeerPermissionManager.cs" />
+    <Compile Include="..\..\Source\Gameplay\ColonyOrderSession.cs" Link="Gameplay\ColonyOrderSession.cs" />
+    <Compile Include="..\..\Source\Gameplay\ColonyOrderAuthority.cs" Link="Gameplay\ColonyOrderAuthority.cs" />
+    <Compile Include="..\..\Source\Commands\CommandWireCodec.cs" Link="Commands\CommandWireCodec.cs" />
+    <Compile Include="..\..\Source\Commands\ClientCommandOutbox.cs" Link="Commands\ClientCommandOutbox.cs" />
+    <Compile Include="..\..\Source\Commands\HostCommandRouter.cs" Link="Commands\HostCommandRouter.cs" />
+    <Compile Include="..\..\Source\Commands\UniversalIntentProtocol.cs" Link="Commands\UniversalIntentProtocol.cs" />
+    <Compile Include="..\..\Source\Commands\UniversalIntentRouter.cs" Link="Commands\UniversalIntentRouter.cs" />
+    <Compile Include="..\..\Source\Commands\RemotePromptProtocol.cs" Link="Commands\RemotePromptProtocol.cs" />
+    <Compile Include="..\..\Source\Commands\RemotePromptManager.cs" Link="Commands\RemotePromptManager.cs" />
+    <Compile Include="..\..\Source\Commands\ColonyStateProtocol.cs" Link="Commands\ColonyStateProtocol.cs" />
+    <Compile Include="..\..\Source\Commands\UniversalRelayProtocol.cs" Link="Commands\UniversalRelayProtocol.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(RimWorldDir)\Assembly-CSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="RimWorld">
+      <HintPath>$(RimWorldDir)\RimWorld.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityStubs">
+      <HintPath>$(RimWorldDir)\UnityStubs.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

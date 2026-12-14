@@ -1,0 +1,816 @@
+using System.Collections;
+using System.Reflection;
+using System.Text;
+using System.Xml;
+using HarmonyLib;
+using RimStream.Core;
+using RimStream.Mirror;
+using RimStream.Sync;
+using RimWorld;
+using RimWorld.Planet;
+using Verse;
+
+namespace RimStream.Commands;
+
+/// <summary>
+/// Minimal soft-reflection registration table for third-party systems that intentionally construct
+/// closed parallel subsystems outside RimWorld's native abstractions (e.g., non-Verb <c>Vehicles.VehicleTurret</c>
+/// sub-objects, frame-polled <c>Input.GetKeyDown</c> hotkey components, or custom global HUD narrator overlays),
+/// PLUS engine-wide universal data-layer hooks (<c>CompColorable.SetColor</c>).
+/// </summary>
+public static class ModCompatRelayBridge
+{
+    private static bool _patched;
+
+    // Cached Vehicle Framework reflection handles (resolved only if Vehicles.dll is loaded).
+    private static Type? _vehiclePawnType;
+    private static Type? _compVehicleTurretsType;
+    private static PropertyInfo? _turretsListProp;
+    private static FieldInfo? _turretVehicleField;
+    private static FieldInfo? _turretKeyField;
+    private static MethodInfo? _turretSetTargetMethod;
+    private static MethodInfo? _turretSetAutoTargetMethod;
+    private static MethodInfo? _vehicleFormingStartMethod;
+    private static MethodInfo? _vehicleFormingStart7Method;
+    private static MethodInfo? _vehicleExitMapCreateMethod;
+    private static Type? _vehicleDefType;
+    private static PropertyInfo? _vehicleDefProp;
+    private static PropertyInfo? _vehicleHandlersProp;
+    private static MethodInfo? _vehicleAddOrTransferMethod;
+    private static FieldInfo? _assignedSeatsField;
+    private static PropertyInfo? _allAssignmentsProp;
+    private static MethodInfo? _clearAssignmentsMethod;
+    private static MethodInfo? _setAssignmentMethod;
+    private static ConstructorInfo? _assignedSeatCtor;
+    private static FieldInfo? _assignedSeatPawnField;
+    private static FieldInfo? _assignedSeatHandlerField;
+    private static FieldInfo? _handlerRoleField;
+    private static FieldInfo? _handlerVehicleField;
+    private static MethodInfo? _handlerCanOperateMethod;
+    private static PropertyInfo? _handlerSlotsAvailableProp;
+    private static FieldInfo? _roleKeyField;
+    private static FieldInfo? _roleHandlingTypesField;
+    private static MethodInfo? _boardAllAssignedPawnsMethod;
+    private static MethodInfo? _bestExitTileMethod;
+    private static MethodInfo? _randomBestExitTileMethod;
+    private static FieldInfo? _formationCaravanField;
+    private static PropertyInfo? _formationDialogProp;
+    private static PropertyInfo? _formationMapProp;
+    private static MethodInfo? _formationRecacheMethod;
+    private static FieldInfo? _vehicleCaravanPatherField;
+    private static MethodInfo? _vehiclePatherStartPathMethod;
+    private static readonly FieldInfo? VanillaCaravanPatherCaravanField =
+        AccessTools.Field(typeof(Caravan_PathFollower), "caravan");
+
+    public static void ApplyAll(Harmony harmony)
+    {
+        if (_patched) return;
+        _patched = true;
+
+        // 1. Universal data-layer hooks (CompColorable paint/dye tools, ARCH-U9 cargo dialogs, ARCH-U12 0MultiplayerAPI bridge)
+        UniversalTransferableRelay.ApplyAll(harmony);
+        MultiplayerApiShim.ApplyAll(harmony);
+        // 2. Thin soft-reflection declarations for parallel non-vanilla mod subsystems
+        ApplyVehicleFrameworkBridge(harmony);
+        ApplyGiantCreatureFrameworkBridge();
+        ApplyNivarianStarryRoadBridge();
+        ApplyCharacterStudioHotkeyBridge();
+        ApplyFluffyWorkTabBridge();
+        VanillaExpandedCompatBridge.ApplyAll(harmony);
+        RimTalkCompatBridge.ApplyAll(harmony);
+    }
+
+    private static void ApplyCharacterStudioHotkeyBridge()
+    {
+        // ARCH-U13: Frame-level Input.GetKeyDown(Q/E/T/F/Z/X/C/V) selected-pawn slot cast relay (1-line declarative hook)
+        var hotkeyCompType = GenTypes.GetTypeInAnyAssembly("CharacterStudio.Abilities.AbilityHotkeyRuntimeComponent");
+        if (hotkeyCompType == null) return;
+
+        var tryCastSlot = AccessTools.Method(hotkeyCompType, "TryCastForSelectedPawn");
+        if (tryCastSlot != null &&
+            UniversalActionRelay.RegisterSelectedPawnSlotAction(tryCastSlot, injectHostTicksGameLastArg: true, mode: RelayMode.HostOnly))
+        {
+            Log.Message("[RimStream.ModCompat] CharacterStudio selected-pawn hotkey slot relay activated.");
+        }
+    }
+
+    private static void ApplyFluffyWorkTabBridge()
+    {
+        // ARCH-U17: Instant zero-latency cell sync for Fluffy Work Tab fine-grained WorkGiverDef / hourly priorities
+        var pawnExtType = GenTypes.GetTypeInAnyAssembly("WorkTab.Pawn_Extensions");
+        if (pawnExtType == null) return;
+
+        var setPrioHour = AccessTools.Method(
+            pawnExtType,
+            "SetPriority",
+            new[] { typeof(Pawn), typeof(RimWorld.WorkGiverDef), typeof(int), typeof(int), typeof(bool) });
+        var setPrioList = AccessTools.Method(
+            pawnExtType,
+            "SetPriority",
+            new[] { typeof(Pawn), typeof(RimWorld.WorkGiverDef), typeof(int), typeof(List<int>) });
+
+        int registered = 0;
+        if (setPrioHour != null && UniversalActionRelay.Register(setPrioHour, RelayMode.HostOnly)) registered++;
+        if (setPrioList != null && UniversalActionRelay.Register(setPrioList, RelayMode.HostOnly)) registered++;
+        if (registered > 0)
+            Log.Message($"[RimStream.ModCompat] Fluffy WorkTab fine-grained priority relay activated ({registered} hooks).");
+    }
+    private static void ApplyNivarianStarryRoadBridge()
+    {
+        var narratorType = GenTypes.GetTypeInAnyAssembly("NivarianStarryRoad.NivarianDialogueNarrator");
+        if (narratorType == null) return;
+
+        var method = AccessTools.Method(
+            narratorType,
+            "QueueDialogue",
+            new[] { typeof(string), typeof(string), typeof(SoundDef), typeof(int) });
+        if (method != null && UniversalActionRelay.Register(method, RelayMode.HostAndBroadcast))
+            Log.Message("[RimStream.ModCompat] NivarianStarryRoad dialogue subtitle relay activated.");
+    }
+
+    private static void ApplyGiantCreatureFrameworkBridge()
+    {
+        int registered = 0;
+        var cockpitType = GenTypes.GetTypeInAnyAssembly("GiantCreatureFramework.CompGiantCockpit");
+        if (cockpitType != null)
+        {
+            if (TryRegisterOptional(cockpitType, "EjectAll", new[] { typeof(bool) })) registered++;
+            if (TryRegisterOptional(cockpitType, "EjectSeat", new[] { typeof(int), typeof(bool) })) registered++;
+        }
+
+        // ITab_GiantProvisions direct cargo/consumption actions (Dialog_LoadGiantProvisions is auto-covered by ARCH-U9)
+        var provUtilType = GenTypes.GetTypeInAnyAssembly("GiantCreatureFramework.GiantCrewProvisionsUtility");
+        if (provUtilType != null)
+        {
+            if (TryRegisterOptional(provUtilType, "DropAllGiantCargoOnMap", new[] { typeof(Pawn) })) registered++;
+            if (TryRegisterOptional(provUtilType, "TryManualConsume", new[] { typeof(Pawn), typeof(Thing) })) registered++;
+        }
+
+        if (registered > 0)
+            Log.Message($"[RimStream.ModCompat] GiantCreatureFramework soft relay bridge activated ({registered} hooks).");
+    }
+
+    private static void ApplyVehicleFrameworkBridge(Harmony harmony)
+    {
+        var vehiclePawnType = GenTypes.GetTypeInAnyAssembly("Vehicles.VehiclePawn");
+        var compTurretsType = GenTypes.GetTypeInAnyAssembly("Vehicles.CompVehicleTurrets");
+        var turretType = GenTypes.GetTypeInAnyAssembly("Vehicles.VehicleTurret");
+
+        if (vehiclePawnType == null && compTurretsType == null && turretType == null)
+            return;
+
+        _vehiclePawnType = vehiclePawnType;
+        int registered = 0;
+
+        // 1. VehiclePawn embark / disembark / cargo actions (VehiclePawn inherits Pawn -> native Thing codec)
+        if (vehiclePawnType != null)
+        {
+            if (TryRegisterOptional(vehiclePawnType, "BoardPawn", new[] { typeof(Pawn) })) registered++;
+            if (TryRegisterOptional(vehiclePawnType, "DisembarkPawn", new[] { typeof(Pawn) })) registered++;
+            if (TryRegisterOptional(vehiclePawnType, "DisembarkAll", Type.EmptyTypes)) registered++;
+            if (TryRegisterOptional(vehiclePawnType, "DisembarkAllFromInventory", Type.EmptyTypes)) registered++;
+            if (TryRegisterOptional(vehiclePawnType, "AddOrTransfer", new[] { typeof(Thing), typeof(int) })) registered++;
+        }
+
+        // 2. CompVehicleTurrets deployment toggle (inherits ThingComp -> native ThingComp codec)
+        if (compTurretsType != null)
+        {
+            _compVehicleTurretsType = compTurretsType;
+            _turretsListProp = AccessTools.Property(compTurretsType, "Turrets");
+            if (TryRegisterOptional(compTurretsType, "ToggleDeployment", Type.EmptyTypes)) registered++;
+        }
+
+        // 3. VehicleTurret targeting & auto-target toggle (via UniversalActionRelay customTargetEncoder/Resolver)
+        if (turretType != null && compTurretsType != null)
+        {
+            _turretVehicleField = AccessTools.Field(turretType, "vehicle");
+            _turretKeyField = AccessTools.Field(turretType, "key");
+            _turretSetTargetMethod = AccessTools.Method(turretType, "SetTarget", new[] { typeof(LocalTargetInfo) });
+            _turretSetAutoTargetMethod = AccessTools.PropertySetter(turretType, "AutoTarget");
+
+            if (_turretSetTargetMethod != null && _turretVehicleField != null && _turretKeyField != null &&
+                UniversalActionRelay.Register(_turretSetTargetMethod, RelayMode.HostOnly, EncodeVehicleTurretTarget, ResolveVehicleTurretTarget))
+            {
+                registered++;
+            }
+
+            if (_turretSetAutoTargetMethod != null && _turretVehicleField != null && _turretKeyField != null &&
+                UniversalActionRelay.Register(_turretSetAutoTargetMethod, RelayMode.HostOnly, EncodeVehicleTurretTarget, ResolveVehicleTurretTarget))
+            {
+                registered++;
+            }
+        }
+
+        // 4. MOD-03: VehicleCaravan formation, map exit & world pathing (Vehicles.World.*)
+        _vehicleDefType = GenTypes.GetTypeInAnyAssembly("Vehicles.VehicleDef");
+        if (vehiclePawnType != null)
+        {
+            _vehicleDefProp = AccessTools.Property(vehiclePawnType, "VehicleDef");
+            _vehicleHandlersProp = AccessTools.Property(vehiclePawnType, "Handlers");
+            _vehicleAddOrTransferMethod = AccessTools.Method(vehiclePawnType, "AddOrTransfer", new[] { typeof(Thing), typeof(int) });
+        }
+
+        var handlerType = GenTypes.GetTypeInAnyAssembly("Vehicles.VehicleRoleHandler");
+        var roleType = GenTypes.GetTypeInAnyAssembly("Vehicles.VehicleRole");
+        if (handlerType != null)
+        {
+            _handlerRoleField = AccessTools.Field(handlerType, "role");
+            _handlerVehicleField = AccessTools.Field(handlerType, "vehicle");
+            _handlerCanOperateMethod = AccessTools.Method(handlerType, "CanOperateRole", new[] { typeof(Pawn) });
+            _handlerSlotsAvailableProp = AccessTools.Property(handlerType, "AreSlotsAvailable");
+        }
+        if (roleType != null)
+        {
+            _roleKeyField = AccessTools.Field(roleType, "key");
+            _roleHandlingTypesField = AccessTools.Field(roleType, "handlingTypes");
+        }
+
+        var assignedSeatType = GenTypes.GetTypeInAnyAssembly("Vehicles.AssignedSeat");
+        if (assignedSeatType != null && handlerType != null)
+        {
+            _assignedSeatCtor = AccessTools.Constructor(assignedSeatType, new[] { typeof(Pawn), handlerType });
+            _assignedSeatPawnField = AccessTools.Field(assignedSeatType, "pawn");
+            _assignedSeatHandlerField = AccessTools.Field(assignedSeatType, "handler");
+        }
+
+        var vehicleAssignmentType = GenTypes.GetTypeInAnyAssembly("Vehicles.VehicleAssignment");
+        if (vehicleAssignmentType != null && assignedSeatType != null)
+        {
+            _allAssignmentsProp = AccessTools.Property(vehicleAssignmentType, "AllAssignments");
+            _clearAssignmentsMethod = AccessTools.Method(vehicleAssignmentType, "Clear", Type.EmptyTypes);
+            _setAssignmentMethod = AccessTools.Method(vehicleAssignmentType, "SetAssignment", new[] { assignedSeatType });
+        }
+
+        var formingUtilType = GenTypes.GetTypeInAnyAssembly("Vehicles.World.VehicleCaravanFormingUtility");
+        if (formingUtilType != null)
+        {
+            foreach (var m in formingUtilType.GetMethods(BindingFlags.Static | BindingFlags.Public))
+            {
+                if (m.Name != "StartFormingCaravan") continue;
+                int pLen = m.GetParameters().Length;
+                if (pLen == 5)
+                    _vehicleFormingStartMethod = m;
+                else if (pLen == 7)
+                    _vehicleFormingStart7Method = m;
+            }
+            if (_vehicleFormingStart7Method != null)
+            {
+                var parameters = _vehicleFormingStart7Method.GetParameters();
+                int meeting = Array.FindIndex(parameters, p => p.Name == "meetingPoint");
+                int exit = Array.FindIndex(parameters, p => p.Name == "exitSpot");
+                int start = Array.FindIndex(parameters, p => p.Name == "startingTile");
+                int dest = Array.FindIndex(parameters, p => p.Name == "destinationTile");
+                if (meeting >= 0 && exit >= 0 && start >= 0 && dest >= 0 &&
+                    UniversalActionRelay.CaptureMirrorInput(_vehicleFormingStart7Method, (_, args) =>
+                    {
+                        CaptureFormation((IntVec3)args[meeting]!, (IntVec3)args[exit]!,
+                            (PlanetTile)args[start]!, (PlanetTile)args[dest]!);
+                        return null;
+                    })) registered++;
+            }
+        }
+
+        var caravanHelperType = GenTypes.GetTypeInAnyAssembly("Vehicles.CaravanHelper");
+        if (caravanHelperType != null)
+        {
+            _assignedSeatsField = AccessTools.Field(caravanHelperType, "assignedSeats");
+            _boardAllAssignedPawnsMethod = AccessTools.Method(caravanHelperType, "BoardAllAssignedPawns", Type.EmptyTypes);
+            _vehicleExitMapCreateMethod = AccessTools.Method(
+                caravanHelperType,
+                "ExitMapAndCreateVehicleCaravan",
+                new[] { typeof(IEnumerable<Pawn>), typeof(Faction), typeof(PlanetTile), typeof(PlanetTile), typeof(PlanetTile), typeof(bool) });
+            foreach (var m in caravanHelperType.GetMethods(BindingFlags.Static | BindingFlags.Public))
+            {
+                if (m.Name == "BestExitTileToGoTo" && m.GetParameters().Length == 3)
+                    _bestExitTileMethod = m;
+                else if (m.Name == "RandomBestExitTileFrom" && m.GetParameters().Length == 2)
+                    _randomBestExitTileMethod = m;
+            }
+        }
+
+        var caravanFormationType = GenTypes.GetTypeInAnyAssembly("Vehicles.World.CaravanFormation");
+        var formationInfoType = GenTypes.GetTypeInAnyAssembly("Vehicles.World.FormationInfo");
+        if (caravanFormationType != null)
+        {
+            _formationCaravanField = AccessTools.Field(caravanFormationType, "formation");
+            var reformInstantly = AccessTools.Method(caravanFormationType, "ReformInstantly", Type.EmptyTypes);
+            if (reformInstantly != null)
+            {
+                if (UniversalActionRelay.CaptureMirrorInput(reformInstantly, (_, _) =>
+                {
+                    CaptureReformation();
+                    return null;
+                })) registered++;
+            }
+        }
+        if (formationInfoType != null)
+        {
+            _formationDialogProp = AccessTools.Property(formationInfoType, "Dialog");
+            _formationMapProp = AccessTools.Property(formationInfoType, "Map");
+            _formationRecacheMethod = AccessTools.Method(formationInfoType, "RecacheTransferables", Type.EmptyTypes);
+        }
+
+        var vehicleCaravanType = GenTypes.GetTypeInAnyAssembly("Vehicles.World.VehicleCaravan");
+        var vehiclePatherType = GenTypes.GetTypeInAnyAssembly("Vehicles.World.VehicleCaravan_PathFollower");
+        if (vehicleCaravanType != null)
+        {
+            _vehicleCaravanPatherField = AccessTools.Field(vehicleCaravanType, "vehiclePather");
+        }
+        if (vehiclePatherType != null)
+        {
+            var startPath = AccessTools.Method(
+                vehiclePatherType,
+                "StartPath",
+                new[] { typeof(PlanetTile), typeof(CaravanArrivalAction), typeof(bool), typeof(bool) });
+            var stopDead = AccessTools.Method(vehiclePatherType, "StopDead", Type.EmptyTypes);
+            var setPaused = AccessTools.PropertySetter(vehiclePatherType, "Paused");
+            _vehiclePatherStartPathMethod = startPath;
+
+            if (startPath != null && UniversalActionRelay.Register(startPath, RelayMode.HostOnly)) registered++;
+            if (stopDead != null && UniversalActionRelay.Register(stopDead, RelayMode.HostOnly)) registered++;
+            if (setPaused != null && UniversalActionRelay.Register(setPaused, RelayMode.HostOnly)) registered++;
+
+            var vanillaStartPath = AccessTools.Method(
+                typeof(Caravan_PathFollower),
+                nameof(Caravan_PathFollower.StartPath),
+                new[] { typeof(PlanetTile), typeof(CaravanArrivalAction), typeof(bool), typeof(bool) });
+            if (vanillaStartPath != null && _vehicleCaravanPatherField != null && _vehiclePatherStartPathMethod != null)
+            {
+                if (UniversalActionRelay.RegisterDispatchOverride(vanillaStartPath, TryRouteCustomPath)) registered++;
+            }
+        }
+
+        if (registered > 0)
+            Log.Message($"[RimStream.ModCompat] Vehicle Framework soft relay bridge activated ({registered} hooks).");
+    }
+
+    private static bool TryRegisterOptional(Type type, string methodName, Type[] paramTypes)
+    {
+        var method = AccessTools.Method(type, methodName, paramTypes);
+        if (method == null) return false;
+        return UniversalActionRelay.Register(method, RelayMode.HostOnly);
+    }
+
+    private static RelayArgValue EncodeVehicleTurretTarget(object? turretObj)
+    {
+        if (turretObj == null) return RelayArgValue.NullValue;
+        var vehicle = _turretVehicleField?.GetValue(turretObj) as Thing;
+        var key = _turretKeyField?.GetValue(turretObj) as string;
+        if (vehicle == null || string.IsNullOrEmpty(key)) return RelayArgValue.NullValue;
+        return RelayArgValue.FromString($"{vehicle.MapHeld?.uniqueID ?? -1}|{vehicle.thingIDNumber}|{key}");
+    }
+
+    private static object? ResolveVehicleTurretTarget(RelayArgValue val)
+    {
+        if (val.Kind != RelayArgKind.String || string.IsNullOrEmpty(val.StrA)) return null;
+        int sep1 = val.StrA.IndexOf('|');
+        if (sep1 <= 0) return null;
+        int sep2 = val.StrA.IndexOf('|', sep1 + 1);
+        if (sep2 <= sep1 + 1) return null;
+        if (!int.TryParse(val.StrA.AsSpan(0, sep1), out int mapId) ||
+            !int.TryParse(val.StrA.AsSpan(sep1 + 1, sep2 - sep1 - 1), out int thingId))
+            return null;
+
+        string turretKey = val.StrA.Substring(sep2 + 1);
+        var map = EntityLookup.FindMap(mapId);
+        var vehicle = map != null ? EntityLookup.FindThingOnMap(map, thingId) : EntityLookup.FindThingOrWorldPawn(mapId, thingId);
+        return vehicle != null ? FindVehicleTurret(vehicle, turretKey) : null;
+    }
+
+    private static object? FindVehicleTurret(Thing vehicle, string turretKey)
+    {
+        if (vehicle is not ThingWithComps twc || _compVehicleTurretsType == null || _turretsListProp == null || _turretKeyField == null)
+            return null;
+
+        ThingComp? comp = null;
+        var comps = twc.AllComps;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            if (_compVehicleTurretsType.IsInstanceOfType(comps[i]))
+            {
+                comp = comps[i];
+                break;
+            }
+        }
+        if (comp == null) return null;
+
+        if (_turretsListProp.GetValue(comp) is not IEnumerable turrets)
+            return null;
+
+        foreach (var turret in turrets)
+        {
+            if (turret != null && string.Equals(_turretKeyField.GetValue(turret) as string, turretKey, StringComparison.Ordinal))
+                return turret;
+        }
+        return null;
+    }
+
+    internal static bool HasVehiclePawn(IReadOnlyList<Pawn> pawns)
+    {
+        if (_vehiclePawnType == null || pawns == null)
+            return false;
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            if (pawns[i] != null && _vehiclePawnType.IsInstanceOfType(pawns[i]))
+                return true;
+        }
+        return false;
+    }
+
+    internal static void NotifyRecacheClientVehicleFormation()
+    {
+        try
+        {
+            object? formation = _formationCaravanField?.GetValue(null);
+            if (formation != null)
+                _formationRecacheMethod?.Invoke(formation, null);
+        }
+        catch
+        {
+        }
+    }
+
+    internal static string PackClientAssignedSeatsCsv()
+    {
+        if (_assignedSeatsField == null || _allAssignmentsProp == null ||
+            _assignedSeatPawnField == null || _assignedSeatHandlerField == null ||
+            _handlerVehicleField == null || _handlerRoleField == null || _roleKeyField == null)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            object? seatsObj = _assignedSeatsField.GetValue(null);
+            if (seatsObj == null || _allAssignmentsProp.GetValue(seatsObj) is not IDictionary dict || dict.Count == 0)
+                return string.Empty;
+
+            var sb = new StringBuilder(64);
+            foreach (DictionaryEntry entry in dict)
+            {
+                object? assignedSeat = entry.Value;
+                if (assignedSeat == null) continue;
+                var pawn = _assignedSeatPawnField.GetValue(assignedSeat) as Pawn;
+                object? handler = _assignedSeatHandlerField.GetValue(assignedSeat);
+                if (pawn == null || handler == null) continue;
+                var veh = _handlerVehicleField.GetValue(handler) as Thing;
+                object? role = _handlerRoleField.GetValue(handler);
+                string? roleKey = role != null ? _roleKeyField.GetValue(role) as string : null;
+                if (veh == null || string.IsNullOrWhiteSpace(roleKey)) continue;
+
+                if (sb.Length > 0) sb.Append(',');
+                sb.Append(pawn.thingIDNumber).Append(':').Append(veh.thingIDNumber).Append(':').Append(roleKey);
+            }
+            return sb.ToString();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    internal static bool TryStartFormingVehicleCaravan(
+        Map map,
+        List<Pawn> pawns,
+        List<TransferableOneWay> transferables,
+        IntVec3 meetingPoint,
+        IntVec3 exitSpot,
+        PlanetTile startingTile,
+        PlanetTile destinationTile,
+        List<(int PawnId, int VehicleId, string RoleKey)> seatEntries)
+    {
+        if (_vehicleFormingStartMethod == null || !HasVehiclePawn(pawns))
+            return false;
+
+        try
+        {
+            PopulateHostAssignedSeats(pawns, seatEntries);
+            PlanetTile effectiveStart = ResolveValidVehicleExitTile(map, pawns, startingTile, destinationTile);
+            if (!effectiveStart.Valid)
+                return false;
+
+            _vehicleFormingStartMethod.Invoke(
+                null,
+                new object[] { transferables, meetingPoint, exitSpot, effectiveStart, destinationTile });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RimStream.ModCompat] VehicleCaravanFormingUtility.StartFormingCaravan failed: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            ClearHostAssignedSeats();
+        }
+    }
+
+    internal static bool TryExitMapAndCreateVehicleCaravan(
+        Map map,
+        List<Pawn> pawns,
+        List<TransferableOneWay> transferables,
+        Faction faction,
+        PlanetTile directionTile,
+        PlanetTile destinationTile,
+        List<(int PawnId, int VehicleId, string RoleKey)> seatEntries)
+    {
+        if (_vehicleExitMapCreateMethod == null || !HasVehiclePawn(pawns))
+            return false;
+
+        try
+        {
+            PopulateHostAssignedSeats(pawns, seatEntries);
+            _boardAllAssignedPawnsMethod?.Invoke(null, null);
+            TransferCargoToVehiclesOrPawns(pawns, transferables);
+
+            PlanetTile validDirection = ResolveValidVehicleExitTile(map, pawns, directionTile, destinationTile);
+            if (!validDirection.Valid)
+                validDirection = map.Tile;
+
+            _vehicleExitMapCreateMethod.Invoke(
+                null,
+                new object[] { pawns, faction, map.Tile, validDirection, destinationTile, true });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RimStream.ModCompat] CaravanHelper.ExitMapAndCreateVehicleCaravan failed: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            ClearHostAssignedSeats();
+        }
+    }
+
+    private static void PopulateHostAssignedSeats(
+        List<Pawn> pawns,
+        List<(int PawnId, int VehicleId, string RoleKey)> seatEntries)
+    {
+        ClearHostAssignedSeats();
+        if (_assignedSeatsField == null || _setAssignmentMethod == null || _assignedSeatCtor == null ||
+            _vehiclePawnType == null || _vehicleHandlersProp == null)
+        {
+            return;
+        }
+
+        object? seatsObj = _assignedSeatsField.GetValue(null);
+        if (seatsObj == null) return;
+
+        var assignedPawnIds = new HashSet<int>();
+        for (int i = 0; i < seatEntries.Count; i++)
+        {
+            var (pawnId, vehId, roleKey) = seatEntries[i];
+            Pawn? pawn = pawns.FirstOrDefault(p => p != null && p.thingIDNumber == pawnId && !_vehiclePawnType.IsInstanceOfType(p));
+            Pawn? veh = pawns.FirstOrDefault(p => p != null && p.thingIDNumber == vehId && _vehiclePawnType.IsInstanceOfType(p));
+            if (pawn == null || veh == null) continue;
+
+            object? handler = FindVehicleHandler(veh, pawn, roleKey, requireMovement: false);
+            if (handler == null) continue;
+
+            object seat = _assignedSeatCtor.Invoke(new object[] { pawn, handler });
+            _setAssignmentMethod.Invoke(seatsObj, new object[] { seat });
+            assignedPawnIds.Add(pawn.thingIDNumber);
+        }
+
+        // Ensure every selected vehicle has at least one capable movement operator assigned if available
+        var candidateOperators = pawns
+            .Where(p => p != null && !_vehiclePawnType.IsInstanceOfType(p) && !p.Downed && !p.Dead && !assignedPawnIds.Contains(p.thingIDNumber))
+            .ToList();
+
+        int opIdx = 0;
+        for (int i = 0; i < pawns.Count && opIdx < candidateOperators.Count; i++)
+        {
+            var veh = pawns[i];
+            if (veh == null || !_vehiclePawnType.IsInstanceOfType(veh)) continue;
+            bool hasAssignedForVehicle = seatEntries.Any(s => s.VehicleId == veh.thingIDNumber && assignedPawnIds.Contains(s.PawnId));
+            if (hasAssignedForVehicle) continue;
+
+            while (opIdx < candidateOperators.Count)
+            {
+                var candidate = candidateOperators[opIdx++];
+                object? moveHandler = FindVehicleHandler(veh, candidate, null, requireMovement: true)
+                    ?? FindVehicleHandler(veh, candidate, null, requireMovement: false);
+                if (moveHandler != null)
+                {
+                    object seat = _assignedSeatCtor.Invoke(new object[] { candidate, moveHandler });
+                    _setAssignmentMethod.Invoke(seatsObj, new object[] { seat });
+                    assignedPawnIds.Add(candidate.thingIDNumber);
+                    break;
+                }
+            }
+        }
+    }
+
+    private static object? FindVehicleHandler(Pawn vehicle, Pawn candidate, string? exactRoleKey, bool requireMovement)
+    {
+        if (_vehicleHandlersProp?.GetValue(vehicle) is not IEnumerable handlers)
+            return null;
+
+        foreach (var h in handlers)
+        {
+            if (h == null) continue;
+            object? role = _handlerRoleField?.GetValue(h);
+            if (!string.IsNullOrEmpty(exactRoleKey))
+            {
+                string? key = role != null ? _roleKeyField?.GetValue(role) as string : null;
+                if (!string.Equals(key, exactRoleKey, StringComparison.Ordinal))
+                    continue;
+            }
+            if (requireMovement && role != null && _roleHandlingTypesField != null)
+            {
+                int flags = Convert.ToInt32(_roleHandlingTypesField.GetValue(role));
+                if ((flags & 1) == 0) // HandlingType.Movement == 1
+                    continue;
+            }
+            if (_handlerSlotsAvailableProp != null && _handlerSlotsAvailableProp.GetValue(h) is false)
+                continue;
+            if (_handlerCanOperateMethod != null && _handlerCanOperateMethod.Invoke(h, new object[] { candidate }) is false)
+                continue;
+            return h;
+        }
+        return null;
+    }
+
+    private static void ClearHostAssignedSeats()
+    {
+        try
+        {
+            object? seatsObj = _assignedSeatsField?.GetValue(null);
+            if (seatsObj != null)
+                _clearAssignmentsMethod?.Invoke(seatsObj, null);
+        }
+        catch
+        {
+        }
+    }
+
+    private static PlanetTile ResolveValidVehicleExitTile(
+        Map map,
+        List<Pawn> pawns,
+        PlanetTile requestedStartTile,
+        PlanetTile destinationTile)
+    {
+        if (requestedStartTile.Valid && requestedStartTile != map.Tile)
+            return requestedStartTile;
+
+        try
+        {
+            if (_vehicleDefType != null && _vehicleDefProp != null && (_bestExitTileMethod != null || _randomBestExitTileMethod != null))
+            {
+                var listType = typeof(List<>).MakeGenericType(_vehicleDefType);
+                var defsList = (IList)Activator.CreateInstance(listType)!;
+                for (int i = 0; i < pawns.Count; i++)
+                {
+                    if (pawns[i] != null && _vehiclePawnType!.IsInstanceOfType(pawns[i]))
+                    {
+                        object? vdef = _vehicleDefProp.GetValue(pawns[i]);
+                        if (vdef != null && !defsList.Contains(vdef))
+                            defsList.Add(vdef);
+                    }
+                }
+
+                if (defsList.Count > 0)
+                {
+                    if (destinationTile.Valid && _bestExitTileMethod != null &&
+                        _bestExitTileMethod.Invoke(null, new object[] { defsList, destinationTile, map }) is PlanetTile best &&
+                        best.Valid && best != map.Tile)
+                    {
+                        return best;
+                    }
+                    if (_randomBestExitTileMethod != null &&
+                        _randomBestExitTileMethod.Invoke(null, new object[] { defsList, map }) is PlanetTile rnd &&
+                        rnd.Valid && rnd != map.Tile)
+                    {
+                        return rnd;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        PlanetTile vanillaExit = CaravanExitMapUtility.RandomBestExitTileFrom(map);
+        return vanillaExit.Valid ? vanillaExit : requestedStartTile;
+    }
+
+    private static void TransferCargoToVehiclesOrPawns(List<Pawn> pawns, List<TransferableOneWay> transferables)
+    {
+        if (transferables.Count == 0) return;
+        Pawn? firstVehicle = _vehiclePawnType != null
+            ? pawns.FirstOrDefault(p => p != null && _vehiclePawnType.IsInstanceOfType(p))
+            : null;
+        var humanPawns = _vehiclePawnType != null
+            ? pawns.Where(p => p != null && !_vehiclePawnType.IsInstanceOfType(p)).ToList()
+            : pawns;
+
+        for (int i = 0; i < transferables.Count; i++)
+        {
+            var tr = transferables[i];
+            if (tr == null || tr.CountToTransfer <= 0 || !tr.HasAnyThing || tr.AnyThing is Pawn)
+                continue;
+            TransferableUtility.TransferNoSplit(
+                tr.things,
+                tr.CountToTransfer,
+                (thing, toTake) =>
+                {
+                    if (firstVehicle != null && _vehicleAddOrTransferMethod != null)
+                    {
+                        _vehicleAddOrTransferMethod.Invoke(firstVehicle, new object[] { thing, toTake });
+                    }
+                    else if (humanPawns.Count > 0)
+                    {
+                        var owner = CaravanInventoryUtility.FindPawnToMoveInventoryTo(thing, humanPawns, null);
+                        if (owner?.inventory?.innerContainer != null)
+                            owner.inventory.innerContainer.TryAddOrTransfer(thing, toTake);
+                        else
+                            thing.Destroy();
+                    }
+                });
+        }
+    }
+
+    private static Dialog_FormCaravan? GetActiveClientVehicleFormDialog(out Map? formationMap)
+    {
+        formationMap = null;
+        try
+        {
+            object? formation = _formationCaravanField?.GetValue(null);
+            if (formation != null)
+            {
+                formationMap = _formationMapProp?.GetValue(formation) as Map;
+                if (_formationDialogProp?.GetValue(formation) is Dialog_FormCaravan dlg)
+                    return dlg;
+            }
+        }
+        catch
+        {
+        }
+        return Find.WindowStack?.WindowOfType<Dialog_FormCaravan>();
+    }
+
+    private static void CaptureFormation(
+        in IntVec3 meetingPoint,
+        in IntVec3 exitSpot,
+        in PlanetTile startingTile,
+        in PlanetTile destinationTile)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
+            return;
+
+        var dlg = GetActiveClientVehicleFormDialog(out var formationMap);
+        ColonyDialogAndCaravanSync.InterceptFormCaravanFromModBridge(
+            dlg,
+            formationMap,
+            null,
+            startingTile,
+            destinationTile,
+            mode: 0,
+            meetingPoint,
+            exitSpot);
+    }
+
+    private static void CaptureReformation()
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
+            return;
+
+        NotifyRecacheClientVehicleFormation();
+        var dlg = GetActiveClientVehicleFormDialog(out var formationMap);
+        ColonyDialogAndCaravanSync.InterceptFormCaravanFromModBridge(
+            dlg,
+            formationMap,
+            null,
+            PlanetTile.Invalid,
+            PlanetTile.Invalid,
+            mode: 1,
+            IntVec3.Invalid,
+            IntVec3.Invalid);
+    }
+
+    private static bool TryRouteCustomPath(object? tracker, object?[]? args)
+    {
+        if (tracker is not Caravan_PathFollower || _vehicleCaravanPatherField == null || _vehiclePatherStartPathMethod == null ||
+            VanillaCaravanPatherCaravanField?.GetValue(tracker) is not Caravan caravan ||
+            !_vehicleCaravanPatherField.DeclaringType!.IsInstanceOfType(caravan) ||
+            _vehicleCaravanPatherField.GetValue(caravan) is not { } custom) return false;
+        _vehiclePatherStartPathMethod.Invoke(custom, args);
+        return true;
+    }
+
+    internal static bool TryStartCustomCaravanPath(Caravan? caravan, PlanetTile destTile)
+    {
+        if (caravan == null || !destTile.Valid || _vehicleCaravanPatherField == null || _vehiclePatherStartPathMethod == null)
+            return false;
+        if (!_vehicleCaravanPatherField.DeclaringType!.IsInstanceOfType(caravan))
+            return false;
+
+        object? vp = _vehicleCaravanPatherField.GetValue(caravan);
+        if (vp == null)
+            return false;
+
+        _vehiclePatherStartPathMethod.Invoke(vp, new object?[] { destTile, null, true, true });
+        return true;
+    }
+}

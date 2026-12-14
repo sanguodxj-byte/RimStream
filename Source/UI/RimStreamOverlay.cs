@@ -1,3 +1,8 @@
+using System.Net.Sockets;
+using RimStream.Core;
+using RimStream.Mirror;
+using RimStream.Net;
+using RimWorld;
 using UnityEngine;
 using Verse;
 
@@ -9,13 +14,16 @@ public static class RimStreamOverlay
 
     public static void OnGUI()
     {
-        if (!RimStreamMod.Settings.ShowOverlay) return;
+        if (!Prefs.DevMode || !RimStreamMod.Settings.ShowOverlay) return;
 
-        HandleClientCameraControls();
+        var pendingPeers = RimStreamSession.IsHost
+            ? MirrorWorldBootstrap.GetPendingDisclosurePeersSnapshot()
+            : Array.Empty<int>();
+        bool hasPending = pendingPeers.Count > 0;
 
-        float width = _collapsed ? 150f : 310f;
-        float height = _collapsed ? 28f : 190f;
-        var rect = new Rect(12f, 12f, width, height);
+        float width = _collapsed ? 150f : 290f;
+        float height = _collapsed ? 28f : (hasPending ? 150f : 124f);
+        var rect = new Rect(12f, 44f, width, height);
 
         Widgets.DrawBoxSolidWithOutline(rect, new Color(0.08f, 0.1f, 0.14f, 0.86f), new Color(0.35f, 0.55f, 0.85f, 0.9f), 1);
 
@@ -33,6 +41,7 @@ public static class RimStreamOverlay
 
         if (_collapsed)
         {
+            Text.Font = GameFont.Small;
             Text.Anchor = TextAnchor.UpperLeft;
             return;
         }
@@ -41,103 +50,163 @@ public static class RimStreamOverlay
         float w = rect.width - 16f;
         float x = rect.x + 8f;
 
-        if (RimStreamRuntime.Host.IsRunning)
+        if (RimStreamSession.IsHost && RimStreamSession.HostServer is { } server)
         {
-            var h = RimStreamRuntime.Host;
-            var s = h.Stats!;
-            double ratio = s.RawKBps > 0.01 ? (s.SendKBps / s.RawKBps) * 100.0 : 0.0;
-            DrawLine(x, ref y, w, $"Host :{h.Port} | Peers: {h.PeerCount} | FPS: {s.StreamFps:F1}");
-            DrawLine(x, ref y, w, $"Wire: {s.SendKBps:F1} KB/s | Raw: {s.RawKBps:F1} KB/s ({ratio:F0}%)");
-            DrawLine(x, ref y, w, $"Draws: {h.LastSentDraws} (Dyn {h.LastDynamicDraws} / Pers {h.LastPersistentDraws})");
-            DrawLine(x, ref y, w, $"Capture: {h.LastCaptureMs:F2} ms | SimLat: {RimStreamMod.Settings.SimLatencyMs} ms");
+            var s = server.Stats;
+            DrawLine(x, ref y, w, "RimStream_HostingLine".Translate(server.Port, RimStreamSession.AuthenticatedPeerCount));
+            DrawLine(x, ref y, w, "RimStream_TrafficHost".Translate(s.SendKBps.ToString("F1"), s.RecvKBps.ToString("F1")));
+            if (hasPending)
+            {
+                if (Current.ProgramState == ProgramState.Playing)
+                {
+                    if (Widgets.ButtonText(new Rect(x, y + 2f, w, 22f), "RimStream_AllowJoin".Translate(pendingPeers.Count)))
+                    {
+                        foreach (int peerId in pendingPeers)
+                        {
+                            MirrorWorldBootstrap.ApprovePeerSnapshotDisclosure(peerId);
+                        }
+                    }
+                }
+                else
+                {
+                    DrawLine(x, ref y, w, "RimStream_EnterSaveToAllow".Translate(pendingPeers.Count));
+                }
+            }
         }
-        else if (RimStreamRuntime.Client.IsRunning)
+        else if (RimStreamSession.IsMirrorClient && RimStreamSession.ClientConnection is { } client)
         {
-            var c = RimStreamRuntime.Client;
-            var s = c.Stats!;
-            DrawLine(x, ref y, w, $"Client: {c.StatusText} | FPS: {s.StreamFps:F1}");
-            DrawLine(x, ref y, w, $"Recv: {s.RecvKBps:F1} KB/s | Raw: {s.RawKBps:F1} KB/s");
-            DrawLine(x, ref y, w, $"Draws: {c.LastReplayedDraws} (Miss: {c.LastMissingAssets})");
-            DrawLine(x, ref y, w, $"Assets: M={c.MeshCount} Mat={c.MaterialCount} Tex={c.TextureCount} (Fb={c.FallbackTextureCount})");
-            DrawLine(x, ref y, w, $"Cam: ({c.PanX:F1}, {c.PanZ:F1}) Zoom: {c.ZoomMultiplier:F2}x [Arrows/Scroll]");
+            var s = client.Stats;
+            DrawLine(x, ref y, w, BuildClientStatusText());
+            DrawLine(x, ref y, w, "RimStream_TrafficClient".Translate(s.RecvKBps.ToString("F1"), s.SendKBps.ToString("F1")));
         }
         else
         {
-            DrawLine(x, ref y, w, $"Idle | Port: {RimStreamMod.Settings.Port}");
-            DrawLine(x, ref y, w, $"Target: {RimStreamMod.Settings.HostAddress}:{RimStreamMod.Settings.Port}");
+            DrawLine(x, ref y, w, "RimStream_ReadyLine".Translate(RimStreamMod.Settings.Port));
+            DrawLine(x, ref y, w, "RimStream_TargetLine".Translate(RimStreamMod.Settings.HostAddress, RimStreamMod.Settings.Port));
         }
 
         y = rect.yMax - 30f;
         float btnW = (w - 8f) / 3f;
-        if (Widgets.ButtonText(new Rect(x, y, btnW, 24f), "Host"))
+        if (Widgets.ButtonText(new Rect(x, y, btnW, 24f), "RimStream_BtnStartHost".Translate()))
         {
-            RimStreamRuntime.StartHost(RimStreamMod.Settings.Port);
+            try
+            {
+                MirrorWorldBootstrap.AllowAutomaticSnapshotDisclosure = RimStreamMod.Settings.AutoApproveJoin;
+                RimStreamSession.StartHost(RimStreamMod.Settings.Port, RimStreamMod.Settings.LoopbackOnly);
+            }
+            catch (Exception ex)
+            {
+                Messages.Message(Dialog_Multiplayer.FormatStartHostError(ex, RimStreamMod.Settings.Port), MessageTypeDefOf.RejectInput, historical: false);
+                Log.Warning($"[RimStream] Failed to start host: {ex}");
+            }
         }
-        if (Widgets.ButtonText(new Rect(x + btnW + 4f, y, btnW, 24f), "Client"))
+        if (Widgets.ButtonText(new Rect(x + btnW + 4f, y, btnW, 24f), "RimStream_BtnJoin".Translate()))
         {
-            RimStreamRuntime.StartClient(RimStreamMod.Settings.HostAddress, RimStreamMod.Settings.Port);
+            try
+            {
+                RimStreamSession.StartClient(RimStreamMod.Settings.HostAddress, RimStreamMod.Settings.Port);
+            }
+            catch (Exception ex)
+            {
+                Messages.Message(Dialog_Multiplayer.FormatStartClientError(ex), MessageTypeDefOf.RejectInput, historical: false);
+                Log.Warning($"[RimStream] Failed to join host: {ex}");
+            }
         }
-        if (Widgets.ButtonText(new Rect(x + (btnW + 4f) * 2f, y, btnW, 24f), "Stop"))
+        if (Widgets.ButtonText(new Rect(x + (btnW + 4f) * 2f, y, btnW, 24f), "RimStream_BtnStop".Translate()))
         {
-            RimStreamRuntime.StopAll();
+            RimStreamSession.StopAll();
         }
 
+        Text.Font = GameFont.Small;
         Text.Anchor = TextAnchor.UpperLeft;
     }
 
     private static string BuildTitle()
     {
-        if (RimStreamRuntime.Host.IsRunning) return $"RimStream [HOST:{RimStreamRuntime.Host.PeerCount}]";
-        if (RimStreamRuntime.Client.IsRunning) return RimStreamRuntime.Client.IsConnected ? "RimStream [CLIENT]" : "RimStream [CONN...]";
-        return "RimStream [IDLE]";
+        if (RimStreamSession.IsHost) return "RimStream_TitleHost".Translate(RimStreamSession.HostPeerCount);
+        if (RimStreamSession.IsMirrorClient)
+        {
+            return RimStreamSession.IsClientConnected
+                ? "RimStream_TitleConnected".Translate()
+                : "RimStream_TitleConnecting".Translate();
+        }
+        return "RimStream";
     }
+
+    internal static string BuildClientStatusText()
+    {
+        if (MirrorWorldBootstrap.IsMirrorWorldLoading)
+        {
+            return "RimStream_StatusLoadingWorld".Translate();
+        }
+
+        if (MirrorWorldBootstrap.IsReceivingSnapshot)
+        {
+            int pct = Mathf.Clamp(Mathf.RoundToInt(MirrorWorldBootstrap.SnapshotProgress01 * 100f), 0, 100);
+            return "RimStream_StatusSyncing".Translate(pct);
+        }
+
+        if (RimStreamSession.ClientHandshakePhase == ClientHandshakePhase.Rejected &&
+            RimStreamSession.LastReject is { } rej)
+        {
+            return "RimStream_StatusRejected".Translate(LocalizeRejectReason(rej.Reason));
+        }
+
+        if (RimStreamSession.IsClientAuthenticated)
+        {
+            return MirrorWorldBootstrap.IsMirrorWorldReady
+                ? "RimStream_StatusInWorld".Translate(RimStreamSession.ClientRttMs.ToString())
+                : "RimStream_StatusWaitingWorld".Translate(RimStreamSession.ClientRttMs.ToString());
+        }
+
+        if (RimStreamSession.ClientHandshakePhase == ClientHandshakePhase.WaitingWelcome)
+        {
+            return "RimStream_StatusVerifying".Translate();
+        }
+
+        if (RimStreamSession.ClientHandshakePhase == ClientHandshakePhase.Connecting)
+        {
+            return "RimStream_StatusConnectingTarget".Translate(RimStreamSession.ClientTargetEndpoint);
+        }
+
+        return "RimStream_StatusDisconnected".Translate();
+    }
+
+    internal static string LocalizeSocketError(SocketError err) => err switch
+    {
+        SocketError.ConnectionRefused => "RimStream_NetErrRefused".Translate(),
+        SocketError.TimedOut => "RimStream_NetErrTimeout".Translate(),
+        SocketError.HostNotFound or SocketError.TryAgain => "RimStream_NetErrHostNotFound".Translate(),
+        SocketError.NetworkUnreachable or SocketError.HostUnreachable => "RimStream_NetErrUnreachable".Translate(),
+        _ => "RimStream_NetErrOther".Translate()
+    };
+
+    internal static string LocalizePhase(ClientHandshakePhase phase) => phase switch
+    {
+        ClientHandshakePhase.Connecting => "RimStream_PhaseConnecting".Translate(),
+        ClientHandshakePhase.WaitingWelcome => "RimStream_PhaseWaitingWelcome".Translate(),
+        ClientHandshakePhase.Authenticated => "RimStream_PhaseAuthenticated".Translate(),
+        ClientHandshakePhase.Rejected => "RimStream_PhaseRejected".Translate(),
+        _ => "RimStream_PhaseDisconnected".Translate()
+    };
+
+    internal static string LocalizeRejectReason(RejectReason reason) => reason switch
+    {
+        RejectReason.ProtocolVersionMismatch => "RimStream_RejectProtocolVersionMismatch".Translate(),
+        RejectReason.GameVersionMismatch => "RimStream_RejectGameVersionMismatch".Translate(),
+        RejectReason.ModListMismatch => "RimStream_RejectModListMismatch".Translate(),
+        RejectReason.MalformedHandshake => "RimStream_RejectMalformedHandshake".Translate(),
+        RejectReason.HandshakeTimeout => "RimStream_RejectHandshakeTimeout".Translate(),
+        RejectReason.UnauthenticatedPacket => "RimStream_RejectUnauthenticatedPacket".Translate(),
+        RejectReason.ServerBusy => "RimStream_RejectServerBusy".Translate(),
+        RejectReason.HostStopping => "RimStream_RejectHostStopping".Translate(),
+        RejectReason.DefDatabaseMismatch => "RimStream_RejectDefDatabaseMismatch".Translate(),
+        _ => "RimStream_RejectNone".Translate()
+    };
 
     private static void DrawLine(float x, ref float y, float w, string text)
     {
         Widgets.Label(new Rect(x, y, w, 18f), text);
         y += 18f;
-    }
-
-    private static void HandleClientCameraControls()
-    {
-        var client = RimStreamRuntime.Client;
-        if (!client.IsRunning || !client.HasFrame || !Application.isFocused) return;
-
-        var ev = Event.current;
-        if (ev == null) return;
-
-        if (ev.type == EventType.ScrollWheel)
-        {
-            float delta = Mathf.Clamp(-ev.delta.y * 0.04f, -0.2f, 0.2f);
-            client.ZoomMultiplier = Mathf.Clamp(client.ZoomMultiplier * (1f + delta), 0.35f, 4.0f);
-            ev.Use();
-        }
-        else if (ev.type == EventType.KeyDown)
-        {
-            float step = 2.0f / Math.Max(0.35f, client.ZoomMultiplier);
-            switch (ev.keyCode)
-            {
-                case KeyCode.LeftArrow:
-                    client.PanX -= step;
-                    ev.Use();
-                    break;
-                case KeyCode.RightArrow:
-                    client.PanX += step;
-                    ev.Use();
-                    break;
-                case KeyCode.UpArrow:
-                    client.PanZ += step;
-                    ev.Use();
-                    break;
-                case KeyCode.DownArrow:
-                    client.PanZ -= step;
-                    ev.Use();
-                    break;
-                case KeyCode.Home:
-                    client.ResetCameraOffset();
-                    ev.Use();
-                    break;
-            }
-        }
     }
 }

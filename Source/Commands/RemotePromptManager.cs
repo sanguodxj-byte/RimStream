@@ -1,0 +1,375 @@
+namespace RimStream.Commands;
+
+public readonly record struct PromptTargetContext(int MapId, int[] TargetThingIds);
+
+/// <summary>
+/// Bounded Host-side session store for G2 remote prompts (FloatMenu &amp; Dialog_Slider).
+/// Enforces peer ownership, HostEpoch isolation, single-use consumption, per-peer cap, and TTL cleanup.
+/// Pure C# so lifecycle &amp; security invariants can be exercised offline.
+/// </summary>
+public sealed class RemotePromptManager
+{
+    public const int DefaultMaxPendingPerPeer = 16;
+    public const long DefaultSessionTtlMs = 120_000;
+
+    public static RemotePromptManager Shared { get; } = new();
+
+    private enum PromptSessionKind : byte
+    {
+        FloatMenu = 1,
+        Slider = 2,
+        MapTarget = 3,
+        WorldTarget = 4
+    }
+
+    private sealed class PromptEntry
+    {
+        public long SessionId;
+        public int PeerId;
+        public long HostEpoch;
+        public PromptSessionKind Kind;
+        public PromptTargetContext Target;
+        public long CreatedAtMs;
+        public Action?[]? MenuActions;
+        public Action<int>? SliderConfirm;
+        public int SliderMin;
+        public int SliderMax;
+        public Action<int, int, int>? TargetConfirm;
+    }
+
+    private readonly int _maxPendingPerPeer;
+    private readonly long _sessionTtlMs;
+    private readonly Dictionary<long, PromptEntry> _sessions = new();
+    private readonly Dictionary<int, Queue<long>> _peerQueues = new();
+
+    private long _activeHostEpoch;
+    private long _nextSessionId;
+
+    public RemotePromptManager(
+        int maxPendingPerPeer = DefaultMaxPendingPerPeer,
+        long sessionTtlMs = DefaultSessionTtlMs)
+    {
+        _maxPendingPerPeer = Math.Max(1, maxPendingPerPeer);
+        _sessionTtlMs = Math.Max(100, sessionTtlMs);
+    }
+
+    public long ActiveHostEpoch => _activeHostEpoch;
+    public int ActiveSessionCount => _sessions.Count;
+
+    public void BindHostEpoch(long hostEpoch)
+    {
+        if (hostEpoch <= 0) throw new ArgumentOutOfRangeException(nameof(hostEpoch));
+        _activeHostEpoch = hostEpoch;
+        _sessions.Clear();
+        _peerQueues.Clear();
+    }
+
+    public void ClearHostEpoch()
+    {
+        _activeHostEpoch = 0;
+        _sessions.Clear();
+        _peerQueues.Clear();
+    }
+
+    public void OnPeerDisconnected(int peerId)
+    {
+        if (!_peerQueues.TryGetValue(peerId, out var q)) return;
+        while (q.Count > 0)
+        {
+            _sessions.Remove(q.Dequeue());
+        }
+        _peerQueues.Remove(peerId);
+    }
+
+    public void PruneExpired(long nowMs)
+    {
+        if (_sessions.Count == 0) return;
+
+        var expired = new List<long>();
+        foreach (var kv in _sessions)
+        {
+            if (nowMs - kv.Value.CreatedAtMs > _sessionTtlMs)
+                expired.Add(kv.Key);
+        }
+
+        for (int i = 0; i < expired.Count; i++)
+        {
+            RemoveSession(expired[i]);
+        }
+    }
+
+    public long RegisterFloatMenu(
+        int peerId,
+        long hostEpoch,
+        int mapId,
+        int[] targetThingIds,
+        Action?[] optionActions,
+        long nowMs)
+    {
+        ArgumentNullException.ThrowIfNull(optionActions);
+        if (hostEpoch <= 0 || hostEpoch != _activeHostEpoch)
+            throw new InvalidOperationException("Host epoch mismatch when registering FloatMenu prompt.");
+
+        PruneExpired(nowMs);
+        EnsurePeerCapacity(peerId);
+
+        long sessionId = ++_nextSessionId;
+        var entry = new PromptEntry
+        {
+            SessionId = sessionId,
+            PeerId = peerId,
+            HostEpoch = hostEpoch,
+            Kind = PromptSessionKind.FloatMenu,
+            Target = new PromptTargetContext(mapId, targetThingIds ?? Array.Empty<int>()),
+            CreatedAtMs = nowMs,
+            MenuActions = optionActions
+        };
+        TrackEntry(entry);
+        return sessionId;
+    }
+
+    public long RegisterSlider(
+        int peerId,
+        long hostEpoch,
+        int mapId,
+        int[] targetThingIds,
+        int from,
+        int to,
+        Action<int> confirmAction,
+        long nowMs)
+    {
+        ArgumentNullException.ThrowIfNull(confirmAction);
+        if (hostEpoch <= 0 || hostEpoch != _activeHostEpoch)
+            throw new InvalidOperationException("Host epoch mismatch when registering Dialog_Slider prompt.");
+
+        PruneExpired(nowMs);
+        EnsurePeerCapacity(peerId);
+
+        long sessionId = ++_nextSessionId;
+        var entry = new PromptEntry
+        {
+            SessionId = sessionId,
+            PeerId = peerId,
+            HostEpoch = hostEpoch,
+            Kind = PromptSessionKind.Slider,
+            Target = new PromptTargetContext(mapId, targetThingIds ?? Array.Empty<int>()),
+            CreatedAtMs = nowMs,
+            SliderConfirm = confirmAction,
+            SliderMin = Math.Min(from, to),
+            SliderMax = Math.Max(from, to)
+        };
+        TrackEntry(entry);
+        return sessionId;
+    }
+
+    public bool TryConsumeFloatMenu(
+        int peerId,
+        in RemoteFloatMenuSelect reply,
+        long nowMs,
+        out PromptTargetContext target,
+        out Action? action)
+    {
+        target = default;
+        action = null;
+        if (_activeHostEpoch <= 0 || reply.HostEpoch != _activeHostEpoch) return false;
+        if (!_sessions.TryGetValue(reply.PromptSessionId, out var entry)) return false;
+        if (entry.PeerId != peerId || entry.HostEpoch != _activeHostEpoch || entry.Kind != PromptSessionKind.FloatMenu)
+            return false;
+
+        if (nowMs - entry.CreatedAtMs > _sessionTtlMs)
+        {
+            RemoveSession(entry.SessionId);
+            return false;
+        }
+
+        var actions = entry.MenuActions;
+        if (actions == null || reply.OptionIndex < 0 || reply.OptionIndex >= actions.Length)
+            return false;
+
+        RemoveSession(entry.SessionId);
+        target = entry.Target;
+        action = actions[reply.OptionIndex];
+        return true;
+    }
+
+    public bool TryConsumeSlider(
+        int peerId,
+        in RemoteSliderConfirm reply,
+        long nowMs,
+        out PromptTargetContext target,
+        out Action<int>? confirmAction,
+        out int validatedValue)
+    {
+        target = default;
+        confirmAction = null;
+        validatedValue = 0;
+        if (_activeHostEpoch <= 0 || reply.HostEpoch != _activeHostEpoch) return false;
+        if (!_sessions.TryGetValue(reply.PromptSessionId, out var entry)) return false;
+        if (entry.PeerId != peerId || entry.HostEpoch != _activeHostEpoch || entry.Kind != PromptSessionKind.Slider)
+            return false;
+
+        if (nowMs - entry.CreatedAtMs > _sessionTtlMs)
+        {
+            RemoveSession(entry.SessionId);
+            return false;
+        }
+
+        if (reply.Value < entry.SliderMin || reply.Value > entry.SliderMax)
+            return false;
+
+        RemoveSession(entry.SessionId);
+        target = entry.Target;
+        confirmAction = entry.SliderConfirm;
+        validatedValue = reply.Value;
+        return confirmAction != null;
+    }
+
+    public long RegisterMapTarget(
+        int peerId,
+        long hostEpoch,
+        int mapId,
+        int[] targetThingIds,
+        Action<int, int, int> confirmAction,
+        long nowMs)
+    {
+        ArgumentNullException.ThrowIfNull(confirmAction);
+        if (hostEpoch <= 0 || hostEpoch != _activeHostEpoch)
+            throw new InvalidOperationException("Host epoch mismatch when registering MapTarget prompt.");
+
+        PruneExpired(nowMs);
+        EnsurePeerCapacity(peerId);
+
+        long sessionId = ++_nextSessionId;
+        var entry = new PromptEntry
+        {
+            SessionId = sessionId,
+            PeerId = peerId,
+            HostEpoch = hostEpoch,
+            Kind = PromptSessionKind.MapTarget,
+            Target = new PromptTargetContext(mapId, targetThingIds ?? Array.Empty<int>()),
+            CreatedAtMs = nowMs,
+            TargetConfirm = confirmAction
+        };
+        TrackEntry(entry);
+        return sessionId;
+    }
+
+    public bool TryConsumeMapTarget(
+        int peerId,
+        in RemoteMapTargetConfirm reply,
+        long nowMs,
+        out PromptTargetContext target,
+        out Action<int, int, int>? confirmAction)
+    {
+        target = default;
+        confirmAction = null;
+        if (_activeHostEpoch <= 0 || reply.HostEpoch != _activeHostEpoch) return false;
+        if (!_sessions.TryGetValue(reply.PromptSessionId, out var entry)) return false;
+        if (entry.PeerId != peerId || entry.HostEpoch != _activeHostEpoch || entry.Kind != PromptSessionKind.MapTarget)
+            return false;
+
+        if (nowMs - entry.CreatedAtMs > _sessionTtlMs)
+        {
+            RemoveSession(entry.SessionId);
+            return false;
+        }
+
+        RemoveSession(entry.SessionId);
+        target = entry.Target;
+        confirmAction = entry.TargetConfirm;
+        return confirmAction != null;
+    }
+
+    public long RegisterWorldTarget(
+        int peerId,
+        long hostEpoch,
+        int mapId,
+        int[] targetThingIds,
+        Action<int, int, int> confirmAction,
+        long nowMs)
+    {
+        ArgumentNullException.ThrowIfNull(confirmAction);
+        if (hostEpoch <= 0 || hostEpoch != _activeHostEpoch)
+            throw new InvalidOperationException("Host epoch mismatch when registering WorldTarget prompt.");
+
+        PruneExpired(nowMs);
+        EnsurePeerCapacity(peerId);
+
+        long sessionId = ++_nextSessionId;
+        var entry = new PromptEntry
+        {
+            SessionId = sessionId,
+            PeerId = peerId,
+            HostEpoch = hostEpoch,
+            Kind = PromptSessionKind.WorldTarget,
+            Target = new PromptTargetContext(mapId, targetThingIds ?? Array.Empty<int>()),
+            CreatedAtMs = nowMs,
+            TargetConfirm = confirmAction
+        };
+        TrackEntry(entry);
+        return sessionId;
+    }
+
+    public bool TryConsumeWorldTarget(
+        int peerId,
+        in RemoteWorldTargetConfirm reply,
+        long nowMs,
+        out PromptTargetContext target,
+        out Action<int, int, int>? confirmAction)
+    {
+        target = default;
+        confirmAction = null;
+        if (_activeHostEpoch <= 0 || reply.HostEpoch != _activeHostEpoch) return false;
+        if (!_sessions.TryGetValue(reply.PromptSessionId, out var entry)) return false;
+        if (entry.PeerId != peerId || entry.HostEpoch != _activeHostEpoch || entry.Kind != PromptSessionKind.WorldTarget)
+            return false;
+
+        if (nowMs - entry.CreatedAtMs > _sessionTtlMs)
+        {
+            RemoveSession(entry.SessionId);
+            return false;
+        }
+
+        RemoveSession(entry.SessionId);
+        target = entry.Target;
+        confirmAction = entry.TargetConfirm;
+        return confirmAction != null;
+    }
+
+    private void TrackEntry(PromptEntry entry)
+    {
+        _sessions.Add(entry.SessionId, entry);
+        if (!_peerQueues.TryGetValue(entry.PeerId, out var q))
+        {
+            q = new Queue<long>();
+            _peerQueues[entry.PeerId] = q;
+        }
+        q.Enqueue(entry.SessionId);
+    }
+
+    private void EnsurePeerCapacity(int peerId)
+    {
+        if (!_peerQueues.TryGetValue(peerId, out var q)) return;
+
+        // Compact dead entries at head before checking capacity
+        while (q.Count > 0 && !_sessions.ContainsKey(q.Peek()))
+            q.Dequeue();
+
+        while (q.Count >= _maxPendingPerPeer)
+        {
+            long oldest = q.Dequeue();
+            _sessions.Remove(oldest);
+        }
+    }
+
+    private void RemoveSession(long sessionId)
+    {
+        if (_sessions.Remove(sessionId, out var entry) &&
+            _peerQueues.TryGetValue(entry.PeerId, out var q))
+        {
+            while (q.Count > 0 && !_sessions.ContainsKey(q.Peek()))
+                q.Dequeue();
+            if (q.Count == 0) _peerQueues.Remove(entry.PeerId);
+        }
+    }
+}

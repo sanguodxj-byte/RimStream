@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <RimStream_Multiplayer>Multiplayer</RimStream_Multiplayer>
+  <RimStream_DialogTitle>RimStream Multiplayer</RimStream_DialogTitle>
+  <RimStream_InvalidHost>Enter an IP address or hostname, optionally followed by a port.</RimStream_InvalidHost>
+  <RimStream_InvalidPort>Port must be between 1024 and 65535.</RimStream_InvalidPort>
+  <RimStream_ShowOverlay>Show top-left status overlay (Dev mode only)</RimStream_ShowOverlay>
+  <RimStream_LoopbackOnly>Local machine only (127.0.0.1)</RimStream_LoopbackOnly>
+  <RimStream_AutoApproveJoin>Automatically allow verified players to join world</RimStream_AutoApproveJoin>
+  <RimStream_ShowAdvanced>Advanced connection options</RimStream_ShowAdvanced>
+  <RimStream_HideAdvanced>Hide advanced options</RimStream_HideAdvanced>
+  <RimStream_HostAddress>Join address (host or host:port)</RimStream_HostAddress>
+  <RimStream_Port>Port:</RimStream_Port>
+  <RimStream_BtnStartHost>Host</RimStream_BtnStartHost>
+  <RimStream_BtnJoin>Join</RimStream_BtnJoin>
+  <RimStream_BtnStop>Stop</RimStream_BtnStop>
+
+  <RimStream_TitleHost>RimStream ({0})</RimStream_TitleHost>
+  <RimStream_TitleConnected>RimStream (Connected)</RimStream_TitleConnected>
+  <RimStream_TitleConnecting>RimStream (Connecting)</RimStream_TitleConnecting>
+  <RimStream_HostingLine>Hosting :{0} | Players: {1}</RimStream_HostingLine>
+  <RimStream_TrafficHost>Up: {0} KB/s | Down: {1} KB/s</RimStream_TrafficHost>
+  <RimStream_TrafficClient>Down: {0} KB/s | Up: {1} KB/s</RimStream_TrafficClient>
+  <RimStream_AllowJoin>Allow Join ({0})</RimStream_AllowJoin>
+  <RimStream_EnterSaveToAllow>Load a save to allow players ({0})</RimStream_EnterSaveToAllow>
+  <RimStream_ReadyLine>Ready | Port: {0}</RimStream_ReadyLine>
+  <RimStream_TargetLine>Target: {0}:{1}</RimStream_TargetLine>
+
+  <RimStream_StatusConnected>Connected ({0} ms)</RimStream_StatusConnected>
+  <RimStream_StatusSyncing>Syncing world ({0}%)</RimStream_StatusSyncing>
+  <RimStream_StatusConnecting>Connecting...</RimStream_StatusConnecting>
+  <RimStream_StatusDisconnected>Disconnected</RimStream_StatusDisconnected>
+  <RimStream_StatusRejected>Join declined ({0})</RimStream_StatusRejected>
+
+  <RimStream_DiagPackets>Network: {0} pkt/s | {1} KB/s</RimStream_DiagPackets>
+  <RimStream_DiagHostExtra>Syncing players: {0}</RimStream_DiagHostExtra>
+  <RimStream_DiagClientExtra>Ping: {0} ms | Status: {1}</RimStream_DiagClientExtra>
+  <RimStream_SnapshotProgress>Syncing world: {0}%</RimStream_SnapshotProgress>
+  <RimStream_RejectDetailHeader>Connection Notice ({0})</RimStream_RejectDetailHeader>
+  <RimStream_BtnCopyDiag>Copy</RimStream_BtnCopyDiag>
+  <RimStream_DiagCopied>Connection details copied to clipboard.</RimStream_DiagCopied>
+  <RimStream_PeersHeader>Connected Players ({0})</RimStream_PeersHeader>
+  <RimStream_NoPeers>No players connected yet.</RimStream_NoPeers>
+  <RimStream_PeerLine>#{0} {1} ({2} ms)</RimStream_PeerLine>
+  <RimStream_PeerSpectator>Spectator</RimStream_PeerSpectator>
+  <RimStream_PeerControl>Control</RimStream_PeerControl>
+  <RimStream_BtnKick>Kick</RimStream_BtnKick>
+  <RimStream_CoopPinged>{0} pinged ({1}, {2})</RimStream_CoopPinged>
+
+  <RimStream_PhaseDisconnected>Disconnected</RimStream_PhaseDisconnected>
+  <RimStream_PhaseConnecting>Connecting</RimStream_PhaseConnecting>
+  <RimStream_PhaseWaitingWelcome>Waiting for host</RimStream_PhaseWaitingWelcome>
+  <RimStream_PhaseAuthenticated>Connected</RimStream_PhaseAuthenticated>
+  <RimStream_PhaseRejected>Declined</RimStream_PhaseRejected>
+
+  <RimStream_RejectNone>Unknown error</RimStream_RejectNone>
+  <RimStream_RejectProtocolVersionMismatch>Mod version mismatch</RimStream_RejectProtocolVersionMismatch>
+  <RimStream_RejectGameVersionMismatch>Game version mismatch</RimStream_RejectGameVersionMismatch>
+  <RimStream_RejectModListMismatch>Mod list mismatch</RimStream_RejectModListMismatch>
+  <RimStream_RejectMalformedHandshake>Invalid handshake</RimStream_RejectMalformedHandshake>
+  <RimStream_RejectHandshakeTimeout>Connection timed out</RimStream_RejectHandshakeTimeout>
+  <RimStream_RejectUnauthenticatedPacket>Session expired</RimStream_RejectUnauthenticatedPacket>
+  <RimStream_RejectServerBusy>Room is full</RimStream_RejectServerBusy>
+  <RimStream_RejectHostStopping>Host closed the room</RimStream_RejectHostStopping>
+  <RimStream_RejectDefDatabaseMismatch>Mod settings or definitions mismatch</RimStream_RejectDefDatabaseMismatch>
+  <RimStream_MissingModPlaceholder>Missing mod (placeholder)</RimStream_MissingModPlaceholder>
+  <RimStream_CompatMissingMods>Missing {0} host mod(s) (shown as placeholders)</RimStream_CompatMissingMods>
+
+  <RimStream_HostPeerJoinedMsg>Player {0} joined, syncing world...</RimStream_HostPeerJoinedMsg>
+  <RimStream_HostPeerWaitingMsg>Player {0} is waiting to join. Approve them in the Multiplayer window.</RimStream_HostPeerWaitingMsg>
+  <RimStream_HostEnterSaveHint>Room open on port {0}: load a save or start a colony to begin.</RimStream_HostEnterSaveHint>
+  <RimStream_HostLoadSaveHint>Room open on port {0} ({1} player(s) ready). Load a save to start syncing.</RimStream_HostLoadSaveHint>
+
+  <RimStream_StatusLoadingWorld>Loading synced world...</RimStream_StatusLoadingWorld>
+  <RimStream_StatusInWorld>In multiplayer world ({0} ms)</RimStream_StatusInWorld>
+  <RimStream_StatusWaitingWorld>Connected ({0} ms), waiting for host save or approval...</RimStream_StatusWaitingWorld>
+  <RimStream_StatusVerifying>Verifying room info...</RimStream_StatusVerifying>
+  <RimStream_StatusConnectingTarget>Connecting to {0}...</RimStream_StatusConnectingTarget>
+
+  <RimStream_ErrStartHostPortInUse>Failed to host: port {0} is already in use.</RimStream_ErrStartHostPortInUse>
+  <RimStream_ErrStartHostFailed>Failed to host: {0}</RimStream_ErrStartHostFailed>
+  <RimStream_ErrStartClientFailed>Failed to join: {0}</RimStream_ErrStartClientFailed>
+
+  <RimStream_NetErrRefused>Connection refused: check that the host started the room and firewall allows the port.</RimStream_NetErrRefused>
+  <RimStream_NetErrTimeout>Connection timed out: check host IP, port, and network reachability.</RimStream_NetErrTimeout>
+  <RimStream_NetErrHostNotFound>Could not resolve host address. Please check the IP or hostname.</RimStream_NetErrHostNotFound>
+  <RimStream_NetErrUnreachable>Network unreachable. Please check your LAN or VPN connection.</RimStream_NetErrUnreachable>
+  <RimStream_NetErrOther>Unable to reach host yet, retrying...</RimStream_NetErrOther>
+
+  <RimStream_TabTitle>RimStream Room</RimStream_TabTitle>
+  <RimStream_TabRoomSettings>Room Settings...</RimStream_TabRoomSettings>
+  <RimStream_TabShowCursors>Show Cursors</RimStream_TabShowCursors>
+  <RimStream_TabSummaryHost>Host :{0}  |  Players: {1}  |  Up {2} KB/s · Down {3} KB/s</RimStream_TabSummaryHost>
+  <RimStream_TabSummaryClient>Connected to {0}  |  Players: {1}  |  Ping: {2} ms</RimStream_TabSummaryClient>
+  <RimStream_TabPendingJoin>{0} player(s) waiting to join the world</RimStream_TabPendingJoin>
+  <RimStream_TabColColor>Color</RimStream_TabColColor>
+  <RimStream_TabColPlayer>Player</RimStream_TabColPlayer>
+  <RimStream_TabColPing>Latency</RimStream_TabColPing>
+  <RimStream_TabColActions>Actions</RimStream_TabColActions>
+  <RimStream_TabNoSession>Not currently hosting or connected to a room.</RimStream_TabNoSession>
+  <RimStream_TabBtnJump>Jump</RimStream_TabBtnJump>
+  <RimStream_TagHost>Host</RimStream_TagHost>
+  <RimStream_TagYou>You</RimStream_TagYou>
+  <RimStream_TagSyncing>Syncing</RimStream_TagSyncing>
+  <RimStream_TabPingHost>0 ms (Local)</RimStream_TabPingHost>
+  <RimStream_TabPingMeasuring>-- ms</RimStream_TabPingMeasuring>
+  <RimStream_TabPingMs>{0} ms</RimStream_TabPingMs>
+  <RimStream_TabHoldHint>Hold {0} to view · Release to close</RimStream_TabHoldHint>
+  <RimStream_SelectionTooLarge>Selection too large. Select a smaller area and try again.</RimStream_SelectionTooLarge>
+  <RimStream_SendFailed>Could not send the order. Check the connection and try again.</RimStream_SendFailed>
+  <RimStream_TradeWaiting>Waiting for the host to confirm the trade.</RimStream_TradeWaiting>
+  <RimStream_TradeCompleted>Trade completed.</RimStream_TradeCompleted>
+  <RimStream_TradeRejected>Trade rejected. Check the current offer and try again.</RimStream_TradeRejected>
+  <RimStream_TradeUnknown>The trade result is unknown. Check your inventory before trading again.</RimStream_TradeUnknown>
+</LanguageData>

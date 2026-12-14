@@ -1,0 +1,205 @@
+# RimStream 标准 200-Mod 测试排序清单
+# 总计: 200 | DATA=6 | LOCAL=3 | WORKSHOP=191 (核心/功能=143, 配套汉化=48)
+# 本地模组仅保留 GiantCreatureFramework (sanguo.giantcreatureframework) + 联机/测试组件 (RimBridgeServer, RimStream)
+# 由 _Work/m4-live-verify/build_200_mod_profile.py 严格从 525 基线裁剪生成（0 缺依赖 / 0 冲突 / 严格保序）
+
+001 | WORKSHOP | brrainz.harmony                                  | Harmony
+002 | WORKSHOP | ilyvion.loadingprogress                          | Loading Progress
+003 | WORKSHOP | wowgag.guiperformancepatch                       | [WG] WOWGAG's Performance Patch
+004 | DATA     | ludeon.rimworld                                  | Core
+005 | DATA     | ludeon.rimworld.royalty                          | Royalty
+006 | DATA     | ludeon.rimworld.ideology                         | Ideology
+007 | DATA     | ludeon.rimworld.biotech                          | Biotech
+008 | DATA     | ludeon.rimworld.anomaly                          | Anomaly
+009 | DATA     | ludeon.rimworld.odyssey                          | Odyssey
+010 | LOCAL    | sanguo.giantcreatureframework                    | Giant Creature Framework
+011 | WORKSHOP | automatic.autolinks                              | Auto links
+012 | WORKSHOP | lingluo.movesteamgeyser                          | [Ling]Move Steam Geyser
+013 | WORKSHOP | savestoragesettings.kv.rw.fishtmp                | [KV] Save Storage, Outfit, Crafting, Drug, & Operation Settings [1.5-1.7]
+014 | WORKSHOP | leo.cleanresearchsort                            | Clean Research Sort
+015 | WORKSHOP | co.uk.epicguru.whatsthatmod                      | What's That Mod
+016 | WORKSHOP | dhultgren.smarterconstruction                    | Smarter Construction
+017 | WORKSHOP | m00nl1ght.mappreview                             | Map Preview
+018 | WORKSHOP | ogre.ogrestack                                   | OgreStack
+019 | WORKSHOP | mlie.nomissinggeneicons                          | No Missing Gene Icons
+020 | WORKSHOP | visibleraidpoints.1trickpwnyta                   | Visible Raid Points
+021 | WORKSHOP | unlimitedhugs.hugslib                            | HugsLib
+022 | WORKSHOP | dubwise.dubsperformanceanalyzer.steam            | Dubs Performance Analyzer
+023 | WORKSHOP | nals.facialanimation                             | [NL] Facial Animation - WIP
+024 | WORKSHOP | brrainz.achtung                                  | Achtung!
+025 | WORKSHOP | adaptive.storage.framework                       | Adaptive Storage Framework
+026 | WORKSHOP | imranfish.xmlextensions                          | XML Extensions
+027 | WORKSHOP | void.charactereditor                             | Character Editor
+028 | WORKSHOP | erdelf.humanoidalienraces                        | Humanoid Alien Races
+029 | WORKSHOP | com.yayo.yayoani.continued                       | Yayo's Animation (Continued)
+030 | WORKSHOP | jaxe.bubbles                                     | Interaction Bubbles
+031 | WORKSHOP | cj.rimtalk                                       | RimTalk
+032 | WORKSHOP | falconne.bwm                                     | Better Workbench Management - 1.7 Waylith (Unofficial)
+033 | WORKSHOP | revolus.whatsmissing                             | What's Missing?
+034 | WORKSHOP | oels.nanamedoors                                 | NANAME Doors
+035 | WORKSHOP | com.yayo.yayoani.continued.briana17              | Yayo Animation 1.7 + Tick Fix
+036 | WORKSHOP | ancot.ancotlibrary                               | Ancot Library
+037 | WORKSHOP | oark.oberoniaaurea.framework                     | [OA]Oberonia Aurea Framework
+038 | WORKSHOP | ancot.kiirorace                                  | Kiiro Race
+039 | WORKSHOP | ancot.kiiroracegenepatch                         | Kiiro Race Gene Patch
+040 | WORKSHOP | ancot.milirarace                                 | Milira Race
+041 | WORKSHOP | avilmask.nonunopinata                            | Non uno Pinata (don't drop items)
+042 | WORKSHOP | orion.hospitality                                | Hospitality (Continued)
+043 | WORKSHOP | dubwise.dubsbadhygiene                           | Dubs Bad Hygiene
+044 | WORKSHOP | hentailoliteam.axolotl                           | MoeLotl Race
+045 | WORKSHOP | andromeda.nicebilltab                            | Nice Bill Tab
+046 | WORKSHOP | asel.monolynrace                                 | Monolyn Race
+047 | WORKSHOP | solaris.ratkinracemod                            | NewRatkinPlus
+048 | WORKSHOP | dubwise.rimatomics                               | Dubs Rimatomics
+049 | WORKSHOP | gura.jailbreak                                   | 囚犯高心情不会越狱
+050 | WORKSHOP | fluffy.animaltab                                 | Animal Tab — Unofficial Update
+051 | WORKSHOP | fuu.bloodanimations                              | Blood Animations
+052 | WORKSHOP | cn.justhelpforme                                 | Just Help For Me
+053 | WORKSHOP | petetimessix.compacthediffs                      | Compact Hediffs
+054 | WORKSHOP | brrainz.rangefinder                              | Range Finder
+055 | WORKSHOP | dubwise.dubsmintmenus                            | Dubs Mint Menus
+056 | WORKSHOP | andromeda.nicehealthtab                          | Nice Health Tab
+057 | WORKSHOP | ariandel.ariandellibrary                         | Ariandel Library
+058 | WORKSHOP | dtrndg.haranimate                                | HAR BodyPart Animate FrameWork
+059 | WORKSHOP | azuremine.mineuchi.mod                           | Mineuchi(Mercy Strike)
+060 | WORKSHOP | rabiosus.autoblink                               | AutoBlink
+061 | WORKSHOP | wvc.sergkart.biotech.moremechanoidsworkmodes     | WVC - Work Modes
+062 | WORKSHOP | oark.ratkinfaction.oberoniaaurea                 | [OA]Ratkin Faction: Oberonia aurea
+063 | WORKSHOP | ancot.kiirofacialanimation                       | Kiiro Race Facial Animation
+064 | WORKSHOP | ancot.miliraracegenepatch                        | Milira Race Gene Patch
+065 | WORKSHOP | memegoddess.runandgun                            | RunAndGun - Continued
+066 | WORKSHOP | telardo.romanceontherim                          | Romance On The Rim
+067 | WORKSHOP | sbz.neatstoragefridge                            | [sbz] Fridge
+068 | WORKSHOP | arandomkiwi.rimsaves                             | RimSaves
+069 | WORKSHOP | sleepycot.wingsofdemocracy                       | Milira:Wings of Democracy
+070 | WORKSHOP | nals.facialanimationexperimentals                | [NL] Facial Animation - Experimentals
+071 | WORKSHOP | ancot.miliraracefacialanimation                  | Milira Race Facial Animation
+072 | WORKSHOP | hentailoliteam.axolotl.fa                        | MoeLotl Facial Animation
+073 | WORKSHOP | ariandel.miliraimperium                          | Milira Faction: Milira Imperium
+074 | WORKSHOP | owlchemist.smartfarming                          | Smart Farming
+075 | WORKSHOP | ray1203.simplecamerasetting                      | SimpleCameraSetting
+076 | WORKSHOP | miho.fortifiedoutremer                           | Miho, the celestial fox
+077 | WORKSHOP | fxz.ratkin.facialanimation                       | Hyacinth's Ratkin Facial Animation
+078 | WORKSHOP | giwaffed.haulersdream                            | Hauler's Dream
+079 | WORKSHOP | memegoddess.searchanddestroy                     | Search and Destroy (Continued)
+080 | WORKSHOP | keeptpa.nivarianrace                             | Nivarian Race
+081 | WORKSHOP | mlie.showmeyourhands                             | Show Me Your Hands
+082 | WORKSHOP | supermelee.sword                                 | [MCW]Miho expand:Blood Moon Temple 美狐神殿拓展
+083 | WORKSHOP | jaxe.rimhud                                      | RimHUD
+084 | WORKSHOP | cedaro.pinyinquicksearch                         | 拼音搜索 Pinyin Quick Search
+085 | WORKSHOP | shirohane.readingatleisure                       | [SH]Reading At Leisure
+086 | WORKSHOP | sbz.neatstorage                                  | [sbz] Neat Storage
+087 | WORKSHOP | sbz.gravshipstorage                              | [sbz] Gravship Storage
+088 | WORKSHOP | runningbugs.restockingstatus                     | 补货状态 Restocking Status
+089 | WORKSHOP | kapa.pawnnamezh                                  | 角色名字汉化补全PawnNameZH
+090 | WORKSHOP | sbz.bookcase                                     | [sbz] Bookcase
+091 | WORKSHOP | ab.hatweaker                                     | AB's Head Apparel Tweaker
+092 | WORKSHOP | xyzf.autocyclemechgestation                      | Auto Cycle Mech Gestation
+093 | WORKSHOP | flow.patch.bandwidthredux                        | Bandwidth Redux[带宽显示重制]
+094 | WORKSHOP | gwinnbleidd.mothballedanddeadpawns               | Better GC: Mothballed and World Pawns
+095 | WORKSHOP | mingyue.universalraceandxenofix                  | [HAR]Universal Race and Xeno Fix - 通用种族异种基因修复
+096 | WORKSHOP | dtrndg.rkbodypartanimate                         | [DG] Ratkin BodyPart Animation
+097 | WORKSHOP | redmattis.biggergravship                         | Bigger Gravships (and other Odyssey spaceship related settings)
+098 | WORKSHOP | automatic.bionicicons                            | Bionic icons
+099 | WORKSHOP | zhuma.xenotypesummary                            | Xenotype Summary
+100 | WORKSHOP | creeper.betterinfocard                           | BetterInfoCard
+101 | WORKSHOP | dtrndg.milirabodypartanimate                     | [DG] Milira BodyPart Animation
+102 | WORKSHOP | nb.charactereditor.chinese                       | Character Editor 中文化
+103 | WORKSHOP | leo.cleancommandbar                              | Clean Command Bar
+104 | WORKSHOP | mlie.cutplantsbeforebuilding                     | Cut plants before building (Continued)
+105 | WORKSHOP | visiblewealth.1trickpwnyta                       | Visible Wealth
+106 | WORKSHOP | cheesex.deselectzone                             | Deselect Zone
+107 | WORKSHOP | observer.developmode.fix                         | DevelopMode fix
+108 | WORKSHOP | trigger.universalblueprints                      | Universal Blueprints
+109 | WORKSHOP | zuoyao.universalappareltweaker                   | Universal Apparel Tweaker
+110 | WORKSHOP | carnysenpai.traitraritycolors                    | Trait Rarity Colors
+111 | WORKSHOP | telardo.dragselect                               | DragSelect
+112 | WORKSHOP | rabiosus.drawfromcenter                          | Draw From Center
+113 | WORKSHOP | dubwise.dubsmintminimap                          | Dubs Mint Minimap
+114 | WORKSHOP | zeracronius.dynamictradeinterface                | Dynamic Trade Interface
+115 | WORKSHOP | dynamictradeinterface.zh                         | Dynamic Trade Interface_zh
+116 | WORKSHOP | east.easydebuglog                                | Easy Debug Log
+117 | WORKSHOP | cat.hisa.escclosesletters                        | Esc Closes Letters
+118 | WORKSHOP | wara.factiondisplayfix                           | Faction Display Fix
+119 | WORKSHOP | cn.speakup.ttyet                                 | SpeakUp畅所欲言 中文版
+120 | WORKSHOP | sarg.smartspeed                                  | Smart Speed
+121 | WORKSHOP | yuki.fpsandtps                                   | FPS And TPS
+122 | WORKSHOP | mlie.harvestwhenbutchering                       | Harvest When Butchering
+123 | WORKSHOP | likeafox.haulexplicitly                          | Haul Explicitly Reborn
+124 | WORKSHOP | oels.nanamewalls                                 | Hull Style: NANAME Walls
+125 | WORKSHOP | kathanon.showweapontallies                       | Show Weapon Tallies
+126 | WORKSHOP | sakurata.ideotickopt                             | Ideo Tick Optimization
+127 | WORKSHOP | ordpus.showstorageonbuilding                     | Show Storage On Building
+128 | WORKSHOP | amch.improvedneedindicator                       | Improved Need Indicator
+129 | WORKSHOP | spacemoth.showknowntechprints                    | Show Known Techprints
+130 | WORKSHOP | hopeseekr.betterrimworlds.savegameshrinker       | Savegame Shrinker
+131 | WORKSHOP | sandy.rpgstyleinventory.avilmask.revamped        | RPG Style Inventory Revamped
+132 | WORKSHOP | mlie.justputitoverthere                          | Just Put It Over There
+133 | WORKSHOP | com.aquin.romanceagefix                          | RomanceAgeFix
+134 | WORKSHOP | mlie.lessstupidromanceattempt                    | Less Stupid Romance Attempt (Continued)
+135 | WORKSHOP | runningbugs.limitedletterslots                   | Limited Letter Slots 有限信件槽
+136 | WORKSHOP | hatti.qualitybuilder                             | QualityBuilder Unofficial 1.6
+137 | WORKSHOP | dawnsglow.qualcolor                              | Quality Colors (Continued)
+138 | WORKSHOP | fuu.punchattack                                  | Punch Button
+139 | WORKSHOP | fed1splay.pawntargetfix                          | Pawn Target Fix
+140 | WORKSHOP | spacemoth.mechtab                                | Mech Work Tab
+141 | WORKSHOP | mzmyyds.notonpurpose                             | Not on Purpose!
+142 | WORKSHOP | thegoosebehindtheslaughter.noforcedslowdown      | No Forced Slowdown
+143 | WORKSHOP | andromeda.niceplantsmenu                         | Nice Plants Menu
+144 | WORKSHOP | hicon.nicebilltabexpansion                       | Nice Bill Tab - Expansion
+145 | WORKSHOP | oels.nanamefloors                                | NANAME Floors
+146 | WORKSHOP | talos.miho.face.fa                               | Miho Facial Animation
+147 | WORKSHOP | aota.kiiro.ear.tail.animation.plus               | Kiiro Ear and Tail Animation+
+148 | WORKSHOP | rabiosus.minesight                               | Mine Sight
+149 | WORKSHOP | vesper.notmyfault                                | Not My Fault
+150 | WORKSHOP | yukikaze.childapparelfix                         | 部分种族儿童穿衣修复
+151 | WORKSHOP | zh.com.yayo.yayoani                              | Yayo's Animation_zh
+152 | WORKSHOP | zh.redmattis.biggergravship                      | 更大的飞船（以及奥德赛其它设置）
+153 | WORKSHOP | zh.mzmgow.sbz.neatstorage                        | [sbz] Neat Storage_zh
+154 | WORKSHOP | zh.mzmgow.sbz.gravshipstorage                    | [sbz] Gravship Storage_zh
+155 | WORKSHOP | zh.mzmgow.sbz.neatstoragefridge                  | [sbz] Fridge_zh
+156 | WORKSHOP | zh.mzmgow.sbz.bookcase                           | [sbz] Bookcase_zh
+157 | WORKSHOP | rwzh.chinesepack.achtung                         | Achtung! zh-pack
+158 | WORKSHOP | qw.coloredroomstats                              | [QW]房间统计数据染色
+159 | WORKSHOP | rwzh.leafzxg.animaltab                           | Animal_Tab_zh
+160 | WORKSHOP | day29zh.facialanimation                          | [NL] Facial Animation - WIP-zh
+161 | WORKSHOP | gwinnbleidd.mothballedanddeadpawns.zh            | Better GC:Mothballed and World Pawns简中汉化包
+162 | WORKSHOP | lemontea.bloodanimationszh                       | Blood Animations 汉化补丁
+163 | WORKSHOP | asavikle.xml.extensions.cn                       | XML Extensions简繁中文汉化
+164 | WORKSHOP | xenotypesummary.kazzh                            | Xenotype Summary_zh
+165 | WORKSHOP | buyue.moremechanoidsworkmodes.zh                 | WVC - Work Modes简体汉化
+166 | WORKSHOP | ts.zh.leo.cleanresearchsort                      | Clean Research Sort - 汉化
+167 | WORKSHOP | lan.compacthediffs.zh                            | Compact Hediffs_zh
+168 | WORKSHOP | co.uk.epicguru.whatsthatmod.zh.hc                | What's That Mod_zh
+169 | WORKSHOP | caesarv6.damageindicators                        | Damage Indicators [1.7]
+170 | WORKSHOP | caesarv6.damageindicators.zh.hc                  | Damage Indicators [1.6]_zh
+171 | WORKSHOP | tianti.ch.visiblewealth                          | Visible Wealth_zh
+172 | WORKSHOP | chinesepack.visibleraidpoints.1trickpwnyta       | Visible Raid Points简体中文汉化
+173 | WORKSHOP | zh.traitraritycolors                             | Trait Rarity Colors简体中文汉化包
+174 | WORKSHOP | rwzh.chinesepack.dubsbadhygiene                  | Dubs Bad Hygiene zh-pack
+175 | WORKSHOP | rwzh.chinesepack.dubsmintmenus                   | Dubs Mint Menus zh-pack
+176 | WORKSHOP | rwzh.chinesepack.dubsmintminimap                 | Dubs Mint Minimap zh-pack
+177 | WORKSHOP | zh.dubwise.dubsperformanceanalyzer.steam         | Dubs Performance Analyzer_zh
+178 | WORKSHOP | rwzh.chinesepack.rimatomics                      | Dubs Rimatomics zh-pack
+179 | WORKSHOP | soulwolf.ch.smartspeed                           | Smart Speed_zh
+180 | WORKSHOP | day29zh.simplecamerasetting                      | SimpleCameraSetting-zh
+181 | WORKSHOP | giwaffed.haulersdream.zh                         | Hauler's Dream 简繁汉化
+182 | WORKSHOP | rwzh.chinesepack.hospitality                     | Hospitality zh-pack
+183 | WORKSHOP | rwzh.chinesepack.humanoidalienraces              | Humanoid Alien Races zh-pack
+184 | WORKSHOP | jaxe.bubbles.zh.hc                               | Interaction Bubbles_zh
+185 | WORKSHOP | rwzh.chinesepack.rimsaves                        | RimSaves zh-pack
+186 | WORKSHOP | shouer.chinesepack.rimhud                        | RimHUD_zh
+187 | WORKSHOP | rwzh.chinesepack.rangefinder                     | Range Finder zh-pack
+188 | WORKSHOP | ilyvion.loadingprogress.zh                       | Loading Progress（简中汉化）
+189 | WORKSHOP | hatti.qualitybuilder.zh                          | QualityBuilder_zh 建造品质
+190 | WORKSHOP | zh.m00nl1ght.mappreview                          | Map Preview_zh
+191 | WORKSHOP | spacemoth.mechtab.zh                             | Mech Work Tab（简中汉化）
+192 | WORKSHOP | zh.miho.fortifiedoutremer                        | Miho, the celestial fox_zh
+193 | WORKSHOP | rwzh.chinesepack.ogrestack                       | OgreStack zh-pack
+194 | WORKSHOP | andromeda.niceplantsmenu.zh                      | Nice Plants Menu zh-pack
+195 | WORKSHOP | day29zh.nicehealthtab                            | Nice Health Tab-zh
+196 | WORKSHOP | andromeda.nicebilltab.zh                         | Nice Bill Tab zh-pack
+197 | WORKSHOP | zh.new.solaris.ratkinracemod                     | NewRatkinPlus_zh
+198 | WORKSHOP | zh.mzmgow.oels.naname.doors.floors               | NANAME Doors&Floors&Walls_zh
+199 | LOCAL    | brrainz.rimbridgeserver                          | RimBridgeServer
+200 | LOCAL    | sanguodxj.rimstream                              | RimStream

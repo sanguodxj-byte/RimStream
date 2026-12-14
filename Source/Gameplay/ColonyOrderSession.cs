@@ -25,7 +25,7 @@ public sealed class ColonyOrderSession
     internal const int MaxPendingReceipts = 64;
 
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
-    private readonly int mapId;
+    private readonly int? mapId;
     private readonly long hostEpoch;
     private readonly Action<Exception> onError;
     private readonly Dictionary<long, (ColonyOrder? Order, OrderEffect Effect)> pending = new();
@@ -35,11 +35,11 @@ public sealed class ColonyOrderSession
     private long confirmedThrough;
     private bool executing;
 
-    internal ColonyOrderSession(long hostEpoch, int mapId, Func<bool> bindingIsLive,
+    internal ColonyOrderSession(long hostEpoch, int? mapId, Func<bool> bindingIsLive,
         Func<ColonyOrder, OrderEffect> apply, Action<Exception> onError)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hostEpoch);
-        ArgumentOutOfRangeException.ThrowIfNegative(mapId);
+        if (mapId.HasValue) ArgumentOutOfRangeException.ThrowIfNegative(mapId.Value);
         this.hostEpoch = hostEpoch;
         this.mapId = mapId;
         this.bindingIsLive = bindingIsLive ?? throw new ArgumentNullException(nameof(bindingIsLive));
@@ -101,7 +101,7 @@ public sealed class ColonyOrderSession
                 effect = order switch
                 {
                     null => new(OrderStatus.InvalidOrder),
-                    _ when order.MapId != mapId => new(OrderStatus.WrongMap),
+                    _ when mapId.HasValue && order.MapId != mapId.Value => new(OrderStatus.WrongMap),
                     _ when order.X < 0 || order.Z < 0 => new(OrderStatus.InvalidOrder),
                     ColonyOrder.MovePawn { PawnId: >= 0 } => apply(order),
                     ColonyOrder.PlaceWall wall when !string.IsNullOrWhiteSpace(wall.StuffDefName) => apply(order),

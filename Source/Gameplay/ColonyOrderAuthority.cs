@@ -28,6 +28,13 @@ public static class ColonyOrderAuthority
             colony.Apply, ex => Log.Error(ex.ToString()));
     }
 
+    internal static OrderEffect ApplyOnCurrentMap(Game game, Map map, ColonyOrder order)
+    {
+        if (!UnityData.IsInMainThread || Current.Game != game || order.MapId != map.uniqueID ||
+            map.Disposed || !game.Maps.Contains(map)) return new(OrderStatus.WrongMap);
+        return new BoundColony(game, map).Apply(order);
+    }
+
     internal static Blueprint_Build? FindWallBlueprint(IReadOnlyList<Thing> things, IntVec3 cell, ThingDef wall, int id)
     {
         for (int i = 0; i < things.Count; i++)
@@ -101,6 +108,8 @@ public static class ColonyOrderAuthority
             {
                 if (pawn.CurJobDef != JobDefOf.Goto) return new(OrderStatus.NoChange, pawn.thingIDNumber, dest.x, dest.z);
                 using (new OrderInputScope()) pawn.jobs.EndCurrentJob(JobCondition.Succeeded);
+                if (FleckDefOf.FeedbackGoto != null && map.flecks != null)
+                    FleckMaker.Static(dest, map, FleckDefOf.FeedbackGoto);
                 return new(OrderStatus.Applied, pawn.thingIDNumber, dest.x, dest.z);
             }
             if (pawn.CurJobDef == JobDefOf.Goto && pawn.CurJob.targetA.Cell == dest)
@@ -112,6 +121,8 @@ public static class ColonyOrderAuthority
                 if (!pawn.jobs.TryTakeOrderedJob(job, JobTag.Misc, requestQueueing: order.Queue))
                     return new(OrderStatus.NotAllowed);
             }
+            if (FleckDefOf.FeedbackGoto != null && map.flecks != null)
+                FleckMaker.Static(dest, map, FleckDefOf.FeedbackGoto);
             return new(OrderStatus.Applied, pawn.thingIDNumber, dest.x, dest.z);
         }
 

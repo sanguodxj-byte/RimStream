@@ -1,16 +1,13 @@
 /_Work/
 /.verify/
+/.zcode/
 /1.7/Assemblies/
-
-/qa/**
-!/qa/**/
-!/qa/**/*.cs
-!/qa/**/*.csproj
-!/qa/**/*.py
-!/qa/**/README.md
-/qa/**/case-*/
-/qa/**/Config/
-/qa/**/Saves/
+/1.7/BridgeTools/
+/qa/
+/16
+/AGENTS.md
+/Panda_Armed_Helicopter.html
+/Panda_Armed_Helicopter.svg
 
 [Bb]in/
 [Oo]bj/
@@ -25,6 +22,9 @@ TestResults/
 *.dll
 *.exe
 *.pdb
+*.bak
+*.old_*
+*.bak_*
 *.rws
 *.rws.old
 .env

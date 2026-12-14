@@ -1,112 +1,253 @@
-# RimStream 开发任务：RimWorld 1.7 同图多人共同游玩
+# RimStream v2 开发任务：主机权威镜像世界
 
-**当前是联网只读回放原型，不是可玩的同图联机。** TCP + LZ4、资产传输和地图帧回放已有代码，不是纸面方案；但主机取出上行包后直接丢弃（Source\Render\HostCapturePipeline.cs:61–70），随后把同一地图帧传给每个客机（同文件第 79–93 行）。客机只消费三类资产和帧快照（Source\Render\ClientReplayPipeline.cs:73–100）。连上主机、看到小人或平移画面，都不证明客机能指挥小人。
+> **架构基线**：[RimStream v2 架构设计](01_Engine_Research_And_Architecture.md)  
+> **核心路线**：主机单点权威模拟（独占 `TickManager`）+ 客机原生镜像世界（加载一致 Mod、原生 `Scribe` 入图、禁用本地模拟 Tick、全操作走主机权威 RPC）。  
+> **代表性基准 Mod**：**灵能扩展（VPE）**、**载具扩展（Vehicle Framework / VVE）**、**本地巨兽框架（GCF）**、**米莉拉种族（Milira Race）**、**涅瓦莲种族（Nivarian Race）**。  
+> **标准 200-Mod 持久化排序档**：[mods_200_profile.xml](profiles/mods_200_profile.xml)（可直接导入 RimWorld / RimSort）｜[可读序号清单](profiles/mods_200_order.txt)｜[结构化清单](profiles/mods_200_manifest.json)｜[再生脚本](../_Work/m4-live-verify/build_200_mod_profile.py)  
+> **协同入口**：所有任务认领、写窗协调与进度汇报统一在 [Round 3 协同开发分配板](task/round3-allocation.md) 与 [待修复项与实机补跑任务清单](task/fix-backlog.md) 进行（M1–M5 与二期通用层历史记录见 [Round 2 分配板](task/round2-allocation.md)）。
 
-**产品目标是多人同时操作同一张地图、同一个殖民地，功能不低于现有同类联机模组。** 相机、选择、窗口、拖框和目标选择属于各玩家；小人、蓝图、库存和结算结果属于同一个世界。保留主机权威模拟与瘦客户端：客机不必另跑存档或采用锁步，但必须能通过自己的正常游戏界面改变主机世界。第一项可玩交付是下文的 M1，不是完善观看模式。
+## 联机代码审查修复（2026-12-12，协议 v8）
 
-核查对象：Docs\01_Engine_Research_And_Architecture.md、Source 下的当前实现，以及游戏安装目录 D:\Steam\steamapps\common\RimWorld 中的实际程序集。Version.txt 为 **1.7.5028 rev893**；RimWorld.runtimeconfig.json 指定 **10.0.15-waylithclr.dev**，与架构文档一致。以下引擎出处均为直接反编译该构建的类型和方法，可用 ILSpy 在对应 DLL 中复查；没有把历史截图、编译通过或 API 存在当作双端实测。
+主机与客机需要同时更新。审查中的 9 项 P1 和 7 项 P2 已完成代码修改，双端实机验收待进行。详见 [协议与兼容边界](mod-sdk.md#compat-v8)、[通用回归](../Tests/Universal/ReviewChecks.cs)、[命令回归](../Tests/Commands/Program.cs) 和 [网络回归](../Tests/Net/Program.cs)。
 
-## 并行协作（当前分工）
-
-**提交提醒（会话、视口、原版输入、兼容、独立 QA、集成六岗）：** 首个 Git 基线建立后，各岗从该基线在独立工作树和分支提交自己认领的后续改动，不在共用目录切分支或暂存他岗文件。初始快照已包含的内容不必重复提交。请在各自子板回填分支、提交 SHA、实际验证结果及未测范围，供集成复核；没有新增改动则注明，无需空提交。测试与任务板只在本地提交。[公开仓库](https://github.com/sanguodxj-byte/RimStream) 仅收 Source 下已复核的正式 C# 源码和工程文件，由本地 public-source 分支推送到远端 main；不要把本地 main 的历史合入公开分支，也不要推送岗位分支或标签。临时产物、游戏程序集、存档、日志、截图和凭据不上传。
-
-| 工作项 | 认领方 | 写入范围 | 状态与对接 |
-|---|---|---|---|
-| M1 主机玩法动作：移动、普通墙蓝图放置与按实体取消 | 本会话（权威执行） | Source\Gameplay、Tests\Gameplay；本行与 M1 接口说明 | 主机模块已交独立复核：Release 构建通过，31 项会话检查、6 项原生组件检查通过。尚未接到客机输入，未做双机实测。接口与指纹见下方 M1-A01。 |
-
-### M1-A 权威执行对接（本会话单写）
-
-- 给 T2／T4／T5：本层只消费**主机在该玩家会话内已校验的语义动作**，不是接收鼠标坐标或反序列化对端提供的 CLR 类型。T4 的有效已展示标签与 T5 的 UI 修订、命中、选择由上游核验；不得将网格 ID、玩家自报命中或本机 TCP generation 当作权威标识。地图与实体使用 map.uniqueID 和 thingIDNumber，0 合法。
-- 本地接口（非线协议）：主机在游戏主线程调用 ColonyOrderAuthority.Open(hostEpoch, map, stillAuthorized)。map 来自当前游戏；stillAuthorized 由主机确认该玩家仍有权操作此殖民地，不能由客机提交。随后调用返回实例的 ColonyOrderSession.Submit(hostEpoch, sequence, order)，order 为 MovePawn、PlaceWall 或 CancelWall。一个已授权玩家的一条主机绑定使用一个实例。操作序号自 1 连续，和手势序号、视口序号、游戏 tick 分开。确认已收到且连续的回执后调用 Acknowledge(epoch, throughSequence)，断线在主线程 Close。未确认回执不挤掉，满窗退回 AwaitingAck，接线方保留原请求待确认后重试。
-- Recorded 表示结果已记账，不等于世界动作成功；Replayed 返回同一结果而不再执行；重复序号但内容不同拒绝。只保证一个活动绑定内不会二次执行。重连后不能给旧动作换个新序号盲发；跨代恢复／持久回执属于另项。当前未更改任何包号、网络 pump 或 UI 文件。
-
-**M1-A01 交接给会话、视口、输入、集成与 QA（2026-12-09 22:16 UTC）：主机模块待独立复核，未接生产上行。**
-
-| 语义动作 | 主机实际执行 | 回执边界 |
+| 审查编号 | 代码处理 | 实机验收重点 |
 |---|---|---|
-| MovePawn | 同张当前地图的单个已征召、可受控殖民者；按原版移动选项校验可达性并处理 Goto 工作，只采用该玩家的排队键。 | Applied 表示工作已接受或按原版结束当前移动，不表示小人已到达。不处理离图、商队或多选编队。 |
-| PlaceWall | 单格普通墙；使用会话自己的建造指定器，检查可用材料、规则和落点；不走上帝模式或瞬建。 | 在格子里找到本次产生且材料匹配的玩家墙蓝图才回传其实体 ID。原版动作已调用而结果无法确认时，不盲目重试。 |
-| CancelWall | 用地图、格子、实体 ID 和墙定义定位，在核实归属与原版取消许可后只取消这一张蓝图。 | ID 已失效返回 TargetGone，不取消同格替换物。 |
+| 01、08、16 | 可靠增量溢出时淘汰旧连接。大子状态分块传输，组件和 HUD 成功入队后才提交基线。PERF-11 断言实际扫描和位姿帧数量。 | 快慢客机同时在线，恢复后核对最终位置、移除对象和组件数据。 |
+| 02、04、05、10 | 同房间保留最新权限，每条连接独立累计确认。发送失败不消耗序号，切图不重建命令会话，拒绝也给回执。 | 旁观与恢复控制、两人异图、执行 100 条后重连再执行 100 条。 |
+| 03、06、09、13 | 加载令牌与实际游戏绑定，失败及退回菜单时清理。新地图使旧快照失效。完整 Thing 记录保留 ID，镜像隔离保存入口。 | 加载中连续加图、失败后开单机、永久死亡模式退出、同 Def 跨格指派。 |
+| 07、11、12 | 等待主机回执期间禁止重复提交。逐行核对货物来源、ID、数量和整单报价，结算时隔离原版静态交易数据。 | 并发交易、礼物、库存变化、商人短款确认、提交后断线。 |
+| 14、15 | 大拖选以一条操作传递。兼容桥复用统一转发、窗口生命周期及主线程循环，保留软反射声明。 | 大面积家园区，RimTalk 对话与人设、VEF、VPE 和载具编队。 |
 
-- **作者复验：** .NET SDK 10.0.401、RimWorld 1.7.5028 rev893，全工程隔离 Release 构建 0 警告、0 错误。31 项会话检查覆盖双玩家同序号、重发只执行一次、权限失效、错线程、回执满窗与动作异常；6 项组件检查直接使用游戏程序集，验证蓝图 ID／位置／定义和主机输入事件的异常恢复。组件夹具没有运行游戏世界，不能代替双机或独立 QA。
-- **QA 复跑：** 从工程根目录分别执行 `dotnet run --project Tests\Gameplay\GameplayChecks.csproj -c Release` 和 `dotnet run --project Tests\Gameplay\Native\NativeChecks.csproj -c Release`。证据：[全量构建](..\_Work\gameplay-m1\m1-a01\build.txt)、[会话结果](..\_Work\gameplay-m1\m1-a01\session.txt)、[原生组件结果](..\_Work\gameplay-m1\m1-a01\native.txt)、[输入指纹](..\_Work\gameplay-m1\m1-a01\inputs.sha256)。构建前后源码清单一致。
-- **集成指纹（SHA-256）：** ColonyOrderAuthority.cs 为 c3ea06675f6fd44fff8f2414908a1bd53c71eb15f53674450dd05e398fe6526d，ColonyOrderSession.cs 为 30445203a5e381c1509618383a88f023e2deaae244a6d574c1c7212009152d25。全工作区诊断候选 [RimStream.dll](..\_Work\gameplay-m1\m1-a01\RimStream.dll) 为 cf12b7359c2ed22a0ff775fe8966c02f894856e0353cfc22a486c39d505691ac；它不是纯 T4 候选，也不是部署授权。
-- **下一步接线：** 会话岗提供可信玩家、每次连接的新代际及实时权限；视口和输入岗在主机用实际已展示的视口、UI 修订与该玩家选择解出实体或格子；集成岗在独立于出帧的主线程输入阶段调用此端点并回传原序号结果。任一前提缺失则保持只读。正式链路接通后，QA 再从两个玩家界面验证实际到达、蓝图创建／取消、主机选择不变及中断恢复；本轮未启动游戏、访问存档或部署。
+本轮 Release 构建通过，主工程零警告、零错误。8 组离线检查合计 903 项通过，分别为 Net 479、Sync 226、Universal 105、Commands 39、Gameplay 31、Mirror 11、Native 6、UiBridgeTools 6。原始输出保存在本机 `_Work/review-fixes-v8/`。尚未部署或启动本版双端游戏。
 
-## M1　第一项可玩任务：两人在同图同时操作
+## 先前通用兼容性修复（2026-12-12，协议 v7 历史记录）
 
-**缺的是玩法层，不是换一种传输协议。** Source\Sync\StreamProtocol.cs:71–91 的帧里是网格、材质、矩阵和相机，没有可供下单的小人、地图或格子标识。两个小人可以使用同一网格；不能把 MeshId 当作小人 ID。只把客机鼠标送进主机的当前窗口也不行，那是两个人抢一套选择和焦点。
+本轮工作区 Release 的 SHA-256 为 `8BCC7DEB3C8825DECAFC3067CB20A873EA607E1298CC53F9A71E7AB6E0A8CCF2`。握手协议已升至 **v7**，主客机须同步更新。未新增 Harmony 钩子或第三方程序集引用。详见 [SDK 边界](mod-sdk.md#compat-v7) 和 [回归测试](../Tests/Universal/CompatibilityChecks.cs)。
 
-1. **建立玩家会话。** 一条已接受的连接绑定一个玩家和一次连接代际。主机玩家也有自己的相机、选择、窗口栈和目标选择器。先取 T2 的可用首帧、T4 的同图独立视口、T5 的正常游戏输入；不用等水面、静态增量或 QUIC 全部完成才验证玩法。
-2. **接通权威执行。** 客机从自己的游戏界面发送带序号的操作。指针事件绑定当时展示的地图、视口和界面版本，由主机在该会话中命中目标；已经能表达为游戏动作的，则传稳定的实体标识或格子。两条路径不重复执行同一操作。主机在独立于地图出帧的主线程输入阶段校验身份、权限和当前目标，按顺序走原版操作入口；拒绝或已处理的操作有明确回执。视口能丢旧帧，已接受的玩法操作不能随旧帧一起被丢弃。不能把网络包变成任意方法调用。
-3. **让结果回到双方。** 向发起者返回执行结果，并让所有相关视口呈现同一份权威世界变化。两人同时对同一对象下令，按主机次序及原版有效性检查处理；不通过限制玩家只能操控预分配小人来回避冲突。暂停时仍处理原版允许的界面操作，不多跑一次地图更新。断线或退出只清理该会话，不劫持主机鼠标或关闭另一人的窗口。
-
-**可玩验证（待做）：** 用两个独立进程，主机打开殖民地，客机中途加入同图。两人镜头移向不同区域，经各自的原版界面分别选择不同小人并下达移动命令；在主机世界核对两名小人各自得到正确目标并实际到达，而不是仅出现移动标记。主机保持选中自己的小人时，客机在空格放置一段普通墙：主机世界应只有一个位置、材料均正确的建造蓝图，双方移到该处都能看到；客机取消后双方均不再看到它，主机选择不变。再覆盖操作重发、目标已失效及拖动中断线，检查不重复生成、不误作用于另一目标、原版控制可恢复。1.7 实际入口可对照 Assembly-CSharp.dll 的 **Pawn_JobTracker.TryTakeOrderedJob** 和 **Designator_Build.DesignateSingleCell → GenConstruct.PlaceBlueprintForBuild**；开发工具直接改世界不能代替玩家输入验证。
-
-## 功能对标：M1 跑通也不等于成品
-
-同图共管直接对标 **rwmt/Multiplayer**。其[创意工坊说明](https://steamcommunity.com/sharedfiles/filedetails/?id=2606448745)列出共同完成一局游戏、LAN／Steam／直连、可选殖民地异步时间、多派系测试功能、Steam 配置与创意工坊模组同步及兼容 API。参照源码还能核对[游戏操作注册](https://github.com/rwmt/Multiplayer/blob/4a3be276bbf90cc597abfa5b299935ca8eeeb285/Source/Client/Syncing/Game/SyncMethods.cs)、[商队编组会话](https://github.com/rwmt/Multiplayer/blob/4a3be276bbf90cc597abfa5b299935ca8eeeb285/Source/Client/Persistent/CaravanFormingSession.cs)和[重新加入](https://github.com/rwmt/Multiplayer/blob/4a3be276bbf90cc597abfa5b299935ca8eeeb285/Source/Client/Session/Rejoiner.cs)。对比玩家能做什么，不要求照搬锁步机制；这些是功能依据，不是参考模组在本机 1.7 上的测试结果。
-
-| 待逐项对测 | 要检查的操作或结果 | RimStream 当前差距 |
+| 编号 | 已实现 | 双端验收重点 |
 |---|---|---|
-| 同图指挥 | 各自选择、右键下令、征召与战斗、建造／取消、区域指定；另一人不必让出控制 | 只有同一主机帧的回放；没有客机玩法执行 |
-| 殖民地管理 | 工作优先级、生产账单、研究、政策等由普通玩家从各自面板修改；另一人看到同一结果 | 没有独立的游戏窗口或权威修改链；不能靠少量自制按钮替代 |
-| 跨界面与世界 | 交易、编组商队、任务确认、多地图和已支持 DLC 的操作；双方可在不同界面，一次交易不能重复结算 | 地图快照不包含这些交互；需处理多步会话、确认与取消 |
-| 时间与派系 | 同图暂停／变速的共同结果；分别对测可选的殖民地异步时间、多派系及权限边界 | 独立镜头不是独立游戏时钟，也没有派系会话 |
-| 开局与续局 | LAN、Steam、直连；加入进行中的游戏、重连、保存并重新开房，核对世界和玩家状态；玩家列表与聊天 | TCP 连接和自动重拨已有代码；不等于热加入、续局和协作功能已完成 |
-| 模组生态与人数 | 按参考方实际可玩的 DLC 和模组组合验证完整操作；对照兼容状态、适配接口、Steam 配置与模组同步；从双人扩到多客机同时操作 | 资源能加载不等于模组按钮能用；没有功能持平或多人承载的实测结论 |
+| COMPAT-01 | 组件按精确类型和可用的稳定加载 ID 解析，拒绝无唯一身份的同类组件。 | 同类双实例换序，检查目标和未选兄弟组件。 |
+| COMPAT-02 | 状态新增与更新分开，失效的 Hediff、能力 ID 不再按定义改投其他实例。主机给新增状态分配 ID，并回推实际结果。 | 同定义不同部位、重复请求、消失后重建、重连后核对 ID。 |
+| COMPAT-03 | 嵌套具名字段独立合并，列表和字典按整体检查冲突。冲突时返回主机值。区域标签页发送和接收统一使用带类型的消息。 | 两人同时改不同字段、同一字段、集合及区域设置，核对未编辑字段。 |
+| COMPAT-04 | 右键菜单、地图菜单和本地重放按回调身份消歧，不依赖菜单原下标。 | 同名选项换序、禁用、消失后点击，检查实际回调次数。 |
+| COMPAT-05 | 跨语言按钮要求唯一操作身份，动态数值归一化保留材质等语义参数。 | 中英混用、动态数量、材质差异、分组操作、连续选点。 |
+| COMPAT-06 | 容器引用携带地图、持有者链和物品 ID，适用于对象、组件和本地或全局目标。 | 背包、装备、嵌套容器、移交及落地后拒绝过期目标。 |
 
-这张表是对测入口，不是最终功能白名单。对参照模组实际可用的每一项，固定参照构建、DLC、启用模组和玩家权限，以同一场景分别记录“参照结果／RimStream 结果／缺口”。未核验记为待测；参照能操作而这里只能观看、只能由主机代点、只能轮流控制，均算缺口。不能用已接线的命令数量或一组演示案例宣称持平。
+验证执行 `dotnet build Source/RimStream.csproj -c Release -warnaserror -v quiet`，退出 0，0 警告、0 错误。按 `dotnet run --project Tests/<目录>/<工程>.csproj --configuration Release` 逐项执行，Universal 77、Sync 226、Commands 36、Net 464、Mirror 11、Gameplay 31、Gameplay/Native 6、UiBridgeTools 6 全部通过，退出码均为 0。日志位于本机 `_Work/compat-fix-1212/`。尚未部署或执行本版双端实机验证。
 
-## 架构文档逐项核对
+## 同步性能与一致性审查（2026-12-12）
 
-| 原文位置 | 1.7 代码证据 | 对工程的影响 |
+完整证据、复现条件和验收方法见[同步性能审查任务单](task/performance-audit.md)。下表保留审查时的任务和测量基线，当前实现及实机验收状态以本页上方的更新为准。整局收益待双端验证。建议优先处理 PERF-07 至 09 的最终状态丢失，随后测量 PERF-10、11 和 14 对批量操作及多人长帧的影响。
+
+| 编号 | 优先级 | 待办与验收要点 |
 |---|---|---|
-| 第 12–22 行：渲染捕获、动静分离 | Waylith.dll 的 **MeshDrawSubmission**：BeginCapture 和 UsePropertyArena 设置线程静态字段，Enqueue 分流普通命令；作用域退出是置空，不是恢复外层。SubmitPersistentSource 仍写共享列表。CaptureSnapshot 返回缓存快照并轮换命令缓冲和属性 arena。 | 捕获不是每玩家渲染器，也不是可嵌套的全帧截获。主机线程的作用域不传给作业线程。若异步编码，应先复制有效命令及其依赖，不能在网络线程持有引擎数组、arena 或池化帧。 |
-| 第 18–21、69 行：Section 等同于持久源 | Assembly-CSharp.dll 的 **Section.DrawSection → MapDrawLayer.DrawLayer** 默认对已完成的子网格调用普通 DrawMesh；UnityStubs.dll 的 **UnityEngine.Graphics.DrawMesh** 将其送入 Enqueue。另一条路径中，Waylith.dll 的 **PersistentDrawCallSource** 有进程内递增 Id，Commit 只翻转双缓冲，无内容版本。 | 静态地面也可能出现在 Commands；不能用 PersistentDraws 的数量代表地形覆盖率。要做按源增量，需在快照的 PersistentSources 仍保有源身份时取数，不能从已经摊平的成品列表猜回来源。 |
-| 第 24–33 行：资源标识与动态纹理 | Waylith.dll 的 **Mesh.MarkCpuStorageChanged** 增加 Version 并请求上传；**MaterialBinding.Update** 还处理全局状态和解析后资源。**Texture.GpuResource** 仅在 GPU 引用改变时增加 ResidencyGeneration。Assembly-CSharp.dll 的 **PortraitsCache.Get** 返回 RenderTexture；UnityStubs.dll 的 **RenderTexture** 使用 CreateUnbacked 建立核心纹理。 | Mesh 的版本可作会话内线索；材质版本不能代替依赖纹理版本。驻留代数不是像素修订号。肖像可在同一 GPU 目标上重绘，不能假设有可发的 CPU 像素；同名路径也不是内容相等的证明。 |
-| 第 35–44、52–56 行：UI 快照及上下文 | RimWorld.dll 的 **ImGuiHost.Activation** 保存与恢复 ImGui 上下文和 GuiBackend；BeginFrame 按帧号复用快照槽。**ImGuiVulkanRenderer.Render** 把非负 TexId 用作本机描述符集，负值索引本帧 MaterialDraws，后者还有 FallbackTextureId。**ImguiDispatch.DispatchInput** 仍读本机 Input，默认派发到当前 UnityRuntime.World。 | 快照含几何，不是可直接上网的自包含包。切 ImGuiHost 不会切 Verse.Find 的选择器、窗口栈或静态 hotControl。只替换指针坐标也不能隔离键盘、滚轮和按钮。 |
-| 第 46–51 行：“临时切地图与相机即可” | Assembly-CSharp.dll 的 **Map.MapUpdate** 在绘制块外还更新电网、区域、天气和 MapComponent。**MapDrawer.ViewRect** 和 **DynamicDrawManager.ComputeCulledThings** 均依赖 CameraDriver.CurrentViewRect；后者的视口来源按静态 lastViewRectGetFrame 缓存。**Game.CurrentMap** 改值会通知地图 UI 与环境音；**MapInterface.Notify_SwitchedMap** 会清空选择、取消指定和目标选择。 | 同一引擎帧换第二台相机仍可能取到第一台的裁剪矩形。把地图改回去也不会还原已清空的选择。不能每来一个客机就再跑一次 MapUpdate，也不能把修改全局地图再改回视为隔离。 |
-| 第 58–72、89–93 行：传输、注入与无头 | 安装中有 K4os.Compression.LZ4、ZstdSharp、System.Net.Quic 和 msquic；**QuicConnection.IsSupported** 才是运行时能力探针，QUIC 流并非不可靠报文。Waylith.Injection.dll 的 **Injection** 提供字段注入与帧边界应用。RimWorld.dll 的 **Bootstrap** 在 Headless 分支清空帧提交，只有非 Headless 分支调用 ConfigureTextureRuntime、ConfigureFrameRenderer 并建立地图与 ImGui feature。 | 随游戏分发不等于传输已接线；字段注入不等于自动把第三方静态读写改成会话读写；有无头窗口后端不等于现有主机捕获钩子在无头模式下会被调用。 |
+| PERF-01 | P0 | 分离世界地图移动和成员变更。稳定移动时避免反复深存整个 `WorldPawns` 与 `WorldObjects`。拆并、跨图、重连时先补齐角色再应用引用，核对成员、持有物与健康状态。 |
+| PERF-02 | P0 | 处理子状态 XML 超过 2 MiB 和发送失败。可靠入队后再提交去重基线，超限可分块或重同步，验证失败后同一状态仍可恢复。 |
+| PERF-03 | P1 | 缩小引用缓存失效范围。世界对象移动不应导致所有地图重新建索引，复测跨图、同 ID 对象替换、卸图和历史缺引。 |
+| PERF-04 | P1 | 复用脏扫描已生成的 XML 和哈希。同一版本只序列化一次，排队期间发生新写入时以最终权威状态为准。 |
+| PERF-05 | P1 | 研究进度只变一个值时避免整个 ResearchManager 反复保存、加载。保留项目切换、完成、科技蓝图及模组字段校正。 |
+| PERF-06 | P2 | 修复无移动世界对象时计时器不推进的问题。统计空闲检查次数，复测开始移动和停止后的最后一次刷新。 |
+| PERF-07 | P0 | 可靠增量队列满时禁止静默截断。离线提交 1,600 条指派，仅编码 1,024 条。为指派、生成、刷新、移除和地格变化做分批、积压监测及恢复。 |
+| PERF-08 | P0 | 按客机保留未成功入队的最终位姿。慢客机漏掉停步后，队列恢复并刷新 300 次仍没有补发。验收需包含双客机不同负载、停步和征召。 |
+| PERF-09 | P0 | 分离查看面板轮询和权威刷新。350 ms 本地编辑保护期内到达的权威结果必须能在结束后收敛，即使已取消选中。 |
+| PERF-10 | P1 | 批量按 ID 查物体时复用地图索引。25,773 个简单物体中查 1,024 个命中项，离线中位耗时 24.66 ms，每批重建索引对照 0.39 ms。 |
+| PERF-11 | P1 | 使脏扫描与位姿预算按引擎帧共享。32 次连续立即刷新触发 382 次脏扫描评估，同一个角色读了 32 次位姿。保留命令与事件因果顺序。 |
+| PERF-12 | P1 | 同对象、同版本的多人查看请求共享采集。两个客机查看同一静态物品的 24 对请求触发 48 次保存。区分各客机已知版本和兼容目录。 |
+| PERF-13 | P1 | 限制加载期间传输层收件箱的解压后字节及积压时间。现有 32 MiB 限制只覆盖后续延迟回放队列。 |
+| PERF-14 | P1 | 新地图触发多人重同步时，同一世界版本只生成一次快照，统一调度分块。8 个接收方的离线排队阶段生成 144 块，集中推进一次为 32 块。 |
+| SYNC-QA-01 | 已修复 | 角色工作设置初始化逻辑已移至序列化器，解除对 ClientSyncApplier 的编译依赖。[SyncChecks](../Tests/Sync/SyncChecks.csproj) 独立构建和 226 项检查均通过。 |
 
-## 支撑任务与依赖
+## SYNC-ID-01 · 联机快照保留实体身份（v8 已实施，待双端验收）
 
-T1–T3 服务于呈现与传输；M1 只取其中必需部分，并前置 T4、T5。以下编号不是“全部做完回放，才开始做联机”的串行顺序。
+本版只在联机快照的 `Scribe_Deep.Look` 期间启用原版完整记录模式，退出作用域恢复原值。原版地图压缩器在此期间跳过压缩格，所有可保存且有编号的实体走完整记录。客机不再对已入图实体改号。下列内容保留修复前的审查依据。
 
-### T1　分清“发送成功”和“客机看到了”
+**代码证据（RimWorld 1.7.5028 rev893；静态审查基线 RimStream `4746A8A5`）**
 
-- **入口：** Source\Net\StreamTransport.cs:108–145 在入队前就编码并计入发送统计；积压时丢的是新来的帧，已经排队的旧帧仍会发送。Source\Render\HostCapturePipeline.cs:79–96 的耗时包含逐客机序列化和入队，不含引擎生成原帧或套接字写入。
-- **做法：** 保留 TCP + LZ4 作对照。可靠资产与可替换的待发画面分别排队；尚未开始发送的画面只保留最新一份。按客机分开计捕获、编码、入队丢弃、写完字节、收到帧、实际显示的主机帧号。协议握手协商线格式和能力，而不是用模组版本标签判断可用性。
-- **验证：** 同一场景比较无客机、一个及两个客机；分冷启动和缓存命中记录原始帧字节、实写 KB/s、主机额外耗时中位数及 P95、显示帧落后量。让一个客机慢读，另一个应继续前进；慢端恢复后应追到新帧，而不是回放整段旧画面。
+- [MirrorWorldBootstrap.cs:229–257](../Source/Mirror/MirrorWorldBootstrap.cs#L229) 用原版 Scribe 导出联机快照。原版 `Verse.MapFileCompressor` 对实际写入压缩格的 Thing 只记录 `def.shortHash`，读回用 `ThingMaker.MakeThing` 重建，不保留主机原 ID。现有快照不能反推出这个 ID；主机必须在压缩前保留身份信息。
+- [ClientSyncApplier.cs:462–503](../Source/Sync/ClientSyncApplier.cs#L462) 按主机数字 ID 查客机对象，异 Def 碰撞时原地写 `existing.thingIDNumber`；同 Def 的非 Pawn 可以走替换分支，不核对对象身份。原版 `Thing.GetHashCode()` 对已编号实体直接返回 `thingIDNumber`，所以改号会破坏已经用该对象作键的普通字典和哈希集合的查找语义；这不等于已证实某个具体模组出错。
+- [UniversalIntentPatches.cs:805](../Source/Commands/UniversalIntentPatches.cs#L805) 直接发送客机本地 ID，[NativeUniversalExecutors.cs:538–543](../Source/Commands/NativeUniversalExecutors.cs#L538) 用它查主机目标后执行指派；[ThingScribeSerializer.cs:3454–3464](../Source/Sync/ThingScribeSerializer.cs#L3454) 有独立的完整 LoadID 与数字回退路径。只改收包查找会留下反向指令和 Scribe 引用错绑或缺失的风险。
 
-### T2　补齐首帧、缺资源与重连
+**实施边界：** 优先在 RimStream 的临时联机快照中保留实际被压缩实体的主机原 ID，在客机对象进入原生索引、跨引用解析及增量回放前恢复。不改玩家存档、全局编号规则或已入图实体的原生 ID；不凭同号、同 Def 或格子猜测运行中的实体身份。若原生加载前无法安全保留原 ID，才评估完整双向映射，同时覆盖增量、客机指令和远端 Scribe 引用，并按快照世代重建。只允许必要的通用引擎钩子，禁止逐物品、逐 Def 或逐 Mod 补丁。身份修复与 PERF-10 查找提速分开；离线查找基准不代表整局帧率收益。
 
-- **入口：** Source\Sync\HostAssetRegistry.cs:152–205、227–240 优先使用内容键，有键或路径时不附像素，材质版本相同就不再遍历其纹理；Source\Sync\ClientAssetStore.cs:46–131 已统计纹理回退次数，未命中可落到白纹理，材质关键字仍只追加。Source\Net\StreamTransport.cs:320–343 会自动重连，而 Source\Render\ClientReplayPipeline.cs:54–63 的清帧和资产清理在显式断开路径。白纹理仍能生成 draw，不能靠缺失 draw 计数发现。
-- **做法：** 资源 ID 限定到连接代际；按“纹理和网格 → 材质和依赖 → 可显示帧”提交。入队不等于客机建好资源：未就绪时保留上一完整帧，支持请求缺件；重连重新建基线，撤销的关键字、旧绑定和已释放资源不沿用。静态资源用实际命中的内容包、逻辑路径和内容摘要识别；找不到或摘要不同就请求数据。CPU 可读纹理发明确的格式和修订；GPU 肖像单列，在渲染完成后验证按脏更新的读回或重建，不默认逐帧读回。
-- **边界：** Source\Sync\HostAssetRegistry.cs:306–321 可返回绝对路径，Source\Sync\ClientAssetStore.cs:179–183 接受根路径。建议只从本机资源索引解析逻辑键，不按对端指定的文件路径加载。当前监听所有接口；在身份校验、包方向校验、解压后大小与数组计数上限、接收队列字节预算就绪前，只做受控回环验证。依据：Source\Net\StreamTransport.cs:157–181、233–239，Source\Net\FrameCodec.cs:45–51，Source\Sync\StreamProtocol.cs:309–345。
-- **验证：** 客机无存档中途加入；分别测不同安装目录、同路径异内容、缺贴图、同材质换像素、肖像变更，再断线接入新会话。结果应是内容匹配或明确报缺、能补件；不能把白块、旧肖像或旧主机最后一帧判成成功。
+**验收（恢复开发和实测获准后）：** 先审查快照、增量和指令的身份路径；只在正式 200 模组殖民地做双端实测，不以小规模场景替代。客机对两件同类实体只指定其中一件，主机必须执行在同一目标上；检查拆堆、进出容器、读档重连及模组 Scribe 引用，不串目标、不丢引用，不给活对象改号。查找提速另记扫描量和同步耗时，不用性能数据替代身份正确性。
 
-### T3　验证地图回放的完整性，再做静态增量
+## 标准 200-Mod 持久化排序档
 
-- **入口：** Source\Render\MapRenderHooks.cs:36–52、79–112 已挂接刷新快照和地图帧；Source\Render\HostCapturePipeline.cs:135–238 把两路 draw 摊平成一张表，连同选定的全局着色器属性逐客机发送，持久项的 Overrides 为 null。Source\Render\ClientReplayPipeline.cs:130–179 把条目全部加入动态列表，实例及存储绑定为空、深度次序传零。
-- **做法：** 对照 RimWorld.dll 的 **MapRenderFeature.CaptureFrame**：原版按视图计算 TransparentDepthOrder、保留并排序持久列表、收集 SceneGrabs；MapMainPass 还录制水深及分段抓屏。先对基础绘制与原版比较，再分别覆盖实例矩阵与存储数据、材质覆盖、全局 shader 状态、透明排序及水面。不能重建的类别单独计数；不把 GPU 句柄或本地排序 ID 当作跨进程资源键。
-- **增量与验证：** 先留全量帧作对照。对真正的持久源维护内容修订和当前可见源集合，区分“离开视野”“内容改变”“资源释放”；普通 Section 提交另计。用地形、墙体、小人移动、成组绘制、透明遮挡和水面做同镜头双端对照，人工查看画面。造墙、拆墙、移出视野再移回；静止时不重发不变内容，重新入场既不能缺地块，也不能留下旧墙。
+- **原生排序文件（200 模组）**：[Docs/profiles/mods_200_profile.xml](profiles/mods_200_profile.xml)
+- **可读序号清单**：[Docs/profiles/mods_200_order.txt](profiles/mods_200_order.txt)
+- **结构化清单**：[Docs/profiles/mods_200_manifest.json](profiles/mods_200_manifest.json)
+- **生成/维护脚本**：[_Work/m4-live-verify/build_200_mod_profile.py](../_Work/m4-live-verify/build_200_mod_profile.py)
+- **一键双端启动命令**：`python _Work/m4-live-verify/launch_500plus_coop_session.py --preset 200`
+- **单存档持久化测试机制**：
+  - 固定测试存档：`.verify/host-runtime/Saves/autostart.rws`（镜像备份 `rimstream_persistent_test.rws` + 模组集合指纹 `rimstream_persistent_test.mods.json`）。
+  - 自动复用与重建规则：只要当前启用的模组集合（排序无关）未发生增减，每次启动自动复用该存档并去掉 `-quicktest`，不再重开新局、不再重弹开局弹窗与教程；一旦增删任意模组（或显式传 `--fresh-save`），自动失效旧档并以 `-quicktest` 生成并锁定新的持久化测试存档。
+  - 更新当前存档：可在房主游戏内直接保存覆盖 `autostart`，或运行 `python _Work/m4-live-verify/launch_500plus_coop_session.py --update-save`。
+- **构成与约束**：`6` 官方主体/DLC + `1` 本地巨兽框架（`sanguo.giantcreatureframework`）+ `2` 联机/测试组件（`RimStream`、`RimBridgeServer`）+ `191` 工坊模组（含 `void.charactereditor`、`nb.charactereditor.chinese`、`asel.monolynrace` 及配套汉化）；已移除其余 8 个本地模组，`0` 缺依赖、`0` 冲突、`100%` 保留原始相对加载顺序。
 
-### T4　证明客机看到了主机视野之外（M1 的独立视口）
+---
 
-- **入口：** Source\Render\HostCapturePipeline.cs:66–93 排空上行包并把同一主机帧交给各 peer；Source\Render\ClientReplayPipeline.cs:182–202 只在本地改矩阵。Source\Net\PacketType.cs:5–13 虽有 ClientCamera，但没有驱动主机裁剪的收发链。
-- **做法：** 先限同一地图。客机上报地图、视口序号、中心、缩放和显示宽高比；主机约束范围后，从明确传入的可见矩形收集 Section 和动态物件，让响应带回所采用的视口序号。只放行已核实的绘制步骤；预绘制作业完成后再读取结果，不依赖线程静态字段跨作业传播。若需借用相机、shader 全局量或绘制状态，串行限定作用域并在异常时恢复。跨地图在能绕开 CurrentMap setter 的副作用后单测。
-- **验证：** 主机固定在 A 并保持选中小人，两客机同时看互不重叠的 B、C；让只在 B 出现的移动小人跨出该区域。B 应在主机不动时收到新物件及正确的离场，C 不应串帧。快速缩放、换图、断线后，主机的镜头、选择、目标选择、环境音不被改写；相同主机更新周期内不因客机数增加而多调用地图更新。
+## v2 里程碑总表
 
-### T5　让每位玩家从自己的游戏界面下令（M1 的操作入口）
+> **防跑偏铁律**：禁止拿微型样板（如 19×19 空地、单物件白名单）充当功能验收。所有渲染、同步与交互里程碑均直接以**真实完整殖民地 + 上述 5 款基准 Mod** 为目标环境，优先打通 M2 与 M3/M4 两道真实整图生死门。
+>
+> **测试员实机视觉抽检铁律（新增）**：每次执行双端实机测试时，必须**随机抽取 5 个节点**对 Host 与 Client 成对截图并做视觉一致性检查（实体位置、建筑/载具/UI/Gizmo/状态一致），**视觉检查完成后立即清理截图文件**，不得残留临时截图。
+>
+> **测试启动前强制部署最新版铁律（新增）**：每次启动双端实机测试前，都必须先同步部署最新工作区 `1.7\Assemblies\RimStream.dll` 到 Steam `Mods\RimStream\1.7\Assemblies\RimStream.dll` 并校验两端 SHA-256 一致，严禁使用过期 DLL 跑测。
 
-- **只读 UI：** 从 RimWorld.dll 的 **ImGuiRenderFeature.CaptureFrame → ImGuiHost.EndFrame → ImGuiDrawSnapshot.CopyFrom** 取有效计数范围，而非数组容量。传显示原点、尺寸、FramebufferScale 和裁剪矩形；对字体图集、图标、材质表及回退纹理建立客机本地映射。不要原样传 TexId，也不要把环形快照槽交给异步发送线程。先用不同分辨率和 UI 缩放验证中文文字、图标与裁剪窗口。
-- **输入与隔离：** **ImguiDispatch.RunInputPass** 先 Layout 再派发事件；Draw 则执行 Layout 和 Repaint。按会话管理 Find.MapUI、WindowStack、选择器、目标器、拖框、焦点、按键状态和坐标变换。网络线程只入队；主机在既定输入阶段按会话、地图、已展示帧及事件序号校验并执行一次，不因重发或 Repaint 再执行。未适配窗口不得盲发输入；参照模组能操作的窗口若在这里仍是只读，明确记为功能缺口。
-- **验证：** 两名玩家各自框选不同小人、打开不同菜单，其中一人放置普通建筑蓝图。检查主机世界中只有预期方格新增一个蓝图，而非只看按钮反馈；另一人的窗口、拖框和选择不变。拖动中断线、按键未抬起、窗口开启时退出，都应释放该会话输入并恢复本机控制。
+| 阶段 / 交付 | 目标 | 关键模块 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| **M1 · 传输握手与 Mod 校验** | 建立 v2 `Hello`/`Welcome`/`Reject` 握手、协议版本校验、已启用 Mod 清单/顺序校验与主线程网络泵 | `Source/Net/`、`Source/Core/` | 版本/Mod 不匹配时明确拒连；安全回环开关与 LZ4 解压上限生效；断线/重连代际隔离不串包 |
+| **M2 · 原生 `Scribe` 世界快照与镜像封锁（生死门 1）** | 主机通过原生 `ScribeSaver` 导出当前 `Game` 快照并切片传输；客机通过 `ScribeLoader` 载入原生 `Verse.Game` / `Map` 进入 `UIRoot_Play`，并封锁所有本地模拟副作用（同时放行无副作用纯视觉更新） | `Source/Mirror/`、`Source/Core/` | 客机无本地存档冷加入真实完整殖民地（含墙/门/树/小人及基准 Mod 实体），100% 原生正确显示且可自由移动原版镜头、无模拟副作用红字 |
+| **M3 · 通用增量与特效同步引擎（生死门 2 上半）** | 同步 `TickSync`、**通用连续位姿 `PawnPoseBatch`**（兼容小人/`VehiclePawn`/巨兽朝向）、`GenSpawn`/`DeSpawn` 通用单 `Thing` `Scribe`（含 `LoadID` 跨引用）、`GridDelta`/`DesignationDelta`、`VisualEventBatch`（Fleck/弹道/音效/信件演出）与选中/脏实体 `ThingRefreshScribe`（覆盖 Mod `ThingComp`） | `Source/Sync/` | **零逐物白名单**：主机造墙、小人/载具/巨兽移动、战斗弹道与新增 Mod 物品/技能特效均实时同步到客机镜像地图 |
+| **M4 · 四大通用意图漏斗与权威闭环（生死门 2 下半）** | 在 `UIRoot_Play` 拦截 `ClientCommand`、右键 `FloatMenuInvoke`、全 `Command`+`Targeter` 技能 `GizmoInvoke`、建造/区域 `DesignatorInvoke` 与核心管理表，接入 `ColonyOrderSession` 幂等内核，并预留 `CustomModSync` 薄扩展通道（承接灵能树/载具升级/剧情超事件等定制 UI） | `Source/Commands/`、`Source/Gameplay/` | 双端从各自原版界面独立操作小人移动、建/拆墙、载具上下车与 Mod 主动技能（含 VPE/GCF/米莉拉/涅瓦莲），主机仅执行一次且双方结果一致；断线重连不重放 |
+| **M5 · 5 款基准 Mod 兼容与全流程验收** | 扩展自动化测试；在真实完整殖民地上逐一并组合实测 **灵能扩展（VPE）、载具扩展（VF/VVE）、巨兽框架（GCF）、米莉拉、涅瓦莲**（附 `RimTalk` 等非确定性 Mod），验证长局存读档与断线重连 | `Tests/`、`Docs/task/` | 直接基于真实完整殖民地逐项登记实测结果、兼容边界与 `CustomModSync` 适配清单，不复用旧架构或过期构建证据 |
 
-### T6　分开验证世界视图、音频、模组兼容与专服
+---
 
-- **世界与音频：** RimWorld.dll 的 **WorldRenderFeature.CaptureFrame** 有独立的启用条件和相机集合，并非地图帧改矩阵。以一端看世界、一端留在地图、再切回为首例。音频另发主机事件和空间位置，以各自听者视点验证一次播放，不由两端各自重新触发模拟。
-- **兼容与专服：** 对具体 UI 模组定位静态字段的读写点，以双会话操作验证适配；不将 Injection.IsSupported 当作兼容证明。先保留带图形设备的权威主机作为对照。专服另做“无窗口但有离屏渲染设备”的最小试验，分别证明地图帧、可解析资产、UI 帧能抵达客机；若要求完全无 GPU，须另证实 CPU 侧命令与资源路径，不承诺直接复用现有捕获钩子。
+## 保留的可复用核心：`M1-A` 权威执行内核（`Source/Gameplay`）
 
-T1–T6 列出目标与验收场景，不代表已通过。各路当前实现与验证状态见本页 M1-A 和对应的共享任务板。
+本轮保留经过验证的 `Source/Gameplay/ColonyOrderSession.cs` 与 `Source/Gameplay/ColonyOrderAuthority.cs`（及其单元测试 `Tests/Gameplay/`）作为主机权威命令执行基座：
+
+- **幂等会话契约**：主机在主线程调用 `ColonyOrderAuthority.Open(hostEpoch, map, stillAuthorized)` 为每个获权客机开启独立会话。
+- **序号与回执**：每次玩家语义命令携带连续递增的 `sequence`（独立于视图或帧号），经 `ColonyOrderSession.Submit(hostEpoch, sequence, order)` 校验执行一次；`Replayed` 返回同结果不重复执行，`Conflict` 拒绝同号异内容，64 槽满窗返回 `AwaitingAck` 并经 `Acknowledge` 推进水位。
+- **通用意图扩展**：M4 将在此幂等模型之上分阶段承接 `FloatMenuInvoke` / `GizmoInvoke` / `DesignatorInvoke`、工作优先级/配方账单及 `CustomModSync` 薄兼容接口。
+
+## 最新构建基线与双槽位实机验收状态
+
+- **最新编译与单测基线**：`1.7\Assemblies\RimStream.dll`（Release `-warnaserror` `0W / 0E`，SHA-256 `D45FB076FA61FEF7F5086BEB384FD0F7D1A5BAA93C04B214F98C47B4B38B0178`，已同步部署至 Steam `Mods\RimStream` 并双端校验一致；配套 `RimUiAutomation.BridgeTools.dll` SHA-256 `D947428A9C3EDE4B8AE72EFBDE68519F1DDD0D9DFD1D62458F1974D211CC8FCA`）已通过全套 8 个离线单测工程 **`830 / 830` 全绿**（`CommandChecks 36/36`、`GameplayChecks 31/31`、`NativeChecks 6/6`、`MirrorChecks 11/11`、`NetChecks 464/464`、`SyncChecks 226/226`、`UiBridgeToolsChecks 6/6`、`UniversalChecks 50/50`），静态 `.Patch(` 调用点严格维持 **`160`**（零新增补丁膨胀）。
+- **二期通用层收敛成果（减少 Harmony 补丁数）**：静态 `.Patch(` 调用点由 **`172 -> 160`（`-12`）**，200-Mod 运行时实际挂载 Harmony 补丁数净减 **`-134+`**：
+  1. **通用层 1 · `InspectTabBase` 单闭包 OnGUI 总线（`-102+` 补丁）**：`GenericITabCompSync` 动态定位 `InspectTabBase.DoTabGUI()` 内部唯一 `ImmediateWindow` 委托闭包，以 **1 个** Harmony 补丁统一分发 `ITab_Bills`、`ITab_Entity` 与全部 200+ Mod 自定义 `ITab` 状态差分，移除原 100+ `ITab.AllSubclasses()` `FillTab` 循环钩子及 `ColonyStateSync` 4 个 `FillTab`/`BillStack` 钩子；同时合并重复的 `FloatMenuOption.Chosen` 钩子（`-1`）。
+  2. **通用层 2 · 主机轻量核心子状态 FNV-1a 版本轮询器（`-18` 补丁）**：`HostSyncPublisher.PollCoreSubstateVersions`（`150ms`）与 `WorldEventSync.ComputeQuestManagerSignature`（`200ms`）以 `O(1)`/`O(k)` 结构签名替代 `ZoneManager`（`-4`）、`AreaManager`（`-2`）、`WeatherManager`（`-1`）、`GameConditionManager`（`-2`）、`WorldObjectsHolder`（`-2`）、`ResearchManager`（`-5`）及 `QuestManager.Add`/`Quest.End`（`-2`）共 18 个脏标补丁。
+  3. **核心入口与重载折叠（`-14` 补丁，`+2` GC 守卫）**：`FilthMaker.TryMakeFilth` 5 重载折叠至单一私有核心方法（`-4`）、`CameraJumper` 8 处钩子收敛为 4 个根方法（`-4`）、移除 `DoSingleTick` 已覆盖的 `AutosaverTick`/`StorytellerTick`（`-2`）、合并 `UIRoot_Entry`+`UIRoot_Play` 至单一 `Root.OnGUI`（`-1`）、合并双处 `Game.FinalizeInit`（`-1`），仅新增 `WorldPawns.RemoveAndDiscardPawnViaGC` 与 `QuestManager.Remove` 2 处 `PLAY-17` 镜像 GC 守卫。
+- **已闭环实机基线（`FIX-C01`–`FIX-C17` + `BLK-01`–`BLK-02` + `FIX-T01`–`FIX-T11`）**：详见 [task/fix-backlog.md](task/fix-backlog.md) 与 [task/universal-layer-qa.md](task/universal-layer-qa.md)，最新 `FIX-C17` 已解决 525-mod 联机客机放置研究台（`NanameFloors` 后置清空 `entDef`）、`OberoniaAurea`/`PLAMilira` 单例重复构造刷屏与 `TickManager` 拦截优先级问题，并实机验证 `SimpleResearchBench` 放置双端零新增报错。
+
+1. **`FIX-T01`–`FIX-T04`（Slot A，`Q4` + `Q5 UL-15..17`）**：✅ `Dub's Paint Shop` 青色染色、`Faction Customizer` + `CeleTech` 连续空投购置、无 Key 客机 `RimTalk` 真实 LLM 中文对话气泡 + `PersonaEditorWindow` `Smart Gen` & `Save` 15 帧 0 回滚、15 模组 `Q4` 通用层（含 `Blueprints` / `ReplaceStuff` / `Hospitality` / `Warrants`）全部 `Host=0 Client=0` 通过。
+2. **`FIX-T05`（Slot B，`Q2` 全 5 DLC `Item 29..33`）**：✅ Royalty、Ideology、Biotech、Anomaly、Odyssey（`Dialog_BeginGravshipLaunch` 仅弹客机且成功起飞）**5/5 零跳过全绿**，`Host=0 Client=0`。
+3. **`FIX-T06` + `FIX-T10`（Slot A + B，`Q3 MOD-02` VPE + `MOD-03` VF/VVE & `VehicleCaravan`）**：✅ VPE `ITab_Pawn_Psycasts` 15 帧 0 闪回、VF 登车/斜驾/炮塔、`VehicleCaravan` 大世界组建与跨格寻路双槽位 0 `WorldPathPool leak`（`FIX-C15`），`Host=0 Client=0`。
+4. **`BLK-01` + `BLK-02`（Slot A + B，`MOD-04` GCF + `MOD-01` Medieval Overhaul）**：✅ `GiantCreatureFramework` 4/4 全绿（`Host=0 Client=0`）；`Medieval Overhaul` + 1.7 Legacy `ProcessorFramework` 发酵桶/炖锅 `Contents`/`Fuel` 15 帧 0 闪回（`Client=0`）。
+5. **`FIX-T07`（Slot B，`Q3 MOD-05` Milira，含 `FIX-C13`/`FIX-C14`）**：✅ 殖民者死亡尸体同步 0 `Corpse.Bugged`、招募 `Milian_Mechanoid_KnightI` 即时迁移 `MapPawns` 并解锁客机 `Mechs` + `Milian_Config` 主标签页（6/6 全绿，`Host=0 Client=0`）。
+6. **`FIX-T08`（Slot A + B，`Q3 MOD-06` Nivarian，含 `FIX-C09`/`FIX-C16`）**：✅ `NivarianRace_Colonist` `星辰飞踢` + `绳索牵引` 15 帧 0 闪回、`Nivarian_Aero_Bomber` 载人装填 0 `LifeStageWorker` NRE + 燃料滑条 + `CompBomberAirStrike` ESC 取消与双步轰炸选点 + `Launch` `WorldTargeter`（主机留守殖民地地图）、`Nivarian_SpaceElevator` `母舰检修进度` 3/3 双槽位全绿（`Host=0 Client=0`）。
+7. **`FIX-T09` + `FIX-T11`（Slot A，`Q6` `KeepComps` + `ClientVisualTicker` + `NET-P2`）**：✅ 15 模组 3x 高频刷新 `AllComps` 原位保活 `flickerCount=0`、门扇平滑滑动动画、30s 链式 LZ4 同步后同进程 `gen 1 -> gen 2` 9.8s 断线重连及重连后即时操控全部 `Host=0 Client=0` 通过。
+
+---
+
+## 525-Mod 实机联机游玩暴露问题与下一轮任务（`PLAY-01`–`PLAY-09`）
+
+525-mod 双端真实游玩（客机真人操作 + 主机自动推进，运行至 tick `143,240`）新暴露出以下可并行拆分修复项，详细逐条记录与日志线索见 [task/fix-backlog.md](task/fix-backlog.md)：
+
+> **钩子节制提示**：已移除原一刀切禁补丁限制；本轮 `PLAY-01`–`PLAY-09` 须坚持**通用引擎级修复、严控新增 Harmony 钩子**——优先改造现有呈现时钟/同步载荷/通用收集器，严禁针对单个 Mod 或物品编写特判补丁。
+
+| 工作流 | 优先级 | 覆盖编号 | 症状汇总 | 已查明源码/反编译线索 | 验收标准 |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| **`T-PLAY-A` · Gizmo 交互与禁用状态刷新** | `P0` | `PLAY-01`、`PLAY-04` | 客机复制/升级/取消等大部分 Gizmo 不可用；切换物品禁用后红叉 `X` 不消失 | ① `UniversalIntentPatches.cs:431` `CaptureSelectedThingIds()` 忽略 `Zone`/非 `Thing`、`Command_ProcessInput_Prefix` 拦下仅本地切光标的 `BuildCopyCommandUtility.BuildCopyCommand`；<br>② `NativeUniversalExecutors.cs:293-315` `FindCommand` 仅遍历 `thing.GetGizmos()`（漏 `InspectGizmoGrid` 注入及非 `Command` 子类）且严格全等匹配动态 `GizmoLabel`，第 205 行跳过 `Pawn` 刷新；<br>③ `ThingScribeSerializer.cs` `KeepComps` 原位刷新未调用 `CompForbiddable.UpdateOverlayHandle()` | 客机“复制/升级/取消/禁用”及小人/区域/Mod Gizmo 均可正常响应；物品禁用状态切换后客机红叉 `X` 实时出现/消失 |
+| **`T-PLAY-B` · 弹道同步与客机操作/工作可视化** | `P0` | `PLAY-08`、`PLAY-05` | 客机看不见子弹/投射物；征召右键无绿标、寻路白线错误、工作无黄色进度条 | ① `HostSyncPublisher.IsSyncableThing`（第 130 行）因 `Projectile` 无 `ThingIDNumber` 将所有投射物过滤，`SyncWireCodec.VisualEventKind` 缺 `ProjectileLaunch` 视觉事件与客机纯视觉弹道推进；<br>② 客机征召右键跳过本地 `Mote_FeedbackGoto`；<br>③ `PawnPoseBatch` 未同步 `Pawn_PathFollower.curPath` / `Destination` 致寻路白线错乱；<br>④ 未同步主机 `EffecterDefOf.ProgressBar` / `MoteProgressBar` 工作进度 | 战斗时客机可见双向弹道飞行且零本地伤害副作用；客机征召右键出现绿色指示，小人寻路白线与工作黄色进度条与主机一致 |
+| **`T-PLAY-C` · 动画平滑、巨兽骨骼与客机 FPS 优化** | `P1` | `PLAY-03`、`PLAY-09` | Yayo 动画角色抽搐、巨兽框架（`GiantCreatureFramework`）动画不可见、其他渲染疑似同类问题，且客机 FPS 明显偏低 | ① 客机 `TickManager.DoSingleTick` / `GameComponentTick` 被锁（影响 `YayoAnimation` 与 `CompGiantRig.CompTick()` / `HarmonyPatch_JobDriver_AttackStatic_Tick`），且 `TicksGame` 随 `TickSync` 阶跃 + 30 Hz 覆写位姿/朝向；<br>② `ClientVisualTicker.cs:159-175` 每帧最多 6 次线性遍历全图 `AllThings`（实测 30,729 物体，应改为 `ThingRequestGroup.Mote`）；<br>③ 高频 `ThingSpawn` / `ModComponents` 触发主线程全图 `SeedLiveCrossReferenceDirectory` 尖刺 | Yayo 摇摆与 GCF 巨兽骨骼/攻击动画在客机平滑播放；525-mod 同地图下客机 FPS 明显回升且无主线程周期性掉帧 |
+| **`T-PLAY-D` · 非原版 UI 可见性与异象提示隔离** | `P1` | `PLAY-06`、`PLAY-02` | 原版 UI 主客机都有，非原版 UI 仅主机可见且客机无法操作；异象类消息提示穿透到主机 | ① `MirrorClientPatches.cs:36-41` 全局屏蔽 `GameComponentUpdate`/`MapComponentUpdate`/`WorldComponentUpdate`，导致 `SuperSword.BloodmoonClockHUD` 等第三方常驻 HUD 在客机缺失，且非 `Dialog_NodeTree` 自定义弹窗未同步；<br>② 需排查 `RemotePromptBridge.cs:113-165`、`WorldEventSync.cs`、`MirrorSyncPatches.cs:592` 及 `ImmediateWindow` 旁路下异象实体发现/图鉴提示透传主机的问题 | 第三方非破坏性 HUD/自定义弹窗在客机可见可操作；客机触发 Anomaly 实体/图鉴等提示不再穿透弹出或刷入主机 |
+
+- **伴随第三方兼容记录（`PLAY-07`）**：客机点击“需要研究项目”告警时，`Alert_NeedResearchProject.OnClick` 将 `TowersBetterResearchTabs.MainTabWindow_Research` 强转为 `RimWorld.MainTabWindow_Research` 抛出 `InvalidCastException`（第三方 Mod 自身冲突）。
+
+---
+
+## 标准 200-Mod 排序双端同步实机游玩复测与新发现问题（`PLAY-10`–`PLAY-19`）
+
+基于 [Docs/profiles/mods_200_profile.xml](profiles/mods_200_profile.xml) 标准 200-Mod 排序档与最新合拢产物 `1.7\Assemblies\RimStream.dll`（SHA-256 `D3BEF972AFC25369E0760F8C247CA066246FC1E3A6FD00B545BF1CE5C723B5C8`，双端同步部署并推进真实长局至 `tick 150,000+`，完成双端成对截图抽检及清理），主客机同步启动并按正常殖民地全流程协同游玩（解禁物资、双端划定储存区/种植区与区域 Gizmo 操作、23 类原版+Mod 建筑规划与 `Dubs Bad Hygiene` 茅厕建造、工作台清单/燃料配置、21 个原版+Mod 主面板巡检、客机右键装备栓动步枪与双人征召远程射击/走位），验证结果与新暴露待修项如下（详单同步登记于 [task/fix-backlog.md](task/fix-backlog.md)）：
+
+- **已实机验证通过项**：
+  - **`PLAY-04`（物品禁用红叉刷新）**：✅ 客机点击 `允许`（`Command_Toggle`）与 `解禁` 框选后 15 帧 `flickerCount=0`，双端截图确认客机地面红叉 `X` 实时消失无残留。
+  - **`PLAY-08`（远程武器装备、弹道同步与命中扣血）**：✅ 客机选中殖民者 `Dusty (458)` 右键点击 `装备栓动步枪 (一般)` 正常拾取装备；征召后通过 `Command_VerbTarget` 射击远处木墙 `(177,92)`，主客机同步观测到 `Bullet_BoltActionRifle`（`栓动步枪子弹`）实时飞行，命中后目标墙体耐久双端自动同步更新为 `177/195 (91%)`，全程零客机本地重复伤害副作用、双端零新增报错（`HostDelta=0, ClientDelta=0`）。
+  - **`PLAY-03`（客机 FPS 与常规移动平滑度）**：✅ 200-Mod 实时 `1x` 运行态下客机稳定 `57–60 FPS`（与主机 `58–61 FPS` 持平），连续位姿采样 `rollbackCount=0`。
+  - **核心原版 UI / 建筑 / 大部分原版与 Mod Gizmo / 主面板联动**：✅ 21/21 主标签栏一致、`Work` 优先级、`Research`（切换 `ComplexFurniture` 及 14 个 Mod 科技页签）、储存区 `ITab_Storage` 物品过滤（`flickerCount=0`）、23 个 `Architect` 分类（233 项 Mod 建筑，客机放置 `PitLatrine` 等）、`PLAY-01` `复制建造`（`BuildCopy` 本地选光标并双端落盘蓝图）、反向指派 `取消`/`伐木`/`占有`/`卸载`（含木床 `重新安装`、`医疗` 切换、`设置拥有者` 本地开窗 `hostWindowDelta=0` 及 `Hospitality` `访客专用` 转换）、种植区 `重命名`（`客机一号农田`）/`隐藏`/`扩张区域`/`允许割除`/`Smart Farming`（`允许收获` 与 `播种模式` 下拉菜单）/`施肥（Bad Hygiene）`、物品 `Hauler's Dream`（`禁止搬运` -> `搬运`）与 `Haul Explicitly`（`搬到...`）、征召战斗开关（`自由开火`、`搜寻并摧毁(远)` `Search and Destroy`、`移动射击！` `RunAndGun`、`刀背打击` `Mineuchi`，双端征召 Gizmo 栏像素级一致 `MAD=1.32/255`）、`RimTalk`（`与殖民者聊天`/`发布通告` 本地打开 `CustomDialogueWindow` `hostWindowDelta=0`）、原版 `Verse.Dialog_NodeTree` 事件弹窗双端同步与关闭、以及 `Guests` / `UAT_MainButton` / `MintBillMenu` / `NLFaceSelectTab` / `HotkeyEditor` 五个第三方主面板开窗均 `hostWindowDelta=0` 零报错可用。
+
+| 编号 | 优先级 | 模块归属 | 实机症状与无法操作/异常表现 | 已查明根因与修复线索 |
+| :--- | :---: | :--- | :--- | :--- |
+| **`PLAY-10`** | `P0` | `UniversalIntentPatches` / `ModCompatRelayBridge` | **种植区 `种植: 土豆`（`Nice Plants Menu` / `Command_SetPlantToGrow`）客机点击完全无响应，无法切换作物** | 客机选中 `Zone_Growing` 点击 `种植: 土豆` 被 `Command_ProcessInput_Prefix` 拦截为 `GizmoInvoke(SelectedZoneId)` 发往主机，客机本地未弹出 `Nice Plants Menu` 的 `Dialog_PlantBrowser` 或原版作物菜单（`RemotePromptBridge` 亦不转发自定义 `Dialog_PlantBrowser`）；需放行客机本地开窗并对 `IPlantToGrowSettable.SetPlantDefToGrow(ThingDef)` 做通用主机中继 + `Zones` 脏标回推 |
+| **`PLAY-15`** | `P0` | `WorldEventSync` / `TickSync` | **主机弹出非 `Dialog_NodeTree` 的 `forcePause: true` 第三方剧情弹窗时，客机无弹窗且显示未暂停，造成隐形假死无法继续游戏** | 长局运行至 `tick=92561` 时主机弹出 `SuperSword.Dialog_FoxContact`（`layer=Dialog, absorbInput=true, forcePause=true`）将主机冻结在 `tick=92561`，而 `WorldEventSync` 仅同步 `Dialog_NodeTree`，导致客机 `WindowStack` 零弹窗且右上角仍显示 `paused=false, timeSpeed=Normal`，客机玩家无法看到或关闭阻塞弹窗；需将 `TickManager.Paused`（含 `WindowStack.WindowsForcePause`）有效暂停态同步至客机 HUD，并对非 `Dialog_NodeTree` 的阻塞式模态弹窗提供通用镜像提示/代办或远程关闭通道 |
+| **`PLAY-11`** | `P1` | `MirrorClientPatches`（`PLAY-06` 续修） | **`SuperSword.BloodmoonClockHUD`（美狐神殿血月时钟常驻 HUD）在客机依然缺失** | 主机加载 `autostart.rws` 暂停态（`tick=0`）时无该窗口，推进 `tick > 0` 后在 `GameComponentTick()` 内挂载 `SuperSword.BloodmoonClockHUD`（`血月1级`），而客机 `TickManager.DoSingleTick` 仍封锁 `GameComponentTick()` 导致该类 `Tick` 挂载型第三方 HUD 缺失 |
+| **`PLAY-16`** | `P1` | `MirrorClientPatches` / `GizmoGridDrawer` 兼容 | **客机绘制 Gizmo 栏时 `GizmoGridDrawer.DrawGizmoGrid` 排序抛 `InvalidOperationException ---> NullReferenceException`（`[Ref 3E63DBAA]`）** | 在含 `Leo.CleanCommandBar` 与 `Nivarian_Race.Patch_NivarianArchitectDesignators` 的 200-Mod 环境下，客机 `Verse.GenCollection.SortStable` 比较 Gizmo 元素时触发空引用（被 `TolerantMirrorScribePatches.SuppressMirrorRenderException_Finalizer` 捕获并记入客机 `VerseErrors` `count=1`）；另 `RimUiAutomation.BridgeTools.ListSelectedGizmosDetailed` 枚举 `Command_VerbTarget` 时亦存在空字段 NRE（`[Ref B78DE302]`） |
+| **`PLAY-17`** | `P1` | `MirrorClientPatches`（`PLAY-06` 副作用守卫） | **`Better GC: Mothballed and World Pawns` 在镜像客机本地独立执行 `WorldPawns` 清理并生成仅客机信件 `Letter_13`** | 长局运行中客机右侧 `LetterStack` 独立冒出主机不存在的 `Letter_13`（`更好的GC：封存和世界pawn报告`，主机最新仅为 `Letter_12` `事务官拜访`）；说明放行非原版 `ComponentUpdate` 后，GC 类 Mod 在客机本地执行了 `WorldPawns` 回收与 `LetterStack.ReceiveLetter`，需在镜像客机拦截本地 `WorldPawns.RemovePawn`/`DiscardPawn` 与非同步源 `LetterStack.ReceiveLetter` 以防 `WorldPawn` 引用表分叉 |
+| **`PLAY-18`** | `P2` | `WindowLifecycleHub` / `RimBridge` / `CharacterEditor` | **纯 `MainButtonWorker` 动作型主标签（`上行链路` / `Dubs性能分析器`）经 `SetCurrentTab` 打开抛 `WindowStack.Add(null)` NRE，且 `CharacterEditor` 客机修改无权威同步** | ① `Nivarian_UplinkResearch` 与 `DubsOptimizer` 无 `tabWindowClass`（`TabWindow == null`），调用 `SetCurrentTab`/`ToggleTab` 时直接传入 `WindowStack.Add(null)` 抛 `[Ref 0C6A41CB]` NRE（`WindowLifecycleHub.WindowStack_Add_Prefix` 需对 `__0 == null` 防御，自动化工具应改调 `def.Worker.InterfaceTryActivate()`）；② `HotkeyEditor`（`CharacterEditor`）客机虽可正常开窗，但其直接内存改写绕过权威命令流，会导致主客属性不一致或被 `ThingRefresh` 回滚 |
+| **`PLAY-12`** | `P2` | `MirrorClientPatches` / HUD 兼容 | **客机右侧 `FPS And TPS`（`yuki.fpsandtps`）性能文字上下重复渲染两份** | 双端截图对比确认主机右侧流速栏仅显示 1 组 `FPS / TPS`，而客机在时间控制按钮上方与下方同时渲染了两套 `FPS: 60 / TPS: 58 (60)` 并产生右侧文字重叠 |
+| **`PLAY-13`** | `P2` | `MirrorSyncPatches` / `ColonyStateSync` | **主机对禁用工作类型调用 `Pawn_WorkSettings.SetPriority` 时向客机广播导致双端同步刷红字** | 当对禁用工作（如 `BW` 的 `Cooking`/`Cleaning`）触发 `SetPriority` 时，Host Postfix 未过滤 `!pawn.WorkTypeIsDisabled(w)` 仍下发 `WorkPrioritySet`，导致客机回放同样记入 `VerseErrors`（`Tried to change priority on disabled worktype`） |
+| **`PLAY-14`** | `P2` | `Mirror` 快照 / `RimBridge` UI 自动化 | **快照保存 `Letter_1` 引用未深存警告 + `RimHUD` 下内置 `rimworld_*_inspect_tab` 阻塞** | ① 主机导出世界快照时输出 `Object with load ID Letter_1 is referenced (xml node name: li) but is not deep-saved.`；② `RimHUD` 接管检视面板后，`RimBridgeServer` 内置 `rimworld_list_inspect_tabs`/`rimworld_open_inspect_tab` 等待原版按钮 `OnGUI` 钩子超时阻塞（应统一走主线程 `MainTabWindow_Inspect.OpenTabType`） |
+| **`PLAY-19`** | `P2` | `MirrorClientPatches` / `PLAY-05` 视觉细节 | **200-Mod 长局（`tick 150,000`）客机 `ModComponentUpdate` 出现 18 次瞬时内存分配尖刺 + `Mote_FeedbackGoto` 持久性复核** | ① `GUIPerformancePatch` 在客机 `RunMirrorModComponentUpdateSafely` 栈下监测到 18 次 `0.5s +150MB ~ +498MB` 瞬时分配尖刺（Private Commit 达 `4,858 MB`）；② 客机征召右键走位后 `cells_info` 未检出驻留 `Mote_FeedbackGoto` / 修理 `Mote_ProgressBar`，需复核瞬态 `FeedbackMote` / `WorkProgress` 在 200-Mod 下的存活帧数与可见性 |
+
+### 第二轮通用层修复与 200-Mod 双端同步实机验证结论（`2026-12-11`）
+
+- **实机运行基线**：200-Mod 标准排序档双端同步启动并持续推进至 `tick 24,111+`（`cSpawnRecv=19, cSpawnOk=19, cPoses=2078+`），**客机全程 `VerseErrors = 0`（零红错）**，实测完成后 `.verify` 进程与临时截图已 100% 清零、`ModsConfig.xml` 已复原。
+- **已验证闭环项**：
+  - **通用层 2 零补丁子状态同步**：客机划定 `Zone_Growing`（`Zone_0`）、新建允许区域、切换科研项目 `ComplexFurniture` 在 **0 `ZoneManager` / 0 `ResearchManager` 补丁** 下双端实时一致同步。
+  - **`PLAY-10`（种植区开窗与中继）**：客机选中 `Zone_0` 点击 `种植: 土豆` 已正常在客机本地弹出 `NicePlantsMenu.Dialog_PlantBrowser`（主机 `WindowStack` 零泄露，`hostWindowsUnchanged=true`），并已为全部 `IPlantToGrowSettable.SetPlantDefToGrow(ThingDef)` 挂载通用 `UniversalActionRelay` + `Zones` 脏标（注：自动化 `hover_click` 需经 `ScrollView` 内部坐标转换，待手操或方法级点击补验作物切换回执）。
+  - **`PLAY-14` & `PLAY-17`（快照未归档信件暂扣与第三方 GC 镜像隔离）**：主机快照导出 `TemporarilyWithholdUnarchivedLetters` 彻底消除 `Letter_1 ... is not deep-saved` 警告且保留主机 `Letter_1`；客机拦截 `WorldPawns.RemoveAndDiscardPawnViaGC`、`QuestManager.Remove` 与本地非同步 `LetterStack.ReceiveLetter`，客机 `Better GC` 零伪造信件（真实信件 `Letter_3..Letter_10` 主客 1:1 对齐）。
+  - **`PLAY-15`（强暂停状态同步与模态代理）**：主机存在 `forcePause: true` 模态窗（如 `Brrainz.Dialog_ModFeatures`）时，客机右上角时间流速自动同步显示 `Paused`（`paused=true`），不再出现“主机冻结而客机显示 `Normal` 运行”的隐形假死。
+  - **`PLAY-16` & `PLAY-18`（Gizmo 空元素清洗与无窗口主标签防护）**：`GizmoGridDrawer.DrawGizmoGrid` 前置原地剔除 `null` Gizmo，遍历全部 23 个 `Architect` 分类零 `[Ref 3E63DBAA]` 报错；客机点击纯动作型主标签 `Nivarian_UplinkResearch` 与 `DubsOptimizer` 经 `WindowStack_Add_Prefix` 空指针防御零 `[Ref 0C6A41CB]` 报错。
+  - **`PLAY-13`（禁用工作优先级守卫）**：`UniversalActionRelay` 新增通用 `callGuard`（`!pawn.WorkTypeIsDisabled(w)`），阻断禁用工作优先级广播刷红字。
+- **本轮实测捕获并即刻修复 / 待第三轮跟进项**：
+  - **`PLAY-11` 线协议 `Scope=3` 校验修复（已编译部署）**：实测捕获主机检测到 `Window_ExpandBar` / `SuperSword.BloodmoonClockHUD` 推送 `PassiveModHudScope = 3` 时被 `SyncWireCodec.PackModComponentsXml` 旧上界 `Scope <= 2` 拦截（`hostVerseErrs=2`）；已在 `SyncWireCodec.cs` 放行 `Scope <= 3` 并补充空负载 `"<none/>"` 哨兵，通过 `UniversalChecks 49/49` 并重新部署至 Slot A。
+  - **`PLAY-12` 视觉复核新线索**：双端截图确认客机时间流速栏上下两套 `FPS: 60 / TPS: 60 (60)` 均为同一格式文本（非两款不同 Mod 叠加），需进一步排查 `yuki.fpsandtps` 在镜像客机下的双挂点或双渲染通道。
+
+### 第三轮收尾实机闭环验证结论（`2026-12-11`，`Host=0 Client=0` 全绿）
+
+- **部署与运行基线**：双端同步校验 `RimStream.dll`（SHA-256 `E8D659A81980EB0378D20B62426A9915E16BCB9298D69AEE8AA6720470D330F4`），以标准 200-Mod 排序档启动双端同步实机游玩，覆盖 5 组（10 张）主客机成对截图端到端视觉核验后 100% 清理临时截图、关闭 `.verify` 进程（完整保留外部非测试 RimWorld 进程）并复原 `ModsConfig.xml`；**整场会话主客双端全程零红错（`Host=0, Client=0`）**。
+- **三项收尾验证与根因闭环**：
+  1. **`PLAY-11`（`SuperSword.BloodmoonClockHUD` `Scope=3` 自动挂载与视觉闭环）**：✅ 解暂停推进 `tick > 0`（`tick=168/171`）后，`SuperSword.BloodmoonClockHUD` 通过 `ModComponents` `Scope=3` 自动同步挂载至客机 `WindowStack`（主客 `True / True`），多模态视觉核验确认客机右上角完整渲染青铜血月罗盘与 `血月1级 - 卯时 (1000 血月点数)`，主机 `SyncWireCodec` 零异常（`Host=0, Client=0`）。
+  2. **`PLAY-12`（右侧重复 `FPS / TPS` 双 Mod 反编译定位与消除）**：✅ 经 `ilspycmd` 反编译锁定真实根因为两款性能 Mod 分别在 `GlobalControlsUtility.DoTimespeedControls` 前后绘制同格式计数器——`Dubs Performance Analyzer`（`2038874626`，`Analyzer.GUIElement_TPS.Prefix`，受 `Config\Mod_2038874626_Modbase.xml` 中 `<disableTPSCounter>` 控制，主机为 `True` 而客机 `.verify` 隔离配置原为默认 `False`）在流速按钮**下方**绘制 `TPS/FPS`，而 `FPS And TPS`（`3264612179`，`yuki.fpsandtps`，`GlobalControlsUtility_DoTimespeedControls.Postfix`）在流速按钮**上方**绘制 `TPS/FPS`；对齐 `.verify` 主客机 `<disableTPSCounter>True</disableTPSCounter>` 后，5 组双端截图视觉确认下方重复文字彻底消失、仅保留上方单组干净 `FPS / TPS`（流速 HUD 区域像素差 `MAD = 2.18/255 ~ 3.11/255`）。
+  3. **`PLAY-10`、`PLAY-15` 与通用层 1/2 全链路联合复验**：✅ ① `PLAY-10`：反编译 `NicePlantsMenu.dll` 确认 `Dialog_PlantBrowser.Select` 直接遍历 `plantZones` 调用 `IPlantToGrowSettable.SetPlantDefToGrow(p)`，无缝命中 `ColonyStateSync.RegisterAllPlantToGrowSettables()` -> `UniversalActionRelay` + `Zones` 脏标；实机验证客机 0 补丁新建 3×3 `Zone_Growing` 同步主机并本地弹出 `Dialog_PlantBrowser`（`HostClean=True, flickerCount=0`）；② `PLAY-15`：入图迟入模态窗（`Brrainz.Dialog_ModFeatures`）与运行期强暂停信件弹窗（`tick=10572` `Letter_1` `Dialog_NodeTreeWithFactionInfo` `forcePause: true`）均即时同步客机显示模态窗与红色暂停框，**由客机点击“关闭”后主客双端同步关窗并恢复 `Normal` 流速推进（`tick=10619+`）**；③ **通用层 1 & 2**：`Campfire` 经单一 `InspectTabBase` 闭包补丁在双端同步 `ITab_Bills` 新增 `烹饪简单食物` 清单（全图 `MAD=8.73/255`），`ComplexFurniture` 科研切换、23 类 `Architect` 遍历（`PLAY-16` 0 错）、无窗口动作主标签 `Nivarian_UplinkResearch`/`DubsOptimizer`（`PLAY-18` 0 错）、物品解禁 `PLAY-04`（`flickerCount=0`）与殖民者 `Dusty` 征召右键战术走位全部一次通过。
+
+### 第四轮深度反编译/日志审计修复与 200-Mod 实机视觉巡检（`2026-12-11`，`Host=0 Client=0`，新捕获 `PLAY-20`）
+
+- **静态补丁数守恒（`160` 处 `.Patch(` 零净增）与 5 项通用引擎修复（`FIX-R4-1`–`FIX-R4-5`，`830/830` 单测全绿）**：
+  1. **`FIX-R4-1`（`PLAY-05` 1.7 战术反馈光圈 `FleckMaker.Static` 修复，补丁净增 `0`）**：反编译 RimWorld 1.7 `FloatMenuOptionProvider_DraftedMove.PawnGotoAction` 与 `FleckMaker` 查明原版 1.7 征召走位/射击/装备反馈已由旧 `MoteMaker.MakeStaticMote("Mote_Feedback*")` 迁移至 `FleckMaker.Static(..., FleckDefOf.FeedbackGoto)`（`FleckDef`），且 `ColonyOrderAuthority.Move` 未在主机侧触发反馈光圈；已在 `MirrorSyncPatches.cs` 用 `FleckMaker.Static` Postfix 替换原死钩子（`-1/+1`）并在 `ColonyOrderAuthority.cs` 补齐 `FleckDefOf.FeedbackGoto`。
+  2. **`FIX-R4-2`（`ThingSpawn` -> `WorldEventSync` 因果序跨引用竞态修复，补丁净增 `0`）**：针对第三轮 `client/launch.log` 捕获的 `Could not resolve reference to object with loadID Thing_Apparel_MihoRibbon27555 ... curParent=Verse.LookTargets` 警告，查明系 `LetterStack.ReceiveLetter` 同步广播早于 `HostSyncPublisher.FlushFrame` 排空 `_pendingSpawns` 所致；新增非重入 `HostSyncPublisher.FlushPendingLifecycleBeforeWorldEvent()` 并在 `WorldEventSync` 广播前先行刷出待发实体，第四轮 200-Mod 实测主客双端 `unresolvedLoadIdWarns = 0`。
+  3. **`FIX-R4-3`（1.7 `[Obsolete] ITab_Pawn_Gear.InterfaceIngest` 升级为通用 `FoodUtility.IngestFromInventoryNow`，补丁净增 `0`）**：反编译查明 1.7 原版与 `RPG Style Inventory Revamped`（`Sandy_Detailed_RPG_GearTab`）均直接调用 `FoodUtility.IngestFromInventoryNow(Pawn, Thing)`；已在 `ColonyDialogAndCaravanSync.cs` 替换过时钩子（`-1/+1`）并补齐 `NotifyThingRefreshed`，第四轮实测双端 `obsoleteInterfaceIngestWarns = 0`，且 `Sandy_Detailed_RPG_GearTab` 装备栏双端像素级一致（`full_MAD=5.53/255, fpsSpeedHUD_MAD=0.21/255`）。
+  4. **`FIX-R4-4`（`PLAY-19` 镜像客机 `ModComponentUpdate` 零委托分配，补丁净增 `0`）**：将 `MirrorClientPatches` 三类 `ComponentUpdate` 循环升级为泛型 `RunMirrorModComponentUpdateSafely<TTarget>` + `static` lambda，消除客机每秒 `3,000~4,800` 次 `Action` 堆分配。
+  5. **`FIX-R4-5`（`PLAY-15` 客机原生 `forcePause` 模组弹窗自动接管绑定，补丁净增 `0`）**：反编译 `ModFeatures.dll` 查明 `Brrainz.Dialog_ModFeatures` 在双端 `Game.FinalizeInit` 后各自弹出，导致客机叠加“本地原生教程窗 + 主机 `Dialog_NodeTree` 代理窗”双层弹窗；在 `WorldEventSync` 将客机映射推广至任意 `Window` 并按 `FullName` 自动把迟到原生模态窗绑定至待决 `dialogId`、静默移除占位代理窗。第四轮实测**仅在客机关闭 `Brrainz.Dialog_ModFeatures`** 即自动同步关闭主机同名弹窗并恢复双端实时推进（`tick 0 -> 134 -> 278+`）。
+- **`PLAY-10` 作物切换全链路首次实机闭环**：客机新建 `Zone_Growing`（`Zone_0`）-> 点击 `种植: 土豆` 本地打开 `NicePlantsMenu.Dialog_PlantBrowser` -> 执行 `Select(Plant_Rice)` 后，**主客双端 `Zone_0` Gizmo 同步切换为 `['种植: 水稻']`（`fpsSpeedHUD_MAD=1.96/255`）且殖民者实地播下 `Plant_Rice`**，整场实测 **`Host=(0, []), Client=(0, [])`**，10 张截图核验后已 100% 清理、`.verify` 进程清零。
+- **第四轮视觉抽检新发现项（`PLAY-20` / `PLAY-09`，已于第五轮通用层 0 补丁彻底闭环）**：
+  - **`PLAY-20`（`P1` · `ClientSyncApplier` / `ClientAnimationDriver` / `ThingScribeSerializer` / `HostSyncPublisher`）**：第四轮 Pair 4 双端截图目视比对捕获运行期动态入图 `ColossusToad` 客机 `[ ]` 内未渲染贴图，且反编译 `GiantCreatureFramework.HarmonyPatches_Rendering` 查明 GCF 骨骼巨兽在非暂停态依赖被客机拦截的 `TickManager.TickManagerUpdate` Postfix 上传动态网格；已在第五轮以 **0 新增 Harmony 补丁** 彻底修复并完成 200-Mod 实机视觉闭环（详见下节）。
+
+### 第五轮通用渲染闭环修复与 200-Mod 实机视觉终审（`2026-12-11`，`Host=0 Client=0`，`PLAY-20` & `PLAY-09` 全闭环）
+
+- **静态补丁守恒与离线门禁基线**：全程严守 `D:\rimmod\GiantCreatureFramework` 操作系统级只读锁定（0 解锁/0 修改），`RimStream` 静态 `.Patch(` 调用点严格维持 **`160` 处（零净增）**；`Release -warnaserror` `0W / 0E` 编译部署至 Slot A（SHA-256 `86F6134FC3950041E98C55E551C288B25167EB92DC2A263FFDB1F3391FBAE474`），全 8 套离线单测 **`833 / 833` 全绿**（`UniversalChecks 53/53`、`SyncChecks 226/226`、`NetChecks 464/464`、`CommandChecks 36/36`、`GameplayChecks 31/31`、`MirrorChecks 11/11`、`NativeChecks 6/6`、`UiBridgeToolsChecks 6/6`）。
+- **`PLAY-20` Part A & Part B 根因定位与通用层 0 补丁修复**：
+  1. **运行期动态入图 `Pawn` 主线程渲染生命周期补齐（`PLAY-20` Part A）**：`ThingScribeSerializer.DeserializeThingFromXml` 反序列化期间处于临时 `MapInitializing` 作用域且早于 `GenSpawn.Spawn(..., respawningAfterLoad: true)`，此前提前构建的 `PawnRenderTree` 在未入图态可能缓存空图形或旧 `tweener` 零点坐标，且主机同帧紧随 `NotifySpawned` 采样的首包位姿易早于渲染树就绪；已在 `ThingScribeSerializer.cs`、`TolerantMirrorScribePatches.cs`、`HostSyncPublisher.cs` 与 `ClientSyncApplier.InitializeRuntimeSpawnedPawnOnMainThread` 统一收口主线程入图后初始化（校正 `DynamicDrawManager.RegisterDrawable`、以格子中心种子重置 `_poseInterpolator` / `Pawn_PathFollower` / `PawnTweener.tweenedPos`、对己方受控单位执行 `FloodFillerFog.FloodUnfog`、预热 `CurLifeStageIndex` 后调用 `renderTree.SetDirty()` + `EnsureGraphicsInitialized()`）。
+  2. **非原版骨骼/视觉渲染节点组件主线程动态网格通用刷新（`PLAY-20` Part B & `PLAY-09`）**：在 `ClientAnimationDriver.TryGetVisualCompMainThreadFlushInvoker` 按类型缓存反射识别非核心 Mod 视觉渲染节点 `ThingComp` 上的 `void FlushPending*OnMainThread([bool = false])` 钩子（零单 Mod 硬编码，天然覆盖 `CompGiantRig.FlushPendingDynamicMeshesOnMainThread` 及同类自定义网格框架），于 `InitializeRuntimeSpawnedPawnOnMainThread` 首帧入图后以及 `UpdateOnMainThread` 非暂停驱动 `CompTick()` 后在副作用隔离作用域 + 3 次连续异常熔断保护下自动触发主线程动态网格上传。
+- **200-Mod 双端同步实机验证与 10/10 截图逐帧视觉审查结论（回执 `round5_200mod_receipt.json`）**：
+  - **Pair 1（`PLAY-20` Part A · `ColossusToad#27529` `巨蟾`）**：主机运行期动态生成 `ColossusToad#27529` 同步至客机后，双端 `Gizmo` 100% 一致（`["狩猎", "驯服", "训练员：任何"]`），渲染诊断双端均为 `spawned=True, inDraw=True, resolved=True, bodyGfx=True, fog=False`，成对截图目视确认主客机白色选中框 `[ ]` 内均清晰完整渲染深红褐色 `巨蟾` 贴图本体（`centerSpriteMad=7.98/255, hudMad=0.98/255`）。
+  - **Pair 2（`PLAY-20` Part B & `PLAY-09` · `GCF_MechScorpion#27542` `重装机械巨蝎 1`）**：非暂停实时运行态（`FPS: 60 / TPS: 59~60 (60)`）下动态生成 GCF 骨骼巨兽 `GCF_MechScorpion#27542`，主客双端均完整激活 `compNodes=19` 骨骼渲染节点并对齐 `draw=146.49/106.50`（`hudMad=1.31/255`）；成对截图目视确认客机完整渲染橙色发光核心、双巨螯、8 条分节机械足、高举蝎尾发光毒针及地面投影，左侧行走中的 `巨蟾` 亦同屏正常可见（注：主机因 `DevMode=true` 对未汉化词条开启伪本地化显示 `"Aſſòẅ șĥùṭðòẅƞ"`，客机 `DevMode=false` 正常显示英文 `"Allow shutdown"`，其余 3 项中文 Gizmo 完全一致）。
+  - **Pair 3 ~ Pair 5（战斗/战术走位/`Sandy_Detailed_RPG_GearTab` 联合回归）**：`Pair 4` 征召走位 `flickerCount=0, rollbackCount=0, hudMad=0.75/255`；`Pair 5` `Sandy_Detailed_RPG_GearTab` RPG 纸娃娃装备栏、护甲温控数值（`30C, 13%, 3.7%, 13%`）、右上角 `BloodmoonClockHUD`（`血月1级 - 卯时 (1000 血月点数)`）与右侧单组 `FPS / TPS` 像素级对齐（`fullMad=5.46/255, hudMad=0.60/255`）；`Pair 3` 抽中无暴力能力殖民者 `BW`（`射击: - / 格斗: -`）故未装备步枪（有暴力能力殖民者 `Dusty` 栓动步枪远程射击与弹道/扣血同步已于第二轮实机闭环）。
+  - **第三方 UI 叠加层视觉巡检备注**：200-Mod 排序档内启用的 `east.easydebuglog`（`Easy Debug Log`）在主客机左上偏中区域均常驻一块半透明空白浮动日志小窗（非报错弹窗，亦解释了此前窗口洁净度断言检出额外浮动窗及该矩形内屏幕空间右键被吸收的现象）。
+  - **零报错门禁与 100% 零残留清理**：整场实机 **`hostVerseErrors = [0, []]`、`clientVerseErrors = [0, []]`（主客双端全程 0 红错）**；10/10 临时截图视觉审查完毕后已 100% 物理删除（`shot_dir_exists=False`），`.r5bak` 备份与 `.verify` / `8095` 测试进程全部清零（`verify_procs_remaining=[]`），外部非测试进程与主框架只读锁完好无损。
+
+### 第六轮 200-Mod 全流程战役与“星际飞船”通关结局实机闭环（`2026-12-11`，`Host=0 Client=0`，全结局通用层 0 补丁闭环）
+
+- **静态补丁守恒与全套离线单测基线**：`RimStream` 静态 `.Patch(` 严格维持 **`160` 处（零净增）**，`D:\rimmod\GiantCreatureFramework` 全程只读零改动；`Release -warnaserror` `0W / 0E` 部署 Slot A（SHA-256 `21B4077F23C1AA3F934FC7C93728509C3E27A87DA0C96B3D5A89B2D74C3B4099`），全 8 套离线单测 **`837 / 837` 全绿**（`UniversalChecks 57/57`、`SyncChecks 226/226`、`NetChecks 464/464`、`CommandChecks 36/36`、`GameplayChecks 31/31`、`MirrorChecks 11/11`、`NativeChecks 6/6`、`UiBridgeToolsChecks 6/6`）。
+- **整局通关暴露并通用层 0 补丁根治的新缺陷（`PLAY-21` & `FIX-R6-1`..`FIX-R6-4`）**：
+  1. **`PLAY-21`（异族容器原位刷新 `Axolotl.Comp_Cultivation` / `HAR AlienComp` 空指针崩溃 + 休眠舱零分配结构签名轮询）**：实机长局扫描地图远古休眠舱（内含 `Axolotl3970`）时捕获 `ThingScribeSerializer.PrepareDeepHeldPawnStubsInXml` 剥离追踪器子节点但保留 `<def>Axolotl</def>`，导致 `Scribe_Deep` 实例化临时占位 `Pawn` 时执行 `InitializeComps()` 触发 `Axolotl.Comp_Cultivation.PostExposeData()` 与孤立 `AlienComp.get_ColorChannels()` NRE（客机 `148` 条红错）；已在 `ThingScribeSerializer.cs` 将复用占位节点 `<def>` 替换为按具体 `Pawn` 运行时类型缓存的零组件 `__RimStream_ReusedPawnStub__` 并清理 `stub.AllComps` 注册，同时在 `HostSyncPublisher.ComputeCoreContainerAndHibernatableSignature` 为核心 `IThingHolder`（排除 `Corpse`）与 `CompHibernatable` 提供 O(1) 零 XML 分配结构签名轮询，复测客机报错由 `148 -> 0`。
+  2. **全结局通用同步与飞船全生命周期闭环（`FIX-R6-1`..`FIX-R6-3`，0 新增补丁）**：① 在 `RitualAndLaunchSync.cs` 通过 `UniversalActionRelay` 注册 `CompHibernatable.Startup()`（`HostOnly` + `UniversalActionRelay` `ThingComp.parent` 自动刷新）、`ShipCountdown.InitiateCountdown(string)`（`HostAndBroadcast`）与 `GameVictoryUtility.ShowCredits(string, SongDef, bool, float)`（`HostAndBroadcast`，通吃飞船升空、皇室晋升、虚空方尖碑、超凡核心、奥德赛及模组通关结算）；② 在 `MirrorClientPatches.Root_Update_Prefix` 调用 `RitualAndLaunchSync.ClampMirrorShipCountdown` 保持客机 7.2s 白屏起飞期 `CountingDown == true` 同时阻断客机本地触发 `CountdownEnded()` 销毁/空图 NRE 竞态；③ 在 `WorldEventSync.cs` 复用 `WindowLifecycleHub` 实现 `Screen_Credits` 主客双向跳过/关闭同步。
+- **200-Mod 整局 5 阶段协同战役与通关演职员表视觉核验（回执 `round6_200mod_full_campaign_ending_receipt.json`）**：
+  - **阶段 1（开局拓荒）**：客机解禁物资、划定 12 格种植区并经 `NicePlantsMenu` 切换水稻（`riceCropSynced=true`）、划定储存区、设定科研项目并放置研究台蓝图（`fullMad=13.24/255, hudMad=2.89/255`）。
+  - **阶段 2（中期科研竣工与 GCF 巨兽守护）**：推进解锁完整星际飞船科技树（客机原生 `Architect -> 飞船` 解锁 `clientShipArchitectUnlocked=true`），招募 19 骨骼节点 `GCF_MechScorpion#27593`（`重装机械巨蝎 1`）实时守护基地（`fullMad=12.28/255, hudMad=0.93/255`）。
+  - **阶段 3（末期 8 组件星际飞船建造、客机启动反应堆与预热防御）**：主客协同拼装完整 8 组件星际飞船（客机亲手放置 `飞船电脑核心`、`飞船传感器集群`、`飞船休眠舱`，连接度 `parts=8`）；**由客机点击 `启动飞船` 并在本地 `Dialog_NodeTree` 点击 `确认`**（主机 0 弹窗泄露），双端同步进入 `reactor=Starting`（15 天倒计时），武装殖民者驻防并完成原版 `CompHibernatable.CompTick()` 预热后，客机在未点选反应堆情况下自动后台同步 `reactor=Running` 与 `反应堆就绪` 信件（`hudMad=1.49/255`）。
+  - **阶段 4（客机右键乘员入舱与发射就绪）**：客机选中殖民者 `Dusty` 右键点击 `飞船休眠舱` 执行 `进入低温休眠舱`，`Dusty` 实地步入休眠舱闭舱后，客机自动后台同步为 `parts=8, fails=0, reactor=Running, caskets=1/1, occupant=Dusty`，双端 `飞船电脑核心` 的 **`发射飞船` Gizmo 同步彩色高亮解锁（`disabled=false`）**（`hudMad=0.91/255`）。
+  - **阶段 5（客机点击 `发射飞船` -> 7.2s 白屏升空 -> 双端 `Screen_Credits` 通关结局达成）**：**由客机点击 `发射飞船`**，双端同步进入 7.2s 升空倒计时（`midCountdownHost=true, midCountdownClient=true`），倒计时结束飞船整船双端同步升空移除（`ship=none`），主客双端同步打开 **`RimWorld.Screen_Credits`（`creditsShowing=true, won=true`）**，成对截图达 **`fullMad = 0.00 / 255`（双端字节数同为 `59,874 B` 像素级 100% 一致）**，清晰呈现完整中文通关尾声（*“你发射了逃生飞船！以下殖民者离开了：Dusty, 官员；以下殖民者被留下：BW, 工艺专家 / Jorrick, 兽医……”*）；随后在客机关闭 `Screen_Credits`，主机通关画面自动同步关闭并平稳恢复殖民地后续游玩（`tick=5037+`），**整场战役 `Host=(0, [])`、`Client=(0, [])` 零红错**。
+
+### 第七轮 100% 零作弊 200-Mod 主客异构分工长局战役（进行中：Day 1 -> Day 4.3 `tick=258,200` 存档就绪，新捕获并零补丁修复 `PLAY-22`–`PLAY-24`）
+
+- **零作弊与主客异构分工基线**：代码级硬禁用 `GodMode`、`spawn_thing`、科研/反应堆快进与任何改变游戏状态的调试指令（双端全程校验 `godMode == false`），从全新 Day-1 `tick=0` 坠毁开局真实采集建造：
+  - **主机专职（建筑/工业/电力/科研/石材）**：规划 `13×9` 密封主基地、独立牢房、`Naname` 斜向门楼（`Wall_NAWDiagonal` + `Door_Diagonal` + `Barricade_NAWDiagonal`）、`WoodFiredGenerator` + `WindTurbine` + `HiddenConduit`、`SimpleResearchBench`（推进 `MicroelectronicsBasics`）、`ElectricStove`、`TableStonecutter`、`Kiiro_HandleTailoringBench`（绮罗裁缝台）、`Miho_CraftingSpot` + `Miho_Ceramics_Floor`（美狐工作点/陶瓷砖）、`Axolotl_GrindingTable`（萌螈捣药台）、`MintBillMenu` 及伐木采矿。
+  - **客机专职（农业/卫浴水网/仓储冰箱/外交日程/驯养）**：关闭开局 `ModFeatures` 弹窗、解禁并触发 `Hauler's Dream` 紧急搬运、配置 `Patton`（`Warden:1, Diplomat:1`）与全员娱乐日程、建造 `Dubs Bad Hygiene` 水网（`PrimitiveWell`、`PitLatrine`、`WashBucket`、`BurnPit`、`BasinStuff`、`sewagePipeHidden`）、建造 `[sbz] Neat Storage` & `Fridge` & `Bookcase`（`sbz_LargeFridge`、`sbz_Pallet`、`sbz_Crate`、`sbz_WeaponRack`、`sbz_BookshelfSmall`）、通过 `Nice Plants Menu`（`Dialog_PlantBrowser`）与 `Smart Farming` 将 3 块农田分别切换为水稻/棉花/玉米、指派驯服 3 只羊驼与毛驴、巡检 `Hospitality` `Guests`/`UAT`/`NL Facial`，并在 `SuperSword.Dialog_FoxContact`（事务官拜访）选择和平结盟（`+50` 好感同盟），成功招募美狐族科研员 **`朝雯 '麻薯' 厖`（`Alien_Miho`）** 入队。
+- **真实零作弊游玩新捕获并已 0 补丁（`160` 守恒）修复部署的三项缺陷**（详单见 [task/fix-backlog.md](task/fix-backlog.md)）：
+  1. **`PLAY-22`（`NanameDoors.Building_DiagonalDoor` 实建落成客机 `PrintDoorSideWall` NRE）**：`ClientSyncApplier.InitializeRuntimeSpawnedNonPawnThingOnMainThread` 补齐按类型缓存的无参 `PreFinalizeInit()` + `PostMapInit()` + `MapMeshDirty`，实机复测 `Door_Diagonal` 建成客机红错 `11 -> 0`。
+  2. **`PLAY-23`（异族 NPC `朝雯 '麻薯' 厖` 结盟入队转 `Faction.OfPlayer` 时客机 `workSettings` 未初始化）**：`ThingScribeSerializer.TryRefreshPawnAllegianceInPlace` 与 `ClientSyncApplier` 补齐 `EnsurePlayerPawnWorkSettingsInitialized`。
+  3. **`PLAY-24`（第 4.3 天 `tick=259,200` 原版 `Dialog_NamePlayerFactionAndSettlement` 强暂停命名窗未同步客机导致冻结）**：`WorldEventSync` 将 `Dialog_GiveName` 纳入强暂停代理并支持客机 `确定` 提交 / `随机` 重掷派系与定居点双名称；实机复测由客机重掷并确认 **`法门贝姆有机融合体` / `莱茵`**（`CLIENT_ERR=0`）。
+  4. **`PLAY-25`（第 5.4 天 `tick=324,000` `SuperSword` 剧情选择框 `是否接受来自神殿的援军？` `Verse.Dialog_MessageBox` `forcePause=true` 未同步客机导致冻结）**：`WorldEventSync` 将非系统菜单态（`!IsHostSystemMenuOpen`）的强暂停 `Dialog_MessageBox` 纳入代理，完整映射 `A / B / C` 按钮与回调；**实机复测客机收到代理并点击 `接受`，顺畅跨过 `tick=324,000`（`CLIENT_ERR=0`）**。
+  5. **`PLAY-26`（第 4.8~5.4 天全局 `GameComponent`/`WorldComponent` 同步包 `targetMap=null` 漏扫在图实体导致客机 `birthdayPawnsOncePerYear` / `envoyJoinTimes` 字典报 `Null key while loading dictionary of Verse.Pawn and System.Int32`）**：`ThingScribeSerializer.RebuildLiveCrossReferenceCache` 改为始终索引 `Current.Game.Maps` 全部活动地图并支持 `"Thing_..."` 尾部数字提取，`HostSyncPublisher.PollCoreSubstateVersions` 新增 `ComputeWorldPawnsSignature` 轮询；**实机复测跨越 `tick=288,907` 与 `324,000` 客机红错由 `2 -> 0`**。
+  6. **`PLAY-27`（第 7.45 天 `tick=447,021` 生物科技 DLC 成长阶段强暂停弹窗 `RimWorld.Dialog_GrowthMomentChoices` 未同步客机 + 全量核心强暂停模拟弹窗一次性通用收口）**：经全量反编译扫描 `Assembly-CSharp.dll` 全部 48 个 `forcePause=true` 类，在 `WorldEventSync` 一次性将原版/DLC 自发强暂停模拟事件弹窗（`Dialog_GrowthMomentChoices` 支持客机交互选择热情/特性并提交刷新成年工作项、`Dialog_NamePawn` 支持提交/随机重掷、`Dialog_ChooseNewWanderers`、`Dialog_ConfigureIdeo`、`Dialog_ReformIdeo`）全部纳入代理；**实机复测由客机确认 `Patton` 14 岁成长阶段弹窗并一口气推进至第 18.74 天（`tick=1,124,570`）零停滞**。
+  7. **`PLAY-28`（第 10.5 天 `tick=631,043` 殖民者阵亡转为 `Destroyed` 后第三方模组全局字典 `OberoniaAurea.birthdayPawnsOncePerYear` 在主机序列化出 `<keys><li>null</li></keys>` 引发客机 `Null key while loading dictionary`）**：核查 `round7_ch2_midgame.rws` 第 18125 行确认主机侧 `Scribe_References` 对未开 `saveDestroyedKeys` 的已销毁 `Pawn` 字典键直接输出 `<li>null</li>`；在 `ThingScribeSerializer.TryLoadXml` 增加 O(1) `"<keys>"` 快筛与 `PruneNullDictionaryKeyEntriesInXml` 成对剔除 `<li>null</li>` / `<li IsNull="True" />` 键值项，**实机复测推进过 `tick=777,999+` 字典空键红错彻底清零**。
+  8. **`PLAY-29`（第 11.7 天 `tick=702,011` `SuperSword.BloodMoonErosionRecord` 引用无编号瞬态漂浮字 `Thing_Mote_Text` 触发客机 `Thing.IDNumberFromThingID` `FormatException`）**：在 `ThingScribeSerializer.TryLoadXml` 增加 `SanitizeUnnumberedThingRefsInXml`（将无非负数字尾缀的 `"Thing_*"` 叶子引用统一清洗为 `"null"`）并为 `TrySerializeEmbeddedInnerPawn` 补齐 `saveDestroyedThings: true`，**实机复测推进至第 18.2 天（`tick=1,091,603`）该报错由 `1 -> 0` 清零**。
+  9. **`PLAY-30`（第 4.6 天 `tick=275,547` 第三方地图组件反序列化多个空 `loadID` 的 `Verb_MeleeAttackDamage` 触发 `LoadedObjectDirectory.RegisterLoaded` `"Verb_null"` 重复键红错）**：在 `ThingScribeSerializer` 与 `TolerantMirrorScribePatches` 新增 `PrepareCrossReferencingExposablesBeforeFinalize`，在保留 `ResolvingCrossRefs` 回调完整性的前提下为空 `loadID` 的 `Verb` / `*_null` 对象分配唯一瞬态 ID 并去重预清冲突；**实机复测推进至 `tick=928,634+` 该报错由 `1 -> 0` 清零**。
+  10. **`PLAY-31`（任务借宿者/新入队异族运行期 `ApplyThingSpawn` 入图时客机报 `<Pawn> did not have work settings initialized.`）**：在 `ThingScribeSerializer`（含主机序列化前置初始化、`TryDeserializeThing`、`TryRefreshPawnAllegianceInPlace`）、`TolerantMirrorScribePatches.SanitizePawn` 与 `ClientSyncApplier.ApplyThingSpawn`（`GenSpawn.Spawn` 之前）统一扩展 `ShouldInitializePawnWorkSettings`（覆盖 `Faction.IsPlayer || IsColonist || IsSlaveOfColony || IsColonyMech || IsQuestLodger()`）；**实机在 `tick=928,634` 由客机接取任务动态入图 `GADD`（`MNRace`）与 `克诺蒂`（`Milira_Race`），客机报错由 `3 -> 0` 清零**。
+  11. **`PLAY-32`（`ResolvingCrossRefs` 阶段孤立模组 `Verb.ToString()` 访问空 `verbTracker` 抛 `Exception in ToString(): NullReferenceException`）**：在 `ThingScribeSerializer.PrepareCrossReferencingExposablesBeforeFinalize` 为 `verb.verbTracker == null` 的反序列化 `Verb` 预置轻量非空 `new VerbTracker(null!)`，**实机复测报错由 `1 -> 0` 清零**。
+  12. **`PLAY-33`（模组如 `SuperSword` 生命维持护盾 Prefix 拦截 `SetDead()` 导致客机 `Corpse.InnerPawn` 残留未死状态并在顶部 `ColonistBar` 渲染无红叉亡灵克隆头像）**：在 `ThingScribeSerializer` 新增 `ForceCorpseInnerPawnDead`，当 `SetDead()` 被模组否决未置 `Dead` 时直接回落写入 `PawnHealthState.Dead`；**4 张成对截图经 `inspect_image` 逐帧核验确认主客机 `ColonistBar` 头像与红叉状态 1:1 严格对齐**。
+  13. **`PLAY-34`（战斗模组 `Search and Destroy` / `RunAndGun` 及远端入图副作用在镜像客机触发 `<Pawn> started 10 jobs in one tick` 红错）**：将 `MirrorClientPatches` 既有 `Pawn_JobTracker.StartJob` / `EndCurrentJob` Prefix 升级为 `BlockJobMutationOnMirror_Prefix`（在 `isRunningVisualCompTick || isMirrorLoading || isCurrentGameMirror` 下无条件拦截镜像端一切 `StartJob`/`EndCurrentJob` 调用，包括 `IsApplyingRemote` 期间 `GenSpawn`/`RestUtility` 引发的连环派活副作用，工作态仅经权威 `Scribe` 同步；**0 新增静态补丁，严格维持 `160` 处**，`UniversalChecks 69/69` 全绿，最新部署 SHA-256 `2FF7CAF4300692853F932A1A93332106CDE06E6B2E023DABDFC49D2E2B1B39AA`）；**实机第三章推进至第 25.05 天（`tick=1,502,740`）全程 `hostErr=0, clientErr=0, bugs=0`**。
+- **下一阶段续跑锚点（独立 WMI `gabs` 在线会话 `round7_ch3a_hitech.rws` @ `tick=1,391,058`，第 23.18 天）**：三异族主力 **`麻薯`（`Alien_Miho #42073`）** + **`克诺蒂`（`Milira_Race #59492`）** + **`拉比妮娅`（`Ratkin #60847`）** 全员存活，已完成 `15×9` 无迷雾科研大厅 `@(122,102)`、`PatientBedRest=0` 防轻伤卧床停研、南区 `z < 92` 零区域工具防游荡守卫、剔除敌对帝国逃兵任务与 `Search and Destroy` 零打断射击瞄准优化（`Ultrafast` 实测达 `3,469 TPS`），下一轮直接跑通 `--chapter 32` 全科技树 -> 第四、五章 `(150,130)` 8 组件飞船 + 15 天反应堆预热防御 + 客机发射 `Screen_Credits` 通关。

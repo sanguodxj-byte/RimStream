@@ -1,9 +1,9 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Numerics;
 using System.Threading.Channels;
 
 namespace RimStream.Net;
@@ -15,86 +15,72 @@ public sealed class NetStats
     private long _bytesSentWindow;
     private long _bytesRecvWindow;
     private long _rawBytesWindow;
-    private long _framesWindow;
+    private long _packetsWindow;
+    private long _totalRawSent;
+    private long _totalWireSent;
+    private long _totalRawRecv;
+    private long _totalWireRecv;
     private long _lastTickMs = Environment.TickCount64;
 
     public double SendKBps { get; private set; }
     public double RecvKBps { get; private set; }
     public double RawKBps { get; private set; }
-    public double StreamFps { get; private set; }
-    public int LastFrameRawBytes { get; private set; }
-    public int LastFrameWireBytes { get; private set; }
+    public double PacketsPerSec { get; private set; }
+    public long TotalRawBytesSent => Interlocked.Read(ref _totalRawSent);
+    public long TotalWireBytesSent => Interlocked.Read(ref _totalWireSent);
+    public long TotalRawBytesRecv => Interlocked.Read(ref _totalRawRecv);
+    public long TotalWireBytesRecv => Interlocked.Read(ref _totalWireRecv);
 
-    public void RecordSent(int rawBytes, int wireBytes, bool isFrame)
+    public void RecordSent(int rawBytes, int wireBytes)
     {
         Interlocked.Add(ref _rawBytesWindow, rawBytes);
         Interlocked.Add(ref _bytesSentWindow, wireBytes);
-        if (isFrame)
-        {
-            Interlocked.Increment(ref _framesWindow);
-            LastFrameRawBytes = rawBytes;
-            LastFrameWireBytes = wireBytes;
-        }
+        Interlocked.Add(ref _totalRawSent, rawBytes);
+        Interlocked.Add(ref _totalWireSent, wireBytes);
+        Interlocked.Increment(ref _packetsWindow);
     }
 
-    public void RecordRecv(int rawBytes, int wireBytes, bool isFrame)
+    public void RecordRecv(int rawBytes, int wireBytes)
     {
         Interlocked.Add(ref _rawBytesWindow, rawBytes);
         Interlocked.Add(ref _bytesRecvWindow, wireBytes);
-        if (isFrame)
-        {
-            Interlocked.Increment(ref _framesWindow);
-            LastFrameRawBytes = rawBytes;
-            LastFrameWireBytes = wireBytes;
-        }
+        Interlocked.Add(ref _totalRawRecv, rawBytes);
+        Interlocked.Add(ref _totalWireRecv, wireBytes);
+        Interlocked.Increment(ref _packetsWindow);
     }
 
     public void TickWindow()
     {
         long now = Environment.TickCount64;
         long elapsed = now - _lastTickMs;
-        if (elapsed < 1000) return;
+        if (elapsed < 500) return;
 
         double sec = elapsed / 1000.0;
         long sent = Interlocked.Exchange(ref _bytesSentWindow, 0);
         long recv = Interlocked.Exchange(ref _bytesRecvWindow, 0);
         long raw = Interlocked.Exchange(ref _rawBytesWindow, 0);
-        long frames = Interlocked.Exchange(ref _framesWindow, 0);
+        long packets = Interlocked.Exchange(ref _packetsWindow, 0);
         _lastTickMs = now;
 
         SendKBps = (sent / 1024.0) / sec;
         RecvKBps = (recv / 1024.0) / sec;
         RawKBps = (raw / 1024.0) / sec;
-        StreamFps = frames / sec;
+        PacketsPerSec = packets / sec;
     }
 }
-
-// Locally trusted capture identity; intentionally not serialized or derived from frame number.
-internal readonly record struct FrameReplaceKey(object MapIdentity, int SourceKind, long ViewEpoch,
-    long ViewRevision, Matrix4x4 View, Matrix4x4 Projection, Matrix4x4 ViewProjection, int CullingMask);
 
 public sealed class StreamPeer : IDisposable
 {
     public int PeerId { get; }
     private readonly TcpClient _client;
     private readonly NetworkStream _stream;
-    private sealed class SendSlot(byte[] wire, FrameReplaceKey? replaceKey)
-    {
-        public byte[] Wire = wire;
-        public readonly FrameReplaceKey? Key = replaceKey;
-        public bool Started;
-    }
-
-    private readonly BlockingCollection<SendSlot> _sendQueue = new(boundedCapacity: 256);
+    private readonly BlockingCollection<byte[]> _sendQueue = new(boundedCapacity: 256);
     private readonly object _sendGate = new();
-    private SendSlot? _tail;
-    private long _coalesced;
-    public long CoalescedFrames => Interlocked.Read(ref _coalesced);
     private readonly CancellationTokenSource _cts = new();
     private readonly Action<IncomingPacket> _onPacket;
     private readonly Action<int> _onDisconnected;
-    private readonly Func<int> _simLatencyProvider;
     private readonly NetStats _stats;
+    private readonly StatefulFrameCodec _codec = new();
     private int _disposed;
 
     public bool IsConnected => _disposed == 0 && _client.Connected;
@@ -104,8 +90,7 @@ public sealed class StreamPeer : IDisposable
         TcpClient client,
         Action<IncomingPacket> onPacket,
         Action<int> onDisconnected,
-        NetStats stats,
-        Func<int> simLatencyProvider)
+        NetStats stats)
     {
         PeerId = peerId;
         _client = client;
@@ -116,55 +101,38 @@ public sealed class StreamPeer : IDisposable
         _onPacket = onPacket;
         _onDisconnected = onDisconnected;
         _stats = stats;
-        _simLatencyProvider = simLatencyProvider;
 
         Task.Run(SendLoopAsync);
         Task.Run(RecvLoopAsync);
     }
 
-    // A non-reserving, conservative hint. The final bounded TryAdd is authoritative.
-    // No waiting or blocking: if capacity reappears after refusal, next frame retries.
     public bool CanEnqueue(bool dropIfFull = false)
     {
-        if (Volatile.Read(ref _disposed) != 0) return false;
-        return _sendQueue.Count < (dropIfFull ? 4 : _sendQueue.BoundedCapacity);
+        if (Volatile.Read(ref _disposed) != 0 || _sendQueue.IsAddingCompleted) return false;
+        return _sendQueue.Count < (dropIfFull ? 32 : _sendQueue.BoundedCapacity);
+    }
+
+    public void CloseAfterFlush()
+    {
+        lock (_sendGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            try { _sendQueue.CompleteAdding(); } catch { }
+        }
     }
 
     public bool TryEnqueue(PacketType type, ReadOnlySpan<byte> rawPayload, bool dropIfFull = false)
-        => TryQueue(type, rawPayload, dropIfFull, null);
-
-    internal bool TryEnqueueFrame(ReadOnlySpan<byte> rawPayload, FrameReplaceKey key)
-        => TryQueue(PacketType.FrameSnapshot, rawPayload, true, key);
-
-    private bool TailMatches(FrameReplaceKey? requested)
-        => requested is { } key && _tail is { Started: false, Key: { } tailKey } && tailKey == key;
-
-    private bool TryQueue(PacketType type, ReadOnlySpan<byte> rawPayload, bool dropIfFull, FrameReplaceKey? key)
     {
         lock (_sendGate)
         {
-            if (Volatile.Read(ref _disposed) != 0 || (!TailMatches(key) && !CanEnqueue(dropIfFull))) return false;
-        }
-        byte[] wire = FrameCodec.Encode(type, rawPayload, out int wireBytes);
-        _stats.RecordSent(rawPayload.Length, wireBytes, type == PacketType.FrameSnapshot);
-
-        lock (_sendGate)
-        {
-            if (Volatile.Read(ref _disposed) != 0) return false;
-            // Adjacent matching tail only: no replacement across a reliable asset,
-            // frame from a different route, an unkeyed frame, or an in-progress send.
-            if (TailMatches(key))
-            {
-                _tail!.Wire = wire;
-                Interlocked.Increment(ref _coalesced);
-                return true;
-            }
-            if (!CanEnqueue(dropIfFull)) return false;
-            var slot = new SendSlot(wire, key);
+            if (Volatile.Read(ref _disposed) != 0 || !CanEnqueue(dropIfFull)) return false;
             try
             {
-                if (!_sendQueue.TryAdd(slot)) return false;
-                _tail = slot;
+                // Encode and enqueue inside a single _sendGate critical section so stateful
+                // chained-LZ4 dictionary advancement strictly matches FIFO TCP send order.
+                byte[] wire = _codec.Encode(type, rawPayload, out int wireBytes);
+                if (!_sendQueue.TryAdd(wire)) return false;
+                _stats.RecordSent(rawPayload.Length, wireBytes);
                 return true;
             }
             catch (ObjectDisposedException) { return false; }
@@ -176,22 +144,8 @@ public sealed class StreamPeer : IDisposable
     {
         try
         {
-            foreach (var slot in _sendQueue.GetConsumingEnumerable(_cts.Token))
+            foreach (var frame in _sendQueue.GetConsumingEnumerable(_cts.Token))
             {
-                byte[] frame;
-                lock (_sendGate)
-                {
-                    // Reserve the concrete bytes before touching delay or socket;
-                    // once reserved this packet cannot change or be interrupted.
-                    slot.Started = true;
-                    if (ReferenceEquals(_tail, slot)) _tail = null;
-                    frame = slot.Wire;
-                }
-                int latency = _simLatencyProvider();
-                if (latency > 0)
-                {
-                    await Task.Delay(latency, _cts.Token).ConfigureAwait(false);
-                }
                 await _stream.WriteAsync(frame, _cts.Token).ConfigureAwait(false);
             }
         }
@@ -219,22 +173,36 @@ public sealed class StreamPeer : IDisposable
                 var type = (PacketType)header[4];
                 byte flags = header[5];
 
-                if (bodyLen < 0 || bodyLen > 64 * 1024 * 1024)
+                if (bodyLen < 0 || bodyLen > FrameCodec.MaxRawPayloadBytes + 64)
                     break;
 
-                byte[] wireBody = bodyLen == 0 ? Array.Empty<byte>() : new byte[bodyLen];
-                if (bodyLen > 0 && !await ReadExactAsync(_stream, wireBody, _cts.Token).ConfigureAwait(false))
-                    break;
-
-                byte[] payload = bodyLen == 0 ? Array.Empty<byte>() : FrameCodec.DecodeBody(flags, wireBody);
+                byte[] payload;
+                if (bodyLen == 0)
+                {
+                    payload = Array.Empty<byte>();
+                }
+                else
+                {
+                    byte[] rentedBody = ArrayPool<byte>.Shared.Rent(bodyLen);
+                    try
+                    {
+                        if (!await ReadExactAsync(_stream, rentedBody, bodyLen, _cts.Token).ConfigureAwait(false))
+                            break;
+                        payload = _codec.DecodeBody(flags, rentedBody.AsSpan(0, bodyLen));
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rentedBody);
+                    }
+                }
                 int wireBytes = FrameCodec.HeaderSize + bodyLen;
-                _stats.RecordRecv(payload.Length, wireBytes, type == PacketType.FrameSnapshot);
+                _stats.RecordRecv(payload.Length, wireBytes);
                 _onPacket(new IncomingPacket(PeerId, type, payload, wireBytes));
             }
         }
         catch
         {
-            // Connection closed
+            // Connection closed or invalid packet
         }
         finally
         {
@@ -242,12 +210,15 @@ public sealed class StreamPeer : IDisposable
         }
     }
 
-    private static async Task<bool> ReadExactAsync(NetworkStream stream, byte[] buffer, CancellationToken ct)
+    private static Task<bool> ReadExactAsync(NetworkStream stream, byte[] buffer, CancellationToken ct) =>
+        ReadExactAsync(stream, buffer, buffer.Length, ct);
+
+    private static async Task<bool> ReadExactAsync(NetworkStream stream, byte[] buffer, int length, CancellationToken ct)
     {
         int offset = 0;
-        while (offset < buffer.Length)
+        while (offset < length)
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), ct).ConfigureAwait(false);
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, length - offset), ct).ConfigureAwait(false);
             if (read <= 0) return false;
             offset += read;
         }
@@ -262,6 +233,7 @@ public sealed class StreamPeer : IDisposable
         try { _stream.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
         try { _cts.Dispose(); } catch { }
+        try { _codec.Dispose(); } catch { }
         _onDisconnected(PeerId);
     }
 }
@@ -272,21 +244,27 @@ public sealed class StreamHostServer : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<int, StreamPeer> _peers = new();
     private readonly ConcurrentQueue<IncomingPacket> _inbox = new();
-    private readonly Func<int> _simLatencyProvider;
     private readonly object _lifecycle = new();
     private readonly record struct PeerNotice(int Id, bool Joined);
     public const int PeerNoticeCapacity = 64;
-    // Bounded pending deltas. There is at most one in-flight dispatch.
     private readonly Queue<PeerNotice> _notices = new(PeerNoticeCapacity);
     private readonly Channel<byte> _noticeReady = Channel.CreateBounded<byte>(
-        new BoundedChannelOptions(1) { SingleReader = true, AllowSynchronousContinuations = false,
-                                      FullMode = BoundedChannelFullMode.DropWrite });
+        new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            AllowSynchronousContinuations = false,
+            FullMode = BoundedChannelFullMode.DropWrite
+        });
     private long _membershipRevision;
     private long _gapEpoch;
     private long _coalescedTransitions;
     private bool _reconcilePending;
-    public readonly record struct PeerLifecycleStatus(long MembershipRevision, long GapEpoch,
-        long CoalescedTransitions, int PendingDeltaCount, bool ReconciliationPending);
+    public readonly record struct PeerLifecycleStatus(
+        long MembershipRevision,
+        long GapEpoch,
+        long CoalescedTransitions,
+        int PendingDeltaCount,
+        bool ReconciliationPending);
     public sealed record PeerLifecycleSnapshot(PeerLifecycleStatus Status, IReadOnlyList<StreamPeer> Online);
     private int _nextPeerId;
     private bool _stopped;
@@ -296,17 +274,14 @@ public sealed class StreamHostServer : IDisposable
     public int PeerCount => _peers.Count;
     public event Action<int>? PeerConnected;
     public event Action<int>? PeerDisconnected;
-    // Gaps invalidate prior deltas even when an earlier event is still in flight.
-    // Gameplay consumers should check GapEpoch inline, not wait for this hint.
     public event Action<PeerLifecycleStatus>? PeerReconciliationRequired;
 
-    public StreamHostServer(int port, Func<int> simLatencyProvider)
-        : this(port, simLatencyProvider, IPAddress.Any) { }
+    public StreamHostServer(int port)
+        : this(port, IPAddress.Loopback) { }
 
-    public StreamHostServer(int port, Func<int> simLatencyProvider, IPAddress bindAddress)
+    public StreamHostServer(int port, IPAddress bindAddress)
     {
         ArgumentNullException.ThrowIfNull(bindAddress);
-        _simLatencyProvider = simLatencyProvider;
         _listener = new TcpListener(bindAddress, port);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -317,8 +292,25 @@ public sealed class StreamHostServer : IDisposable
 
     public ICollection<StreamPeer> GetPeersSnapshot() => _peers.Values;
 
-    private PeerLifecycleStatus StatusWithLock() => new(_membershipRevision, _gapEpoch, _coalescedTransitions,
-        _notices.Count, _reconcilePending);
+    public bool TrySendToPeer(int peerId, PacketType type, ReadOnlySpan<byte> payload, bool dropIfFull = false)
+    {
+        return _peers.TryGetValue(peerId, out var peer) && peer.TryEnqueue(type, payload, dropIfFull);
+    }
+
+    public bool DisconnectPeer(int peerId, bool flushPending = false)
+    {
+        if (!_peers.TryGetValue(peerId, out var peer)) return false;
+        if (flushPending) peer.CloseAfterFlush();
+        else peer.Dispose();
+        return true;
+    }
+
+    private PeerLifecycleStatus StatusWithLock() => new(
+        _membershipRevision,
+        _gapEpoch,
+        _coalescedTransitions,
+        _notices.Count,
+        _reconcilePending);
 
     public PeerLifecycleStatus GetPeerLifecycleStatus()
     {
@@ -350,11 +342,10 @@ public sealed class StreamHostServer : IDisposable
                     StreamPeer peer;
                     try
                     {
-                        peer = new StreamPeer(id, client, pkt => _inbox.Enqueue(pkt), OnPeerClosed, Stats, _simLatencyProvider);
+                        peer = new StreamPeer(id, client, pkt => _inbox.Enqueue(pkt), OnPeerClosed, Stats);
                     }
                     catch (SocketException) { client.Dispose(); continue; }
                     catch (InvalidOperationException) { client.Dispose(); continue; }
-                    // A close callback from the new peer must own this same gate.
                     _peers[id] = peer;
                     RecordNotice(new PeerNotice(id, true));
                 }
@@ -366,8 +357,6 @@ public sealed class StreamHostServer : IDisposable
         }
     }
 
-    // Called under the same gate as membership updates. Overflow coalesces the
-    // unresolved tail into an explicit reconciliation notice rather than blocking TCP.
     private void RecordNotice(PeerNotice notice)
     {
         _membershipRevision++;
@@ -435,8 +424,6 @@ public sealed class StreamHostServer : IDisposable
         }
     }
 
-    // Call with the gate held. Every registered peer either remains in the collection,
-    // or has already queued its retirement. Never clear the collection behind callbacks.
     private void CompleteLifecycleIfDrained()
     {
         if (_stopped && _peers.IsEmpty) _noticeReady.Writer.TryComplete();
@@ -461,48 +448,161 @@ public sealed class StreamHostServer : IDisposable
 
 public sealed class StreamClientConnection : IDisposable
 {
-    // Local transport epoch, not a game/player/session identity. Wire format unchanged.
     private sealed record Link(int Generation, StreamPeer Peer, ConcurrentQueue<IncomingPacket> Inbox);
 
     private readonly string _host;
     private readonly int _port;
     private readonly CancellationTokenSource _cts = new();
-    private readonly Func<int> _simLatencyProvider;
     private readonly object _gate = new();
     private readonly Task _connectLoop;
     private Link? _active;
+    private IncomingPacket? _terminalReject;
     private int _generation;
     private bool _disposed;
     private string _status = "Connecting...";
+    private SocketError _lastConnectError = SocketError.Success;
+    private string _lastConnectErrorDetail = string.Empty;
 
     public NetStats Stats { get; } = new();
     public int ActiveGeneration { get { lock (_gate) return _active?.Generation ?? 0; } }
     public bool IsConnected => ActiveGeneration != 0;
     public string StatusText { get { lock (_gate) return _status; } }
+    public SocketError LastConnectError { get { lock (_gate) return _lastConnectError; } }
+    public string LastConnectErrorDetail { get { lock (_gate) return _lastConnectErrorDetail; } }
 
-    public StreamClientConnection(string host, int port, Func<int> simLatencyProvider)
+    public StreamClientConnection(string host, int port)
     {
         _host = host;
         _port = port;
-        _simLatencyProvider = simLatencyProvider;
         _connectLoop = Task.Run(() => ConnectLoopAsync(_cts.Token));
     }
 
-    public bool TrySend(PacketType type, ReadOnlySpan<byte> payload, bool dropIfFull = false)
+    public bool TrySend(PacketType type, ReadOnlySpan<byte> payload, bool dropIfFull = false) =>
+        TrySendOn(ActiveGeneration, type, payload, dropIfFull);
+
+    internal bool TrySendOn(int generation, PacketType type, ReadOnlySpan<byte> payload, bool dropIfFull = false)
     {
-        StreamPeer? peer;
-        lock (_gate) peer = _active?.Peer;
-        return peer?.TryEnqueue(type, payload, dropIfFull) == true;
+        lock (_gate)
+            return !InboxOverflowed && _active is { } link && link.Generation == generation &&
+                link.Peer.TryEnqueue(type, payload, dropIfFull);
     }
+
+    public const int MaxClientInboxPackets = 4096;
+    public const int MaxClientInboxBytes = 32 * 1024 * 1024;
+    private int _inboxBytes;
+    private int _inboxDroppedLowPriority;
+    private int _inboxOverflowed;
+    private bool _waitingForSpace;
+
+    public int InboxBytes => Volatile.Read(ref _inboxBytes);
+    public int InboxDroppedLowPriority => Volatile.Read(ref _inboxDroppedLowPriority);
+    public bool InboxOverflowed => Volatile.Read(ref _inboxOverflowed) != 0;
 
     public bool TryDequeue(out IncomingPacket? packet)
     {
         lock (_gate)
         {
-            if (_active != null) return _active.Inbox.TryDequeue(out packet);
+            if (!InboxOverflowed && _active != null && _active.Inbox.TryDequeue(out packet))
+            {
+                int size = packet.Payload?.Length ?? 0;
+                if (size > 0)
+                {
+                    int remaining = Interlocked.Add(ref _inboxBytes, -size);
+                    if (remaining < 0) Interlocked.Exchange(ref _inboxBytes, 0);
+                }
+                if (_waitingForSpace) Monitor.PulseAll(_gate);
+                return true;
+            }
             packet = null;
             return false;
         }
+    }
+
+    internal int ObserveGeneration(int boundGeneration, out IncomingPacket? rejection)
+    {
+        lock (_gate)
+        {
+            // A host may send Reject and close before the next main-thread network pump.
+            rejection = _terminalReject?.PeerId == boundGeneration ? _terminalReject : null;
+            if (rejection != null) _terminalReject = null;
+            return _active?.Generation ?? 0;
+        }
+    }
+
+    private static bool IsControlOrSnapshotPacket(PacketType type) =>
+        type is PacketType.Hello or PacketType.Welcome or PacketType.Reject or PacketType.Ping or PacketType.Pong
+            or PacketType.WorldSnapshotBegin or PacketType.WorldSnapshotChunk or PacketType.WorldSnapshotEnd or PacketType.WorldSnapshotReady
+            or PacketType.DefCatalogSync or PacketType.CommandAck;
+
+    private static bool IsDroppableClientPacket(PacketType type) =>
+        type is PacketType.TickSync or PacketType.VisualEventBatch;
+
+    private void Receive(ConcurrentQueue<IncomingPacket> inbox, IncomingPacket packet)
+    {
+        StreamPeer? failed = null;
+        lock (_gate)
+        {
+            // A receive task from the retiring socket must not charge the replacement link.
+            if (_disposed || (_active != null && !ReferenceEquals(_active.Inbox, inbox)) ||
+                (_active == null && _generation != 0)) return;
+            if (packet.Type == PacketType.Reject)
+                _terminalReject = packet;
+
+            int size = packet.Payload.Length;
+            // A single legal substate can exceed the entire inbox. Let TCP apply
+            // backpressure between chunks without blocking the game thread.
+            if (packet.Type == PacketType.MapSubstateChunk && size <= MaxClientInboxBytes && _active != null)
+            {
+                while (inbox.Count >= MaxClientInboxPackets || size > MaxClientInboxBytes - _inboxBytes)
+                {
+                    _waitingForSpace = true;
+                    try { Monitor.Wait(_gate, 1000); }
+                    finally { _waitingForSpace = false; }
+                    if (_disposed || !ReferenceEquals(_active?.Inbox, inbox)) return;
+                }
+            }
+            if (!IsControlOrSnapshotPacket(packet.Type) &&
+                (inbox.Count >= MaxClientInboxPackets || size > MaxClientInboxBytes - _inboxBytes))
+            {
+                if (IsDroppableClientPacket(packet.Type))
+                {
+                    Interlocked.Increment(ref _inboxDroppedLowPriority);
+                    return;
+                }
+                // A missing final pose is just as permanent as a missing despawn.
+                // Invalidate the link before any more packets or Ready can pass.
+                Interlocked.Exchange(ref _inboxOverflowed, 1);
+                failed = _active?.Peer;
+                _active = null;
+                if (failed != null) Interlocked.Exchange(ref _inboxBytes, 0);
+                _status = "Resyncing after receive overflow...";
+            }
+            else
+            {
+                Interlocked.Add(ref _inboxBytes, size);
+                inbox.Enqueue(packet);
+            }
+        }
+        failed?.Dispose();
+    }
+
+    public void StopReconnecting(string statusText)
+    {
+        StreamPeer? peer;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            peer = _active?.Peer;
+            _active = null;
+            Monitor.PulseAll(_gate);
+            _terminalReject = null;
+            _status = string.IsNullOrWhiteSpace(statusText) ? "Disconnected" : statusText;
+        }
+        try { _cts.Cancel(); } catch { }
+        peer?.Dispose();
+        _ = _connectLoop.ContinueWith(_ => { try { _cts.Dispose(); } catch { } }, CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private void OnClosed(int generation)
@@ -510,9 +610,17 @@ public sealed class StreamClientConnection : IDisposable
         lock (_gate)
         {
             if (_active?.Generation != generation) return;
-            _active = null; // Old callbacks can only enqueue into their own abandoned inbox.
-            _status = "Disconnected (retrying...)";
+            _active = null;
+            Monitor.PulseAll(_gate);
+            _status = "Reconnecting...";
         }
+    }
+
+    internal void Reconnect()
+    {
+        StreamPeer? peer;
+        lock (_gate) peer = _active?.Peer;
+        peer?.Dispose();
     }
 
     private async Task ConnectLoopAsync(CancellationToken ct)
@@ -535,20 +643,35 @@ public sealed class StreamClientConnection : IDisposable
                     if (_disposed) return;
                     int gen = checked(_generation + 1);
                     var inbox = new ConcurrentQueue<IncomingPacket>();
-                    // StreamPeer starts its loops in its constructor. Hold _gate across
-                    // publication: an immediate close cannot race back in before _active exists.
-                    var peer = new StreamPeer(gen, candidate, inbox.Enqueue, OnClosed,
-                                              Stats, _simLatencyProvider);
+                    var peer = new StreamPeer(gen, candidate, packet => Receive(inbox, packet), OnClosed, Stats);
                     _generation = gen;
+                    Interlocked.Exchange(ref _inboxBytes, 0);
+                    Interlocked.Exchange(ref _inboxOverflowed, 0);
+                    Interlocked.Exchange(ref _inboxDroppedLowPriority, 0);
                     _active = new Link(gen, peer, inbox);
-                    candidate = null; // ownership transferred
+                    candidate = null;
+                    _lastConnectError = SocketError.Success;
+                    _lastConnectErrorDetail = string.Empty;
                     _status = $"Connected {_host}:{_port}";
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (Exception)
+            catch (Exception ex)
             {
-                lock (_gate) if (!_disposed) _status = $"Retry {_host}:{_port}...";
+                SocketError errCode = ex is SocketException se
+                    ? se.SocketErrorCode
+                    : ex.InnerException is SocketException ise
+                        ? ise.SocketErrorCode
+                        : SocketError.SocketError;
+                lock (_gate)
+                {
+                    if (!_disposed)
+                    {
+                        _lastConnectError = errCode;
+                        _lastConnectErrorDetail = ex.Message;
+                        _status = $"Retrying {_host}:{_port}...";
+                    }
+                }
                 try { await Task.Delay(1500, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             }
@@ -565,6 +688,10 @@ public sealed class StreamClientConnection : IDisposable
             _disposed = true;
             peer = _active?.Peer;
             _active = null;
+            Monitor.PulseAll(_gate);
+            _terminalReject = null;
+            _lastConnectError = SocketError.Success;
+            _lastConnectErrorDetail = string.Empty;
             _status = "Disconnected";
         }
         _cts.Cancel();
