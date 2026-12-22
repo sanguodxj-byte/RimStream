@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ModMetaData>
-  <name>RimStream</name>
+  <name>RimCoop</name>
   <author>sanguodxj-byte</author>
-  <packageId>sanguodxj.rimstream</packageId>
+  <packageId>sanguodxj.rimcoop</packageId>
   <supportedVersions>
     <li>1.7</li>
   </supportedVersions>
-  <description>RimWorld 1.7 多人联机模组。房主开启房间后，其他玩家可同步加入同一殖民地共同游玩。</description>
+  <description>RimWorld 1.7 多人联机模组（测试版）。房主开启房间后，其他玩家可同步加入同一殖民地共同游玩。当前仍处于早期测试阶段，可能存在大量尚未修复的 Bug 与同步异常，游玩前请做好存档备份。</description>
   <modDependencies>
     <li>
       <packageId>brrainz.harmony</packageId>

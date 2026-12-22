@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 using K4os.Compression.LZ4;
 using K4os.Compression.LZ4.Encoders;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 /// <summary>
 /// Per-connection stateful frame encoder/decoder using a 64 KiB rolling LZ4 chained dictionary

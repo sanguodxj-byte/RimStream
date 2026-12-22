@@ -1,6 +1,6 @@
 # 工坊离线回归
 
-在 RimStream 根目录使用 Python 3.11 和 .NET 10 运行。使用新的输出目录保存每次运行的证据。
+在 RimCoop 根目录使用 Python 3.11 和 .NET 10 运行。使用新的输出目录保存每次运行的证据。
 
 ```powershell
 python Tests/Workshop/test_scan.py

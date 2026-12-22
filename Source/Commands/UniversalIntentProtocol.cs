@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public readonly record struct GridCell(int X, int Z);
 
@@ -15,7 +15,11 @@ public readonly record struct FloatMenuInvokePayload(
     string OptionLabel,
     int OptionIndex,
     long OptionKey = 0,
-    long LanguageKey = 0);
+    long LanguageKey = 0,
+    int TargetThingId = -1,
+    float ClickX = float.NaN,
+    float ClickZ = float.NaN,
+    bool QueueOrder = false);
 
 public readonly record struct GizmoInvokePayload(
     long HostEpoch,
@@ -50,7 +54,14 @@ public readonly record struct DesignatorInvokePayload(
     int SelectedAreaId = -1,
     bool IsMultiCell = false,
     int SelectedZoneId = -1,
-    int[]? SelectedThingIds = null);
+    int[]? SelectedThingIds = null,
+    string StyleDefName = "",
+    bool StyleOverridden = false,
+    int SourcePreceptId = -1,
+    bool HasGlowerColorOverride = false,
+    int GlowerColorR = 0,
+    int GlowerColorG = 0,
+    int GlowerColorB = 0);
 
 public readonly record struct CustomModSyncPayload(
     long HostEpoch,
@@ -67,13 +78,28 @@ public static class UniversalIntentProtocol
 {
     public const byte WireVersion = 1;
     public const int MaxSelectedIds = 64;
-    public const int MaxLabelBytes = 256;
+    public const int MaxLabelBytes = 512;
     public const int MaxTypeNameBytes = 256;
     public const int MaxDefNameBytes = 128;
     public const int MaxChannelIdBytes = 128;
     // One native multi-cell action, including full-map drags, fits in one bounded frame.
     public const int MaxDesignatorCells = 1024 * 1024;
     public const int MaxCustomPayloadBytes = 256 * 1024;
+
+    internal static byte[] EncodeBoundedUtf8(string? text, int maxBytes)
+    {
+        if (string.IsNullOrEmpty(text) || maxBytes <= 0)
+            return Array.Empty<byte>();
+        byte[] raw = Encoding.UTF8.GetBytes(text);
+        if (raw.Length <= maxBytes)
+            return raw;
+        int len = maxBytes;
+        while (len > 0 && (raw[len] & 0xC0) == 0x80)
+            len--;
+        byte[] trimmed = new byte[len];
+        Buffer.BlockCopy(raw, 0, trimmed, 0, len);
+        return trimmed;
+    }
 
     // ---- FloatMenuInvoke (33) ----
 
@@ -83,14 +109,19 @@ public static class UniversalIntentProtocol
         if (p.SelectedPawnIds == null || p.SelectedPawnIds.Length == 0 || p.SelectedPawnIds.Length > MaxSelectedIds)
             throw new ArgumentOutOfRangeException(nameof(p));
         if (p.OptionIndex < 0 || p.OptionIndex > 4095) throw new ArgumentOutOfRangeException(nameof(p));
+        if (p.TargetThingId < -1) throw new ArgumentOutOfRangeException(nameof(p));
 
-        byte[] labelBytes = Encoding.UTF8.GetBytes(p.OptionLabel ?? string.Empty);
-        if (labelBytes.Length == 0 || labelBytes.Length > MaxLabelBytes)
-            throw new ArgumentOutOfRangeException(nameof(p), "OptionLabel empty or exceeds 256 UTF-8 bytes.");
+        byte[] labelBytes = EncodeBoundedUtf8(p.OptionLabel, MaxLabelBytes);
+        if (labelBytes.Length == 0)
+            throw new ArgumentOutOfRangeException(nameof(p), "OptionLabel empty.");
 
+        bool hasQueueOrder = p.QueueOrder;
+        bool hasExactClick = hasQueueOrder || p.TargetThingId >= 0 || (float.IsFinite(p.ClickX) && float.IsFinite(p.ClickZ));
+        bool identity = hasExactClick || p.OptionKey != 0 || p.LanguageKey != 0;
         int total = 1 + 8 + 4 + 4 + 4 + 4 + 2 + (p.SelectedPawnIds.Length * 4) + 2 + labelBytes.Length + 4;
-        bool identity = p.OptionKey != 0 || p.LanguageKey != 0;
         if (identity) total += 16;
+        if (hasExactClick) total += 12;
+        if (hasQueueOrder) total += 1;
         byte[] buf = new byte[total];
         int o = 0;
         buf[o++] = WireVersion;
@@ -111,6 +142,18 @@ public static class UniversalIntentProtocol
             WriteI64(buf, ref o, p.OptionKey);
             WriteI64(buf, ref o, p.LanguageKey);
         }
+        if (hasExactClick)
+        {
+            WriteI32(buf, ref o, p.TargetThingId);
+            BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(o, 4), float.IsFinite(p.ClickX) ? p.ClickX : float.NaN);
+            o += 4;
+            BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(o, 4), float.IsFinite(p.ClickZ) ? p.ClickZ : float.NaN);
+            o += 4;
+        }
+        if (hasQueueOrder)
+        {
+            buf[o++] = 1;
+        }
         return buf;
     }
 
@@ -120,7 +163,7 @@ public static class UniversalIntentProtocol
         int o = 0;
         if (!ReadVersion(s, ref o)) return false;
         if (!TryReadI64(s, ref o, out long epoch) || epoch <= 0) return false;
-        if (!TryReadI32(s, ref o, out int mapId) || mapId < 0) return false;
+        if (!TryReadI32(s, ref o, out int mapId) || mapId < -1) return false;
         if (!TryReadI32(s, ref o, out int seq) || seq <= 0) return false;
         if (!TryReadI32(s, ref o, out int cellX)) return false;
         if (!TryReadI32(s, ref o, out int cellZ)) return false;
@@ -137,9 +180,25 @@ public static class UniversalIntentProtocol
         long optionKey = 0, languageKey = 0;
         if (o < s.Length && (!TryReadI64(s, ref o, out optionKey) ||
             !TryReadI64(s, ref o, out languageKey))) return false;
+        int targetThingId = -1;
+        float clickX = float.NaN, clickZ = float.NaN;
+        if (o < s.Length)
+        {
+            if (!TryReadI32(s, ref o, out targetThingId) || targetThingId < -1) return false;
+            if (o + 8 > s.Length) return false;
+            clickX = BinaryPrimitives.ReadSingleLittleEndian(s.Slice(o, 4));
+            o += 4;
+            clickZ = BinaryPrimitives.ReadSingleLittleEndian(s.Slice(o, 4));
+            o += 4;
+        }
+        bool queueOrder = false;
+        if (o < s.Length)
+        {
+            queueOrder = s[o++] != 0;
+        }
         if (o != s.Length) return false;
 
-        payload = new FloatMenuInvokePayload(epoch, mapId, seq, cellX, cellZ, pawnIds, label, optIdx, optionKey, languageKey);
+        payload = new FloatMenuInvokePayload(epoch, mapId, seq, cellX, cellZ, pawnIds, label, optIdx, optionKey, languageKey, targetThingId, clickX, clickZ, queueOrder);
         return true;
     }
 
@@ -147,23 +206,21 @@ public static class UniversalIntentProtocol
 
     public static byte[] EncodeGizmo(in GizmoInvokePayload p)
     {
-        if (p.HostEpoch <= 0 || p.MapId < 0 || p.Sequence <= 0) throw new ArgumentOutOfRangeException(nameof(p));
+        if (p.HostEpoch <= 0 || p.MapId < -1 || p.Sequence <= 0) throw new ArgumentOutOfRangeException(nameof(p));
         if (p.SelectedZoneId < -1) throw new ArgumentOutOfRangeException(nameof(p));
         var selectedIds = p.SelectedThingIds ?? Array.Empty<int>();
         if (selectedIds.Length > MaxSelectedIds || (selectedIds.Length == 0 && p.SelectedZoneId < 0))
             throw new ArgumentOutOfRangeException(nameof(p));
 
         byte[] typeBytes = Encoding.UTF8.GetBytes(p.GizmoTypeName ?? string.Empty);
-        byte[] labelBytes = Encoding.UTF8.GetBytes(p.GizmoLabel ?? string.Empty);
-        byte[] rcLabelBytes = Encoding.UTF8.GetBytes(p.RightClickOptionLabel ?? string.Empty);
+        byte[] labelBytes = EncodeBoundedUtf8(p.GizmoLabel, MaxLabelBytes);
+        byte[] rcLabelBytes = EncodeBoundedUtf8(p.RightClickOptionLabel, MaxLabelBytes);
         if (typeBytes.Length == 0 || typeBytes.Length > MaxTypeNameBytes)
             throw new ArgumentOutOfRangeException(nameof(p), "Invalid GizmoTypeName.");
-        if (labelBytes.Length > MaxLabelBytes)
-            throw new ArgumentOutOfRangeException(nameof(p), "GizmoLabel exceeds 256 UTF-8 bytes.");
-        if (rcLabelBytes.Length > MaxLabelBytes)
-            throw new ArgumentOutOfRangeException(nameof(p), "RightClickOptionLabel exceeds 256 UTF-8 bytes.");
-        if (p.IsRightClick && (p.RightClickOptionIndex < 0 || rcLabelBytes.Length == 0))
-            throw new ArgumentOutOfRangeException(nameof(p), "Right-click Gizmo requires option index and label.");
+        if (p.RightClickOptionIndex < -1)
+            throw new ArgumentOutOfRangeException(nameof(p), "Invalid RightClickOptionIndex.");
+        if (p.IsRightClick && p.RightClickOptionIndex >= 0 && rcLabelBytes.Length == 0)
+            throw new ArgumentOutOfRangeException(nameof(p), "Right-click menu Gizmo requires option label.");
 
         int total = 1 + 8 + 4 + 4 + 2 + (selectedIds.Length * 4) +
                     2 + typeBytes.Length + 2 + labelBytes.Length + 4 + 1 + 4 + 4 + 4 +
@@ -206,7 +263,7 @@ public static class UniversalIntentProtocol
         int o = 0;
         if (!ReadVersion(s, ref o)) return false;
         if (!TryReadI64(s, ref o, out long epoch) || epoch <= 0) return false;
-        if (!TryReadI32(s, ref o, out int mapId) || mapId < 0) return false;
+        if (!TryReadI32(s, ref o, out int mapId) || mapId < -1) return false;
         if (!TryReadI32(s, ref o, out int seq) || seq <= 0) return false;
         if (!TryReadU16(s, ref o, out ushort idCount) || idCount > MaxSelectedIds) return false;
 
@@ -230,8 +287,8 @@ public static class UniversalIntentProtocol
         byte isRightClickByte = s[o++];
         if (isRightClickByte > 1) return false;
         if (!TryReadI32(s, ref o, out int rcIndex) || rcIndex < -1) return false;
-        if (!TryReadString(s, ref o, MaxLabelBytes, allowEmpty: isRightClickByte == 0, out string rcLabel)) return false;
-        if (isRightClickByte == 1 && rcIndex < 0) return false;
+        if (!TryReadString(s, ref o, MaxLabelBytes, allowEmpty: isRightClickByte == 0 || rcIndex < 0, out string rcLabel)) return false;
+        if (isRightClickByte == 1 && rcIndex >= 0 && rcLabel.Length == 0) return false;
 
         int selectedZoneId = -1;
         if (o < s.Length)
@@ -269,14 +326,22 @@ public static class UniversalIntentProtocol
         byte[] typeBytes = Encoding.UTF8.GetBytes(p.DesignatorTypeName ?? string.Empty);
         byte[] buildBytes = Encoding.UTF8.GetBytes(p.BuildDefName ?? string.Empty);
         byte[] stuffBytes = Encoding.UTF8.GetBytes(p.StuffDefName ?? string.Empty);
+        byte[] styleBytes = Encoding.UTF8.GetBytes(p.StyleDefName ?? string.Empty);
         if (typeBytes.Length == 0 || typeBytes.Length > MaxTypeNameBytes) throw new ArgumentOutOfRangeException(nameof(p));
-        if (buildBytes.Length > MaxDefNameBytes || stuffBytes.Length > MaxDefNameBytes) throw new ArgumentOutOfRangeException(nameof(p));
+        if (buildBytes.Length > MaxDefNameBytes || stuffBytes.Length > MaxDefNameBytes || styleBytes.Length > MaxDefNameBytes)
+            throw new ArgumentOutOfRangeException(nameof(p));
+        if (p.SourcePreceptId < -1) throw new ArgumentOutOfRangeException(nameof(p));
+
+        bool hasBuildStyleExt = styleBytes.Length > 0 || p.StyleOverridden || p.SourcePreceptId >= 0 || p.HasGlowerColorOverride;
+        int extBytes = hasBuildStyleExt
+            ? (2 + styleBytes.Length + 1 + 4 + 1 + (p.HasGlowerColorOverride ? 12 : 0))
+            : 0;
 
         int total = 1 + 8 + 4 + 4 +
                     2 + typeBytes.Length +
                     2 + buildBytes.Length +
                     2 + stuffBytes.Length +
-                    1 + 4 + 4 + 1 + 4 + 2 + (selectedThings.Length * 4) + 4 + (cells.Length * 8);
+                    1 + 4 + 4 + 1 + 4 + 2 + (selectedThings.Length * 4) + 4 + (cells.Length * 8) + extBytes;
         byte[] buf = new byte[total];
         int o = 0;
         buf[o++] = WireVersion;
@@ -299,6 +364,19 @@ public static class UniversalIntentProtocol
             WriteI32(buf, ref o, cells[i].X);
             WriteI32(buf, ref o, cells[i].Z);
         }
+        if (hasBuildStyleExt)
+        {
+            WriteBytesWithU16(buf, ref o, styleBytes);
+            buf[o++] = p.StyleOverridden ? (byte)1 : (byte)0;
+            WriteI32(buf, ref o, p.SourcePreceptId);
+            buf[o++] = p.HasGlowerColorOverride ? (byte)1 : (byte)0;
+            if (p.HasGlowerColorOverride)
+            {
+                WriteI32(buf, ref o, p.GlowerColorR);
+                WriteI32(buf, ref o, p.GlowerColorG);
+                WriteI32(buf, ref o, p.GlowerColorB);
+            }
+        }
         return buf;
     }
 
@@ -308,7 +386,7 @@ public static class UniversalIntentProtocol
         int o = 0;
         if (!ReadVersion(s, ref o)) return false;
         if (!TryReadI64(s, ref o, out long epoch) || epoch <= 0) return false;
-        if (!TryReadI32(s, ref o, out int mapId) || mapId < 0) return false;
+        if (!TryReadI32(s, ref o, out int mapId) || mapId < -1) return false;
         if (!TryReadI32(s, ref o, out int seq) || seq <= 0) return false;
         if (!TryReadString(s, ref o, MaxTypeNameBytes, allowEmpty: false, out string typeName)) return false;
         if (!TryReadString(s, ref o, MaxDefNameBytes, allowEmpty: true, out string buildDef)) return false;
@@ -328,7 +406,7 @@ public static class UniversalIntentProtocol
             if (!TryReadI32(s, ref o, out selectedThings[i]) || selectedThings[i] < 0) return false;
         }
         if (!TryReadI32(s, ref o, out int cellCount) || cellCount < 0 || cellCount > MaxDesignatorCells ||
-            s.Length - o != cellCount * 8) return false;
+            s.Length - o < cellCount * 8) return false;
         if (targetThingId >= 0 ? cellCount != 0 || multiCell != 0 : cellCount == 0) return false;
 
         var cells = new GridCell[cellCount];
@@ -337,10 +415,37 @@ public static class UniversalIntentProtocol
             if (!TryReadI32(s, ref o, out int x) || !TryReadI32(s, ref o, out int z)) return false;
             cells[i] = new GridCell(x, z);
         }
+
+        string styleDefName = string.Empty;
+        bool styleOverridden = false;
+        int sourcePreceptId = -1;
+        bool hasGlowerColor = false;
+        int glowerR = 0, glowerG = 0, glowerB = 0;
+        if (o < s.Length)
+        {
+            if (!TryReadString(s, ref o, MaxDefNameBytes, allowEmpty: true, out styleDefName)) return false;
+            if (o >= s.Length) return false;
+            byte styleOvByte = s[o++];
+            if (styleOvByte > 1) return false;
+            styleOverridden = styleOvByte == 1;
+            if (!TryReadI32(s, ref o, out sourcePreceptId) || sourcePreceptId < -1) return false;
+            if (o >= s.Length) return false;
+            byte hasGlowerByte = s[o++];
+            if (hasGlowerByte > 1) return false;
+            hasGlowerColor = hasGlowerByte == 1;
+            if (hasGlowerColor)
+            {
+                if (!TryReadI32(s, ref o, out glowerR) ||
+                    !TryReadI32(s, ref o, out glowerG) ||
+                    !TryReadI32(s, ref o, out glowerB))
+                    return false;
+            }
+        }
         if (o != s.Length) return false;
 
         payload = new DesignatorInvokePayload(epoch, mapId, seq, typeName, buildDef, stuffDef, rot, targetThingId,
-            cells, selectedAreaId, multiCell != 0, selectedZoneId, selectedThings);
+            cells, selectedAreaId, multiCell != 0, selectedZoneId, selectedThings,
+            styleDefName, styleOverridden, sourcePreceptId, hasGlowerColor, glowerR, glowerG, glowerB);
         return true;
     }
 

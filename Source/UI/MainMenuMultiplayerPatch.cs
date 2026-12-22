@@ -3,7 +3,7 @@ using RimWorld;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.UI;
+namespace RimCoop.UI;
 
 /// <summary>
 /// Injects a native "Multiplayer" ("多人联机") button into RimWorld's primary menu listing
@@ -75,7 +75,7 @@ public static class MainMenuMultiplayerPatch
         // Only inject once into the primary menu column (never the secondary web-link column).
         _insertedInCurrentDraw = true;
 
-        string label = "RimStream_Multiplayer".Translate();
+        string label = "RimCoop_Multiplayer".Translate();
         for (int i = 0; i < optList.Count; i++)
         {
             if (optList[i]?.label == label)

@@ -11,13 +11,20 @@
     <RimWorldDir Condition="'$(RimWorldDir)' == ''">D:\Steam\steamapps\common\RimWorld</RimWorldDir>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\Source\RimCoop.csproj" Aliases="Runtime" />
     <Compile Include="Program.cs" />
     <Compile Include="..\..\Source\Sync\ComponentIdentity.cs" />
+    <Compile Include="..\..\Source\Sync\ComponentReferences.cs" />
+    <Compile Include="..\..\Source\Sync\SnapshotPawnCollections.cs" />
     <Compile Include="..\..\Source\Sync\SyncWireCodec.cs" />
     <Compile Include="..\..\Source\Sync\ThingScribeSerializer.cs" />
+    <Compile Include="..\..\Source\Sync\ThingScribeSerializer.ThingsAndComps.cs" />
+    <Compile Include="..\..\Source\Sync\ThingScribeSerializer.WorldAndSubstates.cs" />
+    <Compile Include="..\..\Source\Sync\ThingScribeSerializer.CrossReferences.cs" />
     <Compile Include="..\..\Source\Sync\MirrorPawnInterpolator.cs" />
     <Compile Include="..\..\Source\Sync\WorldEventProtocol.cs" />
     <Compile Include="..\..\Source\Sync\SyncPerfTuning.cs" />
+    <Compile Include="..\..\Source\Sync\SyncFaultTracker.cs" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="Assembly-CSharp">

@@ -1,14 +1,14 @@
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Runtime bridge for G2 (RemotePromptSync = 43):
@@ -18,6 +18,13 @@ namespace RimStream.Commands;
 /// </summary>
 public static class RemotePromptBridge
 {
+    internal readonly record struct ChainedFloatMenuOrigin(
+        FloatMenuInvokePayload SourceFloatMenu,
+        int ChainedOptionIndex,
+        string ChainedOptionLabel,
+        long ChainedOptionKey,
+        long ChainedLanguageKey);
+
     private sealed class CaptureScope : IDisposable
     {
         private readonly CaptureScope? _previous;
@@ -27,6 +34,7 @@ public static class RemotePromptBridge
         public int[] TargetThingIds { get; }
         public GizmoInvokePayload? SourceGizmo { get; }
         public FloatMenuInvokePayload? SourceFloatMenu { get; }
+        public ChainedFloatMenuOrigin? ChainedFloatMenu { get; }
         public bool CapturedAny { get; set; }
 
         public CaptureScope(
@@ -36,7 +44,8 @@ public static class RemotePromptBridge
             int mapId,
             int[] targetThingIds,
             GizmoInvokePayload? sourceGizmo,
-            FloatMenuInvokePayload? sourceFloatMenu)
+            FloatMenuInvokePayload? sourceFloatMenu,
+            ChainedFloatMenuOrigin? chainedFloatMenu)
         {
             _previous = previous;
             PeerId = peerId;
@@ -45,6 +54,7 @@ public static class RemotePromptBridge
             TargetThingIds = targetThingIds;
             SourceGizmo = sourceGizmo;
             SourceFloatMenu = sourceFloatMenu;
+            ChainedFloatMenu = chainedFloatMenu;
         }
 
         public void Dispose()
@@ -90,6 +100,61 @@ public static class RemotePromptBridge
     private const int MaxPendingMenuGizmoOrigins = 64;
     private static readonly Dictionary<long, (GizmoInvokePayload SourceGizmo, string[] OptionLabels, long[] OptionKeys)> PendingMenuGizmoOrigins = new();
     private static readonly Queue<long> PendingMenuGizmoOriginOrder = new();
+    private static readonly Dictionary<long, (FloatMenuInvokePayload SourceFloatMenu, string[] OptionLabels, long[] OptionKeys)> PendingMenuFloatMenuOrigins = new();
+    private static readonly Queue<long> PendingMenuFloatMenuOriginOrder = new();
+
+    internal static void ClearPendingMenuGizmoOrigins()
+    {
+        PendingMenuGizmoOrigins.Clear();
+        PendingMenuGizmoOriginOrder.Clear();
+        PendingMenuFloatMenuOrigins.Clear();
+        PendingMenuFloatMenuOriginOrder.Clear();
+    }
+
+    internal static void TrackPendingMenuFloatMenuOrigin(
+        long sessionId,
+        FloatMenuInvokePayload? sourceFloatMenu,
+        RemoteMenuOptionDto[]? options,
+        long[]? optionKeys = null)
+    {
+        if (sessionId <= 0 || sourceFloatMenu is not { } sfm)
+            return;
+
+        string[] labels = options == null || options.Length == 0
+            ? Array.Empty<string>()
+            : Array.ConvertAll(options, static d => d.Label ?? string.Empty);
+        long[] keys = optionKeys ?? Array.Empty<long>();
+
+        if (!PendingMenuFloatMenuOrigins.ContainsKey(sessionId))
+        {
+            while (PendingMenuFloatMenuOriginOrder.Count >= MaxPendingMenuGizmoOrigins)
+            {
+                long oldest = PendingMenuFloatMenuOriginOrder.Dequeue();
+                PendingMenuFloatMenuOrigins.Remove(oldest);
+            }
+            PendingMenuFloatMenuOriginOrder.Enqueue(sessionId);
+        }
+        PendingMenuFloatMenuOrigins[sessionId] = (sfm, labels, keys);
+    }
+
+    internal static ChainedFloatMenuOrigin? TryConsumeChainedMenuFloatMenuOrigin(long sessionId, int selectedOptionIndex)
+    {
+        if (!PendingMenuFloatMenuOrigins.Remove(sessionId, out var origin))
+            return null;
+
+        string chosenLabel = (selectedOptionIndex >= 0 && selectedOptionIndex < origin.OptionLabels.Length)
+            ? origin.OptionLabels[selectedOptionIndex]
+            : string.Empty;
+        long chosenKey = (selectedOptionIndex >= 0 && selectedOptionIndex < origin.OptionKeys.Length)
+            ? origin.OptionKeys[selectedOptionIndex]
+            : 0L;
+        return new ChainedFloatMenuOrigin(
+            origin.SourceFloatMenu,
+            selectedOptionIndex,
+            chosenLabel,
+            chosenKey,
+            IntentIdentity.Language);
+    }
 
     internal static void TrackPendingMenuGizmoOrigin(
         long sessionId,
@@ -180,6 +245,7 @@ public static class RemotePromptBridge
     /// <see cref="TryRouteHostMessageToPromptPeer"/> without requiring live RimWorld/network state.
     /// </summary>
     internal static Action<int, long, int, string>? TestUnicastMessageOverride;
+    internal static Action<int, RemoteCameraJump>? TestCameraJumpOverride;
 
     public static bool IsCapturingHostPrompt => _activeCapture != null;
     public static bool LastCaptureIntercepted => _lastCaptureIntercepted;
@@ -197,11 +263,11 @@ public static class RemotePromptBridge
         var suppressPrefix = new HarmonyMethod(typeof(RemotePromptBridge), nameof(CameraJumper_SuppressDuringHostPrompt_Prefix));
         var tryJumpRoot = AccessTools.DeclaredMethod(typeof(CameraJumper), nameof(CameraJumper.TryJump), new[] { typeof(GlobalTargetInfo), typeof(CameraJumper.MovementMode) });
         if (tryJumpRoot != null)
-            harmony.Patch(tryJumpRoot, prefix: suppressPrefix);
+            harmony.Patch(tryJumpRoot, prefix: new HarmonyMethod(typeof(RemotePromptBridge), nameof(CameraJumper_TryJump_Prefix)));
 
         var trySelectRoot = AccessTools.DeclaredMethod(typeof(CameraJumper), nameof(CameraJumper.TrySelect), new[] { typeof(GlobalTargetInfo), typeof(bool) });
         if (trySelectRoot != null)
-            harmony.Patch(trySelectRoot, prefix: suppressPrefix);
+            harmony.Patch(trySelectRoot, prefix: new HarmonyMethod(typeof(RemotePromptBridge), nameof(CameraJumper_TrySelect_Prefix)));
 
         var tryHideWorld = AccessTools.DeclaredMethod(typeof(CameraJumper), nameof(CameraJumper.TryHideWorld));
         if (tryHideWorld != null)
@@ -210,6 +276,10 @@ public static class RemotePromptBridge
         var tryShowWorld = AccessTools.DeclaredMethod(typeof(CameraJumper), nameof(CameraJumper.TryShowWorld));
         if (tryShowWorld != null)
             harmony.Patch(tryShowWorld, prefix: new HarmonyMethod(typeof(RemotePromptBridge), nameof(CameraJumper_TryShowWorld_Prefix)));
+
+        var startTileTargeting = AccessTools.DeclaredMethod(typeof(TilePicker), nameof(TilePicker.StartTargeting_NewTemp));
+        if (startTileTargeting != null)
+            harmony.Patch(startTileTargeting, prefix: suppressPrefix);
     }
 
     internal static bool ShouldSuppressHostCameraJump(bool isHost, bool isCapturingHostPrompt)
@@ -219,7 +289,83 @@ public static class RemotePromptBridge
 
     private static bool CameraJumper_SuppressDuringHostPrompt_Prefix()
     {
-        return !ShouldSuppressHostCameraJump(RimStreamSession.IsHost, IsCapturingHostPrompt);
+        return !ShouldSuppressHostCameraJump(RimCoopSession.IsHost, IsCapturingHostPrompt);
+    }
+
+    private static bool CameraJumper_TryJump_Prefix(GlobalTargetInfo __0, CameraJumper.MovementMode __1)
+    {
+        if (!ShouldSuppressHostCameraJump(RimCoopSession.IsHost, IsCapturingHostPrompt))
+            return true;
+        TryForwardHostCameraJumpToPromptPeer(__0, isSelect: false, (byte)__1);
+        return false;
+    }
+
+    private static bool CameraJumper_TrySelect_Prefix(GlobalTargetInfo __0)
+    {
+        if (!ShouldSuppressHostCameraJump(RimCoopSession.IsHost, IsCapturingHostPrompt))
+            return true;
+        TryForwardHostCameraJumpToPromptPeer(__0, isSelect: true, (byte)CameraJumper.MovementMode.Pan);
+        return false;
+    }
+
+    internal static bool TryForwardHostCameraJumpToPromptPeer(GlobalTargetInfo rawTarget, bool isSelect, byte movementMode)
+    {
+        var scope = _activeCapture;
+        if (scope == null || !rawTarget.IsValid)
+            return false;
+
+        GlobalTargetInfo target = rawTarget;
+        try
+        {
+            var adjusted = CameraJumper.GetAdjustedTarget(rawTarget);
+            if (adjusted.IsValid)
+                target = adjusted;
+        }
+        catch
+        {
+        }
+
+        RemoteCameraJump jump;
+        if (target.HasThing && target.Thing != null && target.Thing.Map != null)
+        {
+            jump = new RemoteCameraJump(
+                scope.HostEpoch, 0, target.Thing.Map.uniqueID, target.Thing.thingIDNumber,
+                target.Thing.Position.x, target.Thing.Position.z, -1, -1, 0, isSelect, movementMode);
+        }
+        else if (target.HasWorldObject && target.WorldObject != null)
+        {
+            jump = new RemoteCameraJump(
+                scope.HostEpoch, 2, -1, -1, 0, 0, target.WorldObject.ID, -1, 0, isSelect, movementMode);
+        }
+        else if (target.Cell.IsValid && target.Map != null)
+        {
+            jump = new RemoteCameraJump(
+                scope.HostEpoch, 1, target.Map.uniqueID, -1,
+                target.Cell.x, target.Cell.z, -1, -1, 0, isSelect, movementMode);
+        }
+        else if (target.Tile.Valid)
+        {
+            int layerId = Find.World?.grid != null ? (target.Tile.Layer?.LayerID ?? 0) : 0;
+            jump = new RemoteCameraJump(
+                scope.HostEpoch, 3, -1, -1, 0, 0, -1, target.Tile.tileId, layerId, isSelect, movementMode);
+        }
+        else
+        {
+            return false;
+        }
+
+        if (TestCameraJumpOverride != null)
+        {
+            TestCameraJumpOverride(scope.PeerId, jump);
+            return true;
+        }
+
+        if (scope.PeerId <= 0 || scope.HostEpoch <= 0)
+            return false;
+
+        byte[] wire = RemotePromptProtocol.EncodeCameraJump(jump);
+        RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+        return true;
     }
 
     private static bool CameraJumper_TryShowWorld_Prefix(ref bool __result)
@@ -264,7 +410,7 @@ public static class RemotePromptBridge
                 new VisualEventEntry(VisualEventKind.Message, text, 0f, 0f, 1f, 0)
             });
         byte[] encoded = SyncWireCodec.EncodeVisualEventBatch(batch);
-        RimStreamSession.TrySendToPeer(scope.PeerId, PacketType.VisualEventBatch, encoded);
+        RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.VisualEventBatch, encoded);
         return true;
     }
 
@@ -274,10 +420,11 @@ public static class RemotePromptBridge
         int mapId,
         int[] targetThingIds,
         GizmoInvokePayload? sourceGizmo = null,
-        FloatMenuInvokePayload? sourceFloatMenu = null)
+        FloatMenuInvokePayload? sourceFloatMenu = null,
+        ChainedFloatMenuOrigin? chainedFloatMenu = null)
     {
         _lastCaptureIntercepted = false;
-        _activeCapture = new CaptureScope(_activeCapture, peerId, hostEpoch, mapId, targetThingIds, sourceGizmo, sourceFloatMenu);
+        _activeCapture = new CaptureScope(_activeCapture, peerId, hostEpoch, mapId, targetThingIds, sourceGizmo, sourceFloatMenu, chainedFloatMenu);
         return _activeCapture;
     }
 
@@ -308,9 +455,23 @@ public static class RemotePromptBridge
             return TryCaptureSlider(scope, slider);
         }
 
+        if (window is Dialog_MessageBox msgBox)
+        {
+            return TryCaptureMessageBox(scope, msgBox);
+        }
+
         if (ColonyStateSync.IsTradeSessionWindow(window))
         {
             if (!ColonyStateSync.WindowStack_Add_RemoteDialogTrade_Prefix(window))
+            {
+                scope.CapturedAny = true;
+                return true;
+            }
+        }
+
+        if (window is Dialog_ChooseNewWanderers wanderersDlg)
+        {
+            if (WorldEventSync.TryOpenPeerScopedChooseNewWanderersOnHost(wanderersDlg, scope.PeerId))
             {
                 scope.CapturedAny = true;
                 return true;
@@ -335,7 +496,31 @@ public static class RemotePromptBridge
                 src.RightClickOptionIndex,
                 src.RightClickOptionLabel, src.CommandKey, src.OptionKey, src.LanguageKey);
             byte[] wire = RemotePromptProtocol.EncodeLocalGizmoReplay(replay);
-            RimStreamSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+            RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+            scope.CapturedAny = true;
+        }
+        else if (!scope.CapturedAny && scope.ChainedFloatMenu is { } cfm)
+        {
+            var fm = cfm.SourceFloatMenu;
+            var replay = new RemoteLocalFloatMenuReplay(
+                scope.HostEpoch,
+                scope.MapId,
+                fm.ClickCellX,
+                fm.ClickCellZ,
+                fm.SelectedPawnIds,
+                fm.OptionLabel,
+                fm.OptionIndex,
+                fm.OptionKey,
+                fm.LanguageKey,
+                fm.TargetThingId,
+                fm.ClickX,
+                fm.ClickZ,
+                cfm.ChainedOptionIndex,
+                cfm.ChainedOptionLabel,
+                cfm.ChainedOptionKey,
+                cfm.ChainedLanguageKey);
+            byte[] wire = RemotePromptProtocol.EncodeLocalFloatMenuReplay(replay);
+            RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
             scope.CapturedAny = true;
         }
         else if (!scope.CapturedAny && scope.SourceFloatMenu is { } fm)
@@ -347,9 +532,14 @@ public static class RemotePromptBridge
                 fm.ClickCellZ,
                 fm.SelectedPawnIds,
                 fm.OptionLabel,
-                fm.OptionIndex, fm.OptionKey, fm.LanguageKey);
+                fm.OptionIndex,
+                fm.OptionKey,
+                fm.LanguageKey,
+                fm.TargetThingId,
+                fm.ClickX,
+                fm.ClickZ);
             byte[] wire = RemotePromptProtocol.EncodeLocalFloatMenuReplay(replay);
-            RimStreamSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+            RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
             scope.CapturedAny = true;
         }
 
@@ -401,6 +591,7 @@ public static class RemotePromptBridge
         long sessionId = RemotePromptManager.Shared.RegisterFloatMenu(
             scope.PeerId, scope.HostEpoch, scope.MapId, scope.TargetThingIds, actions, nowMs);
         TrackPendingMenuGizmoOrigin(sessionId, scope.SourceGizmo, dtos, optionKeys);
+        TrackPendingMenuFloatMenuOrigin(sessionId, scope.SourceFloatMenu, dtos, optionKeys);
 
         string title = FloatMenuTitleRef(menu) ?? string.Empty;
         bool givesOrders = FloatMenuGivesOrdersRef(menu);
@@ -408,7 +599,7 @@ public static class RemotePromptBridge
         var open = new RemoteFloatMenuOpen(
             scope.HostEpoch, sessionId, scope.MapId, scope.TargetThingIds, title, dtos, givesOrders, vanishDistant);
         byte[] wire = RemotePromptProtocol.EncodeFloatMenuOpen(open);
-        RimStreamSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+        RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
         scope.CapturedAny = true;
         return true;
     }
@@ -448,16 +639,52 @@ public static class RemotePromptBridge
             sampleValues,
             sampleTexts);
         byte[] wire = RemotePromptProtocol.EncodeSliderOpen(open);
-        RimStreamSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+        RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+        scope.CapturedAny = true;
+        return true;
+    }
+
+    private static bool TryCaptureMessageBox(CaptureScope scope, Dialog_MessageBox msgBox)
+    {
+        if (RemotePromptManager.Shared.ActiveHostEpoch != scope.HostEpoch)
+        {
+            scope.CapturedAny = true;
+            return true;
+        }
+
+        Action? btnA = msgBox.buttonAAction ?? msgBox.acceptAction;
+        Action? btnB = msgBox.buttonBAction;
+        Action? cancel = msgBox.cancelAction;
+        bool hasBtnB = !string.IsNullOrEmpty(msgBox.buttonBText) || btnB != null;
+
+        long nowMs = Environment.TickCount64;
+        long sessionId = RemotePromptManager.Shared.RegisterMessageBox(
+            scope.PeerId, scope.HostEpoch, scope.MapId, scope.TargetThingIds, btnA, btnB, cancel, nowMs);
+
+        var open = new RemoteMessageBoxOpen(
+            scope.HostEpoch,
+            sessionId,
+            scope.MapId,
+            scope.TargetThingIds,
+            msgBox.text.RawText ?? msgBox.text.ToString() ?? string.Empty,
+            msgBox.title ?? string.Empty,
+            msgBox.buttonAText ?? string.Empty,
+            msgBox.buttonBText ?? string.Empty,
+            msgBox.buttonADestructive,
+            hasBtnB,
+            cancel != null);
+        byte[] wire = RemotePromptProtocol.EncodeMessageBoxOpen(open);
+        RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
         scope.CapturedAny = true;
         return true;
     }
 
     private static bool TryCaptureActiveMapTargeter(CaptureScope scope)
     {
-        if (scope.MapId < 0) return false;
         var targeter = Find.MapUI?.targeter;
         if (targeter == null || !targeter.IsTargeting) return false;
+        int capturedMapId = Find.CurrentMap?.uniqueID ?? scope.MapId;
+        if (capturedMapId < 0) return false;
 
         var source = targeter.targetingSource;
         var action = TargeterActionRef(targeter);
@@ -478,7 +705,6 @@ public static class RemotePromptBridge
         targeter.targetingSource = null;
         TargeterActionRef(targeter) = null;
 
-        int capturedMapId = scope.MapId;
         void Continuation(int cellX, int cellZ, int targetThingId)
         {
             var liveMap = FindMap(capturedMapId);
@@ -530,11 +756,12 @@ public static class RemotePromptBridge
         var dto = PackTargetingParameters(tp, caster);
         long nowMs = Environment.TickCount64;
         long sessionId = RemotePromptManager.Shared.RegisterMapTarget(
-            scope.PeerId, scope.HostEpoch, scope.MapId, scope.TargetThingIds, Continuation, nowMs);
+            scope.PeerId, scope.HostEpoch, capturedMapId, scope.TargetThingIds, Continuation, nowMs);
 
-        var open = new RemoteMapTargetOpen(scope.HostEpoch, sessionId, scope.MapId, scope.TargetThingIds, dto);
+        var open = new RemoteMapTargetOpen(scope.HostEpoch, sessionId, capturedMapId, scope.TargetThingIds, dto,
+            TargetVisualBridge.Capture(action, caster));
         byte[] wire = RemotePromptProtocol.EncodeMapTargetOpen(open);
-        RimStreamSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+        RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
         scope.CapturedAny = true;
         return true;
     }
@@ -626,17 +853,107 @@ public static class RemotePromptBridge
             originLayerId,
             showCancelButton);
         byte[] wire = RemotePromptProtocol.EncodeWorldTargetOpen(open);
-        RimStreamSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
+        RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
         scope.CapturedAny = true;
     }
 
-    private static Verb? GetAdditionalTargetingVerb(Pawn? pawn, ITargetingSource primarySource)
+    internal static void ApplyActiveMapTarget(
+        Targeter? targeter,
+        Map map,
+        LocalTargetInfo target,
+        Func<ITargetingSource, Map, LocalTargetInfo, LocalTargetInfo>? resolveTarget = null)
+    {
+        if (targeter == null || !targeter.IsTargeting) return;
+
+        var source = targeter.targetingSource;
+        var action = TargeterActionRef(targeter);
+        var parameters = source?.targetParams ?? TargeterParamsRef(targeter);
+        var validator = TargeterValidatorRef(targeter);
+        var actionWhenFinished = TargeterActionWhenFinishedRef(targeter);
+        var sourceGetter = TargeterSourceGetterRef(targeter);
+        var additionalPawns = TargeterAdditionalPawnsRef(targeter) is { Count: > 0 } extraPawns
+            ? new List<Pawn>(extraPawns)
+            : null;
+        bool allowNonSelected = TargeterAllowNonSelectedRef(targeter);
+        bool requiresAvailableVerb = TargeterRequiresAvailableVerbRef(targeter);
+
+        // Detach stage-1 callbacks without invoking finish/cancel hooks so FinishCaptureScope
+        // only captures a genuinely chained stage-2 targeter started by execution below.
+        targeter.targetingSource = null;
+        TargeterActionRef(targeter) = null;
+
+        if (source != null)
+        {
+            if (resolveTarget != null)
+                target = resolveTarget(source, map, target);
+            if (!target.IsValid || !source.ValidateTarget(target, showMessages: false)) return;
+            source.OrderForceTarget(target);
+
+            var nextSource = sourceGetter?.Invoke(target) ?? source.DestinationSelector;
+            if (nextSource != null && !targeter.IsTargeting)
+            {
+                targeter.BeginTargeting(
+                    nextSource,
+                    source,
+                    allowNonSelected,
+                    null,
+                    actionWhenFinished,
+                    requiresAvailableVerb);
+                return;
+            }
+
+            if (additionalPawns != null)
+            {
+                for (int i = 0; i < additionalPawns.Count; i++)
+                {
+                    var extraVerb = GetAdditionalTargetingVerb(additionalPawns[i], source);
+                    if (extraVerb != null && extraVerb.ValidateTarget(target, showMessages: false))
+                        extraVerb.OrderForceTarget(target);
+                }
+            }
+            else if (!source.CasterIsPawn && Find.Selector?.SelectedObjects is { Count: > 0 } selectedObjects)
+            {
+                for (int i = 0; i < selectedObjects.Count; i++)
+                {
+                    if (selectedObjects[i] is Building_Turret turret &&
+                        !ReferenceEquals(turret, source.Caster) &&
+                        turret.Spawned &&
+                        turret.Map == map)
+                    {
+                        turret.OrderAttack(target);
+                    }
+                }
+            }
+
+            if (!targeter.IsTargeting)
+                actionWhenFinished?.Invoke();
+        }
+        else if (action != null)
+        {
+            if (parameters == null || !parameters.CanTarget(target.ToTargetInfo(map))) return;
+            if (validator != null && !validator(target)) return;
+            action(target);
+            if (!targeter.IsTargeting)
+                actionWhenFinished?.Invoke();
+        }
+    }
+
+    internal static Verb? GetAdditionalTargetingVerb(Pawn? pawn, ITargetingSource primarySource)
     {
         if (pawn == null || primarySource.GetVerb is not { } refVerb) return null;
         var eqVerbs = pawn.equipment?.AllEquipmentVerbs;
         if (eqVerbs != null)
         {
             foreach (var v in eqVerbs)
+            {
+                if (v?.verbProps == refVerb.verbProps && v.Available())
+                    return v;
+            }
+        }
+        var apVerbs = pawn.apparel?.AllApparelVerbs;
+        if (apVerbs != null)
+        {
+            foreach (var v in apVerbs)
             {
                 if (v?.verbProps == refVerb.verbProps && v.Available())
                     return v;
@@ -845,7 +1162,7 @@ public static class RemotePromptBridge
         if (!RemotePromptProtocol.TryPeekKind(payload, out var kind)) return;
 
         long nowMs = Environment.TickCount64;
-        long activeEpoch = RimStreamSession.HostEpoch;
+        long activeEpoch = RimCoopSession.HostEpoch;
         if (activeEpoch <= 0) return;
 
         if (kind == RemotePromptKind.FloatMenuSelect &&
@@ -853,11 +1170,12 @@ public static class RemotePromptBridge
         {
             if (menuReply.HostEpoch != activeEpoch) return;
             var chainedGizmo = TryConsumeChainedMenuGizmoOrigin(menuReply.PromptSessionId, menuReply.OptionIndex);
+            var chainedFloatMenu = TryConsumeChainedMenuFloatMenuOrigin(menuReply.PromptSessionId, menuReply.OptionIndex);
             if (!RemotePromptManager.Shared.TryConsumeFloatMenu(peerId, menuReply, nowMs, out var target, out var action) ||
                 action == null)
                 return;
 
-            ExecuteWithTargetContext(peerId, activeEpoch, target, action, chainedGizmo);
+            ExecuteWithTargetContext(peerId, activeEpoch, target, action, chainedGizmo, chainedFloatMenu);
             return;
         }
 
@@ -880,6 +1198,8 @@ public static class RemotePromptBridge
             if (!RemotePromptManager.Shared.TryConsumeMapTarget(peerId, mapReply, nowMs, out var target, out var confirmTarget) ||
                 confirmTarget == null)
                 return;
+            if (!MirrorInteractionGuard.CanPeerTargetOnHost(peerId, target.MapId, mapReply.CellX, mapReply.CellZ, mapReply.TargetThingId))
+                return;
 
             ExecuteWithTargetContext(
                 peerId,
@@ -896,12 +1216,32 @@ public static class RemotePromptBridge
             if (!RemotePromptManager.Shared.TryConsumeWorldTarget(peerId, worldReply, nowMs, out var target, out var confirmWorld) ||
                 confirmWorld == null)
                 return;
+            if (worldReply.WorldObjectId >= 0)
+            {
+                var targetWo = EntityLookup.FindUniqueWorldObject(worldReply.WorldObjectId);
+                if (targetWo != null && !MirrorInteractionGuard.CanPeerMutateWorldObjectOnHost(peerId, targetWo))
+                {
+                    MirrorCompatibilityRegistry.RecordHostRejectedWrite(peerId);
+                    return;
+                }
+            }
 
             ExecuteWithTargetContext(
                 peerId,
                 activeEpoch,
                 target,
                 () => confirmWorld(worldReply.TileId, worldReply.LayerId, worldReply.WorldObjectId));
+            return;
+        }
+
+        if (kind == RemotePromptKind.MessageBoxResponse &&
+            RemotePromptProtocol.TryDecodeMessageBoxResponse(payload, out var boxReply))
+        {
+            if (boxReply.HostEpoch != activeEpoch) return;
+            if (!RemotePromptManager.Shared.TryConsumeMessageBox(peerId, boxReply, nowMs, out var target, out var action))
+                return;
+            if (action != null)
+                ExecuteWithTargetContext(peerId, activeEpoch, target, action);
         }
     }
 
@@ -910,8 +1250,53 @@ public static class RemotePromptBridge
         long hostEpoch,
         PromptTargetContext target,
         Action callback,
-        GizmoInvokePayload? sourceGizmo = null)
+        GizmoInvokePayload? sourceGizmo = null,
+        ChainedFloatMenuOrigin? chainedFloatMenu = null)
     {
+        if (target.MapId < 0)
+        {
+            if (peerId > 0 && target.TargetThingIds.Length > 0)
+            {
+                for (int i = 0; i < target.TargetThingIds.Length; i++)
+                {
+                    var wo = EntityLookup.FindUniqueWorldObject(target.TargetThingIds[i]);
+                    if (wo != null && !MirrorInteractionGuard.CanPeerMutateWorldObjectOnHost(peerId, wo))
+                    {
+                        MirrorCompatibilityRegistry.RecordHostRejectedWrite(peerId);
+                        return;
+                    }
+                }
+            }
+            try
+            {
+                // Isolate Host Selector, DesignatorManager, Targeter, currentMapIndex, CameraDriver & WorldRenderMode
+                // so world-to-map landing continuations (e.g. MapParent "LandInExistingMap") never interfere with Host UI.
+                using var maplessCtx = RemoteActionContext.EnterMapless();
+                using var remoteTradeScope = ColonyStateSync.EnterRemoteTradeOrderScope(peerId);
+                var captureScope = EnterHostCapture(peerId, hostEpoch, -1, target.TargetThingIds, sourceGizmo: sourceGizmo, chainedFloatMenu: chainedFloatMenu);
+                try
+                {
+                    callback();
+                }
+                finally
+                {
+                    FinishCaptureScope(captureScope);
+                }
+
+                if (!LastCaptureIntercepted)
+                {
+                    if (target.TargetThingIds.Length > 0)
+                        MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+                    MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"[RimCoop.Commands] Mapless remote prompt callback from peer {peerId} failed: {ex.Message}");
+            }
+            return;
+        }
+
         var map = FindMap(target.MapId);
         if (map == null) return;
 
@@ -920,7 +1305,14 @@ public static class RemotePromptBridge
         {
             var t = FindThingOnMap(map, target.TargetThingIds[i]);
             if (t != null && t.Spawned)
+            {
+                if (peerId > 0 && !MirrorInteractionGuard.CanPeerMutateEntityOnHost(peerId, t))
+                {
+                    MirrorCompatibilityRegistry.RecordHostRejectedWrite(peerId);
+                    return;
+                }
                 things.Add(t);
+            }
         }
 
         try
@@ -933,7 +1325,7 @@ public static class RemotePromptBridge
                 prevJobIds[i] = things[i] is Pawn pBefore ? (pBefore.CurJob?.loadID ?? -1) : -1;
 
             using var remoteTradeScope = ColonyStateSync.EnterRemoteTradeOrderScope(peerId);
-            var captureScope = EnterHostCapture(peerId, hostEpoch, map.uniqueID, target.TargetThingIds, sourceGizmo: sourceGizmo);
+            var captureScope = EnterHostCapture(peerId, hostEpoch, map.uniqueID, target.TargetThingIds, sourceGizmo: sourceGizmo, chainedFloatMenu: chainedFloatMenu);
             try
             {
                 callback();
@@ -967,7 +1359,7 @@ public static class RemotePromptBridge
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Commands] Remote prompt callback from peer {peerId} failed: {ex.Message}");
+            Log.Warning($"[RimCoop.Commands] Remote prompt callback from peer {peerId} failed: {ex.Message}");
         }
     }
 
@@ -1022,29 +1414,140 @@ public static class RemotePromptBridge
         {
             if (menuReplay.HostEpoch != expectedHostEpoch) return;
             ReplayLocalFloatMenuOnClient(menuReplay);
+            return;
+        }
+
+        if (kind == RemotePromptKind.MessageBoxOpen &&
+            RemotePromptProtocol.TryDecodeMessageBoxOpen(payload, out var boxOpen) && boxOpen != null)
+        {
+            if (boxOpen.HostEpoch != expectedHostEpoch) return;
+            ShowClientMessageBox(boxOpen);
+            return;
+        }
+
+        if (kind == RemotePromptKind.CameraJump &&
+            RemotePromptProtocol.TryDecodeCameraJump(payload, out var camJump))
+        {
+            if (camJump.HostEpoch != expectedHostEpoch) return;
+            ApplyClientCameraJump(camJump);
+        }
+    }
+
+    private static void ApplyClientCameraJump(in RemoteCameraJump jump)
+    {
+        GlobalTargetInfo target = GlobalTargetInfo.Invalid;
+        switch (jump.TargetKind)
+        {
+            case 0: // Thing on Map
+            {
+                var map = FindMap(jump.MapId);
+                if (map == null) return;
+                var thing = FindThingOnMap(map, jump.ThingId);
+                if (thing != null && thing.Spawned)
+                {
+                    target = new GlobalTargetInfo(thing);
+                }
+                else
+                {
+                    var cell = new IntVec3(jump.CellX, 0, jump.CellZ);
+                    if (cell.InBounds(map))
+                        target = new GlobalTargetInfo(cell, map);
+                }
+                break;
+            }
+            case 1: // Map Cell
+            {
+                var map = FindMap(jump.MapId);
+                if (map == null) return;
+                var cell = new IntVec3(jump.CellX, 0, jump.CellZ);
+                if (cell.InBounds(map))
+                    target = new GlobalTargetInfo(cell, map);
+                break;
+            }
+            case 2: // WorldObject
+            {
+                var wo = EntityLookup.FindUniqueWorldObject(jump.WorldObjectId);
+                if (wo != null && wo.Spawned)
+                    target = new GlobalTargetInfo(wo);
+                break;
+            }
+            case 3: // World Tile
+            {
+                var tile = new PlanetTile(jump.TileId, jump.LayerId);
+                if (tile.Valid)
+                    target = new GlobalTargetInfo(tile);
+                break;
+            }
+        }
+
+        if (!target.IsValid) return;
+        if (jump.IsSelect)
+        {
+            CameraJumper.TrySelect(target);
+        }
+        else
+        {
+            var mode = jump.MovementMode == (byte)CameraJumper.MovementMode.Cut
+                ? CameraJumper.MovementMode.Cut
+                : CameraJumper.MovementMode.Pan;
+            CameraJumper.TryJump(target, mode);
         }
     }
 
     private static void ReplayLocalGizmoOnClient(RemoteLocalGizmoReplay replay)
     {
-        var map = FindMap(replay.MapId);
-        if (map == null || Find.CurrentMap != map) return;
         if (replay.SelectedThingIds == null || replay.SelectedThingIds.Length == 0) return;
-
-        var primaryThing = FindThingOnMap(map, replay.SelectedThingIds[0]);
-        if (primaryThing == null || !primaryThing.Spawned) return;
 
         var request = new GizmoInvokePayload(replay.HostEpoch, replay.MapId, 1, replay.SelectedThingIds,
             replay.GizmoTypeName, replay.GizmoLabel, replay.GizmoOrder, false, 0, 0, -1,
             CommandKey: replay.CommandKey, LanguageKey: replay.LanguageKey);
-        var matched = NativeUniversalExecutors.MatchIdentifiedCommand(
-            primaryThing.GetGizmos().Where(g => g is not Designator), request);
-        if (matched == null || matched.Disabled) return;
+
+        var matchedCmds = new List<Command>(replay.SelectedThingIds.Length);
+        if (replay.MapId < 0)
+        {
+            // World-object gizmo replay across all selected WorldObjects (MapId == -1)
+            var allWo = Find.WorldObjects?.AllWorldObjects;
+            if (allWo == null) return;
+            for (int s = 0; s < replay.SelectedThingIds.Length; s++)
+            {
+                int wantId = replay.SelectedThingIds[s];
+                for (int i = 0; i < allWo.Count; i++)
+                {
+                    var wo = allWo[i];
+                    if (wo != null && wo.ID == wantId && !wo.Destroyed)
+                    {
+                        var cmd = NativeUniversalExecutors.MatchIdentifiedCommand(
+                            wo.GetGizmos().Where(g => g is not Designator), request);
+                        if (cmd != null && !cmd.Disabled)
+                            matchedCmds.Add(cmd);
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            var map = FindMap(replay.MapId);
+            if (map == null || Find.CurrentMap != map) return;
+
+            for (int s = 0; s < replay.SelectedThingIds.Length; s++)
+            {
+                var thing = FindThingOnMap(map, replay.SelectedThingIds[s]);
+                if (thing == null || !thing.Spawned) continue;
+                var cmd = NativeUniversalExecutors.MatchIdentifiedCommand(
+                    thing.GetGizmos().Where(g => g is not Designator), request);
+                if (cmd != null && !cmd.Disabled)
+                    matchedCmds.Add(cmd);
+            }
+        }
+        if (matchedCmds.Count == 0) return;
+        var matched = matchedCmds[0];
 
         using var localScope = UniversalIntentPatches.EnterLocalGizmoReplay();
         try
         {
-            if (replay.IsRightClick)
+            var input = new Event { type = EventType.Used, button = replay.IsRightClick ? 1 : 0 };
+            if (replay.IsRightClick && (replay.RightClickOptionIndex >= 0 || !string.IsNullOrEmpty(replay.RightClickOptionLabel)))
             {
                 var options = matched.RightClickFloatMenuOptions?.Where(o => o != null).ToList();
                 if (options == null || options.Count == 0) return;
@@ -1063,7 +1566,8 @@ public static class RemotePromptBridge
                 var wins = Find.WindowStack?.Windows;
                 int countBefore = wins?.Count ?? 0;
                 FloatMenu? transientMenu = null;
-                matched.ProcessInput(new Event { type = EventType.Used });
+                if (!NativeUniversalExecutors.ReplayGroup(matchedCmds, input))
+                    matched.ProcessInput(input);
                 if (wins != null)
                 {
                     for (int i = wins.Count - 1; i >= Math.Max(0, countBefore); i--)
@@ -1094,12 +1598,13 @@ public static class RemotePromptBridge
             }
             else
             {
-                matched.ProcessInput(new Event { type = EventType.Used });
+                if (!NativeUniversalExecutors.ReplayGroup(matchedCmds, input))
+                    matched.ProcessInput(input);
             }
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Commands] LocalGizmoReplay '{replay.GizmoLabel}' on client failed: {ex.Message}");
+            Log.Warning($"[RimCoop.Commands] LocalGizmoReplay '{replay.GizmoLabel}' on client failed: {ex.Message}");
         }
     }
 
@@ -1123,18 +1628,51 @@ public static class RemotePromptBridge
         using var localScope = UniversalIntentPatches.EnterLocalGizmoReplay();
         try
         {
-            var options = FloatMenuMakerMap.GetOptions(pawns, cell.ToVector3Shifted(), out _);
-            if (options == null || options.Count == 0) return;
-
-            var matched = IntentIdentity.MatchOption(options, replay.OptionLabel, replay.OptionKey, replay.LanguageKey);
+            var matched = NativeUniversalExecutors.ResolveFloatMenuOptionWithFallback(
+                map, pawns, cell, replay.TargetThingId, replay.ClickX, replay.ClickZ,
+                replay.OptionLabel, replay.OptionKey, replay.LanguageKey, replay.OptionIndex);
             if (matched != null && !matched.Disabled && matched.action != null)
             {
-                matched.action();
+                if (replay.ChainedOptionIndex >= 0 || !string.IsNullOrEmpty(replay.ChainedOptionLabel))
+                {
+                    var wins = Find.WindowStack?.Windows;
+                    int countBefore = wins?.Count ?? 0;
+                    FloatMenu? transientMenu = null;
+                    matched.action();
+                    if (wins != null)
+                    {
+                        for (int i = wins.Count - 1; i >= Math.Max(0, countBefore); i--)
+                        {
+                            if (wins[i] is FloatMenu fm)
+                            {
+                                transientMenu = fm;
+                                break;
+                            }
+                        }
+                    }
+                    if (transientMenu != null)
+                    {
+                        var rawOpts = FloatMenuOptionsRef(transientMenu);
+                        transientMenu.Close(doCloseSound: false);
+                        var chosen = SelectChainedFloatMenuOption(
+                            rawOpts,
+                            replay.ChainedOptionIndex,
+                            replay.ChainedOptionLabel,
+                            replay.ChainedOptionKey,
+                            replay.ChainedLanguageKey);
+                        if (chosen != null && !chosen.Disabled && chosen.action != null)
+                            chosen.action();
+                    }
+                }
+                else
+                {
+                    matched.action();
+                }
             }
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Commands] LocalFloatMenuReplay '{replay.OptionLabel}' on client failed: {ex.Message}");
+            Log.Warning($"[RimCoop.Commands] LocalFloatMenuReplay '{replay.OptionLabel}' on client failed: {ex.Message}");
         }
     }
 
@@ -1224,6 +1762,16 @@ public static class RemotePromptBridge
 
         if (options.Count == 0) return;
 
+        // Replace any previously open remote FloatMenu so duplicate/stale menus never stack on WindowStack.
+        if (Find.WindowStack?.Windows is { Count: > 0 } existingWindows)
+        {
+            for (int i = existingWindows.Count - 1; i >= 0; i--)
+            {
+                if (existingWindows[i] is ClientRemoteFloatMenu stale)
+                    Find.WindowStack.TryRemove(stale, doCloseSound: false);
+            }
+        }
+
         var menu = new ClientRemoteFloatMenu(
             options,
             open.Title,
@@ -1245,34 +1793,84 @@ public static class RemotePromptBridge
         Find.WindowStack?.Add(dialog);
     }
 
+    private static void ShowClientMessageBox(RemoteMessageBoxOpen open)
+    {
+        bool responded = false;
+        void SendChoice(byte choice)
+        {
+            if (responded || CoopPresenceManager.IsLocalSpectator) return;
+            if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != open.HostEpoch)
+                return;
+            byte[] wire = RemotePromptProtocol.EncodeMessageBoxResponse(
+                new RemoteMessageBoxResponse(open.HostEpoch, open.PromptSessionId, choice));
+            if (RimCoopSession.TrySendToHost(PacketType.RemotePromptSync, wire))
+            {
+                responded = true;
+            }
+            else
+            {
+                NotifyRemotePromptSendFailed();
+            }
+        }
+
+        Action accept = () => SendChoice(0);
+        Action? btnB = open.HasButtonB ? () => SendChoice(1) : null;
+        Action cancel = () => SendChoice(2);
+        var box = new Dialog_MessageBox(
+            open.Text,
+            string.IsNullOrEmpty(open.ButtonAText) ? null : open.ButtonAText,
+            accept,
+            open.HasButtonB ? (string.IsNullOrEmpty(open.ButtonBText) ? "GoBack".Translate().ToString() : open.ButtonBText) : null,
+            btnB,
+            string.IsNullOrEmpty(open.Title) ? null : open.Title,
+            open.ButtonADestructive,
+            acceptAction: accept,
+            cancelAction: cancel);
+        MirrorSyncRuntime.RunAsRemoteApply(() => Find.WindowStack?.Add(box));
+    }
+
     private static void SendFloatMenuSelect(long hostEpoch, long promptSessionId, int optionIndex)
     {
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch != hostEpoch)
+        if (CoopPresenceManager.IsLocalSpectator)
             return;
-        ClearSelectedInspectSuppression();
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != hostEpoch)
+            return;
         var reply = new RemoteFloatMenuSelect(hostEpoch, promptSessionId, optionIndex);
-        RimStreamSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeFloatMenuSelect(reply));
+        if (RimCoopSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeFloatMenuSelect(reply)))
+            ClearSelectedInspectSuppression();
+        else
+            NotifyRemotePromptSendFailed();
     }
 
     private static void SendSliderConfirm(long hostEpoch, long promptSessionId, int value)
     {
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch != hostEpoch)
+        if (CoopPresenceManager.IsLocalSpectator)
             return;
-        ClearSelectedInspectSuppression();
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != hostEpoch)
+            return;
         var reply = new RemoteSliderConfirm(hostEpoch, promptSessionId, value);
-        RimStreamSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeSliderConfirm(reply));
+        if (RimCoopSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeSliderConfirm(reply)))
+            ClearSelectedInspectSuppression();
+        else
+            NotifyRemotePromptSendFailed();
     }
 
     private static void ShowClientMapTargeter(RemoteMapTargetOpen open)
     {
         var map = FindMap(open.MapId);
-        if (map == null || Find.CurrentMap != map) return;
+        if (map == null) return;
+        if (Find.CurrentMap != map && Current.Game != null)
+            Current.Game.CurrentMap = map;
+        if (RimWorld.Planet.WorldRendererUtility.WorldSelected)
+            CameraJumper.TryHideWorld();
 
         var tp = UnpackTargetingParameters(open.Params, map, out var caster);
-        Find.Targeter?.BeginTargeting(
-            tp,
-            target => SendMapTargetConfirm(open.HostEpoch, open.PromptSessionId, target),
-            caster);
+        void Confirm(LocalTargetInfo target) => SendMapTargetConfirm(open.HostEpoch, open.PromptSessionId, target);
+        if (TargetVisualBridge.Resolve(open.Visual, caster, map) is { } preview)
+            Find.Targeter?.BeginTargeting(tp, Confirm, preview.Highlight, null, caster,
+                onGuiAction: preview.Label, onUpdateAction: preview.Update);
+        else
+            Find.Targeter?.BeginTargeting(tp, Confirm, caster);
     }
 
     private static void ShowClientWorldTargeter(RemoteWorldTargetOpen open)
@@ -1282,11 +1880,7 @@ public static class RemotePromptBridge
             ? new PlanetTile(open.OriginTileId, Math.Max(0, open.OriginLayerId))
             : null;
         Find.WorldTargeter?.BeginTargeting(
-            target =>
-            {
-                SendWorldTargetConfirm(open.HostEpoch, open.PromptSessionId, target);
-                return true;
-            },
+            target => SendWorldTargetConfirm(open.HostEpoch, open.PromptSessionId, target),
             open.CanTargetTiles,
             null,
             open.CloseWorldTabWhenFinished,
@@ -1299,24 +1893,55 @@ public static class RemotePromptBridge
 
     private static void SendMapTargetConfirm(long hostEpoch, long promptSessionId, LocalTargetInfo target)
     {
-        if (!target.IsValid || !MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch != hostEpoch)
+        if (CoopPresenceManager.IsLocalSpectator)
             return;
-        ClearSelectedInspectSuppression();
+        if (!target.IsValid || !MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != hostEpoch)
+            return;
         int thingId = target.HasThing && target.Thing != null ? target.Thing.thingIDNumber : -1;
+        int mapId = Find.CurrentMap?.uniqueID ?? -1;
+        if (!MirrorInteractionGuard.ShouldAllowClientMapTargetConfirmation(mapId, target.Cell.x, target.Cell.z, thingId))
+            return;
         var reply = new RemoteMapTargetConfirm(hostEpoch, promptSessionId, target.Cell.x, target.Cell.z, thingId);
-        RimStreamSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeMapTargetConfirm(reply));
+        if (RimCoopSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeMapTargetConfirm(reply)))
+            ClearSelectedInspectSuppression();
+        else
+            NotifyRemotePromptSendFailed();
     }
 
-    private static void SendWorldTargetConfirm(long hostEpoch, long promptSessionId, GlobalTargetInfo target)
+    private static bool SendWorldTargetConfirm(long hostEpoch, long promptSessionId, GlobalTargetInfo target)
     {
-        if (!target.IsValid || !MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch != hostEpoch)
-            return;
-        ClearSelectedInspectSuppression();
+        if (CoopPresenceManager.IsLocalSpectator)
+            return false;
+        if (!target.IsValid || !MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != hostEpoch)
+            return false;
+        if (target.HasWorldObject && target.WorldObject != null)
+        {
+            var woDec = MirrorInteractionGuard.EvaluateClientWorldObject(target.WorldObject);
+            if (!woDec.CanMutate)
+            {
+                MirrorInteractionGuard.NotifyBlockedOnce(woDec.LocalizedReason);
+                return false;
+            }
+        }
         int woId = target.HasWorldObject && target.WorldObject != null ? target.WorldObject.ID : -1;
         int tileId = target.Tile.Valid ? target.Tile.tileId : -1;
         int layerId = target.Tile.Valid && Find.World?.grid != null ? (target.Tile.Layer?.LayerID ?? 0) : 0;
         var reply = new RemoteWorldTargetConfirm(hostEpoch, promptSessionId, tileId, layerId, woId);
-        RimStreamSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeWorldTargetConfirm(reply));
+        if (RimCoopSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeWorldTargetConfirm(reply)))
+        {
+            ClearSelectedInspectSuppression();
+            return true;
+        }
+        NotifyRemotePromptSendFailed();
+        return false;
+    }
+
+    private static void NotifyRemotePromptSendFailed()
+    {
+        if (CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null)
+            return;
+        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
     }
 
     private static void ClearSelectedInspectSuppression()

@@ -1,4 +1,4 @@
-"""Run RimStream's offline suites, retaining isolated logs and machine-readable evidence."""
+"""Run RimCoop's offline suites, retaining isolated logs and machine-readable evidence."""
 import argparse
 import hashlib
 import json
@@ -11,7 +11,8 @@ import time
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
-DLL = ROOT / "1.7/Assemblies/RimStream.dll"
+BRIDGE_TOOLS = ROOT.parent / "rimdevtools/bridge-tools/RimUiAutomation.BridgeTools"
+DLL = ROOT / "1.7/Assemblies/RimCoop.dll"
 PROJECTS = {p.stem.removesuffix("Checks"): p for p in sorted((ROOT / "Tests").rglob("*Checks.csproj"))
             if not {"bin", "obj"}.intersection(p.relative_to(ROOT).parts)}
 EXPECTED = {"Command", "Gameplay", "Native", "Mirror", "Net", "Sync", "UiBridgeTools", "Universal"}
@@ -23,9 +24,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 def sources():
-    return {str(p.relative_to(ROOT)): digest(p) for base in ("Source", "Tests", "Tools/RimUiAutomation.BridgeTools")
-            for p in sorted((ROOT/base).rglob("*")) if p.suffix in (".cs", ".csproj", ".py")
-            and not {"bin", "obj", "__pycache__"}.intersection(p.relative_to(ROOT).parts)}
+    entries = {str(p.relative_to(ROOT)): digest(p) for base in ("Source", "Tests")
+               for p in sorted((ROOT/base).rglob("*")) if p.suffix in (".cs", ".csproj", ".py")
+               and not {"bin", "obj", "__pycache__"}.intersection(p.relative_to(ROOT).parts)}
+    for p in sorted(BRIDGE_TOOLS.rglob("*")):
+        if p.suffix in (".cs", ".csproj", ".py") and not {"bin", "obj", "__pycache__"}.intersection(p.relative_to(BRIDGE_TOOLS).parts):
+            entries[f"bridge-tools/RimUiAutomation.BridgeTools/{p.relative_to(BRIDGE_TOOLS).as_posix()}"] = digest(p)
+    return entries
 
 def parse(text):
     cases = []
@@ -84,7 +89,7 @@ def main():
         flags = ["-warnaserror"] if strict else []
         return step("build-"+project.stem, ["dotnet","build",str(project.relative_to(ROOT)),"-c","Release","-v","quiet",*flags])[0]
 
-    if not build(ROOT / "Source/RimStream.csproj", True):
+    if not build(ROOT / "Source/RimCoop.csproj", True):
         report["dllSha256"] = digest(DLL)
         game = Path(os.environ.get("RimWorldDir") or r"D:\Steam\steamapps\common\RimWorld")
         if (game / "Version.txt").exists():
@@ -97,7 +102,7 @@ def main():
                 continue
             test = proj.parent / "bin/Release/net10.0" / (proj.stem+".dll")
             if digest(DLL) != report["dllSha256"] or (name == "Universal" and
-                    digest(test.with_name("RimStream.dll")) != report["dllSha256"]):
+                    digest(test.with_name("RimCoop.dll")) != report["dllSha256"]):
                 report["errors"].append(name + ": binary changed")
                 break
             entry["sha256"] = digest(test)

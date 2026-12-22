@@ -1,14 +1,14 @@
 using System.Reflection;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Unified Harmony interception &amp; Host/Client execution for:
@@ -23,8 +23,19 @@ public static class RenameAndAnimalSync
 {
     private static readonly FieldInfo? NamePawn_PawnField =
         typeof(Dialog_NamePawn).GetField("pawn", BindingFlags.Instance | BindingFlags.NonPublic);
+    private sealed record NamePawnOpenSnapshot(
+        Name? InitialName,
+        string InitialTitle,
+        int InitialBabyNamingDeadline);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Window, NamePawnOpenSnapshot> NamePawnSnapshots = new();
     private static readonly FieldInfo? NameGravship_EngineField =
         typeof(Dialog_NamePlayerGravship).GetField("engine", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CreateStorageGroup_BuildingField =
+        typeof(Dialog_RenameBuildingStorage_CreateNew).GetField("building", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? Plan_IdField =
+        typeof(Plan).GetField("ID", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly MethodInfo? Plan_ColorSetterMethod =
+        typeof(Plan).GetProperty(nameof(Plan.Color), BindingFlags.Instance | BindingFlags.Public)?.GetSetMethod(nonPublic: true);
     private static readonly PropertyInfo? ColumnDesignator_TypeProp =
         typeof(PawnColumnWorker_Designator).GetProperty("DesignationType", BindingFlags.Instance | BindingFlags.NonPublic);
 
@@ -60,6 +71,15 @@ public static class RenameAndAnimalSync
                 postfix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(NamePlayerGravship_Postfix)));
         }
 
+        var createStorageGroup = AccessTools.DeclaredMethod(typeof(Dialog_RenameBuildingStorage_CreateNew), "OnRenamed", new[] { typeof(string) });
+        if (createStorageGroup != null)
+        {
+            harmony.Patch(
+                createStorageGroup,
+                prefix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(CreateStorageGroup_OnRenamed_Prefix)),
+                postfix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(CreateStorageGroup_OnRenamed_Postfix)));
+        }
+
         // ---- Item 35: Animals & Wildlife Table Columns ----
         // Master via UniversalActionRelay; FollowDrafted/FollowFieldwork via UniversalPawnTableSync.
         var setMaster = AccessTools.PropertySetter(typeof(Pawn_PlayerSettings), nameof(Pawn_PlayerSettings.Master));
@@ -80,6 +100,33 @@ public static class RenameAndAnimalSync
             nameof(CompAutoCut.DesignatePlantsToCut),
             Type.EmptyTypes,
             RelayMode.HostOnly);
+
+        // ---- RimWorld 1.7 Plan gizmo mutations (Delete / Hidden / Change Color) ----
+        var planDelete = AccessTools.DeclaredMethod(typeof(Plan), nameof(Plan.Delete), new[] { typeof(bool) });
+        if (planDelete != null)
+        {
+            harmony.Patch(
+                planDelete,
+                prefix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(Plan_Delete_Prefix)),
+                postfix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(Plan_Mutated_HostPostfix)));
+        }
+
+        var planSetHidden = AccessTools.PropertySetter(typeof(Plan), nameof(Plan.Hidden));
+        if (planSetHidden != null)
+        {
+            harmony.Patch(
+                planSetHidden,
+                prefix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(Plan_SetHidden_Prefix)),
+                postfix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(Plan_Mutated_HostPostfix)));
+        }
+
+        if (Plan_ColorSetterMethod != null)
+        {
+            harmony.Patch(
+                Plan_ColorSetterMethod,
+                prefix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(Plan_SetColor_Prefix)),
+                postfix: new HarmonyMethod(typeof(RenameAndAnimalSync), nameof(Plan_Mutated_HostPostfix)));
+        }
     }
 
     internal static bool TryApplyAction(in ColonyStateActionPayload act, bool isHost)
@@ -102,7 +149,18 @@ public static class RenameAndAnimalSync
 
     // ==================== Item 34: Rename & Naming ====================
 
-    private static bool HandleRenameDialogClose(Window window, bool isClient)
+    internal static void CaptureNamePawnSnapshot(Window? window)
+    {
+        if (window is not Dialog_NamePawn namePawnDlg || NamePawn_PawnField?.GetValue(namePawnDlg) is not Pawn pawn)
+            return;
+        NamePawnSnapshots.Remove(window);
+        NamePawnSnapshots.Add(window, new NamePawnOpenSnapshot(
+            pawn.Name,
+            pawn.story?.Title ?? string.Empty,
+            pawn.babyNamingDeadline));
+    }
+
+    internal static bool HandleRenameDialogClose(Window window, bool isClient)
     {
         if (TryExtractDialogRename(window, out var renaming, out var curName) &&
             renaming != null && !string.IsNullOrEmpty(curName) &&
@@ -117,10 +175,25 @@ public static class RenameAndAnimalSync
 
         if (window is Dialog_NamePawn namePawnDlg && NamePawn_PawnField?.GetValue(namePawnDlg) is Pawn pawn && pawn.Name != null)
         {
+            string title = pawn.story?.Title ?? string.Empty;
+            bool babyNamingCleared = false;
+            if (NamePawnSnapshots.TryGetValue(window, out var snap))
+            {
+                NamePawnSnapshots.Remove(window);
+                bool nameUnchanged = Equals(snap.InitialName, pawn.Name);
+                bool titleUnchanged = string.Equals(snap.InitialTitle, title, StringComparison.Ordinal);
+                babyNamingCleared = snap.InitialBabyNamingDeadline != -1 && pawn.babyNamingDeadline == -1;
+                if (nameUnchanged && titleUnchanged && !babyNamingCleared)
+                    return true;
+            }
+            else if (pawn.babyNamingDeadline == -1)
+            {
+                // Fallback if dialog snapshot was unavailable: check whether accept cleared baby naming only below.
+            }
+
             int mapId = pawn.MapHeld?.uniqueID ?? -1;
             string kindTag;
             string payload;
-            string title = pawn.story?.Title ?? string.Empty;
             if (pawn.Name is NameTriple nt)
             {
                 kindTag = "Triple";
@@ -135,7 +208,14 @@ public static class RenameAndAnimalSync
             {
                 return true;
             }
-            UniversalConfigDialogRelay.EmitStateAction(isClient, mapId, ColonyStateActionKind.RenamePawn, pawn.thingIDNumber, 0, kindTag, payload);
+            UniversalConfigDialogRelay.EmitStateAction(
+                isClient,
+                mapId,
+                ColonyStateActionKind.RenamePawn,
+                pawn.thingIDNumber,
+                babyNamingCleared ? 1 : 0,
+                kindTag,
+                payload);
             return true;
         }
 
@@ -155,7 +235,34 @@ public static class RenameAndAnimalSync
         if (!ColonyStateSync.CanBroadcastFromHost) return;
         if (NameGravship_EngineField?.GetValue(__instance) is not Building_GravEngine engine || string.IsNullOrEmpty(s)) return;
         ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch, engine.MapHeld?.uniqueID ?? -1, 0, ColonyStateActionKind.RenameTarget, engine.thingIDNumber, 0, "GravEngine", s));
+            RimCoopSession.HostEpoch, engine.MapHeld?.uniqueID ?? -1, 0, ColonyStateActionKind.RenameTarget, engine.thingIDNumber, 0, "GravEngine", s));
+    }
+
+    private static bool CreateStorageGroup_OnRenamed_Prefix(Dialog_RenameBuildingStorage_CreateNew __instance, string name)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror) return true;
+        if (CreateStorageGroup_BuildingField?.GetValue(__instance) is not IStorageGroupMember member ||
+            member is not Thing buildingThing || buildingThing.Map == null || string.IsNullOrEmpty(name))
+            return false;
+
+        ColonyStateSync.SendClientStateAction(
+            buildingThing.Map.uniqueID,
+            ColonyStateActionKind.RenameTarget,
+            buildingThing.thingIDNumber,
+            0,
+            "StorageGroupCreateNew",
+            name);
+        return false;
+    }
+
+    private static void CreateStorageGroup_OnRenamed_Postfix(Dialog_RenameBuildingStorage_CreateNew __instance)
+    {
+        if (!ColonyStateSync.CanBroadcastFromHost) return;
+        if (CreateStorageGroup_BuildingField?.GetValue(__instance) is IStorageGroupMember member && member.Map != null)
+        {
+            MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(member.Map, MapSubstateKind.StorageGroups);
+            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+        }
     }
 
     private static bool ApplyRenameTarget(in ColonyStateActionPayload act)
@@ -230,6 +337,64 @@ public static class RenameAndAnimalSync
                 return false;
             }
 
+            case "StorageGroup":
+            {
+                var map = ColonyStateSync.FindMap(act.MapId);
+                var groups = map?.storageGroups?.StorageGroupsForReading;
+                if (groups == null) return false;
+                for (int i = 0; i < groups.Count; i++)
+                {
+                    if (groups[i] != null && groups[i].loadID == act.TargetId)
+                    {
+                        groups[i].RenamableLabel = newName;
+                        if (RimCoopSession.IsHost)
+                        {
+                            MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(map!, MapSubstateKind.StorageGroups);
+                            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            case "StorageGroupCreateNew":
+            {
+                if (!RimCoopSession.IsHost) return false;
+                var map = ColonyStateSync.FindMap(act.MapId);
+                if (map?.storageGroups == null) return false;
+                if (ColonyStateSync.FindThingOnMap(map, act.TargetId) is not IStorageGroupMember member) return false;
+                var group = map.storageGroups.NewGroup();
+                group.RenamableLabel = newName;
+                group.InitFrom(member);
+                member.SetStorageGroup(group);
+                MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(map, MapSubstateKind.StorageGroups);
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                return true;
+            }
+
+            case "Plan":
+            {
+                var map = ColonyStateSync.FindMap(act.MapId);
+                var plans = map?.planManager?.AllPlans;
+                if (plans == null || Plan_IdField == null) return false;
+                for (int i = 0; i < plans.Count; i++)
+                {
+                    var p = plans[i];
+                    if (p != null && Plan_IdField.GetValue(p) is int pid && pid == act.TargetId)
+                    {
+                        p.RenamableLabel = newName;
+                        if (RimCoopSession.IsHost)
+                        {
+                            MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(map!, MapSubstateKind.Plans);
+                            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
             case "WorldObject":
             {
                 if (FindWorldObject(act.TargetId) is not IRenameable r) return false;
@@ -267,7 +432,7 @@ public static class RenameAndAnimalSync
         }
     }
 
-    private static bool ApplyRenamePawn(in ColonyStateActionPayload act)
+    internal static bool ApplyRenamePawn(in ColonyStateActionPayload act)
     {
         var pawn = ColonyStateSync.FindPawn(act.MapId, act.TargetId);
         if (pawn == null) return false;
@@ -277,6 +442,8 @@ public static class RenameAndAnimalSync
             pawn.Name = new NameTriple(parts[0], parts[1], parts[2]);
             if (parts.Length >= 4 && pawn.story != null)
                 pawn.story.Title = string.IsNullOrEmpty(parts[3]) ? null : parts[3];
+            if (act.IntParam == 1)
+                pawn.babyNamingDeadline = -1;
             return true;
         }
         if ((act.DefName == "Single" || act.DefName == "SingleNum") && parts.Length >= 1)
@@ -284,6 +451,8 @@ public static class RenameAndAnimalSync
             pawn.Name = new NameSingle(parts[0], act.DefName == "SingleNum");
             if (parts.Length >= 2 && pawn.story != null)
                 pawn.story.Title = string.IsNullOrEmpty(parts[1]) ? null : parts[1];
+            if (act.IntParam == 1)
+                pawn.babyNamingDeadline = -1;
             return true;
         }
         return false;
@@ -387,6 +556,16 @@ public static class RenameAndAnimalSync
                 targetId = area.ID;
                 kindTag = "Area";
                 return true;
+            case StorageGroup storageGroup:
+                mapId = storageGroup.Map?.uniqueID ?? -1;
+                targetId = storageGroup.loadID;
+                kindTag = "StorageGroup";
+                return true;
+            case Plan plan when Plan_IdField?.GetValue(plan) is int planId && planId >= 0:
+                mapId = plan.Map?.uniqueID ?? -1;
+                targetId = planId;
+                kindTag = "Plan";
+                return true;
             case WorldObject wo:
                 targetId = wo.ID;
                 kindTag = "WorldObject";
@@ -429,5 +608,92 @@ public static class RenameAndAnimalSync
             nameof(ReadingPolicy) => game.readingPolicyDatabase?.AllReadingPolicies?.Find(p => p.id == id),
             _ => null
         };
+    }
+
+    // ==================== RimWorld 1.7 Plan Gizmos Sync ====================
+
+    private static bool TryGetPlanIdentity(Plan? plan, out int mapId, out int planId)
+    {
+        mapId = -1;
+        planId = -1;
+        if (plan?.planManager?.map == null || Plan_IdField == null) return false;
+        if (Plan_IdField.GetValue(plan) is not int pid || pid < 0) return false;
+        mapId = plan.planManager.map.uniqueID;
+        planId = pid;
+        return true;
+    }
+
+    private static bool Plan_Delete_Prefix(Plan __instance, bool playSound)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror) return true;
+        if (!TryGetPlanIdentity(__instance, out int mapId, out int planId)) return false;
+        ExecutePlanActionOnHost(mapId, planId, action: 0, intParam: playSound ? 1 : 0, colorDefName: string.Empty);
+        return false;
+    }
+
+    private static bool Plan_SetHidden_Prefix(Plan __instance, bool value)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror) return true;
+        if (!TryGetPlanIdentity(__instance, out int mapId, out int planId)) return false;
+        ExecutePlanActionOnHost(mapId, planId, action: 1, intParam: value ? 1 : 0, colorDefName: string.Empty);
+        return false;
+    }
+
+    private static bool Plan_SetColor_Prefix(Plan __instance, ColorDef? value)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror) return true;
+        if (value == null || !TryGetPlanIdentity(__instance, out int mapId, out int planId)) return false;
+        ExecutePlanActionOnHost(mapId, planId, action: 2, intParam: 0, colorDefName: value.defName ?? string.Empty);
+        return false;
+    }
+
+    private static void Plan_Mutated_HostPostfix(Plan __instance)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !ColonyStateSync.CanBroadcastFromHost) return;
+        var map = __instance?.planManager?.map;
+        if (map == null) return;
+        MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(map, MapSubstateKind.Plans);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+    }
+
+    [RimCoopSync(RelayMode.HostOnly)]
+    public static void ExecutePlanActionOnHost(int mapId, int planId, int action, int intParam, string? colorDefName)
+    {
+        var map = ColonyStateSync.FindMap(mapId);
+        var plans = map?.planManager?.AllPlans;
+        if (map == null || plans == null || Plan_IdField == null) return;
+
+        Plan? target = null;
+        for (int i = 0; i < plans.Count; i++)
+        {
+            var p = plans[i];
+            if (p != null && Plan_IdField.GetValue(p) is int pid && pid == planId)
+            {
+                target = p;
+                break;
+            }
+        }
+        if (target == null) return;
+
+        switch (action)
+        {
+            case 0:
+                target.Delete(playSound: false);
+                break;
+            case 1:
+                target.Hidden = intParam != 0;
+                break;
+            case 2:
+                var col = string.IsNullOrEmpty(colorDefName) ? null : DefDatabase<ColorDef>.GetNamedSilentFail(colorDefName);
+                if (col == null || Plan_ColorSetterMethod == null) return;
+                Plan_ColorSetterMethod.Invoke(target, new object[] { col });
+                target.CheckContiguous();
+                break;
+            default:
+                return;
+        }
+
+        MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(map, MapSubstateKind.Plans);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
     }
 }

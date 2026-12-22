@@ -16,6 +16,6 @@
     <Reference Include="UnityStubs" HintPath="$(RimWorldDir)\UnityStubs.dll" Private="false" />
     <Reference Include="Waylith" HintPath="$(RimWorldDir)\Waylith.dll" Private="false" />
     <Reference Include="Waylith.UnityCompat" HintPath="$(RimWorldDir)\Waylith.UnityCompat.dll" Private="false" />
-    <RuntimeHostConfigurationOption Include="RimStream.GamePath" Value="$(RimWorldDir)" />
+    <RuntimeHostConfigurationOption Include="RimCoop.GamePath" Value="$(RimWorldDir)" />
   </ItemGroup>
 </Project>

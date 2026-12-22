@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
-using RimStream.Net;
+using RimCoop.Net;
 
-namespace RimStream.Mirror;
+namespace RimCoop.Mirror;
 
 public readonly record struct CompletedSnapshot(
     long HostEpoch,
@@ -46,6 +46,7 @@ public sealed class SnapshotSender
 
     public int ActiveTransferCount => _transfers.Count;
 
+
     public Guid QueueSnapshot(int peerId, long hostEpoch, int hostTick, byte[] snapshotBytes, int chunkSize = SnapshotProtocol.DefaultChunkSize) =>
         QueueSnapshot(peerId, hostEpoch, hostTick, snapshotBytes, null, chunkSize);
 
@@ -71,7 +72,11 @@ public sealed class SnapshotSender
     /// Pumps up to maxChunksPerPeer packets for each active peer transfer.
     /// Returns the number of packets enqueued in this call.
     /// </summary>
-    public int Pump(Func<int, PacketType, byte[], bool> trySendToPeer, int maxChunksPerPeer = DefaultMaxChunksPerPump)
+    public int Pump(Func<int, PacketType, byte[], bool> trySendToPeer, int maxChunksPerPeer = DefaultMaxChunksPerPump) =>
+        PumpPaced(trySendToPeer, null, maxChunksPerPeer);
+
+    internal int PumpPaced(Func<int, PacketType, byte[], bool> trySendToPeer, Func<int, bool>? canStream,
+        int maxChunksPerPeer = DefaultMaxChunksPerPump)
     {
         ArgumentNullException.ThrowIfNull(trySendToPeer);
         if (_transfers.Count == 0) return 0;
@@ -96,6 +101,8 @@ public sealed class SnapshotSender
             int sentForPeer = 0;
             while (sentForPeer < maxChunksPerPeer && t.NextChunkIndex < t.ChunkCount)
             {
+                // A slow receiver must leave room for updates and command acknowledgements.
+                if (canStream != null && !canStream(peerId)) break;
                 int offset = t.NextChunkIndex * t.ChunkSize;
                 int len = Math.Min(t.ChunkSize, t.Data.Length - offset);
                 byte[] packet = SnapshotProtocol.EncodeChunk(t.HostEpoch, t.SnapshotId, t.NextChunkIndex, t.Data.AsSpan(offset, len));
@@ -204,7 +211,7 @@ public sealed class SnapshotReceiver
 
     private void HandleChunk(ReadOnlySpan<byte> payload)
     {
-        if (!SnapshotProtocol.TryDecodeChunk(payload, out var chunk))
+        if (!SnapshotProtocol.TryReadChunk(payload, out var chunk))
         {
             Fail("Malformed WorldSnapshotChunk packet.");
             return;
@@ -226,7 +233,7 @@ public sealed class SnapshotReceiver
             return;
         }
 
-        Buffer.BlockCopy(chunk.Data, 0, _buffer, offset, chunk.Data.Length);
+        chunk.Data.CopyTo(_buffer.AsSpan(offset));
         _receivedBytes += chunk.Data.Length;
         _nextChunkIndex++;
     }

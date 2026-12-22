@@ -3,7 +3,7 @@ using UnityEngine;
 using Verse;
 using Verse.AI;
 
-namespace RimStream.Gameplay;
+namespace RimCoop.Gameplay;
 
 /// <summary>Binds orders from an authorized player to a particular running colony.</summary>
 public static class ColonyOrderAuthority

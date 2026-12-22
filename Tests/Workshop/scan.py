@@ -191,7 +191,7 @@ def main():
         subprocess.run(["dotnet","build",str(project),"-c","Release","-warnaserror","-v","quiet",
                         "-p:RimWorldDir="+str(a.game.resolve())],check=True,cwd=ROOT)
         test=project.parent/"bin/Release/net10.0/UniversalChecks.dll"
-        dll=test.with_name("RimStream.dll")
+        dll=test.with_name("RimCoop.dll")
         sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
         before=sha(dll)
         log=out/"checks.log"
@@ -206,7 +206,7 @@ def main():
         if 1<len(names)<=2048:
             expected.update(["Workshop.ManifestBatch"])
         complete=Counter(c["name"] for c in results)==expected
-        stable=before==sha(dll)==sha(ROOT/"1.7/Assemblies/RimStream.dll")
+        stable=before==sha(dll)==sha(ROOT/"1.7/Assemblies/RimCoop.dll")
         ok=not rc and not error and complete and stable
         report=dict(status="PASS" if ok else "FAIL",dllSha256=before,stable=stable,complete=complete,
                     expected=sum(expected.values()),passed=sum(c["status"]=="PASS" for c in results),

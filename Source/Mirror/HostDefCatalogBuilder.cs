@@ -1,24 +1,42 @@
 using System.Reflection;
-using RimStream.Net;
+using RimCoop.Net;
 using RimWorld;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Mirror;
+namespace RimCoop.Mirror;
+
+public sealed record PreparedCatalogBatch(
+    int PeerId,
+    long HostEpoch,
+    DefCatalogPayload Payload,
+    IReadOnlyList<string> KeysToCommit,
+    bool IsInitialSnapshot);
 
 /// <summary>
 /// Builds Host-side lightweight Def metadata catalogs for Mirror Clients running with
-/// missing/mismatched mods or DLCs, and emits incremental DefCatalogSync updates before
-/// runtime spawns/refreshes/grid deltas reference any unseen missing-mod Def.
+/// missing/mismatched mods or DLCs, separating Prepare / Enqueue / Commit (T4-04) and recording
+/// exact source package identity, degradation reason, catalog truncation, and vanilla Def extensions (T4-01).
 /// </summary>
 public static class HostDefCatalogBuilder
 {
+    private readonly record struct PackageRule(string PackageId, string DisplayName, DefDegradationReason Reason);
+
     private static readonly object Gate = new();
     private static readonly Dictionary<int, HashSet<string>> SentCatalogKeysByPeer = new();
-    private static readonly Dictionary<int, HashSet<string>> MissingPackagesByPeer = new();
-    private static readonly Dictionary<Type, Action<HashSet<string>, HashSet<string>, HashSet<string>, List<string>>> OmittedCollectorCache = new();
+    private static readonly Dictionary<int, Dictionary<string, PackageRule>> AffectedPackagesByPeer = new();
+    private static readonly Dictionary<Assembly, (string PackageId, string DisplayName)> AssemblyPackageCache = new();
+    private static bool _assemblyCachePopulated;
+
+    private static readonly Dictionary<Type, Action<Dictionary<string, PackageRule>, HashSet<string>, HashSet<string>, List<string>, List<OmittedDefRecord>, StrongBoxTruncation>> OmittedCollectorCache = new();
     private static readonly MethodInfo? CollectOmittedMethod =
         typeof(HostDefCatalogBuilder).GetMethod(nameof(CollectOmitted), BindingFlags.Static | BindingFlags.NonPublic);
+
+    private sealed class StrongBoxTruncation
+    {
+        public CatalogTruncationFlags Flags;
+    }
+
     private static readonly HashSet<Type> SurrogateHandledDefTypes =
     [
         typeof(ThingDef),
@@ -37,8 +55,9 @@ public static class HostDefCatalogBuilder
         lock (Gate)
         {
             SentCatalogKeysByPeer.Remove(peerId);
-            MissingPackagesByPeer.Remove(peerId);
+            AffectedPackagesByPeer.Remove(peerId);
         }
+        MirrorCompatibilityRegistry.ClearHostPeer(peerId);
     }
 
     public static void ResetAll()
@@ -46,141 +65,271 @@ public static class HostDefCatalogBuilder
         lock (Gate)
         {
             SentCatalogKeysByPeer.Clear();
-            MissingPackagesByPeer.Clear();
+            AffectedPackagesByPeer.Clear();
+            AssemblyPackageCache.Clear();
+            _assemblyCachePopulated = false;
+        }
+        MirrorCompatibilityRegistry.ClearAllHostState();
+    }
+
+    public static bool TryResolveModPackageForAssembly(Assembly? assembly, out string packageId, out string displayName)
+    {
+        packageId = string.Empty;
+        displayName = string.Empty;
+        if (assembly == null ||
+            assembly == typeof(Thing).Assembly ||
+            assembly == typeof(Building).Assembly ||
+            assembly == typeof(HostDefCatalogBuilder).Assembly)
+        {
+            return false;
+        }
+
+        lock (Gate)
+        {
+            if (!_assemblyCachePopulated)
+                PopulateAssemblyPackageCacheLocked();
+            if (AssemblyPackageCache.TryGetValue(assembly, out var hit))
+            {
+                packageId = hit.PackageId;
+                displayName = hit.DisplayName;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void PopulateAssemblyPackageCacheLocked()
+    {
+        _assemblyCachePopulated = true;
+        var running = LoadedModManager.RunningModsListForReading;
+        if (running == null) return;
+        for (int i = 0; i < running.Count; i++)
+        {
+            var pack = running[i];
+            if (pack == null || string.IsNullOrWhiteSpace(pack.PackageId)) continue;
+            string normPkg = pack.PackageId.Trim().ToLowerInvariant();
+            string disp = string.IsNullOrWhiteSpace(pack.Name) ? pack.PackageId.Trim() : pack.Name.Trim();
+            var asms = pack.assemblies?.loadedAssemblies;
+            if (asms == null) continue;
+            for (int j = 0; j < asms.Count; j++)
+            {
+                if (asms[j] != null)
+                    AssemblyPackageCache[asms[j]] = (normPkg, disp);
+            }
         }
     }
 
-    public static DefCatalogPayload BuildInitialCatalogForPeer(AuthenticatedPeer peer, long hostEpoch)
+    /// <summary>
+    /// T4-04 Step 1 (Prepare): Builds the initial catalog and registers Host compatibility rules for <paramref name="peer"/>
+    /// WITHOUT marking keys as sent until <see cref="CommitPreparedCatalog"/> is called after enqueue succeeds.
+    /// </summary>
+    public static PreparedCatalogBatch PrepareInitialCatalogForPeer(AuthenticatedPeer peer, long hostEpoch)
     {
         ArgumentNullException.ThrowIfNull(peer);
 
-        var missingPkgs = BuildMissingPackageSet(peer.Compatibility);
-        var missingNames = new List<string>(peer.Compatibility.MissingOnClient.Count + peer.Compatibility.ContentMismatches.Count);
-        for (int i = 0; i < peer.Compatibility.MissingOnClient.Count; i++)
-        {
-            var m = peer.Compatibility.MissingOnClient[i];
-            missingNames.Add(string.IsNullOrWhiteSpace(m.Name) ? m.PackageId : m.Name);
-        }
-        for (int i = 0; i < peer.Compatibility.ContentMismatches.Count; i++)
-        {
-            missingNames.Add(peer.Compatibility.ContentMismatches[i]);
-        }
+        var rules = BuildAffectedPackageMap(
+            peer.Compatibility,
+            out var missingModNames,
+            out var versionMismatchNames,
+            out var missingPairs,
+            out var mismatchPairs,
+            out bool orderOnlyDiff);
+
+        MirrorCompatibilityRegistry.RegisterHostPeerCompatibility(
+            peer.PeerId,
+            hostEpoch,
+            peer.Compatibility.IsExactMatch,
+            orderOnlyDiff,
+            missingPairs,
+            mismatchPairs);
 
         var entries = new List<SurrogateDefEntry>(256);
         var entryNames = new HashSet<string>(StringComparer.Ordinal);
-        var sentKeys = new HashSet<string>(StringComparer.Ordinal);
+        var keysToCommit = new List<string>(256);
+        var keysSeen = new HashSet<string>(StringComparer.Ordinal);
+        var truncBox = new StrongBoxTruncation();
 
-        if (missingPkgs.Count > 0)
+        if (rules.Count > 0)
         {
-            var missingThingNames = new HashSet<string>(StringComparer.Ordinal);
+            var affectedThingRules = new Dictionary<string, PackageRule>(StringComparer.Ordinal);
             var allThings = DefDatabase<ThingDef>.AllDefsListForReading;
             for (int i = 0; i < allThings.Count; i++)
             {
                 var td = allThings[i];
-                if (IsFromMissingPackage(td, missingPkgs))
-                {
-                    missingThingNames.Add(td.defName);
-                }
+                if (TryGetPackageRule(td, rules, out var rule))
+                    affectedThingRules[td.defName] = rule;
             }
 
             // Catch runtime-generated implied Defs (Blueprint_*, Frame_*, Corpse_*, Meat_*, Leather_*)
             for (int i = 0; i < allThings.Count; i++)
             {
                 var td = allThings[i];
-                if (missingThingNames.Contains(td.defName) || IsImpliedThingFromMissing(td, missingPkgs, missingThingNames))
+                if (!affectedThingRules.TryGetValue(td.defName, out var rule) &&
+                    !TryGetImpliedThingRule(td, rules, affectedThingRules, out rule))
                 {
-                    if (entries.Count >= DefCatalogCodec.MaxEntries) break;
-                    var entry = ToThingEntry(td);
-                    entries.Add(entry);
-                    entryNames.Add(td.defName);
-                    sentKeys.Add(KeyOf(SurrogateDefKind.Thing, td.defName));
+                    continue;
                 }
+
+                if (entries.Count >= DefCatalogCodec.MaxEntries)
+                {
+                    truncBox.Flags |= CatalogTruncationFlags.EntriesTruncated;
+                    break;
+                }
+
+                entries.Add(ToThingEntry(td, rule));
+                entryNames.Add(td.defName);
+                string key = KeyOf(SurrogateDefKind.Thing, td.defName);
+                if (keysSeen.Add(key))
+                    keysToCommit.Add(key);
             }
 
-            CollectKind<TerrainDef>(SurrogateDefKind.Terrain, missingPkgs, entries, entryNames, sentKeys, ToTerrainEntry);
-            CollectKind<FactionDef>(SurrogateDefKind.Faction, missingPkgs, entries, entryNames, sentKeys, ToFactionEntry);
-            CollectKind<HediffDef>(SurrogateDefKind.Hediff, missingPkgs, entries, entryNames, sentKeys, ToHediffEntry);
-            CollectKind<ColorDef>(SurrogateDefKind.Color, missingPkgs, entries, entryNames, sentKeys, ToColorEntry);
-            CollectKind<RoofDef>(SurrogateDefKind.Roof, missingPkgs, entries, entryNames, sentKeys, ToRoofEntry);
-            CollectKind<WorldObjectDef>(SurrogateDefKind.WorldObject, missingPkgs, entries, entryNames, sentKeys, ToWorldObjectEntry);
-            CollectKind<BiomeDef>(SurrogateDefKind.Biome, missingPkgs, entries, entryNames, sentKeys, ToBiomeEntry);
+            CollectKind<TerrainDef>(SurrogateDefKind.Terrain, rules, entries, entryNames, keysSeen, keysToCommit, truncBox, ToTerrainEntry);
+            CollectKind<FactionDef>(SurrogateDefKind.Faction, rules, entries, entryNames, keysSeen, keysToCommit, truncBox, ToFactionEntry);
+            CollectKind<HediffDef>(SurrogateDefKind.Hediff, rules, entries, entryNames, keysSeen, keysToCommit, truncBox, ToHediffEntry);
+            CollectKind<ColorDef>(SurrogateDefKind.Color, rules, entries, entryNames, keysSeen, keysToCommit, truncBox, ToColorEntry);
+            CollectKind<RoofDef>(SurrogateDefKind.Roof, rules, entries, entryNames, keysSeen, keysToCommit, truncBox, ToRoofEntry);
+            CollectKind<WorldObjectDef>(SurrogateDefKind.WorldObject, rules, entries, entryNames, keysSeen, keysToCommit, truncBox, ToWorldObjectEntry);
+            CollectKind<BiomeDef>(SurrogateDefKind.Biome, rules, entries, entryNames, keysSeen, keysToCommit, truncBox, ToBiomeEntry);
 
             var allPawnKinds = DefDatabase<PawnKindDef>.AllDefsListForReading;
             for (int i = 0; i < allPawnKinds.Count; i++)
             {
-                if (entries.Count >= DefCatalogCodec.MaxEntries) break;
                 var pk = allPawnKinds[i];
-                if (IsFromMissingPackage(pk, missingPkgs) || (pk.race != null && missingThingNames.Contains(pk.race.defName)))
+                if (!TryGetPackageRule(pk, rules, out var pkRule) &&
+                    !(pk.race != null && affectedThingRules.TryGetValue(pk.race.defName, out pkRule)))
                 {
-                    entries.Add(ToPawnKindEntry(pk));
-                    entryNames.Add(pk.defName);
-                    sentKeys.Add(KeyOf(SurrogateDefKind.PawnKind, pk.defName));
+                    continue;
                 }
+
+                if (entries.Count >= DefCatalogCodec.MaxEntries)
+                {
+                    truncBox.Flags |= CatalogTruncationFlags.EntriesTruncated;
+                    break;
+                }
+
+                entries.Add(ToPawnKindEntry(pk, pkRule));
+                entryNames.Add(pk.defName);
+                string key = KeyOf(SurrogateDefKind.PawnKind, pk.defName);
+                if (keysSeen.Add(key))
+                    keysToCommit.Add(key);
             }
         }
 
-        // Always send full grid shortHash -> defName mapping table for asymmetric clients so shortHash collisions never mis-map
+        // Always send full grid shortHash -> defName mapping table for asymmetric/reordered clients so shortHash collisions never mis-map
         var gridHashes = new List<GridHashMapping>(512);
-        AppendGridHashes(gridHashes, SurrogateDefKind.Terrain, DefDatabase<TerrainDef>.AllDefsListForReading);
-        AppendGridHashes(gridHashes, SurrogateDefKind.Roof, DefDatabase<RoofDef>.AllDefsListForReading);
-        AppendGridHashes(gridHashes, SurrogateDefKind.Color, DefDatabase<ColorDef>.AllDefsListForReading);
-        AppendGridHashes(gridHashes, SurrogateDefKind.Biome, DefDatabase<BiomeDef>.AllDefsListForReading);
-        AppendGridHashes(gridHashes, SurrogateDefKind.Road, DefDatabase<RoadDef>.AllDefsListForReading);
-        AppendGridHashes(gridHashes, SurrogateDefKind.River, DefDatabase<RiverDef>.AllDefsListForReading);
-        AppendGridHashes(gridHashes, SurrogateDefKind.TileMutator, DefDatabase<TileMutatorDef>.AllDefsListForReading);
+        AppendGridHashes(gridHashes, SurrogateDefKind.Terrain, DefDatabase<TerrainDef>.AllDefsListForReading, truncBox);
+        AppendGridHashes(gridHashes, SurrogateDefKind.Roof, DefDatabase<RoofDef>.AllDefsListForReading, truncBox);
+        AppendGridHashes(gridHashes, SurrogateDefKind.Color, DefDatabase<ColorDef>.AllDefsListForReading, truncBox);
+        AppendGridHashes(gridHashes, SurrogateDefKind.Biome, DefDatabase<BiomeDef>.AllDefsListForReading, truncBox);
+        AppendGridHashes(gridHashes, SurrogateDefKind.Road, DefDatabase<RoadDef>.AllDefsListForReading, truncBox);
+        AppendGridHashes(gridHashes, SurrogateDefKind.River, DefDatabase<RiverDef>.AllDefsListForReading, truncBox);
+        AppendGridHashes(gridHashes, SurrogateDefKind.TileMutator, DefDatabase<TileMutatorDef>.AllDefsListForReading, truncBox);
         var things = DefDatabase<ThingDef>.AllDefsListForReading;
         var seenThingGridHashes = new HashSet<ushort>();
-        for (int i = 0; i < things.Count && gridHashes.Count < DefCatalogCodec.MaxGridHashes; i++)
+        for (int i = 0; i < things.Count; i++)
         {
             var td = things[i];
             if ((td.saveCompressible || td.deepCommonality > 0f) && td.shortHash != 0 && seenThingGridHashes.Add(td.shortHash))
             {
+                if (gridHashes.Count >= DefCatalogCodec.MaxGridHashes)
+                {
+                    truncBox.Flags |= CatalogTruncationFlags.GridHashesTruncated;
+                    break;
+                }
                 gridHashes.Add(new GridHashMapping(SurrogateDefKind.Thing, td.shortHash, td.defName));
             }
         }
 
-        // Collect all non-surrogate DefNames dynamically across every DefDatabase (Vanilla, DLC & modded custom Defs)
         var omitted = new List<string>(256);
+        var omittedRecords = new List<OmittedDefRecord>(256);
         var hostAncestry = new List<ClassAncestryEntry>(128);
-        if (missingPkgs.Count > 0)
+        var affectedExtensions = new List<AffectedDefExtensionRecord>(64);
+
+        if (rules.Count > 0)
         {
             var omittedSet = new HashSet<string>(StringComparer.Ordinal);
             foreach (var defType in GenDefDatabase.AllDefTypesWithDatabases())
             {
-                if (omitted.Count >= DefCatalogCodec.MaxOmittedNames) break;
                 if (defType == null || !typeof(Def).IsAssignableFrom(defType) || SurrogateHandledDefTypes.Contains(defType))
                     continue;
-                GetCollectOmittedDelegate(defType)?.Invoke(missingPkgs, entryNames, omittedSet, omitted);
+                if (omitted.Count >= DefCatalogCodec.MaxOmittedNames)
+                {
+                    truncBox.Flags |= CatalogTruncationFlags.OmittedTruncated;
+                    break;
+                }
+                GetCollectOmittedDelegate(defType)?.Invoke(rules, entryNames, omittedSet, omitted, omittedRecords, truncBox);
             }
 
-            BuildHostClassAncestry(missingPkgs, hostAncestry);
+            BuildHostClassAncestry(rules, hostAncestry, truncBox);
+            CollectAffectedVanillaDefExtensions(rules, entryNames, affectedExtensions, truncBox);
         }
 
         lock (Gate)
         {
-            SentCatalogKeysByPeer[peer.PeerId] = sentKeys;
-            MissingPackagesByPeer[peer.PeerId] = missingPkgs;
+            // T4-04: Reset peer's sent set so uncommitted initial keys remain retryable until CommitPreparedCatalog runs.
+            SentCatalogKeysByPeer[peer.PeerId] = new HashSet<string>(StringComparer.Ordinal);
+            AffectedPackagesByPeer[peer.PeerId] = rules;
         }
 
-        return new DefCatalogPayload(
+        var payload = new DefCatalogPayload(
             hostEpoch,
             IsFullSnapshotCatalog: true,
-            missingNames.AsReadOnly(),
+            missingModNames.AsReadOnly(),
             entries.AsReadOnly(),
             omitted.AsReadOnly(),
             gridHashes.AsReadOnly(),
-            hostAncestry.AsReadOnly());
+            hostAncestry.AsReadOnly(),
+            omittedRecords.AsReadOnly(),
+            affectedExtensions.AsReadOnly(),
+            truncBox.Flags,
+            versionMismatchNames.AsReadOnly());
+
+        MirrorCompatibilityRegistry.RecordHostPeerCatalogMetadata(peer.PeerId, payload);
+        return new PreparedCatalogBatch(peer.PeerId, hostEpoch, payload, keysToCommit.AsReadOnly(), IsInitialSnapshot: true);
     }
 
-    public static bool TryBuildIncrementalForThing(AuthenticatedPeer peer, Thing thing, long hostEpoch, out DefCatalogPayload? payload)
+    public static void CommitPreparedCatalog(PreparedCatalogBatch? batch)
     {
-        payload = null;
+        if (batch == null || batch.PeerId <= 0) return;
+        lock (Gate)
+        {
+            if (!SentCatalogKeysByPeer.TryGetValue(batch.PeerId, out var sent))
+            {
+                sent = new HashSet<string>(StringComparer.Ordinal);
+                SentCatalogKeysByPeer[batch.PeerId] = sent;
+            }
+            if (batch.IsInitialSnapshot)
+                sent.Clear();
+            for (int i = 0; i < batch.KeysToCommit.Count; i++)
+                sent.Add(batch.KeysToCommit[i]);
+        }
+        MirrorCompatibilityRegistry.RecordHostPeerCatalogMetadata(batch.PeerId, batch.Payload);
+    }
+
+    // Legacy compatibility wrapper for callers not yet migrated to 3-step Prepare/Enqueue/Commit
+    public static DefCatalogPayload BuildInitialCatalogForPeer(AuthenticatedPeer peer, long hostEpoch)
+    {
+        var batch = PrepareInitialCatalogForPeer(peer, hostEpoch);
+        CommitPreparedCatalog(batch);
+        return batch.Payload;
+    }
+
+    public static bool TryPrepareIncrementalForThing(
+        AuthenticatedPeer peer,
+        Thing thing,
+        long hostEpoch,
+        out PreparedCatalogBatch? batch)
+    {
+        batch = null;
         if (peer == null || thing == null || peer.Compatibility.IsExactMatch) return false;
 
         List<SurrogateDefEntry>? deltaEntries = null;
+        List<string>? keysToCommit = null;
+        HashSet<string>? stagedInBatch = null;
+
         lock (Gate)
         {
-            if (!MissingPackagesByPeer.TryGetValue(peer.PeerId, out var missingPkgs) || missingPkgs.Count == 0)
+            if (!AffectedPackagesByPeer.TryGetValue(peer.PeerId, out var rules) || rules.Count == 0)
                 return false;
             if (!SentCatalogKeysByPeer.TryGetValue(peer.PeerId, out var sent))
             {
@@ -188,18 +337,31 @@ public static class HostDefCatalogBuilder
                 SentCatalogKeysByPeer[peer.PeerId] = sent;
             }
 
+            bool AlreadyCovered(string key) =>
+                sent.Contains(key) || (stagedInBatch != null && stagedInBatch.Contains(key));
+
+            void StageEntry(string key, SurrogateDefEntry entry)
+            {
+                stagedInBatch ??= new HashSet<string>(StringComparer.Ordinal);
+                stagedInBatch.Add(key);
+                keysToCommit ??= new List<string>(4);
+                keysToCommit.Add(key);
+                deltaEntries ??= new List<SurrogateDefEntry>(4);
+                deltaEntries.Add(entry);
+            }
+
             void ConsiderThingDef(ThingDef? td)
             {
                 if (td == null) return;
                 string key = KeyOf(SurrogateDefKind.Thing, td.defName);
-                if (sent.Contains(key)) return;
-                bool missing = IsFromMissingPackage(td, missingPkgs) ||
-                               (td.entityDefToBuild != null && IsFromMissingPackage(td.entityDefToBuild, missingPkgs)) ||
-                               (td.ingestible?.sourceDef != null && IsFromMissingPackage(td.ingestible.sourceDef, missingPkgs));
-                if (!missing) return;
-                sent.Add(key);
-                deltaEntries ??= new List<SurrogateDefEntry>(4);
-                deltaEntries.Add(ToThingEntry(td));
+                if (AlreadyCovered(key)) return;
+                if (!TryGetPackageRule(td, rules, out var rule) &&
+                    !(td.entityDefToBuild != null && TryGetPackageRule(td.entityDefToBuild, rules, out rule)) &&
+                    !(td.ingestible?.sourceDef != null && TryGetPackageRule(td.ingestible.sourceDef, rules, out rule)))
+                {
+                    return;
+                }
+                StageEntry(key, ToThingEntry(td, rule));
             }
 
             var visitedThings = new HashSet<Thing>(ReferenceEqualityComparer.Instance);
@@ -216,23 +378,18 @@ public static class HostDefCatalogBuilder
                     if (pawn.kindDef != null)
                     {
                         string pkKey = KeyOf(SurrogateDefKind.PawnKind, pawn.kindDef.defName);
-                        if (!sent.Contains(pkKey) &&
-                            (IsFromMissingPackage(pawn.kindDef, missingPkgs) || (pawn.kindDef.race != null && IsFromMissingPackage(pawn.kindDef.race, missingPkgs))))
+                        if (!AlreadyCovered(pkKey) &&
+                            (TryGetPackageRule(pawn.kindDef, rules, out var pkRule) ||
+                             (pawn.kindDef.race != null && TryGetPackageRule(pawn.kindDef.race, rules, out pkRule))))
                         {
-                            sent.Add(pkKey);
-                            deltaEntries ??= new List<SurrogateDefEntry>(4);
-                            deltaEntries.Add(ToPawnKindEntry(pawn.kindDef));
+                            StageEntry(pkKey, ToPawnKindEntry(pawn.kindDef, pkRule));
                         }
                     }
                     if (pawn.Faction?.def != null)
                     {
                         string fKey = KeyOf(SurrogateDefKind.Faction, pawn.Faction.def.defName);
-                        if (!sent.Contains(fKey) && IsFromMissingPackage(pawn.Faction.def, missingPkgs))
-                        {
-                            sent.Add(fKey);
-                            deltaEntries ??= new List<SurrogateDefEntry>(4);
-                            deltaEntries.Add(ToFactionEntry(pawn.Faction.def));
-                        }
+                        if (!AlreadyCovered(fKey) && TryGetPackageRule(pawn.Faction.def, rules, out var fRule))
+                            StageEntry(fKey, ToFactionEntry(pawn.Faction.def, fRule));
                     }
                     var hediffs = pawn.health?.hediffSet?.hediffs;
                     if (hediffs != null)
@@ -242,12 +399,8 @@ public static class HostDefCatalogBuilder
                             var hd = hediffs[i]?.def;
                             if (hd == null) continue;
                             string hKey = KeyOf(SurrogateDefKind.Hediff, hd.defName);
-                            if (!sent.Contains(hKey) && IsFromMissingPackage(hd, missingPkgs))
-                            {
-                                sent.Add(hKey);
-                                deltaEntries ??= new List<SurrogateDefEntry>(4);
-                                deltaEntries.Add(ToHediffEntry(hd));
-                            }
+                            if (!AlreadyCovered(hKey) && TryGetPackageRule(hd, rules, out var hRule))
+                                StageEntry(hKey, ToHediffEntry(hd, hRule));
                         }
                     }
                 }
@@ -288,14 +441,126 @@ public static class HostDefCatalogBuilder
             ConsiderDefFromThing(thing);
         }
 
-        if (deltaEntries == null || deltaEntries.Count == 0) return false;
-        payload = new DefCatalogPayload(
+        if (deltaEntries == null || deltaEntries.Count == 0 || keysToCommit == null)
+            return false;
+
+        var payload = new DefCatalogPayload(
             hostEpoch,
             IsFullSnapshotCatalog: false,
             Array.Empty<string>(),
             deltaEntries.AsReadOnly(),
             Array.Empty<string>(),
             Array.Empty<GridHashMapping>());
+        batch = new PreparedCatalogBatch(peer.PeerId, hostEpoch, payload, keysToCommit.AsReadOnly(), IsInitialSnapshot: false);
+        return true;
+    }
+
+    public static bool TryBuildIncrementalForThing(AuthenticatedPeer peer, Thing thing, long hostEpoch, out DefCatalogPayload? payload)
+    {
+        payload = null;
+        if (!TryPrepareIncrementalForThing(peer, thing, hostEpoch, out var batch) || batch == null)
+            return false;
+        CommitPreparedCatalog(batch);
+        payload = batch.Payload;
+        return true;
+    }
+
+    public static bool TryPrepareIncrementalForGridChanges(
+        AuthenticatedPeer peer,
+        IReadOnlyList<Sync.GridDeltaEntry> changes,
+        long hostEpoch,
+        out PreparedCatalogBatch? batch)
+    {
+        batch = null;
+        if (peer == null || changes == null || changes.Count == 0 || peer.Compatibility.IsExactMatch)
+            return false;
+
+        List<SurrogateDefEntry>? deltaEntries = null;
+        List<string>? keysToCommit = null;
+        HashSet<string>? stagedInBatch = null;
+
+        lock (Gate)
+        {
+            if (!AffectedPackagesByPeer.TryGetValue(peer.PeerId, out var rules) || rules.Count == 0)
+                return false;
+            if (!SentCatalogKeysByPeer.TryGetValue(peer.PeerId, out var sent))
+            {
+                sent = new HashSet<string>(StringComparer.Ordinal);
+                SentCatalogKeysByPeer[peer.PeerId] = sent;
+            }
+
+            bool AlreadyCovered(string key) =>
+                sent.Contains(key) || (stagedInBatch != null && stagedInBatch.Contains(key));
+
+            void StageEntry(string key, SurrogateDefEntry entry)
+            {
+                stagedInBatch ??= new HashSet<string>(StringComparer.Ordinal);
+                stagedInBatch.Add(key);
+                keysToCommit ??= new List<string>(2);
+                keysToCommit.Add(key);
+                deltaEntries ??= new List<SurrogateDefEntry>(2);
+                deltaEntries.Add(entry);
+            }
+
+            for (int i = 0; i < changes.Count; i++)
+            {
+                var c = changes[i];
+                if (string.IsNullOrEmpty(c.DefName)) continue;
+
+                if (c.Kind is Sync.GridDeltaKind.Terrain or Sync.GridDeltaKind.Foundation or Sync.GridDeltaKind.TempTerrain or Sync.GridDeltaKind.UnderTerrain)
+                {
+                    string key = KeyOf(SurrogateDefKind.Terrain, c.DefName);
+                    if (!AlreadyCovered(key))
+                    {
+                        var tDef = DefDatabase<TerrainDef>.GetNamedSilentFail(c.DefName);
+                        if (tDef != null && TryGetPackageRule(tDef, rules, out var rule))
+                            StageEntry(key, ToTerrainEntry(tDef, rule));
+                    }
+                }
+                else if (c.Kind == Sync.GridDeltaKind.Roof)
+                {
+                    string key = KeyOf(SurrogateDefKind.Roof, c.DefName);
+                    if (!AlreadyCovered(key))
+                    {
+                        var rDef = DefDatabase<RoofDef>.GetNamedSilentFail(c.DefName);
+                        if (rDef != null && TryGetPackageRule(rDef, rules, out var rule))
+                            StageEntry(key, ToRoofEntry(rDef, rule));
+                    }
+                }
+                else if (c.Kind == Sync.GridDeltaKind.TerrainColor)
+                {
+                    string key = KeyOf(SurrogateDefKind.Color, c.DefName);
+                    if (!AlreadyCovered(key))
+                    {
+                        var cDef = DefDatabase<ColorDef>.GetNamedSilentFail(c.DefName);
+                        if (cDef != null && TryGetPackageRule(cDef, rules, out var rule))
+                            StageEntry(key, ToColorEntry(cDef, rule));
+                    }
+                }
+                else if (c.Kind == Sync.GridDeltaKind.DeepResource)
+                {
+                    string key = KeyOf(SurrogateDefKind.Thing, c.DefName);
+                    if (!AlreadyCovered(key))
+                    {
+                        var thDef = DefDatabase<ThingDef>.GetNamedSilentFail(c.DefName);
+                        if (thDef != null && TryGetPackageRule(thDef, rules, out var rule))
+                            StageEntry(key, ToThingEntry(thDef, rule));
+                    }
+                }
+            }
+        }
+
+        if (deltaEntries == null || deltaEntries.Count == 0 || keysToCommit == null)
+            return false;
+
+        var payload = new DefCatalogPayload(
+            hostEpoch,
+            IsFullSnapshotCatalog: false,
+            Array.Empty<string>(),
+            deltaEntries.AsReadOnly(),
+            Array.Empty<string>(),
+            Array.Empty<GridHashMapping>());
+        batch = new PreparedCatalogBatch(peer.PeerId, hostEpoch, payload, keysToCommit.AsReadOnly(), IsInitialSnapshot: false);
         return true;
     }
 
@@ -306,107 +571,164 @@ public static class HostDefCatalogBuilder
         out DefCatalogPayload? payload)
     {
         payload = null;
-        if (peer == null || changes == null || changes.Count == 0 || peer.Compatibility.IsExactMatch) return false;
-
-        List<SurrogateDefEntry>? deltaEntries = null;
-        lock (Gate)
-        {
-            if (!MissingPackagesByPeer.TryGetValue(peer.PeerId, out var missingPkgs) || missingPkgs.Count == 0)
-                return false;
-            if (!SentCatalogKeysByPeer.TryGetValue(peer.PeerId, out var sent))
-            {
-                sent = new HashSet<string>(StringComparer.Ordinal);
-                SentCatalogKeysByPeer[peer.PeerId] = sent;
-            }
-
-            for (int i = 0; i < changes.Count; i++)
-            {
-                var c = changes[i];
-                if (string.IsNullOrEmpty(c.DefName)) continue;
-
-                if (c.Kind is Sync.GridDeltaKind.Terrain or Sync.GridDeltaKind.Foundation)
-                {
-                    string key = KeyOf(SurrogateDefKind.Terrain, c.DefName);
-                    if (!sent.Contains(key))
-                    {
-                        var tDef = DefDatabase<TerrainDef>.GetNamedSilentFail(c.DefName);
-                        if (tDef != null && IsFromMissingPackage(tDef, missingPkgs))
-                        {
-                            sent.Add(key);
-                            deltaEntries ??= new List<SurrogateDefEntry>(2);
-                            deltaEntries.Add(ToTerrainEntry(tDef));
-                        }
-                    }
-                }
-                else if (c.Kind == Sync.GridDeltaKind.Roof)
-                {
-                    string key = KeyOf(SurrogateDefKind.Roof, c.DefName);
-                    if (!sent.Contains(key))
-                    {
-                        var rDef = DefDatabase<RoofDef>.GetNamedSilentFail(c.DefName);
-                        if (rDef != null && IsFromMissingPackage(rDef, missingPkgs))
-                        {
-                            sent.Add(key);
-                            deltaEntries ??= new List<SurrogateDefEntry>(2);
-                            deltaEntries.Add(ToRoofEntry(rDef));
-                        }
-                    }
-                }
-            }
-        }
-
-        if (deltaEntries == null || deltaEntries.Count == 0) return false;
-        payload = new DefCatalogPayload(
-            hostEpoch,
-            IsFullSnapshotCatalog: false,
-            Array.Empty<string>(),
-            deltaEntries.AsReadOnly(),
-            Array.Empty<string>(),
-            Array.Empty<GridHashMapping>());
+        if (!TryPrepareIncrementalForGridChanges(peer, changes, hostEpoch, out var batch) || batch == null)
+            return false;
+        CommitPreparedCatalog(batch);
+        payload = batch.Payload;
         return true;
     }
 
-    private static HashSet<string> BuildMissingPackageSet(ModCompatibilityReport compat)
+    public static bool TryBuildAuthorizedMarkerForPeer(
+        int peerId,
+        Thing? thing,
+        ulong revision,
+        PlaceholderMarkerReason reason,
+        out PlaceholderMarkerWireEntry entry)
     {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        entry = default;
+        if (peerId <= 0 || thing?.def == null || !thing.Spawned || thing.Map == null || thing.ParentHolder is not Map || thing.thingIDNumber <= 0)
+            return false;
+
+        // T4-06 privacy rule: never expose fogged or hidden positions to clients.
+        var rect = thing.OccupiedRect();
+        bool anyUnfogged = false;
+        if (thing.Map.fogGrid != null)
+        {
+            foreach (var c in rect)
+            {
+                if (c.InBounds(thing.Map) && !thing.Map.fogGrid.IsFogged(c))
+                {
+                    anyUnfogged = true;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            anyUnfogged = true;
+        }
+        if (!anyUnfogged) return false;
+
+        if (thing.Position.x < 0 || thing.Position.x > PlaceholderMarkerCodec.MaxCoordinate ||
+            thing.Position.z < 0 || thing.Position.z > PlaceholderMarkerCodec.MaxCoordinate)
+            return false;
+
+        string pkgId = thing.def.modContentPack?.PackageId ?? string.Empty;
+        string pkgName = MirrorCompatibilityRegistry.TryGetHostPackageDisplayName(peerId, pkgId, out string mappedName)
+            ? mappedName
+            : (thing.def.modContentPack?.Name ?? pkgId);
+
+        entry = new PlaceholderMarkerWireEntry(
+            PlaceholderMarkerOp.Upsert,
+            thing.thingIDNumber,
+            Math.Max(1UL, revision),
+            (short)thing.Position.x,
+            (short)thing.Position.z,
+            (byte)(thing.Rotation.AsByte & 0x3),
+            (byte)Math.Clamp(thing.def.size.x, 1, PlaceholderMarkerCodec.MaxFootprintSize),
+            (byte)Math.Clamp(thing.def.size.z, 1, PlaceholderMarkerCodec.MaxFootprintSize),
+            (byte)thing.def.category,
+            reason == PlaceholderMarkerReason.None ? PlaceholderMarkerReason.MissingPackage : reason,
+            thing.def.defName,
+            string.IsNullOrWhiteSpace(thing.def.label) ? thing.def.defName : thing.def.label,
+            pkgName ?? string.Empty);
+        return true;
+    }
+
+    private static Dictionary<string, PackageRule> BuildAffectedPackageMap(
+        ModCompatibilityReport compat,
+        out List<string> missingModNames,
+        out List<string> versionMismatchNames,
+        out List<(string PackageId, string DisplayName)> missingPairs,
+        out List<(string PackageId, string DisplayName)> mismatchPairs,
+        out bool orderOnlyDiff)
+    {
+        var map = new Dictionary<string, PackageRule>(StringComparer.OrdinalIgnoreCase);
+        missingModNames = new List<string>(compat.MissingOnClient.Count);
+        versionMismatchNames = new List<string>(compat.ContentMismatches.Count);
+        missingPairs = new List<(string, string)>(compat.MissingOnClient.Count);
+        mismatchPairs = new List<(string, string)>(compat.ContentMismatches.Count);
+
+        var runningByPkg = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var running = LoadedModManager.RunningModsListForReading;
+        if (running != null)
+        {
+            for (int i = 0; i < running.Count; i++)
+            {
+                var p = running[i];
+                if (p != null && !string.IsNullOrWhiteSpace(p.PackageId))
+                    runningByPkg[p.PackageId.Trim().ToLowerInvariant()] = string.IsNullOrWhiteSpace(p.Name) ? p.PackageId.Trim() : p.Name.Trim();
+            }
+        }
+
         for (int i = 0; i < compat.MissingOnClient.Count; i++)
         {
-            string pkg = compat.MissingOnClient[i].NormalizedPackageId;
-            if (!string.IsNullOrEmpty(pkg)) set.Add(pkg);
+            var m = compat.MissingOnClient[i];
+            string pkg = m.NormalizedPackageId;
+            if (string.IsNullOrEmpty(pkg)) continue;
+            string disp = !string.IsNullOrWhiteSpace(m.Name)
+                ? m.Name.Trim()
+                : (runningByPkg.TryGetValue(pkg, out var rName) ? rName : m.PackageId.Trim());
+            map[pkg] = new PackageRule(pkg, disp, DefDegradationReason.MissingPackage);
+            missingModNames.Add(disp);
+            missingPairs.Add((pkg, disp));
         }
+
         for (int i = 0; i < compat.ContentMismatches.Count; i++)
         {
-            string pkg = (compat.ContentMismatches[i] ?? string.Empty).Trim().ToLowerInvariant();
-            if (!string.IsNullOrEmpty(pkg)) set.Add(pkg);
+            string rawPkg = (compat.ContentMismatches[i] ?? string.Empty).Trim();
+            string pkg = rawPkg.ToLowerInvariant();
+            if (string.IsNullOrEmpty(pkg) || map.ContainsKey(pkg)) continue;
+            string disp = runningByPkg.TryGetValue(pkg, out var rName) ? rName : rawPkg;
+            map[pkg] = new PackageRule(pkg, disp, DefDegradationReason.VersionMismatch);
+            versionMismatchNames.Add(disp);
+            mismatchPairs.Add((pkg, disp));
         }
-        return set;
+
+        orderOnlyDiff = !compat.IsExactMatch && map.Count == 0;
+        return map;
     }
 
-    private static bool IsFromMissingPackage(Def? def, HashSet<string> missingPkgs)
+    private static bool TryGetPackageRule(Def? def, Dictionary<string, PackageRule> rules, out PackageRule rule)
     {
+        rule = default;
         string? pkg = def?.modContentPack?.PackageId;
-        return !string.IsNullOrEmpty(pkg) && missingPkgs.Contains(pkg.Trim().ToLowerInvariant());
+        if (string.IsNullOrWhiteSpace(pkg)) return false;
+        return rules.TryGetValue(pkg.Trim().ToLowerInvariant(), out rule);
     }
 
-    private static bool IsImpliedThingFromMissing(ThingDef td, HashSet<string> missingPkgs, HashSet<string> missingThingNames)
+    private static bool TryGetAssemblyRule(Assembly? asm, Dictionary<string, PackageRule> rules, out PackageRule rule)
     {
+        rule = default;
+        if (!TryResolveModPackageForAssembly(asm, out string pkgId, out _))
+            return false;
+        return rules.TryGetValue(pkgId, out rule);
+    }
+
+    private static bool TryGetImpliedThingRule(
+        ThingDef td,
+        Dictionary<string, PackageRule> rules,
+        Dictionary<string, PackageRule> affectedThingRules,
+        out PackageRule rule)
+    {
+        rule = default;
         if (td.entityDefToBuild != null)
         {
-            if (IsFromMissingPackage(td.entityDefToBuild, missingPkgs) ||
-                missingThingNames.Contains(td.entityDefToBuild.defName))
+            if (TryGetPackageRule(td.entityDefToBuild, rules, out rule) ||
+                affectedThingRules.TryGetValue(td.entityDefToBuild.defName, out rule))
                 return true;
         }
         if (td.ingestible?.sourceDef != null)
         {
-            if (IsFromMissingPackage(td.ingestible.sourceDef, missingPkgs) ||
-                missingThingNames.Contains(td.ingestible.sourceDef.defName))
+            if (TryGetPackageRule(td.ingestible.sourceDef, rules, out rule) ||
+                affectedThingRules.TryGetValue(td.ingestible.sourceDef.defName, out rule))
                 return true;
         }
         if (td.race != null)
         {
-            if ((td.race.corpseDef != null && missingThingNames.Contains(td.race.corpseDef.defName)) ||
-                (td.race.meatDef != null && missingThingNames.Contains(td.race.meatDef.defName)) ||
-                (td.race.leatherDef != null && missingThingNames.Contains(td.race.leatherDef.defName)))
+            if ((td.race.corpseDef != null && affectedThingRules.TryGetValue(td.race.corpseDef.defName, out rule)) ||
+                (td.race.meatDef != null && affectedThingRules.TryGetValue(td.race.meatDef.defName, out rule)) ||
+                (td.race.leatherDef != null && affectedThingRules.TryGetValue(td.race.leatherDef.defName, out rule)))
             {
                 return true;
             }
@@ -427,7 +749,7 @@ public static class HostDefCatalogBuilder
         {
             string p = prefixes[i];
             if (td.defName.StartsWith(p, StringComparison.Ordinal) &&
-                missingThingNames.Contains(td.defName[p.Length..]))
+                affectedThingRules.TryGetValue(td.defName[p.Length..], out rule))
             {
                 return true;
             }
@@ -435,7 +757,93 @@ public static class HostDefCatalogBuilder
         return false;
     }
 
-    private static Action<HashSet<string>, HashSet<string>, HashSet<string>, List<string>>? GetCollectOmittedDelegate(Type defType)
+    private static void CollectAffectedVanillaDefExtensions(
+        Dictionary<string, PackageRule> rules,
+        HashSet<string> affectedEntryNames,
+        List<AffectedDefExtensionRecord> output,
+        StrongBoxTruncation truncBox)
+    {
+        var allThings = DefDatabase<ThingDef>.AllDefsListForReading;
+        for (int i = 0; i < allThings.Count; i++)
+        {
+            var td = allThings[i];
+            if (td == null || affectedEntryNames.Contains(td.defName))
+                continue;
+
+            if (td.comps != null)
+            {
+                for (int c = 0; c < td.comps.Count; c++)
+                {
+                    var compClass = td.comps[c]?.compClass;
+                    if (compClass != null && TryGetAssemblyRule(compClass.Assembly, rules, out var cRule))
+                    {
+                        if (!TryAppendExtension(output, new AffectedDefExtensionRecord(
+                                "ThingDef", td.defName, MirrorDataDomain.CustomComps,
+                                cRule.PackageId, cRule.DisplayName, $"Comp:{compClass.FullName}", cRule.Reason), truncBox))
+                            return;
+                    }
+                }
+            }
+
+            if (td.inspectorTabs != null)
+            {
+                for (int t = 0; t < td.inspectorTabs.Count; t++)
+                {
+                    var tabType = td.inspectorTabs[t];
+                    if (tabType != null && TryGetAssemblyRule(tabType.Assembly, rules, out var tRule))
+                    {
+                        if (!TryAppendExtension(output, new AffectedDefExtensionRecord(
+                                "ThingDef", td.defName, MirrorDataDomain.InspectTabs,
+                                tRule.PackageId, tRule.DisplayName, $"ITab:{tabType.FullName}", tRule.Reason), truncBox))
+                            return;
+                    }
+                }
+            }
+        }
+
+        var allRecipes = DefDatabase<RecipeDef>.AllDefsListForReading;
+        var seenBenchRecipePairs = new HashSet<(string Bench, string Pkg)>();
+        for (int i = 0; i < allRecipes.Count; i++)
+        {
+            var rec = allRecipes[i];
+            if (rec == null) continue;
+            if (!TryGetPackageRule(rec, rules, out var rRule) &&
+                !TryGetAssemblyRule(rec.workerClass?.Assembly, rules, out rRule))
+            {
+                continue;
+            }
+
+            if (rec.recipeUsers != null)
+            {
+                for (int u = 0; u < rec.recipeUsers.Count; u++)
+                {
+                    var bench = rec.recipeUsers[u];
+                    if (bench == null || affectedEntryNames.Contains(bench.defName)) continue;
+                    if (!seenBenchRecipePairs.Add((bench.defName, rRule.PackageId))) continue;
+                    if (!TryAppendExtension(output, new AffectedDefExtensionRecord(
+                            "ThingDef", bench.defName, MirrorDataDomain.Bills,
+                            rRule.PackageId, rRule.DisplayName, $"RecipeDef:{rec.defName}", rRule.Reason), truncBox))
+                        return;
+                }
+            }
+        }
+    }
+
+    private static bool TryAppendExtension(
+        List<AffectedDefExtensionRecord> output,
+        in AffectedDefExtensionRecord record,
+        StrongBoxTruncation truncBox)
+    {
+        if (output.Count >= DefCatalogCodec.MaxAffectedExtensions)
+        {
+            truncBox.Flags |= CatalogTruncationFlags.ExtensionsTruncated;
+            return false;
+        }
+        output.Add(record);
+        return true;
+    }
+
+    private static Action<Dictionary<string, PackageRule>, HashSet<string>, HashSet<string>, List<string>, List<OmittedDefRecord>, StrongBoxTruncation>? GetCollectOmittedDelegate(Type defType)
     {
         lock (Gate)
         {
@@ -447,8 +855,8 @@ public static class HostDefCatalogBuilder
         try
         {
             var closed = CollectOmittedMethod.MakeGenericMethod(defType);
-            var del = (Action<HashSet<string>, HashSet<string>, HashSet<string>, List<string>>)Delegate.CreateDelegate(
-                typeof(Action<HashSet<string>, HashSet<string>, HashSet<string>, List<string>>),
+            var del = (Action<Dictionary<string, PackageRule>, HashSet<string>, HashSet<string>, List<string>, List<OmittedDefRecord>, StrongBoxTruncation>)Delegate.CreateDelegate(
+                typeof(Action<Dictionary<string, PackageRule>, HashSet<string>, HashSet<string>, List<string>, List<OmittedDefRecord>, StrongBoxTruncation>),
                 closed);
             lock (Gate) OmittedCollectorCache[defType] = del;
             return del;
@@ -459,19 +867,35 @@ public static class HostDefCatalogBuilder
         }
     }
 
-    private static void BuildHostClassAncestry(HashSet<string> missingPkgs, List<ClassAncestryEntry> output)
+    private static void BuildHostClassAncestry(
+        Dictionary<string, PackageRule> rules,
+        List<ClassAncestryEntry> output,
+        StrongBoxTruncation truncBox)
     {
         var seenTypes = new HashSet<Type>();
         var coreAsm = typeof(Thing).Assembly;
         var coreRmAsm = typeof(Building).Assembly;
         var streamAsm = typeof(HostDefCatalogBuilder).Assembly;
 
-        void ConsiderType(Type? type)
+        void ConsiderType(Type? type, PackageRule? fallbackRule = null)
         {
             if (type == null || type.Assembly == coreAsm || type.Assembly == coreRmAsm || type.Assembly == streamAsm)
                 return;
-            if (string.IsNullOrEmpty(type.FullName) || output.Count >= DefCatalogCodec.MaxClassAncestry || !seenTypes.Add(type))
+            if (string.IsNullOrEmpty(type.FullName) || !seenTypes.Add(type))
                 return;
+
+            PackageRule rule;
+            if (!TryGetAssemblyRule(type.Assembly, rules, out rule))
+            {
+                if (!fallbackRule.HasValue) return;
+                rule = fallbackRule.Value;
+            }
+
+            if (output.Count >= DefCatalogCodec.MaxClassAncestry)
+            {
+                truncBox.Flags |= CatalogTruncationFlags.AncestryTruncated;
+                return;
+            }
 
             var ancestors = new List<string>(8);
             for (Type? cur = type.BaseType;
@@ -482,28 +906,28 @@ public static class HostDefCatalogBuilder
                     ancestors.Add(cur.FullName);
             }
             if (ancestors.Count > 0)
-                output.Add(new ClassAncestryEntry(type.FullName, ancestors.ToArray()));
+                output.Add(new ClassAncestryEntry(type.FullName, ancestors.ToArray(), rule.PackageId, rule.Reason));
         }
 
         var things = DefDatabase<ThingDef>.AllDefsListForReading;
         for (int i = 0; i < things.Count; i++)
         {
-            if (IsFromMissingPackage(things[i], missingPkgs))
-                ConsiderType(things[i].thingClass);
+            if (TryGetPackageRule(things[i], rules, out var r))
+                ConsiderType(things[i].thingClass, r);
         }
 
         var worldObjs = DefDatabase<WorldObjectDef>.AllDefsListForReading;
         for (int i = 0; i < worldObjs.Count; i++)
         {
-            if (IsFromMissingPackage(worldObjs[i], missingPkgs))
-                ConsiderType(worldObjs[i].worldObjectClass);
+            if (TryGetPackageRule(worldObjs[i], rules, out var r))
+                ConsiderType(worldObjs[i].worldObjectClass, r);
         }
 
         var hediffs = DefDatabase<HediffDef>.AllDefsListForReading;
         for (int i = 0; i < hediffs.Count; i++)
         {
-            if (IsFromMissingPackage(hediffs[i], missingPkgs))
-                ConsiderType(hediffs[i].hediffClass);
+            if (TryGetPackageRule(hediffs[i], rules, out var r))
+                ConsiderType(hediffs[i].hediffClass, r);
         }
 
         foreach (var sub in GenTypes.AllSubclassesNonAbstract(typeof(Thing))) ConsiderType(sub);
@@ -511,54 +935,91 @@ public static class HostDefCatalogBuilder
         foreach (var sub in GenTypes.AllSubclassesNonAbstract(typeof(RimWorld.Planet.WorldObject))) ConsiderType(sub);
         foreach (var sub in GenTypes.AllSubclassesNonAbstract(typeof(Zone))) ConsiderType(sub);
         foreach (var sub in GenTypes.AllSubclassesNonAbstract(typeof(Bill))) ConsiderType(sub);
+        foreach (var sub in GenTypes.AllSubclassesNonAbstract(typeof(ThingComp))) ConsiderType(sub);
     }
 
     private static void CollectKind<T>(
         SurrogateDefKind kind,
-        HashSet<string> missingPkgs,
+        Dictionary<string, PackageRule> rules,
         List<SurrogateDefEntry> entries,
         HashSet<string> entryNames,
-        HashSet<string> sentKeys,
-        Func<T, SurrogateDefEntry> map) where T : Def
+        HashSet<string> keysSeen,
+        List<string> keysToCommit,
+        StrongBoxTruncation truncBox,
+        Func<T, PackageRule, SurrogateDefEntry> map) where T : Def
     {
         var list = DefDatabase<T>.AllDefsListForReading;
-        for (int i = 0; i < list.Count && entries.Count < DefCatalogCodec.MaxEntries; i++)
+        for (int i = 0; i < list.Count; i++)
         {
             var def = list[i];
-            if (!IsFromMissingPackage(def, missingPkgs)) continue;
-            entries.Add(map(def));
+            if (!TryGetPackageRule(def, rules, out var rule)) continue;
+            if (entries.Count >= DefCatalogCodec.MaxEntries)
+            {
+                truncBox.Flags |= CatalogTruncationFlags.EntriesTruncated;
+                break;
+            }
+            entries.Add(map(def, rule));
             entryNames.Add(def.defName);
-            sentKeys.Add(KeyOf(kind, def.defName));
+            string key = KeyOf(kind, def.defName);
+            if (keysSeen.Add(key))
+                keysToCommit.Add(key);
         }
     }
 
     private static void CollectOmitted<T>(
-        HashSet<string> missingPkgs,
+        Dictionary<string, PackageRule> rules,
         HashSet<string> entryNames,
         HashSet<string> omittedSet,
-        List<string> omitted) where T : Def
+        List<string> omitted,
+        List<OmittedDefRecord> omittedRecords,
+        StrongBoxTruncation truncBox) where T : Def
     {
+        string defTypeName = typeof(T).Name;
         var list = DefDatabase<T>.AllDefsListForReading;
-        for (int i = 0; i < list.Count && omitted.Count < DefCatalogCodec.MaxOmittedNames; i++)
+        for (int i = 0; i < list.Count; i++)
         {
             var def = list[i];
-            if (!IsFromMissingPackage(def, missingPkgs)) continue;
+            if (!TryGetPackageRule(def, rules, out var rule)) continue;
             if (entryNames.Contains(def.defName)) continue;
+            if (omitted.Count >= DefCatalogCodec.MaxOmittedNames)
+            {
+                truncBox.Flags |= CatalogTruncationFlags.OmittedTruncated;
+                break;
+            }
             if (omittedSet.Add(def.defName))
                 omitted.Add(def.defName);
+            if (omittedRecords.Count < DefCatalogCodec.MaxOmittedNames)
+            {
+                omittedRecords.Add(new OmittedDefRecord(
+                    rule.PackageId,
+                    rule.DisplayName,
+                    defTypeName,
+                    def.defName,
+                    string.IsNullOrWhiteSpace(def.label) ? def.defName : def.label,
+                    rule.Reason));
+            }
         }
     }
 
-    private static void AppendGridHashes<T>(List<GridHashMapping> target, SurrogateDefKind kind, List<T> defs) where T : Def
+    private static void AppendGridHashes<T>(
+        List<GridHashMapping> target,
+        SurrogateDefKind kind,
+        List<T> defs,
+        StrongBoxTruncation truncBox) where T : Def
     {
-        for (int i = 0; i < defs.Count && target.Count < DefCatalogCodec.MaxGridHashes; i++)
+        for (int i = 0; i < defs.Count; i++)
         {
-            if (defs[i].shortHash != 0)
-                target.Add(new GridHashMapping(kind, defs[i].shortHash, defs[i].defName));
+            if (defs[i].shortHash == 0) continue;
+            if (target.Count >= DefCatalogCodec.MaxGridHashes)
+            {
+                truncBox.Flags |= CatalogTruncationFlags.GridHashesTruncated;
+                break;
+            }
+            target.Add(new GridHashMapping(kind, defs[i].shortHash, defs[i].defName));
         }
     }
 
-    private static SurrogateDefEntry ToThingEntry(ThingDef td)
+    private static SurrogateDefEntry ToThingEntry(ThingDef td, PackageRule rule)
     {
         SurrogateThingFlags flags = SurrogateThingFlags.None;
         if (td.selectable) flags |= SurrogateThingFlags.Selectable;
@@ -599,13 +1060,30 @@ public static class HostDefCatalogBuilder
             (byte)td.altitudeLayer,
             td.fillPercent,
             Math.Max(1, td.stackLimit),
-            td.BaseMaxHitPoints,
+            SafeGetBaseMaxHitPoints(td),
             PackColor(color),
             (ushort)flags,
-            related);
+            related,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "ThingDef");
     }
 
-    private static SurrogateDefEntry ToTerrainEntry(TerrainDef td)
+    private static int SafeGetBaseMaxHitPoints(ThingDef td)
+    {
+        if (!td.useHitPoints) return 100;
+        try
+        {
+            return Math.Clamp(td.BaseMaxHitPoints, 1, 1_000_000);
+        }
+        catch
+        {
+            return 100;
+        }
+    }
+
+    private static SurrogateDefEntry ToTerrainEntry(TerrainDef td, PackageRule rule)
     {
         SurrogateThingFlags flags = SurrogateThingFlags.None;
         if (td.IsWater) flags |= SurrogateThingFlags.IsWater;
@@ -618,10 +1096,14 @@ public static class HostDefCatalogBuilder
             0, 1, 1, (byte)td.passability, 0, 0f, 1, 0,
             PackColor(td.color),
             (ushort)flags,
-            string.Empty);
+            string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "TerrainDef");
     }
 
-    private static SurrogateDefEntry ToPawnKindEntry(PawnKindDef pk)
+    private static SurrogateDefEntry ToPawnKindEntry(PawnKindDef pk, PackageRule rule)
     {
         Color color = pk.lifeStages is { Count: > 0 } && pk.lifeStages[0]?.bodyGraphicData != null
             ? pk.lifeStages[0].bodyGraphicData.color
@@ -640,10 +1122,14 @@ public static class HostDefCatalogBuilder
             0, sizeX, sizeZ, 0, 0, 0f, 1, 0,
             PackColor(color),
             (ushort)flags,
-            pk.race?.defName ?? string.Empty);
+            pk.race?.defName ?? string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "PawnKindDef");
     }
 
-    private static SurrogateDefEntry ToFactionEntry(FactionDef fd)
+    private static SurrogateDefEntry ToFactionEntry(FactionDef fd, PackageRule rule)
     {
         Color color = fd.colorSpectrum is { Count: > 0 } ? fd.colorSpectrum[0] : Color.white;
         SurrogateThingFlags flags = fd.humanlikeFaction ? SurrogateThingFlags.IsHumanlike : SurrogateThingFlags.None;
@@ -656,10 +1142,14 @@ public static class HostDefCatalogBuilder
             (byte)fd.techLevel, 1, 1, 0, 0, 0f, 1, 0,
             PackColor(color),
             (ushort)flags,
-            fd.basicMemberKind?.defName ?? string.Empty);
+            fd.basicMemberKind?.defName ?? string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "FactionDef");
     }
 
-    private static SurrogateDefEntry ToHediffEntry(HediffDef hd)
+    private static SurrogateDefEntry ToHediffEntry(HediffDef hd, PackageRule rule)
     {
         return new SurrogateDefEntry(
             SurrogateDefKind.Hediff,
@@ -670,10 +1160,14 @@ public static class HostDefCatalogBuilder
             1, 1, 0, 0, 0f, 1, 0,
             PackColor(hd.defaultLabelColor),
             0,
-            string.Empty);
+            string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "HediffDef");
     }
 
-    private static SurrogateDefEntry ToColorEntry(ColorDef cd)
+    private static SurrogateDefEntry ToColorEntry(ColorDef cd, PackageRule rule)
     {
         return new SurrogateDefEntry(
             SurrogateDefKind.Color,
@@ -683,10 +1177,14 @@ public static class HostDefCatalogBuilder
             (byte)cd.colorType, 1, 1, 0, 0, 0f, 1, 0,
             PackColor(cd.color),
             0,
-            string.Empty);
+            string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "ColorDef");
     }
 
-    private static SurrogateDefEntry ToRoofEntry(RoofDef rd)
+    private static SurrogateDefEntry ToRoofEntry(RoofDef rd, PackageRule rule)
     {
         return new SurrogateDefEntry(
             SurrogateDefKind.Roof,
@@ -697,10 +1195,14 @@ public static class HostDefCatalogBuilder
             1, 1, 0, 0, 0f, 1, 0,
             PackColor(Color.gray),
             (ushort)(rd.isNatural ? 1 : 0),
-            string.Empty);
+            string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "RoofDef");
     }
 
-    private static SurrogateDefEntry ToWorldObjectEntry(WorldObjectDef wd)
+    private static SurrogateDefEntry ToWorldObjectEntry(WorldObjectDef wd, PackageRule rule)
     {
         return new SurrogateDefEntry(
             SurrogateDefKind.WorldObject,
@@ -710,10 +1212,14 @@ public static class HostDefCatalogBuilder
             0, 1, 1, 0, 0, 0f, 1, 0,
             PackColor(wd.expandingIconColor ?? Color.white),
             (ushort)(wd.canHaveMap ? SurrogateThingFlags.IsBuilding : SurrogateThingFlags.None),
-            string.Empty);
+            string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "WorldObjectDef");
     }
 
-    private static SurrogateDefEntry ToBiomeEntry(BiomeDef bd)
+    private static SurrogateDefEntry ToBiomeEntry(BiomeDef bd, PackageRule rule)
     {
         byte cat = bd.isWaterBiome
             ? (byte)1
@@ -728,7 +1234,11 @@ public static class HostDefCatalogBuilder
             cat, 1, 1, 0, 0, 0f, 1, 0,
             PackColor(Color.white),
             0,
-            string.Empty);
+            string.Empty,
+            rule.PackageId,
+            rule.DisplayName,
+            rule.Reason,
+            "BiomeDef");
     }
 
     private static uint PackColor(Color c)
@@ -740,5 +1250,5 @@ public static class HostDefCatalogBuilder
         return ((uint)r << 24) | ((uint)g << 16) | ((uint)b << 8) | a;
     }
 
-    private static string KeyOf(SurrogateDefKind kind, string defName) => $"{(byte)kind}:{defName}";
+    public static string KeyOf(SurrogateDefKind kind, string defName) => $"{(byte)kind}:{defName}";
 }

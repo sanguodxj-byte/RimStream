@@ -1,0 +1,235 @@
+using System.Collections;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Xml;
+using RimWorld.Planet;
+using Verse;
+
+namespace RimCoop.Sync;
+
+// A component may keep pawns rejected by generation in its trait sets or timers.
+// The complete document is available before Scribe reads these collections. Use
+// the actual deep-saved IDs, including pawns inside world objects and containers.
+internal static class SnapshotPawnCollections
+{
+    private static readonly ConditionalWeakTable<XmlDocument, HashSet<string>> Ids = new();
+    private static readonly ConditionalWeakTable<Game, HashSet<string>> Absent = new();
+    private static readonly Dictionary<Type, FieldInfo[]> PawnCollectionFieldsCache = new();
+
+    private static HashSet<string> Index(XmlDocument doc)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (XmlElement id in doc.GetElementsByTagName("id"))
+            if (id.FirstChild is XmlText text && !string.IsNullOrEmpty(text.Value))
+                ids.Add("Thing_" + text.Value);
+        return ids;
+    }
+
+    internal static int Prune(Type owner, XmlElement component, Game? world = null)
+    {
+        if (component.ParentNode?.Name != "components" ||
+            component.OwnerDocument?.DocumentElement is not { Name: "savegame" } root ||
+            root["game"] is not { } game || game["world"] == null || game["maps"] == null)
+        {
+            return 0;
+        }
+
+        XmlNode? scopeNode = component.ParentNode.ParentNode;
+        bool validScope =
+            (ReferenceEquals(scopeNode, game) && typeof(GameComponent).IsAssignableFrom(owner)) ||
+            (ReferenceEquals(scopeNode, game["world"]) && typeof(WorldComponent).IsAssignableFrom(owner)) ||
+            (scopeNode is XmlElement { Name: "li" } mapNode &&
+             ReferenceEquals(mapNode.ParentNode, game["maps"]) &&
+             typeof(MapComponent).IsAssignableFrom(owner));
+        if (!validScope)
+            return 0;
+
+        HashSet<string>? index = null;
+        return PruneRows(owner, component, id =>
+        {
+            index ??= Ids.GetValue(component.OwnerDocument, Index);
+            if (index.Contains(id)) return false;
+            if (world != null) Absent.GetValue(world, static _ => new(StringComparer.Ordinal)).Add(id);
+            return true;
+        });
+    }
+
+    // The first incremental refresh can contain the same stale host cache. Never
+    // infer absence from a partial document or carry exclusions into another game.
+    internal static int PruneRefresh(Game? world, object? owner, XmlElement root)
+    {
+        if (world == null || owner == null || !Absent.TryGetValue(world, out var absent) || absent.Count == 0) return 0;
+        return PruneRows(owner.GetType(), root, absent.Contains);
+    }
+
+    /// <summary>
+    /// Host-side outgoing XML filter for non-core GameComponent/WorldComponent/MapComponent
+    /// <see cref="HashSet{Pawn}"/> and <see cref="Dictionary{Pawn, TPrimitive}"/> fields.
+    /// Removes only references to genuinely orphaned Host pawns (not spawned on any map, not held
+    /// in any container/caravan/corpse, and absent from <see cref="WorldPawns"/>), without mutating
+    /// Host's live component state.
+    /// </summary>
+    internal static int PruneHostOrphanPawnRefs(object? component, ref string xml, WorldPawns? worldPawns = null)
+    {
+        if (component == null || string.IsNullOrEmpty(xml))
+            return 0;
+
+        var owner = component.GetType();
+        var fields = GetPawnCollectionFields(owner);
+        if (fields.Length == 0)
+            return 0;
+
+        worldPawns ??= Current.Game?.World?.worldPawns;
+        if (worldPawns == null)
+            return 0;
+
+        HashSet<string>? orphanIds = null;
+        for (int i = 0; i < fields.Length; i++)
+        {
+            object? value;
+            try { value = fields[i].GetValue(component); }
+            catch { continue; }
+            if (value == null) continue;
+
+            if (value is HashSet<Pawn> set)
+            {
+                foreach (var pawn in set)
+                    CollectIfOrphan(pawn, worldPawns, ref orphanIds);
+            }
+            else if (value is IDictionary dict)
+            {
+                foreach (var key in dict.Keys)
+                {
+                    if (key is Pawn pawn)
+                        CollectIfOrphan(pawn, worldPawns, ref orphanIds);
+                }
+            }
+        }
+
+        if (orphanIds == null || orphanIds.Count == 0)
+            return 0;
+
+        try
+        {
+            var doc = new XmlDocument();
+            doc.LoadXml(xml);
+            if (doc.DocumentElement == null)
+                return 0;
+            int removed = PruneRows(owner, doc.DocumentElement, orphanIds.Contains);
+            if (removed > 0)
+                xml = doc.DocumentElement.OuterXml;
+            return removed;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static readonly FieldInfo? GravshipPawnsField =
+        typeof(Gravship).GetField("pawns", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static bool IsPawnAboardGravship(Pawn? pawn, Gravship? gravship = null)
+    {
+        if (pawn == null) return false;
+        var gs = gravship ?? Current.Game?.Gravship;
+        if (gs == null || GravshipPawnsField?.GetValue(gs) == null)
+            return false;
+        return gs.ContainsPawn(pawn);
+    }
+
+    private static void CollectIfOrphan(Pawn? pawn, WorldPawns worldPawns, ref HashSet<string>? orphanIds)
+    {
+        if (pawn == null || pawn.Spawned || pawn.ParentHolder != null || pawn.Corpse != null)
+            return;
+        if (worldPawns.Contains(pawn) || IsPawnAboardGravship(pawn))
+            return;
+        try
+        {
+            string id = pawn.GetUniqueLoadID();
+            if (!string.IsNullOrEmpty(id))
+            {
+                orphanIds ??= new HashSet<string>(StringComparer.Ordinal);
+                orphanIds.Add(id);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    internal static void RegisterPawn(Game? game, string id)
+    {
+        if (game != null && Absent.TryGetValue(game, out var absent)) absent.Remove(id);
+    }
+
+    private static FieldInfo[] GetPawnCollectionFields(Type owner)
+    {
+        lock (PawnCollectionFieldsCache)
+        {
+            if (PawnCollectionFieldsCache.TryGetValue(owner, out var cached))
+                return cached;
+        }
+
+        List<FieldInfo>? list = null;
+        foreach (var field in owner.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+        {
+            var type = field.FieldType;
+            bool isSet = type == typeof(HashSet<Pawn>);
+            bool isPrimDict = !isSet && type.IsGenericType &&
+                              type.GetGenericTypeDefinition() == typeof(Dictionary<,>) &&
+                              type.GenericTypeArguments[0] == typeof(Pawn) &&
+                              type.GenericTypeArguments[1].IsPrimitive;
+            if (!isSet && !isPrimDict)
+                continue;
+            list ??= new List<FieldInfo>(2);
+            list.Add(field);
+        }
+
+        var result = list != null ? list.ToArray() : Array.Empty<FieldInfo>();
+        lock (PawnCollectionFieldsCache)
+        {
+            PawnCollectionFieldsCache[owner] = result;
+        }
+        return result;
+    }
+
+    private static int PruneRows(Type owner, XmlElement component, Func<string, bool> missing)
+    {
+        int removed = 0;
+        var fields = GetPawnCollectionFields(owner);
+        for (int i = 0; i < fields.Length; i++)
+        {
+            var field = fields[i];
+            var type = field.FieldType;
+            bool set = type == typeof(HashSet<Pawn>);
+            if (component[field.Name] is not { } node) continue;
+            var keys = set ? node : node["keys"];
+            var values = set ? null : node["values"];
+            if (keys == null || !keys.HasChildNodes ||
+                (!set && (values == null || keys.ChildNodes.Count != values.ChildNodes.Count))) continue;
+
+            // Only scalar references. Never trim positional lists, deep data or half a pair.
+            var key = keys.FirstChild;
+            var value = values?.FirstChild;
+            while (key != null)
+            {
+                var nextKey = key.NextSibling;
+                var nextValue = value?.NextSibling;
+                if (key is XmlElement { Name: "li", HasAttributes: false, FirstChild: XmlText text } &&
+                    text.NextSibling == null && text.Value is { } id &&
+                    id.StartsWith("Thing_", StringComparison.Ordinal) && char.IsAsciiDigit(id[^1]) &&
+                    (set || value is XmlElement { Name: "li", FirstChild: XmlText }) &&
+                    missing(id))
+                {
+                    keys.RemoveChild(key);
+                    if (value != null) values!.RemoveChild(value);
+                    removed++;
+                }
+                key = nextKey;
+                value = nextValue;
+            }
+        }
+        return removed;
+    }
+}

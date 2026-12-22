@@ -1,0 +1,302 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <RimCoop_Multiplayer>Multiplayer</RimCoop_Multiplayer>
+  <RimCoop_DialogTitle>RimCoop Multiplayer</RimCoop_DialogTitle>
+  <RimCoop_InvalidHost>Enter an IP address or hostname, optionally followed by a port.</RimCoop_InvalidHost>
+  <RimCoop_InvalidPort>Port must be between 1024 and 65535.</RimCoop_InvalidPort>
+  <RimCoop_ShowOverlay>Show top-left status overlay (Dev mode only)</RimCoop_ShowOverlay>
+  <RimCoop_LoopbackOnly>Local machine only (127.0.0.1)</RimCoop_LoopbackOnly>
+  <RimCoop_AutoApproveJoin>Automatically allow verified players to join world</RimCoop_AutoApproveJoin>
+  <RimCoop_ShowAdvanced>Advanced connection options</RimCoop_ShowAdvanced>
+  <RimCoop_HideAdvanced>Hide advanced options</RimCoop_HideAdvanced>
+  <RimCoop_PlayerName>Player name</RimCoop_PlayerName>
+  <RimCoop_HostAddress>Join address (host or host:port)</RimCoop_HostAddress>
+  <RimCoop_Port>Port:</RimCoop_Port>
+  <RimCoop_BtnStartHost>Host</RimCoop_BtnStartHost>
+  <RimCoop_BtnJoin>Join</RimCoop_BtnJoin>
+  <RimCoop_BtnStop>Stop</RimCoop_BtnStop>
+
+  <RimCoop_TitleHost>RimCoop ({0})</RimCoop_TitleHost>
+  <RimCoop_TitleConnected>RimCoop (Connected)</RimCoop_TitleConnected>
+  <RimCoop_TitleConnecting>RimCoop (Connecting)</RimCoop_TitleConnecting>
+  <RimCoop_HostingLine>Hosting :{0} | Players: {1}</RimCoop_HostingLine>
+  <RimCoop_TrafficHost>Up: {0} KB/s | Down: {1} KB/s</RimCoop_TrafficHost>
+  <RimCoop_TrafficClient>Down: {0} KB/s | Up: {1} KB/s</RimCoop_TrafficClient>
+  <RimCoop_AllowJoin>Allow Join ({0})</RimCoop_AllowJoin>
+  <RimCoop_EnterSaveToAllow>Load a save to allow players ({0})</RimCoop_EnterSaveToAllow>
+  <RimCoop_ReadyLine>Ready | Port: {0}</RimCoop_ReadyLine>
+  <RimCoop_TargetLine>Target: {0}:{1}</RimCoop_TargetLine>
+
+  <RimCoop_StatusConnected>Connected ({0} ms)</RimCoop_StatusConnected>
+  <RimCoop_StatusSyncing>Syncing world ({0}%)</RimCoop_StatusSyncing>
+  <RimCoop_StatusConnecting>Connecting...</RimCoop_StatusConnecting>
+  <RimCoop_StatusDisconnected>Disconnected</RimCoop_StatusDisconnected>
+  <RimCoop_StatusRejected>Join declined ({0})</RimCoop_StatusRejected>
+
+  <RimCoop_DiagPackets>Network: {0} pkt/s | {1} KB/s</RimCoop_DiagPackets>
+  <RimCoop_DiagHostExtra>Syncing players: {0}</RimCoop_DiagHostExtra>
+  <RimCoop_DiagClientExtra>Ping: {0} ms | Status: {1}</RimCoop_DiagClientExtra>
+  <RimCoop_SnapshotProgress>Syncing world: {0}%</RimCoop_SnapshotProgress>
+  <RimCoop_RejectDetailHeader>Connection Notice ({0})</RimCoop_RejectDetailHeader>
+  <RimCoop_BtnCopyDiag>Copy</RimCoop_BtnCopyDiag>
+  <RimCoop_DiagCopied>Connection details copied to clipboard.</RimCoop_DiagCopied>
+  <RimCoop_PeersHeader>Connected Players ({0})</RimCoop_PeersHeader>
+  <RimCoop_NoPeers>No players connected yet.</RimCoop_NoPeers>
+  <RimCoop_PeerLine>#{0} {1} ({2} ms)</RimCoop_PeerLine>
+  <RimCoop_PeerSpectator>Spectator</RimCoop_PeerSpectator>
+  <RimCoop_PeerControl>Control</RimCoop_PeerControl>
+  <RimCoop_BtnKick>Kick</RimCoop_BtnKick>
+  <RimCoop_CoopPinged>{0} pinged ({1}, {2})</RimCoop_CoopPinged>
+  <RimCoop_CoopPingedLabeled>{0} pinged [{3}] ({1}, {2})</RimCoop_CoopPingedLabeled>
+
+  <RimCoop_PhaseDisconnected>Disconnected</RimCoop_PhaseDisconnected>
+  <RimCoop_PhaseConnecting>Connecting</RimCoop_PhaseConnecting>
+  <RimCoop_PhaseWaitingWelcome>Waiting for host</RimCoop_PhaseWaitingWelcome>
+  <RimCoop_PhaseAuthenticated>Connected</RimCoop_PhaseAuthenticated>
+  <RimCoop_PhaseRejected>Declined</RimCoop_PhaseRejected>
+
+  <RimCoop_RejectNone>Unknown error</RimCoop_RejectNone>
+  <RimCoop_RejectProtocolVersionMismatch>Mod version mismatch</RimCoop_RejectProtocolVersionMismatch>
+  <RimCoop_RejectGameVersionMismatch>Game version mismatch</RimCoop_RejectGameVersionMismatch>
+  <RimCoop_RejectModListMismatch>Mod list mismatch</RimCoop_RejectModListMismatch>
+  <RimCoop_RejectMalformedHandshake>Invalid handshake</RimCoop_RejectMalformedHandshake>
+  <RimCoop_RejectHandshakeTimeout>Connection timed out</RimCoop_RejectHandshakeTimeout>
+  <RimCoop_RejectUnauthenticatedPacket>Session expired</RimCoop_RejectUnauthenticatedPacket>
+  <RimCoop_RejectServerBusy>Room is full</RimCoop_RejectServerBusy>
+  <RimCoop_RejectHostStopping>Host closed the room</RimCoop_RejectHostStopping>
+  <RimCoop_RejectDefDatabaseMismatch>Mod settings or definitions mismatch</RimCoop_RejectDefDatabaseMismatch>
+  <RimCoop_MissingModPlaceholder>Missing mod (placeholder)</RimCoop_MissingModPlaceholder>
+  <RimCoop_CompatMissingMods>Missing {0} host mod(s) (shown as placeholders)</RimCoop_CompatMissingMods>
+  <RimCoop_CompatMissingModNamed>Missing mod: {0} (read-only placeholder)</RimCoop_CompatMissingModNamed>
+  <RimCoop_CompatVersionDiff>Mod version differs (read-only protection)</RimCoop_CompatVersionDiff>
+  <RimCoop_CompatVersionDiffNamed>Mod version differs: {0} (read-only protection)</RimCoop_CompatVersionDiffNamed>
+  <RimCoop_CompatPartialBillsCount>Some recipes unavailable ({0} missing mod recipe(s); bill list is read-only)</RimCoop_CompatPartialBillsCount>
+  <RimCoop_CompatPartialBillsGeneric>Some recipes unavailable (bill list is read-only)</RimCoop_CompatPartialBillsGeneric>
+  <RimCoop_CompatPartialDomainReadOnly>Contains unavailable mod content ({0} is read-only)</RimCoop_CompatPartialDomainReadOnly>
+  <RimCoop_CompatCatalogPending>Mod definitions are still syncing; please wait...</RimCoop_CompatCatalogPending>
+  <RimCoop_CompatValueUnavailable>Unavailable</RimCoop_CompatValueUnavailable>
+  <RimCoop_CompatActionDisabledMissingMod>Disabled: requires missing mod {0}.</RimCoop_CompatActionDisabledMissingMod>
+  <RimCoop_CompatActionDisabledMissingModGeneric>Disabled: requires an uninstalled host mod.</RimCoop_CompatActionDisabledMissingModGeneric>
+  <RimCoop_CompatActionDisabledVersionDiff>Disabled: mod version differs from host ({0}).</RimCoop_CompatActionDisabledVersionDiff>
+  <RimCoop_CompatActionDisabledPartialCollection>Read-only: hidden host entries exist on this list; editing is locked to protect host data.</RimCoop_CompatActionDisabledPartialCollection>
+  <RimCoop_CompatActionDisabledMixedSelection>Disabled: selection includes read-only missing-mod objects.</RimCoop_CompatActionDisabledMixedSelection>
+  <RimCoop_CompatMixedSelectionSkipped>Skipped {0} read-only missing-mod object(s).</RimCoop_CompatMixedSelectionSkipped>
+  <RimCoop_CompatPlaceholderCellUnknown>Unloaded mod object at ({0}, {1}); occupancy adjudicated by host.</RimCoop_CompatPlaceholderCellUnknown>
+  <RimCoop_CompatPlaceholderInspect>{0} [{1}x{2}] — {3}</RimCoop_CompatPlaceholderInspect>
+  <RimCoop_CompatDialogSummary>Compat: {0} missing, {1} version-diff | Read-only: {2}, Markers: {3}, Pruned: {4}</RimCoop_CompatDialogSummary>
+  <RimCoop_CompatInstallAdvice>Install matching host mods and restart RimWorld to restore full interaction.</RimCoop_CompatInstallAdvice>
+
+  <RimCoop_HostPeerJoinedMsg>Player {0} joined, syncing world...</RimCoop_HostPeerJoinedMsg>
+  <RimCoop_HostPeerWaitingMsg>Player {0} is waiting to join. Approve them in the Multiplayer window.</RimCoop_HostPeerWaitingMsg>
+  <RimCoop_HostEnterSaveHint>Room open on port {0}: load a save or start a colony to begin.</RimCoop_HostEnterSaveHint>
+  <RimCoop_HostLoadSaveHint>Room open on port {0} ({1} player(s) ready). Load a save to start syncing.</RimCoop_HostLoadSaveHint>
+
+  <RimCoop_StatusLoadingWorld>Loading synced world...</RimCoop_StatusLoadingWorld>
+  <RimCoop_StatusInWorld>In multiplayer world ({0} ms)</RimCoop_StatusInWorld>
+  <RimCoop_StatusWaitingWorld>Connected ({0} ms), waiting for host save or approval...</RimCoop_StatusWaitingWorld>
+  <RimCoop_StatusVerifying>Verifying room info...</RimCoop_StatusVerifying>
+  <RimCoop_StatusConnectingTarget>Connecting to {0}...</RimCoop_StatusConnectingTarget>
+
+  <RimCoop_ErrStartHostPortInUse>Failed to host: port {0} is already in use.</RimCoop_ErrStartHostPortInUse>
+  <RimCoop_ErrStartHostFailed>Failed to host: {0}</RimCoop_ErrStartHostFailed>
+  <RimCoop_ErrStartClientFailed>Failed to join: {0}</RimCoop_ErrStartClientFailed>
+
+  <RimCoop_NetErrRefused>Connection refused: check that the host started the room and firewall allows the port.</RimCoop_NetErrRefused>
+  <RimCoop_NetErrTimeout>Connection timed out: check host IP, port, and network reachability.</RimCoop_NetErrTimeout>
+  <RimCoop_NetErrHostNotFound>Could not resolve host address. Please check the IP or hostname.</RimCoop_NetErrHostNotFound>
+  <RimCoop_NetErrUnreachable>Network unreachable. Please check your LAN or VPN connection.</RimCoop_NetErrUnreachable>
+  <RimCoop_NetErrOther>Unable to reach host yet, retrying...</RimCoop_NetErrOther>
+
+  <RimCoop_TabTitle>RimCoop Room</RimCoop_TabTitle>
+  <RimCoop_TabRoomSettings>Room Settings...</RimCoop_TabRoomSettings>
+  <RimCoop_TabShowCursors>Show Cursors</RimCoop_TabShowCursors>
+  <RimCoop_TabSummaryHost>Host :{0}  |  Players: {1}  |  Up {2} KB/s · Down {3} KB/s</RimCoop_TabSummaryHost>
+  <RimCoop_TabSummaryClient>Connected to {0}  |  Players: {1}  |  Ping: {2} ms</RimCoop_TabSummaryClient>
+  <RimCoop_TabPendingJoin>{0} player(s) waiting to join the world</RimCoop_TabPendingJoin>
+  <RimCoop_TabColColor>Color</RimCoop_TabColColor>
+  <RimCoop_TabColPlayer>Player</RimCoop_TabColPlayer>
+  <RimCoop_TabColPing>Latency</RimCoop_TabColPing>
+  <RimCoop_TabColActions>Actions</RimCoop_TabColActions>
+  <RimCoop_TabNoSession>Not currently hosting or connected to a room.</RimCoop_TabNoSession>
+  <RimCoop_TabBtnJump>Jump</RimCoop_TabBtnJump>
+  <RimCoop_TagHost>Host</RimCoop_TagHost>
+  <RimCoop_TagYou>You</RimCoop_TagYou>
+  <RimCoop_TagSyncing>Syncing</RimCoop_TagSyncing>
+  <RimCoop_TabPingHost>0 ms (Local)</RimCoop_TabPingHost>
+  <RimCoop_TabPingMeasuring>-- ms</RimCoop_TabPingMeasuring>
+  <RimCoop_TabPingMs>{0} ms</RimCoop_TabPingMs>
+  <RimCoop_TabHoldHint>Hold {0} to view · Release to close</RimCoop_TabHoldHint>
+  <RimCoop_SelectionTooLarge>Selection too large. Select a smaller area and try again.</RimCoop_SelectionTooLarge>
+  <RimCoop_SendFailed>Could not send the order. Check the connection and try again.</RimCoop_SendFailed>
+  <RimCoop_TradeWaiting>Waiting for the host to confirm the trade.</RimCoop_TradeWaiting>
+  <RimCoop_TradeCompleted>Trade completed.</RimCoop_TradeCompleted>
+  <RimCoop_TradeRejected>Trade rejected. Check the current offer and try again.</RimCoop_TradeRejected>
+  <RimCoop_TradeUnknown>The trade result is unknown. Check your inventory before trading again.</RimCoop_TradeUnknown>
+
+  <RimCoop_ChatTitle>Multiplayer Chat</RimCoop_ChatTitle>
+  <RimCoop_ChatEmpty>No messages yet. Press {0} to open chat and send a message.</RimCoop_ChatEmpty>
+  <RimCoop_ChatBtnSend>Send</RimCoop_ChatBtnSend>
+  <RimCoop_ChatHint>Enter to send · Esc to close · Hotkey {0}</RimCoop_ChatHint>
+  <RimCoop_ChatSendFailed>Failed to send message: {0}</RimCoop_ChatSendFailed>
+  <RimCoop_ChatPassiveReplyPrompt>Click here or press {0} to reply...</RimCoop_ChatPassiveReplyPrompt>
+
+  <RimCoop_EnableCompanionApi>Enable local AI companion interface</RimCoop_EnableCompanionApi>
+  <RimCoop_CompanionPort>Companion port:</RimCoop_CompanionPort>
+  <RimCoop_CompanionMode>Companion permission</RimCoop_CompanionMode>
+  <RimCoop_CompanionModeCoop>Co-op Control</RimCoop_CompanionModeCoop>
+  <RimCoop_CompanionModeAdvisor>Spectator Advisor</RimCoop_CompanionModeAdvisor>
+
+  <!-- In-Game UI Panels & Mod Settings Toggles -->
+  <RimCoop_SettingsSectionGeneral>General &amp; Room Access</RimCoop_SettingsSectionGeneral>
+  <RimCoop_SettingsSectionInGameUi>In-Game UI Panels &amp; Overlays</RimCoop_SettingsSectionInGameUi>
+  <RimCoop_SettingsSectionCompanion>Local AI Companion &amp; Delegation</RimCoop_SettingsSectionCompanion>
+  <RimCoop_OpenRoomPanelBtn>Open Co-op Room Panel</RimCoop_OpenRoomPanelBtn>
+  <RimCoop_OpenRoomPanelShortBtn>Co-op Panel</RimCoop_OpenRoomPanelShortBtn>
+  <RimCoop_OpenCompanionConsoleBtn>Open AI Companion &amp; Colonist Delegation Console...</RimCoop_OpenCompanionConsoleBtn>
+
+  <RimCoop_ToggleStatusHud>Show in-game multiplayer status pill</RimCoop_ToggleStatusHud>
+  <RimCoop_ToggleStatusHudTip>Displays online count, latency, and pending join approvals; left-click opens Co-op Panel, right-drag moves position.</RimCoop_ToggleStatusHudTip>
+  <RimCoop_ToggleAlertBanners>Show world sync progress, disconnect &amp; spectator banners</RimCoop_ToggleAlertBanners>
+  <RimCoop_ToggleAlertBannersTip>Displays top-center progress bars during world resyncs and quick reconnect actions if disconnected.</RimCoop_ToggleAlertBannersTip>
+  <RimCoop_TogglePlayerListPanel>Enable player list (\ peek) and interactive Co-op Room Panel</RimCoop_TogglePlayerListPanel>
+  <RimCoop_TogglePlayerListPanelTip>Hold \ to peek player latencies, or press Shift+\ / click status pill to jump to teammates and toggle visual layers.</RimCoop_TogglePlayerListPanelTip>
+  <RimCoop_ToggleRoomPanelMini>Use mini mode for Co-op Room Panel (roster, latency &amp; jump only)</RimCoop_ToggleRoomPanelMini>
+  <RimCoop_ToggleRoomPanelMiniTip>Compacts the Co-op Room Panel into a slim translucent roster card showing only player names, ping, and camera jump; also toggleable on the panel header.</RimCoop_ToggleRoomPanelMiniTip>
+  <RimCoop_ToggleChatOverlay>Enable in-game multiplayer chat overlay</RimCoop_ToggleChatOverlay>
+  <RimCoop_ToggleChatOverlayTip>Enables the bottom-left chat box and toggle hotkey (default =).</RimCoop_ToggleChatOverlayTip>
+  <RimCoop_ToggleChatAutoPop>Auto-pop translucent chat box on incoming messages</RimCoop_ToggleChatAutoPop>
+  <RimCoop_ToggleChatAutoPopTip>Gently fades in the translucent glass chat feed when teammates or AI send a message without stealing keyboard focus.</RimCoop_ToggleChatAutoPopTip>
+  <RimCoop_ToggleMapPing>Enable map pings &amp; radial ping compass (- or Alt+MiddleClick)</RimCoop_ToggleMapPing>
+  <RimCoop_ToggleMapPingTip>Allows pinging map cells with ground beacons, radial compass labels, and clickable off-screen directional indicators.</RimCoop_ToggleMapPingTip>
+  <RimCoop_ToggleRemoteCursors>Show live teammate mouse cursors &amp; drag boxes</RimCoop_ToggleRemoteCursors>
+  <RimCoop_ToggleRemoteCursorsTip>Shows live teammate cursors and selection drag boxes on the active map.</RimCoop_ToggleRemoteCursorsTip>
+  <RimCoop_ToggleRemoteSelections>Show teammate selected target highlights</RimCoop_ToggleRemoteSelections>
+  <RimCoop_ToggleRemoteSelectionsTip>Highlights colonists, buildings, or items currently selected by teammates.</RimCoop_ToggleRemoteSelectionsTip>
+  <RimCoop_ToggleVirtualCursor>Show local AI companion virtual cursor &amp; click ripples</RimCoop_ToggleVirtualCursor>
+  <RimCoop_ToggleVirtualCursorTip>Displays the animated AI pointer and action badge when the local AI companion acts.</RimCoop_ToggleVirtualCursorTip>
+  <RimCoop_TogglePlaySettingsIcon>Show quick cursor toggle icon in bottom-right map controls</RimCoop_TogglePlaySettingsIcon>
+  <RimCoop_TogglePlaySettingsIconTip>Adds a quick toggle icon beside vanilla roof/temperature map controls.</RimCoop_TogglePlaySettingsIconTip>
+  <RimCoop_ToggleConflictToast>Show shared-target notice</RimCoop_ToggleConflictToast>
+  <RimCoop_ToggleConflictToastTip>Shows a subtle notice when selecting an object a teammate is actively inspecting.</RimCoop_ToggleConflictToastTip>
+  <RimCoop_ToggleCompanionEntry>Show AI Companion Console button in Co-op Room Panel</RimCoop_ToggleCompanionEntry>
+  <RimCoop_ToggleCompanionEntryTip>Shows quick access to the AI Companion Console inside the in-game Co-op Room Panel and pill menu.</RimCoop_ToggleCompanionEntryTip>
+  <RimCoop_ResetHudPosBtn>Reset Status Pill Position</RimCoop_ResetHudPosBtn>
+  <RimCoop_ResetUiTogglesBtn>Restore Default UI Toggles</RimCoop_ResetUiTogglesBtn>
+
+  <!-- Map Ping & Radial Compass -->
+  <RimCoop_PingRally>Rally</RimCoop_PingRally>
+  <RimCoop_PingLook>Look Here</RimCoop_PingLook>
+  <RimCoop_PingBuild>Build</RimCoop_PingBuild>
+  <RimCoop_PingDanger>Danger!</RimCoop_PingDanger>
+  <RimCoop_PingCompassHint>Drag to select · Release to send · Right-click to cancel</RimCoop_PingCompassHint>
+
+  <!-- Status Pill, Alert Banners & Quick Toggles -->
+  <RimCoop_StatusPillTip>Left-click: Toggle Co-op Room Panel\nRight-click: Quick menu\nRight-drag: Move status pill</RimCoop_StatusPillTip>
+  <RimCoop_PillHostSummary>Co-op {0}P · Host</RimCoop_PillHostSummary>
+  <RimCoop_PillClientSummary>Co-op {0}P · {1} ms</RimCoop_PillClientSummary>
+  <RimCoop_PillDisconnected>Disconnected</RimCoop_PillDisconnected>
+  <RimCoop_PillCompanionOnly>AI Companion :{0}</RimCoop_PillCompanionOnly>
+  <RimCoop_HideStatusHudMenu>Hide Status Pill (re-enable in Mod Settings)</RimCoop_HideStatusHudMenu>
+  <RimCoop_BannerDisconnectedDesc>Disconnected from host. World sync is paused.</RimCoop_BannerDisconnectedDesc>
+  <RimCoop_BannerReconnectBtn>Reconnect</RimCoop_BannerReconnectBtn>
+  <RimCoop_BannerMainMenuBtn>Main Menu</RimCoop_BannerMainMenuBtn>
+  <RimCoop_BannerSpectatorHint>Spectator Mode · View, Chat &amp; Ping only</RimCoop_BannerSpectatorHint>
+  <RimCoop_ClientSaveBlockedMsg>Connected clients do not save locally; the host saves the shared colony.</RimCoop_ClientSaveBlockedMsg>
+  <RimCoop_HostOnlyStorytellerMsg>Only the host can change storyteller or difficulty settings during multiplayer.</RimCoop_HostOnlyStorytellerMsg>
+  <RimCoop_PlaySettingsToggleCursorsTip>Show or hide multiplayer teammate cursors and map pings.</RimCoop_PlaySettingsToggleCursorsTip>
+  <RimCoop_ConflictSelectingToast>Teammate {0} is inspecting/controlling: {1}</RimCoop_ConflictSelectingToast>
+
+  <!-- Interactive Room Panel -->
+  <RimCoop_TabHoldAndPinHint>Hold {0} to peek · Press Shift+{0} or click status pill for interactive panel</RimCoop_TabHoldAndPinHint>
+  <RimCoop_RoomMiniTitle>Players ({0})</RimCoop_RoomMiniTitle>
+  <RimCoop_RoomBtnMini>Mini</RimCoop_RoomBtnMini>
+  <RimCoop_RoomBtnExpand>Expand</RimCoop_RoomBtnExpand>
+  <RimCoop_RoomBtnCompanion>AI Companion...</RimCoop_RoomBtnCompanion>
+  <RimCoop_RoomBtnResyncAll>Resync All Players</RimCoop_RoomBtnResyncAll>
+  <RimCoop_RoomResyncTriggeredMsg>Queued world resync for all connected players.</RimCoop_RoomResyncTriggeredMsg>
+  <RimCoop_QuickToggleSelections>Teammate Selections</RimCoop_QuickToggleSelections>
+  <RimCoop_QuickTogglePing>Map Ping &amp; Compass</RimCoop_QuickTogglePing>
+  <RimCoop_QuickToggleChatAuto>Auto-pop Chat</RimCoop_QuickToggleChatAuto>
+  <RimCoop_QuickToggleVirtualCursor>AI Virtual Cursor</RimCoop_QuickToggleVirtualCursor>
+  <RimCoop_QuickToggleStatusHud>Status Pill</RimCoop_QuickToggleStatusHud>
+
+  <!-- AI Companion Console & Pawn Delegation -->
+  <RimCoop_CompanionConsoleTitle>RimCoop AI Companion &amp; Delegation Console</RimCoop_CompanionConsoleTitle>
+  <RimCoop_CompanionStatusRunning>Running · 127.0.0.1:{0}</RimCoop_CompanionStatusRunning>
+  <RimCoop_CompanionStatusStopped>Service stopped</RimCoop_CompanionStatusStopped>
+  <RimCoop_CompanionTokenLabel>Token:</RimCoop_CompanionTokenLabel>
+  <RimCoop_CompanionApplyBtn>Apply Service</RimCoop_CompanionApplyBtn>
+  <RimCoop_CompanionPermissionsHeader>Allowed AI Action Categories</RimCoop_CompanionPermissionsHeader>
+  <RimCoop_PolicyPresetFull>Full Co-op</RimCoop_PolicyPresetFull>
+  <RimCoop_PolicyPresetLogistics>Logistics Only</RimCoop_PolicyPresetLogistics>
+  <RimCoop_PolicyBuild>Planning &amp; Building</RimCoop_PolicyBuild>
+  <RimCoop_PolicyDeconstruct>Deconstruct &amp; Mine</RimCoop_PolicyDeconstruct>
+  <RimCoop_PolicyWork>Work Priorities &amp; Policies</RimCoop_PolicyWork>
+  <RimCoop_PolicyBills>Workbench Bills</RimCoop_PolicyBills>
+  <RimCoop_PolicyGizmos>Building Controls &amp; Colonist Abilities</RimCoop_PolicyGizmos>
+  <RimCoop_PolicyResearch>Research Selection</RimCoop_PolicyResearch>
+  <RimCoop_PolicyMedical>Medical &amp; Care Settings</RimCoop_PolicyMedical>
+  <RimCoop_PolicyQuests>Quest Decisions</RimCoop_PolicyQuests>
+  <RimCoop_PolicyTrade>Caravan &amp; Comms Trade</RimCoop_PolicyTrade>
+  <RimCoop_PolicyCaravan>Caravan Formation &amp; Orders</RimCoop_PolicyCaravan>
+  <RimCoop_PolicyTime>Pause &amp; Time Speed</RimCoop_PolicyTime>
+  <RimCoop_PolicySession>Session Connection Control</RimCoop_PolicySession>
+  <RimCoop_CompanionPawnsHeader>Colonist Delegation Roster</RimCoop_CompanionPawnsHeader>
+  <RimCoop_CompanionRestrictPawns>Restrict AI to checked colonists below</RimCoop_CompanionRestrictPawns>
+  <RimCoop_CompanionEnterGameForPawns>Load a colony save to assign specific colonists to the AI.</RimCoop_CompanionEnterGameForPawns>
+  <RimCoop_CompanionNoColonists>No free colonists available for delegation.</RimCoop_CompanionNoColonists>
+  <RimCoop_CompanionRecentEvents>Recent AI Companion Events</RimCoop_CompanionRecentEvents>
+  <RimCoop_CompanionNoEvents>No events recorded yet.</RimCoop_CompanionNoEvents>
+  <RimCoop_PlayerFallback>Player #{0}</RimCoop_PlayerFallback>
+  <RimCoop_EventTypeChat>Chat</RimCoop_EventTypeChat>
+  <RimCoop_EventTypePing>Ping</RimCoop_EventTypePing>
+  <RimCoop_EventTypePeerJoined>Joined</RimCoop_EventTypePeerJoined>
+  <RimCoop_EventTypePeerLeft>Left</RimCoop_EventTypePeerLeft>
+  <RimCoop_EventTypeConnected>Connected</RimCoop_EventTypeConnected>
+  <RimCoop_EventTypeDisconnected>Disconnected</RimCoop_EventTypeDisconnected>
+  <RimCoop_EventTypeWorldReady>World Ready</RimCoop_EventTypeWorldReady>
+  <RimCoop_EventTypeLetter>Letter</RimCoop_EventTypeLetter>
+  <RimCoop_EventTypePawnDead>Died</RimCoop_EventTypePawnDead>
+  <RimCoop_EventTypePawnDowned>Downed</RimCoop_EventTypePawnDowned>
+  <RimCoop_EventTypePawnRecovered>Recovered</RimCoop_EventTypePawnRecovered>
+  <RimCoop_EventTypeOther>Event</RimCoop_EventTypeOther>
+  <RimCoop_EventSummaryPeerJoined>{0} joined the room.</RimCoop_EventSummaryPeerJoined>
+  <RimCoop_EventSummaryPeerLeft>{0} left the room.</RimCoop_EventSummaryPeerLeft>
+  <RimCoop_EventSummaryConnected>Connected to host.</RimCoop_EventSummaryConnected>
+  <RimCoop_EventSummaryDisconnected>Disconnected from host.</RimCoop_EventSummaryDisconnected>
+  <RimCoop_EventSummaryWorldReady>Colony world is loaded and ready.</RimCoop_EventSummaryWorldReady>
+  <RimCoop_EventSummaryPawnDead>{0} died.</RimCoop_EventSummaryPawnDead>
+  <RimCoop_EventSummaryPawnDowned>{0} is downed.</RimCoop_EventSummaryPawnDowned>
+  <RimCoop_EventSummaryPawnRecovered>{0} recovered.</RimCoop_EventSummaryPawnRecovered>
+  <RimCoop_InteractionRejected>Action unavailable or conditions changed. Check the current state.</RimCoop_InteractionRejected>
+  <RimCoop_InteractionUnknown>Host result unknown. Check the state before trying again.</RimCoop_InteractionUnknown>
+  <RimCoop_RuntimeStop>Stop {0}</RimCoop_RuntimeStop>
+  <RimCoop_RuntimeSteer>Redirect {0}</RimCoop_RuntimeSteer>
+  <RimCoop_HeldUnits>{0} · Unit management</RimCoop_HeldUnits>
+  <RimCoop_ContainerEmpty>No units available.</RimCoop_ContainerEmpty>
+  <RimCoop_ReleaseMember>Summon</RimCoop_ReleaseMember>
+  <RimCoop_StoreMember>Store</RimCoop_StoreMember>
+  <RimCoop_DismissMember>Dismiss</RimCoop_DismissMember>
+  <RimCoop_ConfirmDismiss>Permanently dismiss {0}?</RimCoop_ConfirmDismiss>
+  <RimCoop_ToggleActionPrediction>Show local action prediction previews on client</RimCoop_ToggleActionPrediction>
+  <RimCoop_ToggleActionPredictionTip>Displays non-authoritative local previews for high-frequency designations, drafted moves, and slider/priority adjustments until host confirmation arrives.</RimCoop_ToggleActionPredictionTip>
+  <RimCoop_ToggleFaultIsolation>Enable automatic mod feature fault isolation &amp; HUD notice</RimCoop_ToggleFaultIsolation>
+  <RimCoop_ToggleFaultIsolationTip>Isolates repeatedly faulting mod UI/visual hooks into cooldown with read-only recovery probes instead of breaking the session.</RimCoop_ToggleFaultIsolationTip>
+  <RimCoop_PredictionAwaitingHost>Awaiting host</RimCoop_PredictionAwaitingHost>
+  <RimCoop_PredictionMoving>Moving</RimCoop_PredictionMoving>
+  <RimCoop_PredictionMovingQueued>Queued #{0}</RimCoop_PredictionMovingQueued>
+  <RimCoop_FaultOverlayTitle>RimCoop · Isolated features ({0})</RimCoop_FaultOverlayTitle>
+  <RimCoop_FaultStateRecovered>Recovered {0}s ago</RimCoop_FaultStateRecovered>
+  <RimCoop_FaultStateProbing>Read-only recovery probe</RimCoop_FaultStateProbing>
+  <RimCoop_FaultStatePaused>Paused ({0}s cooldown)</RimCoop_FaultStatePaused>
+  <RimCoop_CapTitle>Mod capability scan  {0} / {1}</RimCoop_CapTitle>
+  <RimCoop_CapCounts>{0} DLL · {1} types</RimCoop_CapCounts>
+  <RimCoop_CapNote>Candidates are structural matches. Review items may be local UI or caches. Verify in multiplayer.</RimCoop_CapNote>
+  <RimCoop_CapCopy>Copy filtered results</RimCoop_CapCopy>
+  <RimCoop_CapReviewOnly>Review only</RimCoop_CapReviewOnly>
+  <RimCoop_CapRegistered>Registered</RimCoop_CapRegistered>
+  <RimCoop_CapCandidate>Candidate</RimCoop_CapCandidate>
+  <RimCoop_CapReview>Review</RimCoop_CapReview>
+  <RimCoop_CapEmpty>No assemblies loaded or no recognized entry points</RimCoop_CapEmpty>
+  <RimCoop_CapSearch>Search mod, package, type or feature</RimCoop_CapSearch>
+</LanguageData>

@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 
-namespace RimStream.Mirror;
+namespace RimCoop.Mirror;
 
 public readonly record struct SnapshotBeginPayload(
     long HostEpoch,
@@ -106,6 +106,22 @@ public static class SnapshotProtocol
     public static bool TryDecodeChunk(ReadOnlySpan<byte> s, out SnapshotChunkPayload payload)
     {
         payload = default;
+        if (!TryReadChunk(s, out var chunk)) return false;
+        payload = new SnapshotChunkPayload(chunk.HostEpoch, chunk.SnapshotId, chunk.ChunkIndex, chunk.Data.ToArray());
+        return true;
+    }
+
+    internal readonly ref struct ChunkView(long epoch, Guid id, int index, ReadOnlySpan<byte> data)
+    {
+        internal readonly long HostEpoch = epoch;
+        internal readonly Guid SnapshotId = id;
+        internal readonly int ChunkIndex = index;
+        internal readonly ReadOnlySpan<byte> Data = data;
+    }
+
+    internal static bool TryReadChunk(ReadOnlySpan<byte> s, out ChunkView payload)
+    {
+        payload = default;
         if (s.Length <= ChunkHeaderBytes || s[0] != WireVersion) return false;
         long epoch = BinaryPrimitives.ReadInt64LittleEndian(s[1..9]);
         var id = new Guid(s[9..25]);
@@ -114,7 +130,7 @@ public static class SnapshotProtocol
         if (epoch <= 0 || id == Guid.Empty || chunkIndex < 0) return false;
         if (dataLen <= 0 || dataLen > MaxChunkSize || s.Length != ChunkHeaderBytes + dataLen) return false;
 
-        payload = new SnapshotChunkPayload(epoch, id, chunkIndex, s[ChunkHeaderBytes..].ToArray());
+        payload = new ChunkView(epoch, id, chunkIndex, s[ChunkHeaderBytes..]);
         return true;
     }
 

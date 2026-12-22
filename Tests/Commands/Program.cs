@@ -2,10 +2,10 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text;
-using RimStream.Commands;
-using RimStream.Core;
-using RimStream.Gameplay;
-using RimStream.Net;
+using RimCoop.Commands;
+using RimCoop.Core;
+using RimCoop.Gameplay;
+using RimCoop.Net;
 using RimWorld;
 using UnityEngine;
 using Verse;
@@ -406,11 +406,11 @@ RunTest("Item16_PeerPermissionManager_Spectator_And_ConflictArbiter", () =>
 // 14. Item 17 CoopProtocol codec round-trip (Chat, Ping, Presence) & malformed rejection
 RunTest("Item17_CoopProtocol_Codec", () =>
 {
-    var chat = new CoopEventPayload(7777L, CoopEventKind.Chat, 2, -1, 0f, 0f, -1, "Alice", "Hello RimStream!");
+    var chat = new CoopEventPayload(7777L, CoopEventKind.Chat, 2, -1, 0f, 0f, -1, "Alice", "Hello RimCoop!");
     byte[] chatRaw = CoopProtocol.Encode(chat);
     Assert(CoopProtocol.TryDecode(chatRaw, out var cDec)
         && cDec.HostEpoch == 7777L && cDec.Kind == CoopEventKind.Chat
-        && cDec.SenderPeerId == 2 && cDec.SenderName == "Alice" && cDec.Text == "Hello RimStream!",
+        && cDec.SenderPeerId == 2 && cDec.SenderName == "Alice" && cDec.Text == "Hello RimCoop!",
         "CoopProtocol Chat round-trip mismatch");
 
     var ping = new CoopEventPayload(7777L, CoopEventKind.Ping, 3, 0, 118.5f, 134.5f, -1, "Bob", string.Empty);
@@ -436,6 +436,14 @@ RunTest("Item17_CoopProtocol_Codec", () =>
     Assert(CoopProtocol.TryDecode(CoopProtocol.Encode(longChat), out var lDec)
         && Encoding.UTF8.GetByteCount(lDec.Text) <= CoopProtocol.MaxTextBytes,
         "CoopProtocol must clamp oversized text to MaxTextBytes");
+
+    string longCjk = new string('聊', 300);
+    var cjkChat = new CoopEventPayload(7777L, CoopEventKind.Chat, 1, -1, 0f, 0f, -1, "中文玩家", longCjk);
+    Assert(CoopProtocol.TryDecode(CoopProtocol.Encode(cjkChat), out var cjkDec)
+        && Encoding.UTF8.GetByteCount(cjkDec.Text) <= CoopProtocol.MaxTextBytes
+        && !cjkDec.Text.Contains('\uFFFD')
+        && cjkDec.SenderName == "中文玩家",
+        "CoopProtocol must truncate oversized CJK chat at a valid UTF-8 character boundary");
 
     Assert(!CoopProtocol.TryDecode(new byte[12], out _), "Truncated CoopEvent must fail");
     byte[] badKind = (byte[])chatRaw.Clone();
@@ -515,6 +523,12 @@ RunTest("Item25_26_DeepDialogs_And_Caravan_Actions_Codec", () =>
     Assert(ColonyStateProtocol.TryDecodeColonyStateAction(ColonyStateProtocol.EncodeColonyStateAction(split), out var spDec)
         && spDec.Kind == ColonyStateActionKind.SplitCaravan && spDec.TargetId == 111 && spDec.XmlPayload == "300:1;5002:10",
         "SplitCaravan round-trip mismatch");
+
+    var modAct = new ColonyStateActionPayload(9999L, 0, 68, ColonyStateActionKind.AgentModAction, 785, 0, "isekai_allocate_stat", "{\"action\":\"isekai_allocate_stat\",\"pawnId\":785,\"stat\":\"Vitality\",\"amount\":5}");
+    Assert(ColonyStateProtocol.TryDecodeColonyStateAction(ColonyStateProtocol.EncodeColonyStateAction(modAct), out var maDec)
+        && maDec.Kind == ColonyStateActionKind.AgentModAction && maDec.TargetId == 785
+        && maDec.DefName == "isekai_allocate_stat" && maDec.XmlPayload.Contains("\"Vitality\""),
+        "AgentModAction round-trip mismatch");
 });
 
 // 17. Items 34 & 35 Generic Rename/Naming & Animals/Wildlife/Pen/AutoCut codec round-trips
@@ -632,8 +646,8 @@ RunTest("UniversalActionRelay_And_FilterRelay_Codec", () =>
         RelayArgValue.FromInt64(9876543210123L),
         RelayArgValue.FromFloat(3.25f),
         RelayArgValue.FromDouble(2.718281828),
-        RelayArgValue.FromString("hello RimStream"),
-        RelayArgValue.FromEnum("RimStream.Commands.RelayMode", 1L),
+        RelayArgValue.FromString("hello RimCoop"),
+        RelayArgValue.FromEnum("RimCoop.Commands.RelayMode", 1L),
         RelayArgValue.FromDef("Verse.ThingDef", "Steel"),
         RelayArgValue.FromThing(0, 12345),
         RelayArgValue.FromThingComp(0, 12345, "RimWorld.CompGlower"),
@@ -678,7 +692,7 @@ RunTest("UniversalActionRelay_And_FilterRelay_Codec", () =>
     Assert(dec.Args[2].Kind == RelayArgKind.Int32 && dec.Args[2].IntA == -42, "Int32 arg mismatch");
     Assert(dec.Args[3].Kind == RelayArgKind.Int64 && dec.Args[3].LongVal == 9876543210123L, "Int64 arg mismatch");
     Assert(dec.Args[4].Kind == RelayArgKind.Float && Math.Abs(dec.Args[4].DoubleVal - 3.25) < 0.0001, "Float arg mismatch");
-    Assert(dec.Args[6].Kind == RelayArgKind.String && dec.Args[6].StrA == "hello RimStream", "String arg mismatch");
+    Assert(dec.Args[6].Kind == RelayArgKind.String && dec.Args[6].StrA == "hello RimCoop", "String arg mismatch");
     Assert(dec.Args[8].Kind == RelayArgKind.Def && dec.Args[8].StrA == "Verse.ThingDef" && dec.Args[8].StrB == "Steel", "Def arg mismatch");
     Assert(dec.Args[15].Kind == RelayArgKind.List && dec.Args[15].Items is { Length: 16 }, "List arg mismatch");
     var listItems = dec.Args[15].Items!;
@@ -870,7 +884,7 @@ RunTest("G2_RemotePromptManager_Lifecycle_And_Security", () =>
 RunTest("G3_ThingCompScribe_ColonyStateAction_Codec", () =>
 {
     string longCompType = "ProcessorFramework.DeeplyNestedNamespace.ForModCompat.CompProcessor_ExtendedCustom";
-    string diffXml = "<RimStreamExposable rimstream_removed=\"PF_emptyNow\"><PF_enabledProcesses /></RimStreamExposable>";
+    string diffXml = "<RimCoopExposable rimcoop_removed=\"PF_emptyNow\"><PF_enabledProcesses /></RimCoopExposable>";
     string packed = longCompType + "\n" + diffXml;
     var act = new ColonyStateActionPayload(
         9001L, 0, 105, ColonyStateActionKind.ThingCompScribe, 6401, 2, "CompProcessor_ExtendedCustom", packed);
@@ -1014,7 +1028,7 @@ RunTest("U2_U3_U4_UniversalColonyStateKinds_Codec", () =>
 
     var jobAct = new ColonyStateActionPayload(
         9001L, 0, 203, ColonyStateActionKind.UniversalOrderedJob, 305, 1,
-        "Goto", "<RimStreamJob><job><def>Goto</def></job></RimStreamJob>");
+        "Goto", "<RimCoopJob><job><def>Goto</def></job></RimCoopJob>");
     Assert(ColonyStateProtocol.TryDecodeColonyStateAction(ColonyStateProtocol.EncodeColonyStateAction(jobAct), out var jDec)
         && jDec.Kind == ColonyStateActionKind.UniversalOrderedJob && jDec.TargetId == 305 && jDec.DefName == "Goto",
         "UniversalOrderedJob ColonyStateAction round-trip mismatch");
@@ -1028,7 +1042,7 @@ RunTest("U2_U3_U4_UniversalColonyStateKinds_Codec", () =>
 
     var globalAct = new ColonyStateActionPayload(
         9001L, -1, 205, ColonyStateActionKind.ModGlobalComponentScribe, 42, 3,
-        "FakeOutpost", "FakeMod.FakeOutpost\n<RimStreamDiff><level>3</level></RimStreamDiff>");
+        "FakeOutpost", "FakeMod.FakeOutpost\n<RimCoopDiff><level>3</level></RimCoopDiff>");
     Assert(ColonyStateProtocol.TryDecodeColonyStateAction(ColonyStateProtocol.EncodeColonyStateAction(globalAct), out var gDec)
         && gDec.Kind == ColonyStateActionKind.ModGlobalComponentScribe && gDec.TargetId == 42 && gDec.IntParam == 3 && gDec.DefName == "FakeOutpost",
         "ModGlobalComponentScribe ColonyStateAction round-trip mismatch");
@@ -1037,9 +1051,9 @@ RunTest("U2_U3_U4_UniversalColonyStateKinds_Codec", () =>
 // 27. Round 3 W3-A1: ARCH-U19 ColorRelayDesignator IL classification & capture depth
 RunTest("ArchU19_ColorRelayDesignator_ClassificationAndCapture", () =>
 {
-    var rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    var patchesType = rimStreamAsm.GetType("RimStream.Commands.UniversalIntentPatches", throwOnError: true)!;
-    var routerType = rimStreamAsm.GetType("RimStream.Commands.UniversalIntentRouter", throwOnError: true)!;
+    var rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    var patchesType = rimCoopAsm.GetType("RimCoop.Commands.UniversalIntentPatches", throwOnError: true)!;
+    var routerType = rimCoopAsm.GetType("RimCoop.Commands.UniversalIntentRouter", throwOnError: true)!;
 
     var isColorRelay = patchesType.GetMethod("IsClientColorRelayDesignator", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
     var runCapture = patchesType.GetMethod("RunClientColorRelayCapture", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -1104,111 +1118,114 @@ RunTest("ArchU19_ColorRelayDesignator_ClassificationAndCapture", () =>
     Assert(!(bool)allowFloat.Invoke(null, new object[] { normalOpt })!, "Non-matching FloatMenuOption must not be allowed");
 });
 
-// 28. Round 3 W3-A3: RimTalkCompatBridge wire codecs & bounds (utterance, custom_dialogue 180 KiB cap, persona, smartgen)
+// 28. RimTalkCompatBridge PlayLog companion metadata, dialogue argument adapters, and persona result bounds
 RunTest("RimTalk_WireCodecs_And_Bounds", () =>
 {
-    var rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    var bridgeType = rimStreamAsm.GetType("RimStream.Commands.RimTalkCompatBridge", throwOnError: true)!;
-    var uttType = rimStreamAsm.GetType("RimStream.Commands.RimTalkUtteranceMessage", throwOnError: true)!;
-    var dlgType = rimStreamAsm.GetType("RimStream.Commands.RimTalkCustomDialogueMessage", throwOnError: true)!;
-    var perType = rimStreamAsm.GetType("RimStream.Commands.RimTalkPersonaMessage", throwOnError: true)!;
-    var reqType = rimStreamAsm.GetType("RimStream.Commands.RimTalkSmartGenRequest", throwOnError: true)!;
-    var respType = rimStreamAsm.GetType("RimStream.Commands.RimTalkSmartGenResponse", throwOnError: true)!;
+    var rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    var bridgeType = rimCoopAsm.GetType("RimCoop.Commands.RimTalkCompatBridge", throwOnError: true)!;
 
-    // 1. Utterance Kind=1 (Pawn speech) & Kind=2 (Player line)
-    var encodeUtt = bridgeType.GetMethod("EncodeUtterance", BindingFlags.Static | BindingFlags.Public)!;
-    var decodeUtt = bridgeType.GetMethod("TryDecodeUtterance", BindingFlags.Static | BindingFlags.Public, new[] { typeof(byte[]), uttType.MakeByRefType() })!;
+    // Transport uses WorldEventSync and UniversalActionRelay rather than dedicated wire structs or channels.
+    foreach (string removedType in new[]
+    {
+        "RimCoop.Commands.RimTalkUtteranceMessage",
+        "RimCoop.Commands.RimTalkCustomDialogueMessage",
+        "RimCoop.Commands.RimTalkPersonaMessage",
+        "RimCoop.Commands.RimTalkSmartGenRequest",
+        "RimCoop.Commands.RimTalkSmartGenResponse"
+    })
+    {
+        Assert(rimCoopAsm.GetType(removedType, throwOnError: false) == null,
+            $"Removed custom wire type {removedType} must not exist");
+    }
+    Assert(bridgeType.GetField("ChannelUtterance", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) == null &&
+           bridgeType.GetField("ChannelCustomDialogue", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) == null &&
+           bridgeType.GetField("ChannelPersona", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) == null &&
+           bridgeType.GetField("ChannelPersonaSmartGenReq", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) == null &&
+           bridgeType.GetField("ChannelPersonaSmartGenResp", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) == null,
+        "RimTalkCompatBridge must not define custom wire channels");
 
-    object utt1 = Activator.CreateInstance(uttType, (byte)1, 101, 202, "", "你好，今天天气不错！", 7, 3, 4, true, 360000, 500)!;
-    byte[] rawUtt1 = (byte[])encodeUtt.Invoke(null, new[] { utt1 })!;
-    object?[] args1 = { rawUtt1, null };
-    Assert((bool)decodeUtt.Invoke(null, args1)!, "Decode Utterance Kind=1 failed");
-    Assert(Equals(args1[1], utt1), "Utterance Kind=1 round-trip mismatch");
+    // 1. PlayLog companion metadata pack/unpack (preserving pipe characters in text and enforcing bounds)
+    var packMeta = bridgeType.GetMethod("PackPlayLogCompanionMeta", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    var unpackMeta = bridgeType.GetMethod("TryUnpackPlayLogCompanionMeta", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
 
-    object utt2 = Activator.CreateInstance(uttType, (byte)2, -1, -1, "指挥官", "全员注意警戒。", 8, 0, 10, false, 360500, 520)!;
-    byte[] rawUtt2 = (byte[])encodeUtt.Invoke(null, new[] { utt2 })!;
-    object?[] args2 = { rawUtt2, null };
-    Assert((bool)decodeUtt.Invoke(null, args2)!, "Decode Utterance Kind=2 failed");
-    Assert(Equals(args2[1], utt2), "Utterance Kind=2 round-trip mismatch");
+    string packed = (string)packMeta.Invoke(null, new object[] { 7, 3, 4, true, "你好|今天天气不错！" })!;
+    object?[] unpackArgs = { packed, 0, 0, 0, false, null };
+    Assert((bool)unpackMeta.Invoke(null, unpackArgs)!, "Unpack PlayLog companion metadata failed");
+    Assert((int)unpackArgs[1]! == 7 && (int)unpackArgs[2]! == 3 && (int)unpackArgs[3]! == 4 &&
+           (bool)unpackArgs[4]! && (string)unpackArgs[5]! == "你好|今天天气不错！",
+        "PlayLog companion metadata round-trip mismatch");
 
-    byte[] badKind = (byte[])rawUtt1.Clone();
-    badKind[1] = 3;
-    Assert(!(bool)decodeUtt.Invoke(null, new object?[] { badKind, null })!, "Invalid utterance Kind=3 must fail");
-    Assert(!(bool)decodeUtt.Invoke(null, new object?[] { rawUtt1.AsSpan(0, rawUtt1.Length - 2).ToArray(), null })!, "Truncated utterance must fail");
+    Assert(!(bool)unpackMeta.Invoke(null, new object?[] { "BAD|1|2|3|0|hi", 0, 0, 0, false, null })!,
+        "Invalid companion prefix must be rejected");
+    Assert(!(bool)unpackMeta.Invoke(null, new object?[] { "RT1|1|2|3|2|hi", 0, 0, 0, false, null })!,
+        "Out-of-range directive flag must be rejected");
+    Assert(!(bool)unpackMeta.Invoke(null, new object?[] { "RT1|1|2|3|0|", 0, 0, 0, false, null })!,
+        "Empty companion text must be rejected");
 
-    // 2. CustomDialogue + 180 KiB imageBase64 cap
-    var encodeDlg = bridgeType.GetMethod("EncodeCustomDialogue", BindingFlags.Static | BindingFlags.Public)!;
-    var decodeDlg = bridgeType.GetMethod("TryDecodeCustomDialogue", BindingFlags.Static | BindingFlags.Public, new[] { typeof(byte[]), dlgType.MakeByRefType() })!;
+    // 2. DispatchDialogue custom arg encoder/resolver (180 KiB image cap & text clamp)
+    var relayValType = rimCoopAsm.GetType("RimCoop.Commands.RelayArgValue", throwOnError: true)!;
+    var relayCodecType = rimCoopAsm.GetType("RimCoop.Commands.UniversalRelayCodec", throwOnError: true)!;
+    var asyncRespType = rimCoopAsm.GetType("RimCoop.Commands.AsyncRpcResponseEnvelope", throwOnError: true)!;
+    var fromString = relayValType.GetMethod("FromString", BindingFlags.Static | BindingFlags.Public)!;
+    var fromFloat = relayValType.GetMethod("FromFloat", BindingFlags.Static | BindingFlags.Public)!;
+    var fromList = relayValType.GetMethod("FromList", BindingFlags.Static | BindingFlags.Public)!;
+    var kindProp = relayValType.GetProperty("Kind", BindingFlags.Instance | BindingFlags.Public)!;
+
+    var encArg = bridgeType.GetMethod("EncodeDispatchDialogueArg", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    var resArg = bridgeType.GetMethod("TryResolveDispatchDialogueArg", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
 
     string exact180KiB = new string('A', 180 * 1024);
-    object dlgOk = Activator.CreateInstance(dlgType, true, -1, 303, "看看这张现场截图", false, exact180KiB)!;
-    byte[] rawDlgOk = (byte[])encodeDlg.Invoke(null, new[] { dlgOk })!;
-    object?[] dArgs = { rawDlgOk, null };
-    Assert((bool)decodeDlg.Invoke(null, dArgs)!, "Decode CustomDialogue at exact 180 KiB cap failed");
-    Assert(Equals(dArgs[1], dlgOk), "CustomDialogue 180 KiB round-trip mismatch");
+    object?[] encExact = { 4, exact180KiB, null, 0 };
+    Assert(!(bool)encArg.Invoke(null, encExact)!, "Exact 180 KiB image must pass through default string encoder");
 
     string over180KiB = new string('A', (180 * 1024) + 1);
-    object dlgOver = Activator.CreateInstance(dlgType, true, -1, 303, "超限截图", false, over180KiB)!;
-    bool threwOver = false;
-    try
-    {
-        encodeDlg.Invoke(null, new[] { dlgOver });
-    }
-    catch (TargetInvocationException ex) when (ex.InnerException is ArgumentOutOfRangeException)
-    {
-        threwOver = true;
-    }
-    Assert(threwOver, "EncodeCustomDialogue must reject >180 KiB imageBase64");
+    object?[] encOver = { 4, over180KiB, null, 0 };
+    Assert((bool)encArg.Invoke(null, encOver)!, "Over-180 KiB image must be intercepted by custom encoder");
+    Assert(encOver[2] != null && string.Equals(kindProp.GetValue(encOver[2])?.ToString(), "Null", StringComparison.Ordinal),
+        "Over-180 KiB image must fall back to null (text-only)");
 
-    // Craft wire frame claiming >180 KiB imageBase64 and verify decoder rejects it
-    byte[] craftedOver = new byte[rawDlgOk.Length + 1];
-    Array.Copy(rawDlgOk, craftedOver, rawDlgOk.Length);
-    // Patch the image length field (4 bytes before image payload) to 180*1024 + 1
-    int imgLenOffset = rawDlgOk.Length - (180 * 1024) - 4;
-    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(craftedOver.AsSpan(imgLenOffset, 4), (180 * 1024) + 1);
-    Assert(!(bool)decodeDlg.Invoke(null, new object?[] { craftedOver, null })!, "TryDecodeCustomDialogue must reject >180 KiB imageBase64");
-    Assert(!(bool)decodeDlg.Invoke(null, new object?[] { rawDlgOk.AsSpan(0, 12).ToArray(), null })!, "Truncated CustomDialogue must fail");
+    object?[] resExact = { 4, fromString.Invoke(null, new object?[] { exact180KiB }), typeof(string), 0, null };
+    Assert((bool)resArg.Invoke(null, resExact)!, "Exact 180 KiB image must resolve cleanly");
+    Assert(string.Equals(resExact[4] as string, exact180KiB, StringComparison.Ordinal),
+        "Exact 180 KiB image content mismatch");
 
-    // 3. Persona XML round-trip & bounds
-    var encodePer = bridgeType.GetMethod("EncodePersona", BindingFlags.Static | BindingFlags.Public)!;
-    var decodePer = bridgeType.GetMethod("TryDecodePersona", BindingFlags.Static | BindingFlags.Public, new[] { typeof(byte[]), perType.MakeByRefType() })!;
+    object?[] resOver = { 4, fromString.Invoke(null, new object?[] { over180KiB }), typeof(string), 0, null };
+    Assert((bool)resArg.Invoke(null, resOver)!, "Over-180 KiB image decode must safely resolve to null");
+    Assert(resOver[4] == null, "Host resolver must strip >180 KiB image attachment");
 
-    object per = Activator.CreateInstance(perType, 0, 555, "<hediff><Personality>冷静机智</Personality><TalkInitiationWeight>0.65</TalkInitiationWeight></hediff>")!;
-    byte[] rawPer = (byte[])encodePer.Invoke(null, new[] { per })!;
-    object?[] pArgs = { rawPer, null };
-    Assert((bool)decodePer.Invoke(null, pArgs)!, "Decode Persona failed");
-    Assert(Equals(pArgs[1], per), "Persona round-trip mismatch");
-    Assert(!(bool)decodePer.Invoke(null, new object?[] { rawPer.AsSpan(0, 8).ToArray(), null })!, "Truncated Persona must fail");
+    // 3. Async GeneratePersona result value codec & chattiness [0,1] bounds
+    var encPersona = bridgeType.GetMethod("EncodePersonalityDataValues", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    var decPersona = bridgeType.GetMethod("TryDecodePersonalityDataValues", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
 
-    // 4. SmartGen Req & Resp round-trip & bounds
-    var encodeReq = bridgeType.GetMethod("EncodeSmartGenRequest", BindingFlags.Static | BindingFlags.Public)!;
-    var decodeReq = bridgeType.GetMethod("TryDecodeSmartGenRequest", BindingFlags.Static | BindingFlags.Public, new[] { typeof(byte[]), reqType.MakeByRefType() })!;
-    var encodeResp = bridgeType.GetMethod("EncodeSmartGenResponse", BindingFlags.Static | BindingFlags.Public)!;
-    var decodeResp = bridgeType.GetMethod("TryDecodeSmartGenResponse", BindingFlags.Static | BindingFlags.Public, new[] { typeof(byte[]), respType.MakeByRefType() })!;
+    object encodedVal = encPersona.Invoke(null, new object?[] { "沉稳寡言的机械师", 0.35f })!;
+    object respEnv = Activator.CreateInstance(asyncRespType, 42, true, encodedVal)!;
+    var encodeAsyncResp = relayCodecType.GetMethod("EncodeAsyncResponse", BindingFlags.Static | BindingFlags.Public)!;
+    byte[] respWire = (byte[])encodeAsyncResp.Invoke(null, new[] { respEnv })!;
+    Assert(UniversalRelayCodec.TryDecodeAsyncResponse(respWire, out var respDec) &&
+           respDec.RequestId == 42 && respDec.Success &&
+           respDec.Result.Kind == RelayArgKind.List && respDec.Result.Items is { Length: 2 } &&
+           respDec.Result.Items[0].StrA == "沉稳寡言的机械师" &&
+           MathF.Abs((float)respDec.Result.Items[1].DoubleVal - 0.35f) < 1e-5f,
+        "AsyncRpcResponseEnvelope carrying personality values must round-trip");
 
-    object sgReq = Activator.CreateInstance(reqType, 1, 777, 42)!;
-    byte[] rawSgReq = (byte[])encodeReq.Invoke(null, new[] { sgReq })!;
-    object?[] rArgs = { rawSgReq, null };
-    Assert((bool)decodeReq.Invoke(null, rArgs)!, "Decode SmartGenRequest failed");
-    Assert(Equals(rArgs[1], sgReq), "SmartGenRequest round-trip mismatch");
+    object?[] decArgs = { encodedVal, null, 0f };
+    Assert((bool)decPersona.Invoke(null, decArgs)!, "Decode personality values failed");
+    Assert((string)decArgs[1]! == "沉稳寡言的机械师" && MathF.Abs((float)decArgs[2]! - 0.35f) < 1e-5f,
+        "Personality values round-trip mismatch");
 
-    object sgResp = Activator.CreateInstance(respType, 42, true, "沉稳寡言的机械师", 0.35f)!;
-    byte[] rawSgResp = (byte[])encodeResp.Invoke(null, new[] { sgResp })!;
-    object?[] rpArgs = { rawSgResp, null };
-    Assert((bool)decodeResp.Invoke(null, rpArgs)!, "Decode SmartGenResponse failed");
-    Assert(Equals(rpArgs[1], sgResp), "SmartGenResponse round-trip mismatch");
-
-    byte[] badChattiness = (byte[])rawSgResp.Clone();
-    System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(badChattiness.AsSpan(badChattiness.Length - 4, 4), 1.5f);
-    Assert(!(bool)decodeResp.Invoke(null, new object?[] { badChattiness, null })!, "Out-of-range SmartGen chattiness must fail");
-    Assert(!(bool)decodeResp.Invoke(null, new object?[] { rawSgResp.AsSpan(0, 7).ToArray(), null })!, "Truncated SmartGenResponse must fail");
+    Array badItems = Array.CreateInstance(relayValType, 2);
+    badItems.SetValue(fromString.Invoke(null, new object?[] { "test" }), 0);
+    badItems.SetValue(fromFloat.Invoke(null, new object?[] { 1.5f }), 1);
+    object badChatVal = fromList.Invoke(null, new object?[] { "System.Object", badItems })!;
+    Assert(!(bool)decPersona.Invoke(null, new object?[] { badChatVal, null, 0f })!,
+        "Out-of-range chattiness (>1.0) must be rejected");
 });
 
 // 29. Live QA fix (#57/#58): Empty blueprint sandbox opening local window or changing SelectedDesignator stays local
 RunTest("ArchU18b_EmptyBlueprintSandbox_LocalWindowOrDesignatorSwitch_StaysLocal", () =>
 {
-    var rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    var patchesType = rimStreamAsm.GetType("RimStream.Commands.UniversalIntentPatches", throwOnError: true)!;
+    var rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    var patchesType = rimCoopAsm.GetType("RimCoop.Commands.UniversalIntentPatches", throwOnError: true)!;
     var shouldTreatHandled = patchesType.GetMethod(
         "ShouldTreatEmptyBlueprintSandboxAsHandled",
         BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -1235,8 +1252,8 @@ RunTest("ArchU18b_EmptyBlueprintSandbox_LocalWindowOrDesignatorSwitch_StaysLocal
 
 RunTest("ArchU18b_InvokeWithFallbackGuiEvent_NullEventCurrentGuard", () =>
 {
-    var rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    var patchesType = rimStreamAsm.GetType("RimStream.Commands.UniversalIntentPatches")
+    var rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    var patchesType = rimCoopAsm.GetType("RimCoop.Commands.UniversalIntentPatches")
         ?? throw new InvalidOperationException("UniversalIntentPatches not found");
     var invokeWithEvent = patchesType.GetMethod("InvokeWithFallbackGuiEvent", BindingFlags.NonPublic | BindingFlags.Static)
         ?? throw new InvalidOperationException("InvokeWithFallbackGuiEvent not found");
@@ -1281,8 +1298,8 @@ RunTest("ArchU18b_InvokeWithFallbackGuiEvent_NullEventCurrentGuard", () =>
 
 RunTest("FixC12_GravEngineInspectMultiplayerSilentAndCommandRitualLocal", () =>
 {
-    var rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    var mirrorPatchesType = rimStreamAsm.GetType("RimStream.Sync.MirrorSyncPatches", throwOnError: true)!;
+    var rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    var mirrorPatchesType = rimCoopAsm.GetType("RimCoop.Sync.MirrorSyncPatches", throwOnError: true)!;
     var shouldSuppress = mirrorPatchesType.GetMethod(
         "ShouldSuppressGravEngineModalOnInspect",
         BindingFlags.Public | BindingFlags.Static)
@@ -1320,7 +1337,7 @@ RunTest("FixC12_GravEngineInspectMultiplayerSilentAndCommandRitualLocal", () =>
         "Building_GravEngine.Inspect Prefix and Postfix hooks must both resolve cleanly");
 
     // 5. Command_Ritual (Ideology rituals + Odyssey Precept_GravshipLaunch Launch...) runs locally on Mirror Client
-    var intentPatchesType = rimStreamAsm.GetType("RimStream.Commands.UniversalIntentPatches", throwOnError: true)!;
+    var intentPatchesType = rimCoopAsm.GetType("RimCoop.Commands.UniversalIntentPatches", throwOnError: true)!;
     var isDirectLocal = intentPatchesType.GetMethod("IsDirectLocalClientCommand", BindingFlags.Public | BindingFlags.Static)
         ?? throw new InvalidOperationException("IsDirectLocalClientCommand not found");
 
@@ -1339,8 +1356,8 @@ RunTest("FixC12_GravEngineInspectMultiplayerSilentAndCommandRitualLocal", () =>
 // 32. FIX-C15: VehicleCaravan formation metadata codec & custom WorldObject pather movement detection
 RunTest("FixC15_VehicleCaravanMetaCodecAndCustomWorldPatherMoving", () =>
 {
-    var asm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    var caravanSyncType = asm.GetType("RimStream.Commands.ColonyDialogAndCaravanSync", throwOnError: true)!;
+    var asm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    var caravanSyncType = asm.GetType("RimCoop.Commands.ColonyDialogAndCaravanSync", throwOnError: true)!;
     var packMethod = caravanSyncType.GetMethod("PackVehicleFormationMeta", BindingFlags.Public | BindingFlags.Static)!;
     var unpackMethod = caravanSyncType.GetMethod("TryUnpackVehicleFormationMeta", BindingFlags.Public | BindingFlags.Static)!;
 
@@ -1367,7 +1384,7 @@ RunTest("FixC15_VehicleCaravanMetaCodecAndCustomWorldPatherMoving", () =>
         "Invalid IntVec3 round-trip mismatch");
 
     // HostSyncPublisher.IsWorldObjectMoving custom vehiclePather & traveledPct detection
-    var hostPubType = asm.GetType("RimStream.Sync.HostSyncPublisher", throwOnError: true)!;
+    var hostPubType = asm.GetType("RimCoop.Sync.HostSyncPublisher", throwOnError: true)!;
     var isMovingMethod = hostPubType.GetMethod("IsWorldObjectMoving", BindingFlags.Public | BindingFlags.Static)!;
 
     var mockCaravan = (RimWorld.Planet.Caravan)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MockVehicleCaravanWorldObject));
@@ -1394,24 +1411,24 @@ RunTest("FixC15_VehicleCaravanMetaCodecAndCustomWorldPatherMoving", () =>
 // 33. FIX-C17: Designator_Build state (entDef/stuffDef/placingRot) preserved when Priority.First cancels and third-party Postfix runs
 RunTest("FixC17_DesignatorBuildStatePreservedAcrossThirdPartyPostfix", () =>
 {
-    var rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
+    var rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
     var harmonyAsm = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "0Harmony")
-        ?? rimStreamAsm.GetReferencedAssemblies()
+        ?? rimCoopAsm.GetReferencedAssemblies()
             .Select(n => AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == n.Name))
             .FirstOrDefault(a => a?.GetName().Name == "0Harmony")
         ?? throw new InvalidOperationException("0Harmony assembly not loaded");
 
     var harmonyType = harmonyAsm.GetType("HarmonyLib.Harmony", throwOnError: true)!;
     var harmonyMethodType = harmonyAsm.GetType("HarmonyLib.HarmonyMethod", throwOnError: true)!;
-    var intentPatchesType = rimStreamAsm.GetType("RimStream.Commands.UniversalIntentPatches", throwOnError: true)!;
-    var bootstrapType = rimStreamAsm.GetType("RimStream.Mirror.MirrorWorldBootstrap", throwOnError: true)!;
+    var intentPatchesType = rimCoopAsm.GetType("RimCoop.Commands.UniversalIntentPatches", throwOnError: true)!;
+    var bootstrapType = rimCoopAsm.GetType("RimCoop.Mirror.MirrorWorldBootstrap", throwOnError: true)!;
 
     var singlePrefixMethod = intentPatchesType.GetMethod("Designator_DesignateSingleCell_Prefix", BindingFlags.NonPublic | BindingFlags.Static)!;
     var multiPrefixMethod = intentPatchesType.GetMethod("Designator_DesignateMultiCell_Prefix", BindingFlags.NonPublic | BindingFlags.Static)!;
     var restorePostfixMethod = intentPatchesType.GetMethod("Designator_RestoreState_Postfix", BindingFlags.NonPublic | BindingFlags.Static)!;
     var activeMirrorGameField = bootstrapType.GetField("_activeMirrorGame", BindingFlags.NonPublic | BindingFlags.Static)!;
 
-    string harmonyId = $"RimStream.Test.FixC17.{Guid.NewGuid():N}";
+    string harmonyId = $"RimCoop.Test.FixC17.{Guid.NewGuid():N}";
     object harmony = Activator.CreateInstance(harmonyType, harmonyId)!;
     var patchMethod = harmonyType.GetMethod("Patch", new[]
     {
@@ -1446,9 +1463,12 @@ RunTest("FixC17_DesignatorBuildStatePreservedAcrossThirdPartyPostfix", () =>
         var thirdPostfix = typeof(MockNanameDesignatorBuild).GetMethod(nameof(MockNanameDesignatorBuild.NanameStylePostfix), BindingFlags.Public | BindingFlags.Static)!;
 
         // First=800, Normal=400, Last=0 (mirrors real runtime registration order + priority)
-        patchMethod.Invoke(harmony, new object?[] { singleTarget, MakeHm(singlePrefixMethod, 800), MakeHm(restorePostfixMethod, 0), null, null });
+        var placingGetter = typeof(Designator_Build).GetProperty(nameof(Designator_Build.PlacingDef))!.GetMethod!;
+        var fallback = intentPatchesType.GetMethod("Build_PlacingDef_Postfix", BindingFlags.NonPublic | BindingFlags.Static)!;
+        patchMethod.Invoke(harmony, new object?[] { placingGetter, null, MakeHm(fallback), null, null });
+        patchMethod.Invoke(harmony, new object?[] { singleTarget, MakeHm(singlePrefixMethod, 800), null, null, MakeHm(restorePostfixMethod, 0) });
         patchMethod.Invoke(harmony, new object?[] { singleTarget, MakeHm(thirdPrefix), MakeHm(thirdPostfix), null, null });
-        patchMethod.Invoke(harmony, new object?[] { multiTarget, MakeHm(multiPrefixMethod, 800), MakeHm(restorePostfixMethod, 0), null, null });
+        patchMethod.Invoke(harmony, new object?[] { multiTarget, MakeHm(multiPrefixMethod, 800), null, null, MakeHm(restorePostfixMethod, 0) });
         patchMethod.Invoke(harmony, new object?[] { multiTarget, MakeHm(thirdPrefix), MakeHm(thirdPostfix), null, null });
 
         var benchDef = new ThingDef { defName = "MockSimpleResearchBench" };
@@ -1465,6 +1485,8 @@ RunTest("FixC17_DesignatorBuildStatePreservedAcrossThirdPartyPostfix", () =>
             "Priority.First Prefix must skip lower-priority third-party Prefix");
         Assert(MockNanameDesignatorBuild.ThirdPartyPostfixNullClobberCount == 1,
             "Third-party Postfix must actually run with null __state to exercise the NanameFloors regression");
+        Assert(ReferenceEquals(MockNanameDesignatorBuild.ObservedAfterClear, benchDef),
+            "A later build postfix must see the original definition before the final restore");
         Assert(ReferenceEquals(designator.PlacingDef, benchDef) && ReferenceEquals(designator.StuffDef, stuffDef) &&
                (Rot4)typeof(Designator_Place).GetField("placingRot", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(designator)! == Rot4.East,
             "Priority.Last Postfix must restore entDef, stuffDef, and placingRot after NanameFloors Postfix nulls entDef on DesignateSingleCell");
@@ -1474,7 +1496,9 @@ RunTest("FixC17_DesignatorBuildStatePreservedAcrossThirdPartyPostfix", () =>
                MockNanameDesignatorBuild.ThirdPartyPostfixNullClobberCount == 2 &&
                ReferenceEquals(designator.PlacingDef, benchDef) &&
                ReferenceEquals(designator.StuffDef, stuffDef),
-            "Priority.Last Postfix must restore entDef and stuffDef on DesignateMultiCell");
+            "Finalizer must restore entDef and stuffDef on DesignateMultiCell");
+        typeof(Designator_Build).GetField("entDef", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(designator, null);
+        Assert(designator.PlacingDef == null, "Definition fallback escaped the forwarded build operation");
     }
     finally
     {
@@ -1528,8 +1552,8 @@ RunTest("Play01_GizmoZoneSelection_CodecAndBounds", () =>
 // PLAY-01b: BuildCopyCommandUtility commands stay local on Mirror Client; generic commands forward to Host
 RunTest("Play01_BuildCopyCommand_IsDirectLocalClientCommand", () =>
 {
-    Assembly rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    Type patchesType = rimStreamAsm.GetType("RimStream.Commands.UniversalIntentPatches", throwOnError: true)!;
+    Assembly rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    Type patchesType = rimCoopAsm.GetType("RimCoop.Commands.UniversalIntentPatches", throwOnError: true)!;
     MethodInfo isDirectMethod = patchesType.GetMethod("IsDirectLocalClientCommand", BindingFlags.Public | BindingFlags.Static)!;
     MethodInfo isBuildCopyMethod = patchesType.GetMethod("IsBuildCopyCommand", BindingFlags.Public | BindingFlags.Static)!;
 
@@ -1557,8 +1581,8 @@ RunTest("Play01_BuildCopyCommand_IsDirectLocalClientCommand", () =>
 // PLAY-01c: NativeUniversalExecutors.MatchCommand handles exact, dynamic normalized labels, custom subclasses, and ambiguity guard
 RunTest("Play01_MatchCommand_DynamicLabels_And_AmbiguityGuard", () =>
 {
-    Assembly rimStreamAsm = RimStreamRuntimeLoader.LoadRimStreamAssembly();
-    Type execType = rimStreamAsm.GetType("RimStream.Commands.NativeUniversalExecutors", throwOnError: true)!;
+    Assembly rimCoopAsm = RimCoopRuntimeLoader.LoadRimCoopAssembly();
+    Type execType = rimCoopAsm.GetType("RimCoop.Commands.NativeUniversalExecutors", throwOnError: true)!;
     MethodInfo matchMethod = execType.GetMethod("MatchCommand", BindingFlags.NonPublic | BindingFlags.Static)!;
 
     var cancelCmd = new Command_Action { defaultLabel = "Cancel", Order = -100f };
@@ -1591,18 +1615,18 @@ RunTest("Play01_MatchCommand_DynamicLabels_And_AmbiguityGuard", () =>
 Console.WriteLine($"CommandChecks: {passed}/{passed + failed} passed.");
 return failed == 0 ? 0 : 1;
 
-file static class RimStreamRuntimeLoader
+file static class RimCoopRuntimeLoader
 {
-    private static Assembly? _rimStreamAsm;
+    private static Assembly? _rimCoopAsm;
 
-    public static Assembly LoadRimStreamAssembly()
+    public static Assembly LoadRimCoopAssembly()
     {
-        if (_rimStreamAsm != null) return _rimStreamAsm;
+        if (_rimCoopAsm != null) return _rimCoopAsm;
 
         string repoRoot = FindRepoRoot();
-        string rimStreamDll = Path.Combine(repoRoot, "1.7", "Assemblies", "RimStream.dll");
-        if (!File.Exists(rimStreamDll))
-            throw new FileNotFoundException("RimStream.dll not found; build Source/RimStream.csproj first.", rimStreamDll);
+        string rimCoopDll = Path.Combine(repoRoot, "1.7", "Assemblies", "RimCoop.dll");
+        if (!File.Exists(rimCoopDll))
+            throw new FileNotFoundException("RimCoop.dll not found; build Source/RimCoop.csproj first.", rimCoopDll);
 
         string? rimWorldDir = Environment.GetEnvironmentVariable("RimWorldDir");
         if (string.IsNullOrWhiteSpace(rimWorldDir))
@@ -1610,8 +1634,8 @@ file static class RimStreamRuntimeLoader
 
         string harmonyDll = @"D:\Steam\steamapps\workshop\content\294100\2009463077\1.7\Assemblies\0Harmony.dll";
         var ctx = new IsolatedContext(rimWorldDir, harmonyDll);
-        _rimStreamAsm = ctx.LoadFromAssemblyPath(rimStreamDll);
-        return _rimStreamAsm;
+        _rimCoopAsm = ctx.LoadFromAssemblyPath(rimCoopDll);
+        return _rimCoopAsm;
     }
 
     private static string FindRepoRoot()
@@ -1619,14 +1643,14 @@ file static class RimStreamRuntimeLoader
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir != null)
         {
-            if (File.Exists(Path.Combine(dir.FullName, "Source", "RimStream.csproj")))
+            if (File.Exists(Path.Combine(dir.FullName, "Source", "RimCoop.csproj")))
                 return dir.FullName;
             dir = dir.Parent;
         }
-        throw new DirectoryNotFoundException("Could not locate RimStream repository root.");
+        throw new DirectoryNotFoundException("Could not locate RimCoop repository root.");
     }
 
-    private sealed class IsolatedContext(string rimWorldDir, string harmonyDll) : AssemblyLoadContext("RimStreamCommandChecks", isCollectible: false)
+    private sealed class IsolatedContext(string rimWorldDir, string harmonyDll) : AssemblyLoadContext("RimCoopCommandChecks", isCollectible: false)
     {
         protected override Assembly? Load(AssemblyName assemblyName)
         {
@@ -1728,6 +1752,7 @@ file sealed class MockNanameDesignatorBuild : Designator_Build
     public static int OriginalCalls;
     public static int ThirdPartyPrefixCalls;
     public static int ThirdPartyPostfixNullClobberCount;
+    public static BuildableDef? ObservedAfterClear;
 
     public MockNanameDesignatorBuild() : base(new ThingDef()) { }
 
@@ -1736,6 +1761,7 @@ file sealed class MockNanameDesignatorBuild : Designator_Build
         OriginalCalls = 0;
         ThirdPartyPrefixCalls = 0;
         ThirdPartyPostfixNullClobberCount = 0;
+        ObservedAfterClear = null;
     }
 
     public override void DesignateSingleCell(IntVec3 c)
@@ -1754,11 +1780,12 @@ file sealed class MockNanameDesignatorBuild : Designator_Build
         __state = ___entDef;
     }
 
-    public static void NanameStylePostfix(ref BuildableDef? ___entDef, BuildableDef? __state)
+    public static void NanameStylePostfix(Designator_Build __instance, ref BuildableDef? ___entDef, BuildableDef? __state)
     {
         if (__state == null)
             ThirdPartyPostfixNullClobberCount++;
         ___entDef = __state;
+        ObservedAfterClear = __instance.PlacingDef;
     }
 }
 

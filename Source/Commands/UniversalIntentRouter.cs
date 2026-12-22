@@ -1,6 +1,6 @@
-using RimStream.Net;
+using RimCoop.Net;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public enum IntentDispatchOutcome : byte
 {

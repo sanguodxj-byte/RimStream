@@ -1,17 +1,24 @@
 using System.Reflection;
-using RimStream.Core;
-using RimStream.Mirror;
+using System.Runtime.CompilerServices;
+using System.Text;
+using RimCoop.Core;
+using RimCoop.Mirror;
 using Verse;
 using Verse.AI;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 /// <summary>
 /// Generic Mirror Client animation driver (PLAY-03 &amp; PLAY-09):
 /// 1. Keeps moving Pawn_PathFollower cost/timestamp fields in RimWorld's native ticks-per-cell scale
 ///    so animation mods (e.g., Yayo Animation) compute smooth walk cycles instead of high-frequency twitching.
-/// 2. Generically drives non-core Mod ThingComps that declare custom PawnRenderNodes and override CompTick()
-///    (e.g., skeletal/rigged creature frameworks) on ready Mirror Clients while isolating world side effects.
+/// 2. Replays host visual samples and advances explicitly registered visual clocks.
+///
+/// Safety invariant (M5): Arbitrary third-party <c>GameComponentTick</c> / <c>MapComponentTick</c> callbacks
+/// MUST remain blocked on Mirror Clients because tick-driven animation mods commonly intertwine simulation
+/// mutations (damage, verbs, jobs, flecks, spawning) with visual timers. Only explicitly observational
+/// draw-replay channels (<see cref="MapDrawRelay"/>, including <c>MapComponentUpdate</c>, <c>MapComponentDraw</c>,
+/// and <c>GameComponentUpdate</c>) and registered visual adapters run on Client.
 /// </summary>
 public static class ClientAnimationDriver
 {
@@ -21,8 +28,10 @@ public static class ClientAnimationDriver
     internal const float FallbackCardinalMoveCostTicks = 13f;
     internal const float FallbackDiagonalMoveCostTicks = 18.384776f;
 
+    private static readonly FieldInfo? ExistingDrawer = typeof(Pawn).GetField("drawer", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? LastMovedTickField =
         typeof(Pawn_PathFollower).GetField("lastMovedTick", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly ConditionalWeakTable<Pawn_PathFollower, object> ShortHostMoves = new();
     private static readonly object[] BoxedFalseArg = [false];
     private static readonly Dictionary<Type, bool> VisualRenderNodeCompTypeCache = new();
     private static readonly Dictionary<Type, Action<ThingComp>?> VisualCompMainThreadFlushCache = new();
@@ -30,14 +39,53 @@ public static class ClientAnimationDriver
     private static readonly HashSet<Type> FaultedVisualCompTypes = new();
     private static readonly object CacheLock = new();
     private static int _mirrorVisualCompTickDepth;
-    private static float _visualCompTickAccumulator;
 
     /// <summary>
-    /// True while a non-core Mod visual render-node ThingComp.CompTick() is executing on a Mirror Client.
+    /// True while a registered visual callback or mesh upload is executing on a Mirror Client.
     /// Used by MirrorClientPatches side-effect guards to locally suppress damage, destruction, filth,
     /// and job mutations without forwarding duplicates to the authoritative Host.
     /// </summary>
     public static bool IsRunningMirrorVisualCompTick => _mirrorVisualCompTickDepth > 0;
+
+    internal static PawnRenderInputs CaptureRenderInputs(Pawn pawn, bool moving)
+    {
+        var path = moving ? pawn.pather : null;
+        float cost = path?.nextCellCostTotal ?? 0f;
+        // Pawn.Drawer lazily constructs an entire renderer. Never create one
+        // merely to sample a custom Pawn with its own DrawPos implementation.
+        var drawer = ExistingDrawer?.GetValue(pawn) as Pawn_DrawTracker;
+        var tree = drawer?.renderer?.renderTree;
+        float? downed = !moving && pawn.health?.Downed == true && drawer?.renderer?.wiggler is { } w &&
+            float.IsFinite(w.downedAngle) ? w.downedAngle : null;
+        string? animation = tree?.currentAnimation?.defName;
+        if (string.IsNullOrEmpty(animation) || Encoding.UTF8.GetByteCount(animation) > SyncWireCodec.MaxDefNameBytes)
+            animation = null;
+        return new(float.IsFinite(cost) && cost > 0 ? cost : 0, path?.WillCollideNextCell == true,
+            animation, animation == null ? 0 : tree!.animationStartTick, PawnVisualRegistry.Capture(pawn),
+            PawnOrientation.Read(pawn), downed);
+    }
+
+    internal static void ApplyRenderInputs(Pawn pawn, PawnRenderInputs visual, int hostTick)
+    {
+        // A start tick is already seeded by the host. Calling SetAnimation here
+        // would reseed random starts and restart the clip on every movement packet.
+        var drawer = ExistingDrawer?.GetValue(pawn) as Pawn_DrawTracker;
+        if (drawer == null && visual.Animation != null) drawer = pawn.Drawer;
+        if (drawer?.renderer?.renderTree is { } tree &&
+            (tree.currentAnimation?.defName != visual.Animation ||
+             (visual.Animation != null && tree.animationStartTick != visual.StartTick)))
+        {
+            AnimationDef? clip = visual.Animation == null ? null :
+                DefDatabase<AnimationDef>.GetNamedSilentFail(visual.Animation);
+            if (clip != null || visual.Animation == null)
+            {
+                tree.currentAnimation = clip;
+                tree.animationStartTick = clip == null ? -99999 : visual.StartTick;
+                tree.SetDirty();
+            }
+        }
+        PawnVisualRegistry.Apply(pawn, visual.Channels, hostTick);
+    }
 
     internal static void Reset()
     {
@@ -46,7 +94,8 @@ public static class ClientAnimationDriver
             VisualCompFaultCounts.Clear();
             FaultedVisualCompTypes.Clear();
         }
-        _visualCompTickAccumulator = 0f;
+        ShortHostMoves.Clear();
+        PawnVisualRegistry.Reset();
     }
 
     internal static bool IsVisualCompFaulted(Type compType)
@@ -90,6 +139,18 @@ public static class ClientAnimationDriver
         return fallback;
     }
 
+    // A genuine one-tick move is numerically indistinguishable from the fallback
+    // placeholder. Track only the rare short moves, without retaining despawned pawns.
+    internal static void ApplyMoveCost(Pawn_PathFollower path, float cost, float progress)
+    {
+        if (cost is > 0f and <= 1.01f)
+            ShortHostMoves.GetOrCreateValue(path);
+        else if (path.nextCellCostTotal <= 1.01f)
+            ShortHostMoves.Remove(path);
+        path.nextCellCostTotal = cost > 0 ? cost : 1f;
+        path.nextCellCostLeft = (1f - progress) * path.nextCellCostTotal;
+    }
+
     /// <summary>
     /// PLAY-03: Rescales normalized (nextCellCostTotal &lt;= 1.01f) pather costs to native ticks-per-cell
     /// while preserving MovedPercent identically, and keeps lastMovedTick synchronized with TicksGame
@@ -104,7 +165,7 @@ public static class ClientAnimationDriver
         bool changed = false;
 
         float total = pather.nextCellCostTotal;
-        if (total <= 1.01f || float.IsNaN(total) || float.IsInfinity(total))
+        if (!float.IsFinite(total) || (total <= 1.01f && !ShortHostMoves.TryGetValue(pather, out _)))
         {
             float remainingRatio = total > 0f && !float.IsNaN(total) && !float.IsInfinity(total)
                 ? Math.Clamp(pather.nextCellCostLeft / total, 0f, 1f)
@@ -129,8 +190,7 @@ public static class ClientAnimationDriver
     }
 
     /// <summary>
-    /// PLAY-09: Generically classifies non-core Mod ThingComps that declare custom PawnRenderNodes
-    /// and override CompTick() to drive their visual animation clocks/rig snapshots.
+    /// Legacy mesh-upload discovery only. These overrides never authorize simulation.
     /// </summary>
     internal static bool IsVisualRenderNodeTickCompType(Type? compType)
     {
@@ -190,30 +250,33 @@ public static class ClientAnimationDriver
         Action<ThingComp>? invoker = null;
         if (ThingScribeSerializer.IsNonCoreModType(compType))
         {
-            MethodInfo[] methods = compType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             MethodInfo? bestZeroArg = null;
             MethodInfo? bestBoolArg = null;
-            for (int i = 0; i < methods.Length; i++)
+            for (Type? cur = compType; cur != null && cur != typeof(ThingComp) && cur != typeof(object); cur = cur.BaseType)
             {
-                MethodInfo m = methods[i];
-                if (m.ReturnType != typeof(void) || m.IsGenericMethodDefinition)
+                if (!ThingScribeSerializer.IsNonCoreModType(cur))
                     continue;
-                if (!m.Name.StartsWith("FlushPending", StringComparison.Ordinal) ||
-                    !m.Name.EndsWith("OnMainThread", StringComparison.Ordinal))
+                MethodInfo[] methods = cur.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < methods.Length; i++)
                 {
-                    continue;
-                }
+                    MethodInfo m = methods[i];
+                    if (m.ReturnType != typeof(void) || m.IsGenericMethodDefinition)
+                        continue;
+                    if (m.Name != "FlushPendingDynamicMeshesOnMainThread")
+                        continue;
 
-                ParameterInfo[] ps = m.GetParameters();
-                if (ps.Length == 0)
-                {
-                    bestZeroArg = m;
-                    break;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 0)
+                    {
+                        bestZeroArg ??= m;
+                        break;
+                    }
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(bool))
+                    {
+                        bestBoolArg ??= m;
+                    }
                 }
-                if (ps.Length == 1 && ps[0].ParameterType == typeof(bool))
-                {
-                    bestBoolArg ??= m;
-                }
+                if (bestZeroArg != null) break;
             }
 
             if (bestZeroArg != null)
@@ -266,14 +329,43 @@ public static class ClientAnimationDriver
         }
     }
 
+    private static FeatureFaultKey VisualCompFaultKey(Type compType) => new(
+        RimCoopSession.HostEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        RimCoopSession.IsHost ? FeatureFaultRole.Host : FeatureFaultRole.Client,
+        compType.Assembly.GetName().Name ?? "unknown",
+        compType.FullName ?? compType.Name,
+        "VisualRenderNodeTick",
+        "mirror-visual");
+
     /// <summary>
-    /// Runs a single visual render-node ThingComp tick inside both MirrorClientPatches' Mod component scope
-    /// and IsRunningMirrorVisualCompTick side-effect guard, with a per-Type 3-fault circuit breaker.
+    /// Runs a visual callback inside both MirrorClientPatches' Mod component scope
+    /// and IsRunningMirrorVisualCompTick side-effect guard, with a per-Type 3-fault circuit breaker
+    /// and FeatureFaultRegistry cooldown probe recovery.
     /// </summary>
     internal static bool RunVisualRenderNodeCompTickSafely(Type? compType, Action? tickAction)
     {
         if (compType == null || tickAction == null)
             return false;
+
+        bool isolationEnabled = UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true;
+        var faultKey = VisualCompFaultKey(compType);
+        bool wasProbe = false;
+        if (isolationEnabled)
+        {
+            var decision = FeatureFaultRegistry.Shared.Evaluate(
+                faultKey, Environment.TickCount64, FeatureFaultOperation.ReadOnlyOrLocal, out _);
+            if (decision == FeatureIsolationAction.Paused)
+                return false;
+            if (decision == FeatureIsolationAction.ProbeAllowed)
+            {
+                wasProbe = true;
+                lock (CacheLock)
+                {
+                    FaultedVisualCompTypes.Remove(compType);
+                    VisualCompFaultCounts.Remove(compType);
+                }
+            }
+        }
 
         lock (CacheLock)
         {
@@ -289,12 +381,29 @@ public static class ClientAnimationDriver
             {
                 VisualCompFaultCounts.Remove(compType);
             }
+            if (wasProbe)
+                FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, true, Environment.TickCount64);
             return true;
         }
         catch (Exception ex)
         {
+            long nowMs = Environment.TickCount64;
             int count;
             bool tripped = false;
+            if (wasProbe)
+            {
+                FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, false, nowMs, ex.GetType().Name + ": " + ex.Message);
+                lock (CacheLock)
+                {
+                    VisualCompFaultCounts[compType] = MaxConsecutiveVisualCompFaults;
+                    FaultedVisualCompTypes.Add(compType);
+                }
+                return false;
+            }
+
+            if (isolationEnabled)
+                FeatureFaultRegistry.Shared.ReportFailure(faultKey, ex.GetType().Name + ": " + ex.Message, nowMs, FeatureFaultOperation.ReadOnlyOrLocal);
+
             lock (CacheLock)
             {
                 VisualCompFaultCounts.TryGetValue(compType, out count);
@@ -308,7 +417,7 @@ public static class ClientAnimationDriver
             }
             if (tripped)
             {
-                Log.Warning($"[RimStream.Mirror] Disabled Mirror Client visual render-node CompTick for '{compType.FullName}' after {count} consecutive faults: {ex.GetType().Name}: {ex.Message}");
+                Log.Warning($"[RimCoop.Mirror] Disabled mirror visual callbacks for '{compType.FullName}' after {count} consecutive faults: {ex.GetType().Name}: {ex.Message}");
             }
             return false;
         }
@@ -342,71 +451,14 @@ public static class ClientAnimationDriver
         int currentTick = tm.TicksGame;
         bool isPaused = tm.Paused;
 
-        // 1. PLAY-03: Normalize moving pawn pather costs & lastMovedTick every frame.
+        bool updates = PawnVisualRegistry.HasUpdates;
         for (int i = 0; i < pawns.Count; i++)
         {
-            NormalizeMovingPawnPatherForAnimation(pawns[i], currentTick, isPaused);
-        }
-
-        // 2. PLAY-09: Pace visual render-node ThingComp.CompTick() to game tick rate when unpaused.
-        if (isPaused)
-        {
-            _visualCompTickAccumulator = 0f;
-            return;
-        }
-
-        float mult = Math.Clamp(tm.TickRateMultiplier, 0f, 4f);
-        if (mult <= 0f)
-        {
-            _visualCompTickAccumulator = 0f;
-            return;
-        }
-
-        float clampedDt = Math.Clamp(deltaTime, 0f, 0.1f);
-        _visualCompTickAccumulator += clampedDt * 60f * mult;
-        int steps = Math.Min((int)_visualCompTickAccumulator, 4);
-        if (steps > 0)
-        {
-            _visualCompTickAccumulator -= steps;
-            if (_visualCompTickAccumulator > 4f)
-                _visualCompTickAccumulator = 0f;
-        }
-
-        for (int i = 0; i < pawns.Count; i++)
-        {
-            Pawn? pawn = pawns[i];
-            if (pawn == null || pawn.Destroyed || !pawn.Spawned || pawn.health?.Dead == true)
-                continue;
-
-            List<ThingComp>? comps = pawn.AllComps;
-            if (comps == null || comps.Count == 0)
-                continue;
-
-            for (int c = 0; c < comps.Count; c++)
-            {
-                ThingComp? comp = comps[c];
-                if (comp == null)
-                    continue;
-
-                Type compType = comp.GetType();
-                if (!IsVisualRenderNodeTickCompType(compType))
-                    continue;
-
-                bool faulted = false;
-                for (int s = 0; s < steps; s++)
-                {
-                    if (!RunVisualRenderNodeCompTickSafely(compType, comp.CompTick))
-                    {
-                        faulted = true;
-                        break;
-                    }
-                }
-
-                if (!faulted)
-                {
-                    FlushVisualRenderNodeCompOnMainThread(comp);
-                }
-            }
+            var pawn = pawns[i];
+            NormalizeMovingPawnPatherForAnimation(pawn, currentTick, isPaused);
+            if (!updates || pawn == null) continue;
+            foreach (var comp in pawn.AllComps)
+                if (comp != null) PawnVisualRegistry.StepLocal(comp, currentTick, isPaused);
         }
     }
 }

@@ -233,6 +233,11 @@ public sealed partial class RimUiTools
                 return new { ok = false, error = "Targeter has neither targetingSource nor action delegate." };
             }
 
+            PulseAutoCoopCursorMap(
+                map.uniqueID,
+                lti.HasThing ? lti.Thing.DrawPos.x : lti.Cell.x + 0.5f,
+                lti.HasThing ? lti.Thing.DrawPos.z : lti.Cell.z + 0.5f,
+                lti.HasThing ? lti.Thing.LabelShortCap : null);
             return new
             {
                 ok = true,

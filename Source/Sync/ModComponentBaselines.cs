@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 /// <summary>
 /// State advances only when the corresponding bundle is enqueued. Automatic repair
@@ -19,6 +19,22 @@ internal sealed class ModComponentBaselines
     {
         delivered.Clear();
         lastRefresh.Clear();
+    }
+
+    internal void RemoveMap(int mapId)
+    {
+        lastRefresh.Remove(mapId);
+        List<Key>? toRemove = null;
+        foreach (var k in delivered.Keys)
+        {
+            if (k.MapId == mapId)
+                (toRemove ??= new List<Key>()).Add(k);
+        }
+        if (toRemove != null)
+        {
+            for (int i = 0; i < toRemove.Count; i++)
+                delivered.Remove(toRemove[i]);
+        }
     }
 
     internal sealed class Batch(ModComponentBaselines owner, int mapId, long nowMs, bool force)

@@ -4,7 +4,7 @@ internal static class Program
 {
     private static int Main()
     {
-        var root = (string?)AppContext.GetData("RimStream.GamePath") ?? throw new InvalidOperationException();
+        var root = (string?)AppContext.GetData("RimCoop.GamePath") ?? throw new InvalidOperationException();
         AssemblyLoadContext.Default.Resolving += (context, name) =>
         {
             if (name.Name is not { Length: > 0 } simpleName || Path.GetFileName(simpleName) != simpleName)

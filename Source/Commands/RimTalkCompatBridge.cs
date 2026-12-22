@@ -1,101 +1,34 @@
-using System.Buffers.Binary;
 using System.Collections;
-using System.Collections.Concurrent;
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using Verse;
 
-namespace RimStream.Commands;
-
-public readonly record struct RimTalkUtteranceMessage(
-    byte Kind,
-    int InitiatorThingId,
-    int RecipientThingId,
-    string PlayerLabel,
-    string Text,
-    int ConversationId,
-    int InteractionType,
-    int TalkType,
-    bool HasDirective,
-    int TicksAbs,
-    int SpokenTick);
-
-public readonly record struct RimTalkCustomDialogueMessage(
-    bool InitiatorIsPlayer,
-    int InitiatorThingId,
-    int RecipientThingId,
-    string Message,
-    bool IsAnnouncement,
-    string ImageBase64);
-
-public readonly record struct RimTalkPersonaMessage(
-    int MapId,
-    int PawnThingId,
-    string HediffPersonaXml);
-
-public readonly record struct RimTalkSmartGenRequest(
-    int MapId,
-    int PawnThingId,
-    int RequestId);
-
-public readonly record struct RimTalkSmartGenResponse(
-    int RequestId,
-    bool Success,
-    string Persona,
-    float Chattiness);
+namespace RimCoop.Commands;
 
 /// <summary>
-/// Zero-hard-dependency soft-reflection multiplayer bridge for Steam Workshop RimTalk
-/// (3551203752 RimTalk, 3631632728 RimTalk Dialogue Patch, 3612632140 RimTalk Event+,
-/// 3431511558 DMS Control Spine bridge, and 1516158345 Interaction Bubbles).
-/// Enforces Host-authoritative LLM execution and keyless mirror-client sync over CustomModSync (40).
+/// Soft-reflection compatibility bridge for dialogue and persona extensions.
+/// Delegates transport, PlayLog replication, async host calls, and Hediff dialog diffs
+/// to WorldEventSync, UniversalActionRelay, and UniversalConfigDialogRelay.
 /// </summary>
 public static class RimTalkCompatBridge
 {
-    public const byte WireVersion = 1;
-    public const string ChannelUtterance = "rimtalk.utterance";
-    public const string ChannelCustomDialogue = "rimtalk.custom_dialogue";
-    public const string ChannelPersona = "rimtalk.persona";
-    public const string ChannelPersonaSmartGenReq = "rimtalk.persona_smartgen_req";
-    public const string ChannelPersonaSmartGenResp = "rimtalk.persona_smartgen_resp";
-
     public const int MaxLabelBytes = 256;
     public const int MaxTextBytes = 16 * 1024;
     public const int MaxImageBase64Bytes = 180 * 1024;
-    public const int MaxPersonaXmlBytes = 192 * 1024;
-    public const int MaxPendingSmartGen = 64;
-    private const long SmartGenTimeoutMs = 60_000;
+
+    private const string PlayLogHookKey = "RimTalk.PlayLog";
+    private const string CompanionPrefix = "RT1|";
+    internal const string PlayerPawnSentinel = "__rimtalk_player__";
 
     private static bool _patched;
-    private static int _nextSmartGenRequestId;
 
-    private sealed class PendingSmartGenEntry
-    {
-        public required object Tcs;
-        public long CreatedMs;
-    }
-
-    private sealed class PersonaWindowTrackState
-    {
-        public int LastMemoryCount = -1;
-    }
-
-    private readonly record struct QueuedSmartGenResponse(int PeerId, long HostEpoch, byte[] Payload);
-
-    private static readonly object SmartGenLock = new();
-    private static readonly Dictionary<int, PendingSmartGenEntry> PendingSmartGen = new();
-    private static readonly ConcurrentQueue<QueuedSmartGenResponse> OutboundSmartGenResponses = new();
-    private static readonly Dictionary<int, string> LastSyncedPersonaXmlByPawnId = new();
-    private static readonly ConditionalWeakTable<Window, PersonaWindowTrackState> TrackedPersonaWindows = new();
-
-    // Soft-reflected RimTalk types & members (populated only when RimTalk is loaded)
     private static Type? _talkServiceType;
     private static Type? _playLogEntryType;
     private static Type? _worldComponentType;
@@ -106,20 +39,16 @@ public static class RimTalkCompatBridge
     private static Type? _customDialogueServiceType;
     private static Type? _personaServiceType;
     private static Type? _personalityDataType;
-    private static Type? _hediffPersonaType;
-    private static Type? _personaEditorWindowType;
     private static Type? _pawnUtilType;
     private static Type? _cacheType;
     private static Type? _interactionTypeEnum;
     private static Type? _talkTypeEnum;
     private static Type? _channelEnum;
 
-    // PlayLogEntry_RimTalkInteraction members
     private static FieldInfo? _entryCachedStringField;
     private static FieldInfo? _entryIntDefField;
     private static FieldInfo? _entryInitiatorField;
     private static FieldInfo? _entryRecipientField;
-    private static FieldInfo? _entryTicksAbsField;
     private static PropertyInfo? _entryInitiatorProp;
     private static PropertyInfo? _entryRecipientProp;
     private static PropertyInfo? _entryCachedStringProp;
@@ -127,9 +56,7 @@ public static class RimTalkCompatBridge
     private static PropertyInfo? _entryInteractionTypeProp;
     private static PropertyInfo? _entryTalkTypeProp;
     private static PropertyInfo? _entryHasDirectiveProp;
-    private static PropertyInfo? _entryTicksAbsProp;
 
-    // RimTalkWorldComponent / ApiHistory / ApiLog / Overlay
     private static MethodInfo? _worldCompSetTextForMethod;
     private static MethodInfo? _apiHistoryAddRequestMethod;
     private static MethodInfo? _apiHistoryAddResponseMethod;
@@ -141,25 +68,18 @@ public static class RimTalkCompatBridge
     private static PropertyInfo? _apiLogSpokenTickProp;
     private static PropertyInfo? _apiLogSpokenTimeProp;
     private static PropertyInfo? _apiLogChannelProp;
+    private static PropertyInfo? _talkRequestConvIdProp;
     private static MethodInfo? _overlayNotifyLogUpdatedMethod;
 
-    // CustomDialogueService / PawnUtil / Cache
     private static MethodInfo? _dispatchDialogueMethod;
     private static MethodInfo? _pawnUtilIsPlayerMethod;
     private static MethodInfo? _cacheGetPlayerMethod;
     private static MethodInfo? _cacheInitPlayerMethod;
 
-    // PersonaService / PersonalityData / Hediff_Persona / PersonaEditorWindow
-    private static MethodInfo? _hediffGetOrAddNewMethod;
-    private static PropertyInfo? _hediffMemoriesProp;
     private static MethodInfo? _generatePersonaMethod;
-    private static FieldInfo? _personaWindowPawnField;
     private static ConstructorInfo? _personalityDataCtor;
     private static PropertyInfo? _personalityDataPersonaProp;
     private static PropertyInfo? _personalityDataChattinessProp;
-    private static Type? _tcsGenericType;
-    private static PropertyInfo? _tcsTaskProp;
-    private static MethodInfo? _tcsTrySetResultMethod;
 
     private static object? _channelStreamValue;
     private static object? _talkTypeUserValue;
@@ -174,14 +94,10 @@ public static class RimTalkCompatBridge
         if (_talkServiceType == null)
             return;
 
-        WindowLifecycleHub.EnsurePatched(harmony);
-
         ResolveTypesAndMembers();
         RegisterLocalOnlyPredicates();
-        RegisterChannelHandlers();
-
         int hooks = RegisterEndpoints();
-        Log.Message($"[RimStream.ModCompat] RimTalk soft relay bridge activated ({hooks} hooks).");
+        Log.Message($"[RimCoop.ModCompat] RimTalk soft relay bridge activated ({hooks} hooks).");
     }
 
     private static void ResolveTypesAndMembers()
@@ -195,8 +111,6 @@ public static class RimTalkCompatBridge
         _customDialogueServiceType = GenTypes.GetTypeInAnyAssembly("RimTalk.Service.CustomDialogueService");
         _personaServiceType = GenTypes.GetTypeInAnyAssembly("RimTalk.Data.PersonaService");
         _personalityDataType = GenTypes.GetTypeInAnyAssembly("RimTalk.Data.PersonalityData");
-        _hediffPersonaType = GenTypes.GetTypeInAnyAssembly("RimTalk.Data.Hediff_Persona");
-        _personaEditorWindowType = GenTypes.GetTypeInAnyAssembly("RimTalk.UI.PersonaEditorWindow");
         _pawnUtilType = GenTypes.GetTypeInAnyAssembly("RimTalk.Util.PawnUtil");
         _cacheType = GenTypes.GetTypeInAnyAssembly("RimTalk.Data.Cache");
         _interactionTypeEnum = GenTypes.GetTypeInAnyAssembly("RimTalk.Source.Data.InteractionType");
@@ -209,7 +123,6 @@ public static class RimTalkCompatBridge
             _entryIntDefField = AccessTools.Field(typeof(PlayLogEntry_Interaction), "intDef");
             _entryInitiatorField = AccessTools.Field(typeof(PlayLogEntry_Interaction), "initiator");
             _entryRecipientField = AccessTools.Field(typeof(PlayLogEntry_Interaction), "recipient");
-            _entryTicksAbsField = AccessTools.Field(typeof(LogEntry), "ticksAbs");
             _entryInitiatorProp = AccessTools.Property(_playLogEntryType, "Initiator");
             _entryRecipientProp = AccessTools.Property(_playLogEntryType, "Recipient");
             _entryCachedStringProp = AccessTools.Property(_playLogEntryType, "CachedString");
@@ -217,11 +130,13 @@ public static class RimTalkCompatBridge
             _entryInteractionTypeProp = AccessTools.Property(_playLogEntryType, "InteractionType");
             _entryTalkTypeProp = AccessTools.Property(_playLogEntryType, "TalkType");
             _entryHasDirectiveProp = AccessTools.Property(_playLogEntryType, "HasDirective");
-            _entryTicksAbsProp = AccessTools.Property(_playLogEntryType, "TicksAbs");
         }
 
         if (_worldComponentType != null)
             _worldCompSetTextForMethod = AccessTools.Method(_worldComponentType, "SetTextFor", new[] { typeof(LogEntry), typeof(string) });
+
+        if (_talkRequestType != null)
+            _talkRequestConvIdProp = AccessTools.Property(_talkRequestType, "ConversationId");
 
         if (_apiHistoryType != null && _talkRequestType != null && _channelEnum != null)
         {
@@ -229,14 +144,12 @@ public static class RimTalkCompatBridge
             _apiHistoryAddResponseMethod = AccessTools.Method(
                 _apiHistoryType,
                 "AddResponse",
-                new[] { typeof(Guid), typeof(string), typeof(string), typeof(string), GenTypes.GetTypeInAnyAssembly("RimTalk.Client.Payload"), typeof(int), typeof(string) });
-            if (_apiHistoryAddResponseMethod == null)
-            {
-                _apiHistoryAddResponseMethod = AccessTools.Method(
+                new[] { typeof(Guid), typeof(string), typeof(string), typeof(string), GenTypes.GetTypeInAnyAssembly("RimTalk.Client.Payload"), typeof(int), typeof(string) })
+                ?? AccessTools.Method(
                     _apiHistoryType,
                     "AddResponse",
                     new[] { typeof(Guid), typeof(string), typeof(string), typeof(string) });
-            }
+
             if (_talkTypeEnum != null)
             {
                 _apiHistoryAddUserHistoryMethod = AccessTools.Method(
@@ -277,23 +190,11 @@ public static class RimTalkCompatBridge
             _cacheInitPlayerMethod = AccessTools.Method(_cacheType, "InitializePlayerPawn", Type.EmptyTypes);
         }
 
-        if (_hediffPersonaType != null)
-        {
-            _hediffGetOrAddNewMethod = AccessTools.Method(_hediffPersonaType, "GetOrAddNew", new[] { typeof(Pawn) });
-            _hediffMemoriesProp = AccessTools.Property(_hediffPersonaType, "Memories");
-        }
-
-        if (_personaEditorWindowType != null)
-            _personaWindowPawnField = AccessTools.Field(_personaEditorWindowType, "_pawn");
-
         if (_personalityDataType != null)
         {
             _personalityDataCtor = _personalityDataType.GetConstructor(new[] { typeof(string), typeof(float) });
             _personalityDataPersonaProp = AccessTools.Property(_personalityDataType, "Persona");
             _personalityDataChattinessProp = AccessTools.Property(_personalityDataType, "Chattiness");
-            _tcsGenericType = typeof(TaskCompletionSource<>).MakeGenericType(_personalityDataType);
-            _tcsTaskProp = _tcsGenericType.GetProperty("Task");
-            _tcsTrySetResultMethod = _tcsGenericType.GetMethod("TrySetResult", new[] { _personalityDataType });
         }
 
         if (_channelEnum != null)
@@ -320,362 +221,443 @@ public static class RimTalkCompatBridge
         string.Equals(assemblyName, "RimTalk", StringComparison.Ordinal) ||
         string.Equals(assemblyName, "RimTalkDialoguePatch", StringComparison.Ordinal);
 
-    private static void RegisterChannelHandlers()
-    {
-        UniversalIntentRouter.Shared.RegisterCustomModClientHandler(ChannelUtterance, HandleUtteranceOnClient);
-        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(ChannelCustomDialogue, HandleCustomDialogueOnHost);
-        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(ChannelPersona, HandlePersonaOnHost);
-        UniversalIntentRouter.Shared.RegisterCustomModClientHandler(ChannelPersona, HandlePersonaOnClient);
-        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(ChannelPersonaSmartGenReq, HandleSmartGenRequestOnHost);
-        UniversalIntentRouter.Shared.RegisterCustomModClientHandler(ChannelPersonaSmartGenResp, HandleSmartGenResponseOnClient);
-    }
-
     private static int RegisterEndpoints()
     {
         int registered = 0;
+
         foreach (string name in new[] { "GenerateTalk", "GenerateTalkDebug", "DisplayTalk" })
-            if (UniversalActionRelay.SuppressMirrorService(AccessTools.Method(_talkServiceType!, name))) registered++;
+        {
+            if (UniversalActionRelay.SuppressMirrorService(AccessTools.Method(_talkServiceType!, name)))
+                registered++;
+        }
 
-        if (UniversalActionRelay.ObserveCall(AccessTools.Method(typeof(PlayLog), nameof(PlayLog.Add), new[] { typeof(LogEntry) }),
-            true, (_, args) => PublishLogEntry(args[0] as LogEntry))) registered++;
+        if (_playLogEntryType != null)
+        {
+            WorldEventSync.RegisterPlayLogHooks(
+                PlayLogHookKey,
+                beforeHostPublish: BeforeHostPublishPlayLog,
+                beforeClientAdd: BeforeClientAddPlayLog,
+                afterClientAdd: AfterClientAddPlayLog);
+            registered++;
+        }
 
-        if (UniversalActionRelay.CaptureMirrorInput(_dispatchDialogueMethod, (_, args) =>
-            {
-                SubmitDialogue(args[0] as Pawn, args[1] as Pawn, args[2] as string, args[3] is true, args[4] as string);
-                return null;
-            })) registered++;
+        if (_dispatchDialogueMethod != null && UniversalActionRelay.Register(
+                _dispatchDialogueMethod,
+                RelayMode.HostOnly,
+                customArgEncoder: EncodeDispatchDialogueArg,
+                customArgResolver: TryResolveDispatchDialogueArg,
+                callGuard: ValidateDispatchDialogueCall))
+        {
+            registered++;
+        }
+
+        var applyPlayerLineMethod = typeof(RimTalkCompatBridge).GetMethod(
+            nameof(ApplyPlayerDialogueLine),
+            BindingFlags.Static | BindingFlags.NonPublic);
+        if (applyPlayerLineMethod != null &&
+            UniversalActionRelay.Register(applyPlayerLineMethod, RelayMode.HostAndBroadcast))
+        {
+            registered++;
+        }
 
         if (_customDialogueServiceType != null)
         {
-            var executed = AccessTools.Method(_customDialogueServiceType, "ExecuteDialogue",
+            var executed = AccessTools.Method(
+                _customDialogueServiceType,
+                "ExecuteDialogue",
                 new[] { typeof(Pawn), typeof(Pawn), typeof(string), typeof(bool), typeof(string) });
-            if (UniversalActionRelay.ObserveCall(executed, true, (_, args) =>
-                PublishDialogue(args[0] as Pawn, args[1] as Pawn, args[2] as string, args[3] is true, args[4] as string))) registered++;
+            if (UniversalActionRelay.ObserveCall(executed, onHost: true, (_, args) =>
+                PublishPlayerDialogue(args[0] as Pawn, args[1] as Pawn, args[2] as string, args[3] is true)))
+            {
+                registered++;
+            }
         }
 
         if (_personaServiceType != null)
         {
             foreach (var (name, type) in new[] { ("SetPersonality", typeof(string)), ("SetTalkInitiationWeight", typeof(float)) })
             {
-                var changed = AccessTools.Method(_personaServiceType, name, new[] { typeof(Pawn), type });
-                if (UniversalActionRelay.ObserveCall(changed, false, (_, args) => PublishPersona(args[0] as Pawn))) registered++;
+                var setter = AccessTools.Method(_personaServiceType, name, new[] { typeof(Pawn), type });
+                if (setter != null && UniversalActionRelay.Register(
+                        setter,
+                        RelayMode.HostAndBroadcast,
+                        callGuard: ValidateNonPlayerPawnFirstArg,
+                        afterHostExecute: OnPersonaMutatedOnHost,
+                        afterRemoteApply: OnPersonaMutatedRemotely))
+                {
+                    registered++;
+                }
             }
+
             _generatePersonaMethod = AccessTools.Method(_personaServiceType, "GeneratePersona", new[] { typeof(Pawn) });
-            if (_tcsGenericType != null && _tcsTaskProp != null && _tcsTrySetResultMethod != null &&
-                UniversalActionRelay.CaptureMirrorInput(_generatePersonaMethod, (_, args) => RequestPersona(args[0] as Pawn))) registered++;
+            if (_generatePersonaMethod != null && _personalityDataCtor != null &&
+                UniversalActionRelay.RegisterAsyncHostService(
+                    _generatePersonaMethod,
+                    resultEncoder: EncodePersonalityDataResult,
+                    resultResolver: ResolvePersonalityDataResult,
+                    callGuard: ValidateNonPlayerPawnFirstArg))
+            {
+                registered++;
+            }
         }
 
-        if (_personaEditorWindowType != null && _personaWindowPawnField != null)
-            WindowLifecycleHub.RegisterRemovePostfix("RimTalk.PersonaEditorClose", Window_TryRemove_Postfix);
-
-        RimStreamSession.NetworkPumped += OnNetworkPumped;
         return registered;
     }
 
-    private static void OnNetworkPumped()
+    // ==================== PlayLog Sync Hooks ====================
+
+    private static string? BeforeHostPublishPlayLog(LogEntry entry)
     {
-        DrainResponses();
-        if (_personaEditorWindowType == null || !MirrorWorldBootstrap.IsMirrorWorldReady ||
-            Find.WindowStack?.Windows is not { } windows) return;
-        for (int i = 0; i < windows.Count; i++)
+        if (_playLogEntryType == null || !_playLogEntryType.IsInstanceOfType(entry))
+            return null;
+
+        var initiator = _entryInitiatorProp?.GetValue(entry) as Pawn ?? _entryInitiatorField?.GetValue(entry) as Pawn;
+        string cachedText = _entryCachedStringProp?.GetValue(entry) as string
+                            ?? _entryCachedStringField?.GetValue(entry) as string
+                            ?? string.Empty;
+        if (initiator == null || string.IsNullOrWhiteSpace(cachedText))
+            return null;
+
+        // Persist the text into the host world component so mid-session hot-joins retain it.
+        SetWorldComponentText(entry, cachedText);
+
+        int convId = _entryConversationIdProp?.GetValue(entry) is int c ? c : -1;
+        int intType = ToEnumInt(_entryInteractionTypeProp?.GetValue(entry));
+        int talkType = ToEnumInt(_entryTalkTypeProp?.GetValue(entry));
+        bool hasDirective = _entryHasDirectiveProp?.GetValue(entry) is bool d && d;
+
+        return PackPlayLogCompanionMeta(convId, intType, talkType, hasDirective, ClampUtf8(cachedText, MaxTextBytes));
+    }
+
+    private static void BeforeClientAddPlayLog(LogEntry entry, string companionMeta, int spokenTick)
+    {
+        if (_playLogEntryType == null || !_playLogEntryType.IsInstanceOfType(entry))
+            return;
+        if (!TryUnpackPlayLogCompanionMeta(companionMeta, out int convId, out int intType, out int talkType, out bool hasDirective, out string text))
+            return;
+
+        if (_entryIntDefField?.GetValue(entry) == null)
         {
-            if (!_personaEditorWindowType.IsInstanceOfType(windows[i])) continue;
-            try { ObservePersonaWindow(windows[i]); }
-            catch (Exception ex)
-            {
-                Log.WarningOnce($"[RimStream.ModCompat] Persona window unavailable: {ex.Message}", 192735214);
-            }
+            var intDef = DefDatabase<InteractionDef>.GetNamedSilentFail("RimTalkInteraction");
+            if (intDef != null)
+                _entryIntDefField?.SetValue(entry, intDef);
+        }
+
+        _entryCachedStringField?.SetValue(entry, text);
+        _entryConversationIdProp?.SetValue(entry, convId);
+        if (_interactionTypeEnum != null)
+            _entryInteractionTypeProp?.SetValue(entry, Enum.ToObject(_interactionTypeEnum, intType));
+        if (_talkTypeEnum != null)
+            _entryTalkTypeProp?.SetValue(entry, Enum.ToObject(_talkTypeEnum, talkType));
+        _entryHasDirectiveProp?.SetValue(entry, hasDirective);
+        SetWorldComponentText(entry, text);
+    }
+
+    private static void AfterClientAddPlayLog(LogEntry entry, string companionMeta, int spokenTick)
+    {
+        if (_playLogEntryType == null || !_playLogEntryType.IsInstanceOfType(entry))
+            return;
+        if (!TryUnpackPlayLogCompanionMeta(companionMeta, out int convId, out int intType, out int talkType, out _, out string text))
+            return;
+
+        var initiator = _entryInitiatorProp?.GetValue(entry) as Pawn ?? _entryInitiatorField?.GetValue(entry) as Pawn;
+        if (initiator == null) return;
+        var recipient = _entryRecipientProp?.GetValue(entry) as Pawn ?? _entryRecipientField?.GetValue(entry) as Pawn;
+
+        RecordClientSpokenApiLog(initiator, recipient, text, convId, intType, talkType, spokenTick);
+        _overlayNotifyLogUpdatedMethod?.Invoke(null, null);
+    }
+
+    internal static string PackPlayLogCompanionMeta(int conversationId, int interactionType, int talkType, bool hasDirective, string text)
+    {
+        string clamped = ClampUtf8(text ?? string.Empty, MaxTextBytes);
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{CompanionPrefix}{conversationId}|{interactionType}|{talkType}|{(hasDirective ? 1 : 0)}|{clamped}");
+    }
+
+    internal static bool TryUnpackPlayLogCompanionMeta(
+        string? raw,
+        out int conversationId,
+        out int interactionType,
+        out int talkType,
+        out bool hasDirective,
+        out string text)
+    {
+        conversationId = -1;
+        interactionType = 0;
+        talkType = 0;
+        hasDirective = false;
+        text = string.Empty;
+
+        if (string.IsNullOrEmpty(raw) || !raw.StartsWith(CompanionPrefix, StringComparison.Ordinal))
+            return false;
+
+        int p0 = CompanionPrefix.Length;
+        int p1 = raw.IndexOf('|', p0);
+        if (p1 < 0) return false;
+        int p2 = raw.IndexOf('|', p1 + 1);
+        if (p2 < 0) return false;
+        int p3 = raw.IndexOf('|', p2 + 1);
+        if (p3 < 0) return false;
+        int p4 = raw.IndexOf('|', p3 + 1);
+        if (p4 < 0) return false;
+
+        if (!int.TryParse(raw.AsSpan(p0, p1 - p0), NumberStyles.Integer, CultureInfo.InvariantCulture, out conversationId))
+            return false;
+        if (!int.TryParse(raw.AsSpan(p1 + 1, p2 - p1 - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out interactionType))
+            return false;
+        if (!int.TryParse(raw.AsSpan(p2 + 1, p3 - p2 - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out talkType))
+            return false;
+        var dirSpan = raw.AsSpan(p3 + 1, p4 - p3 - 1);
+        if (dirSpan.Length != 1 || (dirSpan[0] != '0' && dirSpan[0] != '1'))
+            return false;
+        hasDirective = dirSpan[0] == '1';
+
+        string body = raw.Substring(p4 + 1);
+        if (string.IsNullOrEmpty(body) || Encoding.UTF8.GetByteCount(body) > MaxTextBytes)
+            return false;
+
+        text = body;
+        return true;
+    }
+
+    // ==================== Dialogue Relay Adapters ====================
+
+    internal static bool EncodeDispatchDialogueArg(int index, object? arg, out RelayArgValue encoded, ref int mapId)
+    {
+        encoded = RelayArgValue.NullValue;
+        switch (index)
+        {
+            case 0:
+                if (arg is Pawn initiator && IsPlayerPawn(initiator))
+                {
+                    encoded = RelayArgValue.FromString(PlayerPawnSentinel);
+                    return true;
+                }
+                return false;
+
+            case 2:
+                if (arg is string msg)
+                {
+                    encoded = RelayArgValue.FromString(ClampUtf8(msg, MaxTextBytes));
+                    return true;
+                }
+                return false;
+
+            case 4:
+                if (arg is string img && img.Length > 0 && Encoding.UTF8.GetByteCount(img) > MaxImageBase64Bytes)
+                {
+                    Log.Warning("[RimCoop.ModCompat] RimTalk vision attachment exceeded 180 KiB cap; sending text only.");
+                    encoded = RelayArgValue.NullValue;
+                    return true;
+                }
+                return false;
+
+            default:
+                return false;
         }
     }
 
-    private static void PublishLogEntry(LogEntry? entry)
+    internal static bool TryResolveDispatchDialogueArg(int index, in RelayArgValue val, Type expectedType, int mapId, out object? resolved)
     {
-        if (!ColonyStateSync.CanBroadcastFromHost || entry == null || _playLogEntryType == null)
-            return;
-        if (!_playLogEntryType.IsInstanceOfType(entry))
-            return;
-
-        try
+        resolved = null;
+        switch (index)
         {
-            var initiator = _entryInitiatorProp?.GetValue(entry) as Pawn ?? _entryInitiatorField?.GetValue(entry) as Pawn;
-            var recipient = _entryRecipientProp?.GetValue(entry) as Pawn ?? _entryRecipientField?.GetValue(entry) as Pawn;
-            string cachedText = _entryCachedStringProp?.GetValue(entry) as string
-                                ?? _entryCachedStringField?.GetValue(entry) as string
-                                ?? string.Empty;
-            if (initiator == null || string.IsNullOrWhiteSpace(cachedText))
-                return;
+            case 0:
+                if (val.Kind == RelayArgKind.String && string.Equals(val.StrA, PlayerPawnSentinel, StringComparison.Ordinal))
+                {
+                    resolved = GetOrInitPlayerPawn();
+                    return resolved != null;
+                }
+                return false;
 
-            // Ensure Host world component persists the RimTalk interaction text for mid-session hot-joins.
-            SetWorldComponentText(entry, cachedText);
+            case 2:
+                if (val.Kind == RelayArgKind.String && Encoding.UTF8.GetByteCount(val.StrA) <= MaxTextBytes)
+                {
+                    resolved = val.StrA;
+                    return true;
+                }
+                resolved = string.Empty;
+                return true;
 
-            int convId = _entryConversationIdProp?.GetValue(entry) is int c ? c : -1;
-            int intType = ToEnumInt(_entryInteractionTypeProp?.GetValue(entry));
-            int talkType = ToEnumInt(_entryTalkTypeProp?.GetValue(entry));
-            bool hasDirective = _entryHasDirectiveProp?.GetValue(entry) is bool d && d;
-            int ticksAbs = _entryTicksAbsProp?.GetValue(entry) is int ta ? ta : entry.Timestamp;
-            int spokenTick = Math.Max(1, GenTicks.TicksGame);
+            case 4:
+                if (val.Kind == RelayArgKind.Null)
+                {
+                    resolved = null;
+                    return true;
+                }
+                if (val.Kind == RelayArgKind.String)
+                {
+                    resolved = val.StrA.Length == 0 || Encoding.UTF8.GetByteCount(val.StrA) > MaxImageBase64Bytes
+                        ? null
+                        : val.StrA;
+                    return true;
+                }
+                return false;
 
-            var msg = new RimTalkUtteranceMessage(
-                Kind: 1,
-                InitiatorThingId: initiator.thingIDNumber,
-                RecipientThingId: recipient?.thingIDNumber ?? -1,
-                PlayerLabel: string.Empty,
-                Text: ClampUtf8(cachedText, MaxTextBytes),
-                ConversationId: convId,
-                InteractionType: intType,
-                TalkType: talkType,
-                HasDirective: hasDirective,
-                TicksAbs: ticksAbs,
-                SpokenTick: spokenTick);
-
-            BroadcastCustomModToClients(ChannelUtterance, EncodeUtterance(msg));
-        }
-        catch (Exception ex)
-        {
-            Log.Warning($"[RimStream.ModCompat] RimTalk PlayLog broadcast failed: {ex.Message}");
+            default:
+                return false;
         }
     }
 
-    private static void SubmitDialogue(
-        Pawn? initiator,
-        Pawn? recipient,
-        string? message,
-        bool announcement,
-        string? image)
-    {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
-            return;
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch <= 0)
-            return;
-        if (initiator == null || string.IsNullOrWhiteSpace(message))
-            return;
+    private static bool ValidateDispatchDialogueCall(object? _, object?[]? args) =>
+        args is { Length: 5 } &&
+        args[0] is Pawn &&
+        args[2] is string text &&
+        !string.IsNullOrWhiteSpace(text) &&
+        (args[3] is true || args[1] is Pawn);
 
-        bool initiatorIsPlayer = IsPlayerPawn(initiator);
-        int initiatorId = initiatorIsPlayer ? -1 : initiator.thingIDNumber;
-        if (!initiatorIsPlayer && initiatorId < 0)
-            return;
-
-        string img = image ?? string.Empty;
-        if (img.Length > 0 && Encoding.UTF8.GetByteCount(img) > MaxImageBase64Bytes)
-        {
-            Log.Warning("[RimStream.ModCompat] RimTalk vision attachment exceeded 180 KiB cap; sending text only.");
-            img = string.Empty;
-        }
-
-        string text = ClampUtf8(message, MaxTextBytes);
-        if (string.IsNullOrWhiteSpace(text))
-            return;
-
-        var msg = new RimTalkCustomDialogueMessage(
-            InitiatorIsPlayer: initiatorIsPlayer,
-            InitiatorThingId: initiatorId,
-            RecipientThingId: recipient?.thingIDNumber ?? -1,
-            Message: text,
-            IsAnnouncement: announcement,
-            ImageBase64: img);
-
-        SendCustomModToHost(ChannelCustomDialogue, EncodeCustomDialogue(msg));
-    }
-
-    private static void PublishDialogue(
-        Pawn? initiator,
-        Pawn? recipient,
-        string? message,
-        bool announcement,
-        string? image)
+    private static void PublishPlayerDialogue(Pawn? initiator, Pawn? recipient, string? message, bool announcement)
     {
         if (!ColonyStateSync.CanBroadcastFromHost || initiator == null || string.IsNullOrWhiteSpace(message))
             return;
         if (!IsPlayerPawn(initiator))
             return;
 
-        try
-        {
-            string playerLabel = ClampUtf8(initiator.LabelShort ?? "Player", MaxLabelBytes);
-            int talkType = ToEnumInt(announcement ? _talkTypeAnnouncementValue : _talkTypeUserValue);
-            int convId = TryGetLatestUserConversationId();
-            int spokenTick = Math.Max(1, GenTicks.TicksGame);
-
-            var msg = new RimTalkUtteranceMessage(
-                Kind: 2,
-                InitiatorThingId: -1,
-                RecipientThingId: recipient?.thingIDNumber ?? -1,
-                PlayerLabel: playerLabel,
-                Text: ClampUtf8(message, MaxTextBytes),
-                ConversationId: convId,
-                InteractionType: 0,
-                TalkType: talkType,
-                HasDirective: false,
-                TicksAbs: GenTicks.TicksAbs,
-                SpokenTick: spokenTick);
-
-            BroadcastCustomModToClients(ChannelUtterance, EncodeUtterance(msg));
-        }
-        catch (Exception ex)
-        {
-            Log.Warning($"[RimStream.ModCompat] RimTalk ExecuteDialogue broadcast failed: {ex.Message}");
-        }
+        string playerLabel = ClampUtf8(initiator.LabelShort ?? "Player", MaxLabelBytes);
+        int talkType = ToEnumInt(announcement ? _talkTypeAnnouncementValue : _talkTypeUserValue);
+        int convId = TryGetLatestUserConversationId();
+        int spokenTick = Math.Max(1, GenTicks.TicksGame);
+        ApplyPlayerDialogueLine(recipient, playerLabel, ClampUtf8(message, MaxTextBytes), talkType, convId, spokenTick);
     }
 
-    private static void PublishPersona(Pawn? pawn)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ApplyPlayerDialogueLine(
+        Pawn? recipient,
+        string playerLabel,
+        string text,
+        int talkType,
+        int conversationId,
+        int spokenTick)
     {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
-            return;
-        if (pawn == null || IsPlayerPawn(pawn))
-            return;
-
-        TrySendPawnPersonaToHost(pawn);
-    }
-
-    private static void ObservePersonaWindow(Window window)
-    {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
-            return;
-        if (window == null || _personaWindowPawnField == null || _hediffGetOrAddNewMethod == null)
-            return;
-
-        var pawn = _personaWindowPawnField.GetValue(window) as Pawn;
-        if (pawn == null || IsPlayerPawn(pawn))
-            return;
-
-        var hediff = _hediffGetOrAddNewMethod.Invoke(null, new object[] { pawn });
-        if (hediff == null || _hediffMemoriesProp?.GetValue(hediff) is not IList memories)
-            return;
-
-        int count = memories.Count;
-        if (!TrackedPersonaWindows.TryGetValue(window, out var state))
-        {
-            state = new PersonaWindowTrackState { LastMemoryCount = count };
-            TrackedPersonaWindows.Add(window, state);
-            return;
-        }
-
-        if (state.LastMemoryCount != count)
-        {
-            state.LastMemoryCount = count;
-            TrySendPawnPersonaToHost(pawn);
-        }
-    }
-
-    private static void Window_TryRemove_Postfix(Window window, bool __result)
-    {
-        if (!__result || !MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
-            return;
-        if (window == null || _personaEditorWindowType == null || window.GetType() != _personaEditorWindowType)
-            return;
-
-        TrackedPersonaWindows.Remove(window);
-        var pawn = _personaWindowPawnField?.GetValue(window) as Pawn;
-        if (pawn != null && !IsPlayerPawn(pawn))
-            TrySendPawnPersonaToHost(pawn);
-    }
-
-    private static object? RequestPersona(Pawn? pawn)
-    {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
-            return null;
-        if (_tcsGenericType == null || _tcsTaskProp == null || _tcsTrySetResultMethod == null)
-            return null;
-
-        var tcs = Activator.CreateInstance(_tcsGenericType, TaskCreationOptions.RunContinuationsAsynchronously)!;
-        var result = _tcsTaskProp.GetValue(tcs);
-
-        if (pawn == null || pawn.thingIDNumber < 0 || !MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch <= 0)
-        {
-            _tcsTrySetResultMethod.Invoke(tcs, new object?[] { null });
-            return result;
-        }
-
-        int requestId = NextSmartGenRequestId();
-        long nowMs = Environment.TickCount64;
-        lock (SmartGenLock)
-        {
-            PruneStaleSmartGenLocked(nowMs);
-            if (PendingSmartGen.Count >= MaxPendingSmartGen)
-            {
-                _tcsTrySetResultMethod.Invoke(tcs, new object?[] { null });
-                return result;
-            }
-            PendingSmartGen[requestId] = new PendingSmartGenEntry { Tcs = tcs, CreatedMs = nowMs };
-        }
-
-        int mapId = pawn.MapHeld?.uniqueID ?? pawn.Map?.uniqueID ?? Find.CurrentMap?.uniqueID ?? -1;
-        var req = new RimTalkSmartGenRequest(mapId, pawn.thingIDNumber, requestId);
-        SendCustomModToHost(ChannelPersonaSmartGenReq, EncodeSmartGenRequest(req));
-        return result;
-    }
-
-    // ==================== Channel Handlers ====================
-
-    private static void HandleUtteranceOnClient(CustomModSyncPayload packet)
-    {
+        // On Host, UniversalActionRelay postfix broadcasts this invocation to Clients while Host skips duplicate local logging.
         if (!MirrorWorldBootstrap.IsCurrentGameMirror)
             return;
-        if (!TryDecodeUtterance(packet.Data, out var msg))
+        if (_apiHistoryAddUserHistoryMethod == null || _talkTypeEnum == null || string.IsNullOrWhiteSpace(text))
             return;
 
-        MirrorSyncRuntime.RunAsRemoteApply(() =>
+        var playerPawn = GetOrInitPlayerPawn();
+        if (playerPawn == null)
+            return;
+
+        object talkTypeVal = Enum.ToObject(_talkTypeEnum, talkType);
+        var apiLog = _apiHistoryAddUserHistoryMethod.Invoke(
+            null,
+            new object?[] { playerPawn, recipient, text, talkTypeVal, null, conversationId });
+        if (apiLog != null)
         {
-            if (msg.Kind == 1)
-                ApplyPawnSpeechOnClient(msg);
-            else if (msg.Kind == 2)
-                ApplyPlayerLineOnClient(msg);
-        });
-    }
+            if (!string.IsNullOrWhiteSpace(playerLabel))
+                _apiLogNameProp?.SetValue(apiLog, playerLabel);
+            _apiLogSpokenTickProp?.SetValue(apiLog, Math.Max(1, spokenTick));
+            _apiLogSpokenTimeProp?.SetValue(apiLog, DateTime.Now);
+        }
 
-    private static void ApplyPawnSpeechOnClient(in RimTalkUtteranceMessage msg)
-    {
-        if (_playLogEntryType == null) return;
-        var initiator = FindPawnById(msg.InitiatorThingId);
-        if (initiator == null) return;
-        var recipient = msg.RecipientThingId >= 0 ? FindPawnById(msg.RecipientThingId) : initiator;
-
-        var entryObj = Activator.CreateInstance(_playLogEntryType);
-        if (entryObj is not LogEntry entry)
-            return;
-
-        var intDef = DefDatabase<InteractionDef>.GetNamedSilentFail("RimTalkInteraction");
-        if (intDef != null)
-            _entryIntDefField?.SetValue(entry, intDef);
-
-        _entryInitiatorField?.SetValue(entry, initiator);
-        _entryRecipientField?.SetValue(entry, recipient ?? initiator);
-        _entryCachedStringField?.SetValue(entry, msg.Text);
-        _entryTicksAbsField?.SetValue(entry, msg.TicksAbs);
-        _entryConversationIdProp?.SetValue(entry, msg.ConversationId);
-        if (_interactionTypeEnum != null)
-            _entryInteractionTypeProp?.SetValue(entry, Enum.ToObject(_interactionTypeEnum, msg.InteractionType));
-        if (_talkTypeEnum != null)
-            _entryTalkTypeProp?.SetValue(entry, Enum.ToObject(_talkTypeEnum, msg.TalkType));
-        _entryHasDirectiveProp?.SetValue(entry, msg.HasDirective);
-
-        SetWorldComponentText(entry, msg.Text);
-        Find.PlayLog?.Add(entry);
-
-        RecordClientSpokenApiLog(initiator, recipient, msg);
         _overlayNotifyLogUpdatedMethod?.Invoke(null, null);
     }
 
-    private static void RecordClientSpokenApiLog(Pawn initiator, Pawn? recipient, in RimTalkUtteranceMessage msg)
+    // ==================== Persona & Async Generation Adapters ====================
+
+    private static bool ValidateNonPlayerPawnFirstArg(object? _, object?[]? args) =>
+        args is { Length: >= 1 } &&
+        args[0] is Pawn pawn &&
+        pawn.thingIDNumber >= 0 &&
+        !IsPlayerPawn(pawn);
+
+    private static void OnPersonaMutatedOnHost(object? _, object?[]? args)
+    {
+        if (args is [Pawn pawn, ..])
+        {
+            UniversalConfigDialogRelay.SyncOpenPawnHediffBaselines(pawn);
+            if (pawn.Spawned && pawn.Map != null)
+                HostSyncPublisher.PublishPawnCorrection(pawn.Map, pawn, onlyPeer: null);
+        }
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+    }
+
+    private static void OnPersonaMutatedRemotely(object? _, object?[]? args)
+    {
+        if (args is [Pawn pawn, ..])
+            UniversalConfigDialogRelay.SyncOpenPawnHediffBaselines(pawn);
+    }
+
+    private static RelayArgValue EncodePersonalityDataResult(object? result)
+    {
+        if (result == null) return RelayArgValue.NullValue;
+        string persona = _personalityDataPersonaProp?.GetValue(result) as string ?? string.Empty;
+        float chattiness = _personalityDataChattinessProp?.GetValue(result) is float f ? f : 1f;
+        return EncodePersonalityDataValues(persona, chattiness);
+    }
+
+    private static object? ResolvePersonalityDataResult(RelayArgValue value)
+    {
+        if (_personalityDataCtor == null) return null;
+        if (!TryDecodePersonalityDataValues(value, out string persona, out float chattiness))
+            return null;
+        return _personalityDataCtor.Invoke(new object[] { persona, chattiness });
+    }
+
+    internal static RelayArgValue EncodePersonalityDataValues(string? persona, float chattiness)
+    {
+        string clampedPersona = ClampUtf8(persona ?? string.Empty, MaxTextBytes);
+        float clampedChat = float.IsFinite(chattiness) ? Math.Clamp(chattiness, 0f, 1f) : 1f;
+        return RelayArgValue.FromList("System.Object", new[]
+        {
+            RelayArgValue.FromString(clampedPersona),
+            RelayArgValue.FromFloat(clampedChat)
+        });
+    }
+
+    internal static bool TryDecodePersonalityDataValues(in RelayArgValue value, out string persona, out float chattiness)
+    {
+        persona = string.Empty;
+        chattiness = 1f;
+        if (value.Kind != RelayArgKind.List || value.Items is not { Length: 2 } items)
+            return false;
+        if (items[0].Kind != RelayArgKind.String || items[1].Kind != RelayArgKind.Float)
+            return false;
+
+        string rawPersona = items[0].StrA;
+        if (Encoding.UTF8.GetByteCount(rawPersona) > MaxTextBytes)
+            return false;
+
+        float rawChat = (float)items[1].DoubleVal;
+        if (!float.IsFinite(rawChat) || rawChat < 0f || rawChat > 1f)
+            return false;
+
+        persona = rawPersona;
+        chattiness = rawChat;
+        return true;
+    }
+
+    // ==================== Runtime Helpers ====================
+
+    private static void RecordClientSpokenApiLog(
+        Pawn initiator,
+        Pawn? recipient,
+        string text,
+        int conversationId,
+        int interactionType,
+        int talkType,
+        int spokenTick)
     {
         if (_talkRequestType == null || _apiHistoryAddRequestMethod == null || _channelStreamValue == null || _talkTypeEnum == null)
             return;
 
-        object talkTypeVal = Enum.ToObject(_talkTypeEnum, msg.TalkType);
+        object talkTypeVal = Enum.ToObject(_talkTypeEnum, talkType);
         var req = Activator.CreateInstance(
             _talkRequestType,
             new object?[] { string.Empty, initiator, recipient == initiator ? null : recipient, talkTypeVal });
         if (req == null) return;
 
-        var convProp = AccessTools.Property(_talkRequestType, "ConversationId");
-        convProp?.SetValue(req, msg.ConversationId);
+        _talkRequestConvIdProp?.SetValue(req, conversationId);
 
         var apiLog = _apiHistoryAddRequestMethod.Invoke(null, new[] { req, _channelStreamValue });
         if (apiLog == null) return;
 
         Guid logId = _apiLogIdProp?.GetValue(apiLog) is Guid g ? g : Guid.Empty;
         string? intTypeName = _interactionTypeEnum != null
-            ? Enum.ToObject(_interactionTypeEnum, msg.InteractionType).ToString()
+            ? Enum.ToObject(_interactionTypeEnum, interactionType).ToString()
             : null;
         string? targetName = recipient != null && recipient != initiator ? recipient.LabelShort : null;
 
@@ -683,251 +665,24 @@ public static class RimTalkCompatBridge
         {
             int paramCount = _apiHistoryAddResponseMethod.GetParameters().Length;
             object?[] args = paramCount == 7
-                ? new object?[] { logId, msg.Text, initiator.LabelShort, intTypeName, null, 0, targetName }
-                : new object?[] { logId, msg.Text, initiator.LabelShort, intTypeName };
+                ? new object?[] { logId, text, initiator.LabelShort, intTypeName, null, 0, targetName }
+                : new object?[] { logId, text, initiator.LabelShort, intTypeName };
             apiLog = _apiHistoryAddResponseMethod.Invoke(null, args) ?? apiLog;
         }
 
-        _apiLogSpokenTickProp?.SetValue(apiLog, Math.Max(1, msg.SpokenTick));
+        _apiLogSpokenTickProp?.SetValue(apiLog, Math.Max(1, spokenTick));
         _apiLogSpokenTimeProp?.SetValue(apiLog, DateTime.Now);
     }
 
-    private static void ApplyPlayerLineOnClient(in RimTalkUtteranceMessage msg)
+    private static Pawn? GetOrInitPlayerPawn()
     {
-        if (_apiHistoryAddUserHistoryMethod == null || _talkTypeEnum == null)
-            return;
-
         var playerPawn = _cacheGetPlayerMethod?.Invoke(null, null) as Pawn;
         if (playerPawn == null)
         {
             _cacheInitPlayerMethod?.Invoke(null, null);
             playerPawn = _cacheGetPlayerMethod?.Invoke(null, null) as Pawn;
         }
-        if (playerPawn == null)
-            return;
-
-        var recipient = msg.RecipientThingId >= 0 ? FindPawnById(msg.RecipientThingId) : null;
-        object talkTypeVal = Enum.ToObject(_talkTypeEnum, msg.TalkType);
-
-        var apiLog = _apiHistoryAddUserHistoryMethod.Invoke(
-            null,
-            new object?[] { playerPawn, recipient, msg.Text, talkTypeVal, null, msg.ConversationId });
-        if (apiLog != null)
-        {
-            if (!string.IsNullOrWhiteSpace(msg.PlayerLabel))
-                _apiLogNameProp?.SetValue(apiLog, msg.PlayerLabel);
-            _apiLogSpokenTickProp?.SetValue(apiLog, Math.Max(1, msg.SpokenTick));
-            _apiLogSpokenTimeProp?.SetValue(apiLog, DateTime.Now);
-        }
-
-        _overlayNotifyLogUpdatedMethod?.Invoke(null, null);
-    }
-
-    private static void HandleCustomDialogueOnHost(int peerId, CustomModSyncPayload packet)
-    {
-        if (!RimStreamSession.IsHost || _dispatchDialogueMethod == null)
-            return;
-        if (!TryDecodeCustomDialogue(packet.Data, out var msg))
-            return;
-
-        Pawn? initiator;
-        if (msg.InitiatorIsPlayer)
-        {
-            initiator = _cacheGetPlayerMethod?.Invoke(null, null) as Pawn;
-            if (initiator == null)
-            {
-                _cacheInitPlayerMethod?.Invoke(null, null);
-                initiator = _cacheGetPlayerMethod?.Invoke(null, null) as Pawn;
-            }
-        }
-        else
-        {
-            initiator = FindPawnById(msg.InitiatorThingId);
-        }
-
-        var recipient = msg.RecipientThingId >= 0 ? FindPawnById(msg.RecipientThingId) : null;
-        if (initiator == null || (!msg.IsAnnouncement && recipient == null))
-            return;
-
-        string? img = string.IsNullOrEmpty(msg.ImageBase64) ? null : msg.ImageBase64;
-        _dispatchDialogueMethod.Invoke(null, new object?[] { initiator, recipient, msg.Message, msg.IsAnnouncement, img });
-    }
-
-    private static void HandlePersonaOnHost(int peerId, CustomModSyncPayload packet)
-    {
-        if (!RimStreamSession.IsHost || _hediffGetOrAddNewMethod == null)
-            return;
-        if (!TryDecodePersona(packet.Data, out var msg))
-            return;
-
-        var pawn = FindPawnById(msg.PawnThingId, msg.MapId);
-        if (pawn == null || IsPlayerPawn(pawn))
-            return;
-
-        if (_hediffGetOrAddNewMethod.Invoke(null, new object[] { pawn }) is not IExposable hediff)
-            return;
-
-        if (!ThingScribeSerializer.TryRefreshExposableInPlace(hediff, msg.HediffPersonaXml, pawn.MapHeld))
-            return;
-
-        if (ThingScribeSerializer.TrySerializeExposable(hediff, out string normalizedXml) &&
-            Encoding.UTF8.GetByteCount(normalizedXml) <= MaxPersonaXmlBytes)
-        {
-            BroadcastCustomModToClients(ChannelPersona, EncodePersona(new RimTalkPersonaMessage(msg.MapId, msg.PawnThingId, normalizedXml)));
-        }
-        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
-    }
-
-    private static void HandlePersonaOnClient(CustomModSyncPayload packet)
-    {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || _hediffGetOrAddNewMethod == null)
-            return;
-        if (!TryDecodePersona(packet.Data, out var msg))
-            return;
-
-        var pawn = FindPawnById(msg.PawnThingId, msg.MapId);
-        if (pawn == null || IsPlayerPawn(pawn))
-            return;
-
-        MirrorSyncRuntime.RunAsRemoteApply(() =>
-        {
-            if (_hediffGetOrAddNewMethod.Invoke(null, new object[] { pawn }) is not IExposable hediff)
-                return;
-
-            if (ThingScribeSerializer.TryRefreshExposableInPlace(hediff, msg.HediffPersonaXml, pawn.MapHeld))
-            {
-                if (ThingScribeSerializer.TrySerializeExposable(hediff, out string normalized))
-                    LastSyncedPersonaXmlByPawnId[pawn.thingIDNumber] = normalized;
-                else
-                    LastSyncedPersonaXmlByPawnId[pawn.thingIDNumber] = msg.HediffPersonaXml;
-            }
-        });
-    }
-
-    private static void HandleSmartGenRequestOnHost(int peerId, CustomModSyncPayload packet)
-    {
-        if (!RimStreamSession.IsHost || _generatePersonaMethod == null)
-            return;
-        if (!TryDecodeSmartGenRequest(packet.Data, out var req))
-            return;
-
-        long epoch = RimStreamSession.HostEpoch;
-        if (epoch <= 0) return;
-
-        var pawn = FindPawnById(req.PawnThingId, req.MapId);
-        if (pawn == null || IsPlayerPawn(pawn))
-        {
-            SendSmartGenFailure(peerId, epoch, req.RequestId);
-            return;
-        }
-
-        if (_generatePersonaMethod.Invoke(null, new object[] { pawn }) is not Task task)
-        {
-            SendSmartGenFailure(peerId, epoch, req.RequestId);
-            return;
-        }
-
-        task.ContinueWith(completed =>
-        {
-            if (completed.Status != TaskStatus.RanToCompletion)
-            {
-                SendSmartGenFailure(peerId, epoch, req.RequestId);
-                return;
-            }
-
-            object? result = completed.GetType().GetProperty("Result")?.GetValue(completed);
-            if (result == null)
-            {
-                SendSmartGenFailure(peerId, epoch, req.RequestId);
-                return;
-            }
-
-            string persona = ClampUtf8(_personalityDataPersonaProp?.GetValue(result) as string ?? string.Empty, MaxTextBytes);
-            float chattiness = _personalityDataChattinessProp?.GetValue(result) is float f && float.IsFinite(f)
-                ? Math.Clamp(f, 0f, 1f)
-                : 1f;
-
-            byte[] respBytes = EncodeSmartGenResponse(new RimTalkSmartGenResponse(req.RequestId, true, persona, chattiness));
-            EnqueueSmartGenResponse(peerId, epoch, respBytes);
-        }, TaskScheduler.Default);
-    }
-
-    private static void SendSmartGenFailure(int peerId, long epoch, int requestId)
-    {
-        byte[] respBytes = EncodeSmartGenResponse(new RimTalkSmartGenResponse(requestId, false, string.Empty, 1f));
-        EnqueueSmartGenResponse(peerId, epoch, respBytes);
-    }
-
-    private static void EnqueueSmartGenResponse(int peerId, long epoch, byte[] respBytes)
-    {
-        if (OutboundSmartGenResponses.Count >= 256)
-            return;
-        OutboundSmartGenResponses.Enqueue(new QueuedSmartGenResponse(peerId, epoch, respBytes));
-    }
-
-    private static void DrainResponses()
-    {
-        if (OutboundSmartGenResponses.IsEmpty)
-            return;
-        if (!RimStreamSession.IsHost)
-        {
-            while (OutboundSmartGenResponses.TryDequeue(out _)) { }
-            return;
-        }
-        while (OutboundSmartGenResponses.TryDequeue(out var item))
-        {
-            SendCustomModToPeer(item.PeerId, item.HostEpoch, ChannelPersonaSmartGenResp, item.Payload);
-        }
-    }
-
-    private static void HandleSmartGenResponseOnClient(CustomModSyncPayload packet)
-    {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || _tcsTrySetResultMethod == null)
-            return;
-        if (!TryDecodeSmartGenResponse(packet.Data, out var resp))
-            return;
-
-        PendingSmartGenEntry? entry;
-        lock (SmartGenLock)
-        {
-            if (!PendingSmartGen.Remove(resp.RequestId, out entry))
-                return;
-        }
-
-        object? personalityData = null;
-        if (resp.Success && _personalityDataCtor != null)
-            personalityData = _personalityDataCtor.Invoke(new object[] { resp.Persona, resp.Chattiness });
-
-        _tcsTrySetResultMethod.Invoke(entry.Tcs, new[] { personalityData });
-    }
-
-    // ==================== Runtime Helpers ====================
-
-    private static void TrySendPawnPersonaToHost(Pawn pawn)
-    {
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch <= 0)
-            return;
-        if (_hediffGetOrAddNewMethod == null)
-            return;
-        if (_hediffGetOrAddNewMethod.Invoke(null, new object[] { pawn }) is not IExposable hediff)
-            return;
-        if (!ThingScribeSerializer.TrySerializeExposable(hediff, out string xml) || string.IsNullOrEmpty(xml))
-            return;
-        if (Encoding.UTF8.GetByteCount(xml) > MaxPersonaXmlBytes)
-        {
-            Log.Warning($"[RimStream.ModCompat] Hediff_Persona XML for pawn {pawn.thingIDNumber} exceeds 192 KiB cap; skipping sync.");
-            return;
-        }
-
-        if (LastSyncedPersonaXmlByPawnId.TryGetValue(pawn.thingIDNumber, out var prev) &&
-            string.Equals(prev, xml, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        LastSyncedPersonaXmlByPawnId[pawn.thingIDNumber] = xml;
-        int mapId = pawn.MapHeld?.uniqueID ?? pawn.Map?.uniqueID ?? Find.CurrentMap?.uniqueID ?? -1;
-        SendCustomModToHost(ChannelPersona, EncodePersona(new RimTalkPersonaMessage(mapId, pawn.thingIDNumber, xml)));
+        return playerPawn;
     }
 
     private static void SetWorldComponentText(LogEntry entry, string text)
@@ -964,49 +719,6 @@ public static class RimTalkCompatBridge
         return _pawnUtilIsPlayerMethod.Invoke(null, new object[] { pawn }) is bool b && b;
     }
 
-    private static Pawn? FindPawnById(int thingId, int preferredMapId = -1) =>
-        EntityLookup.FindPawnEverywhere(preferredMapId, thingId);
-
-    private static void BroadcastCustomModToClients(string channelId, byte[] data) =>
-        CommandSessionBridge.BroadcastCustomModToClients(channelId, data);
-
-    private static void SendCustomModToPeer(int peerId, long epoch, string channelId, byte[] data) =>
-        CommandSessionBridge.SendCustomModToPeer(peerId, epoch, channelId, data);
-
-    private static void SendCustomModToHost(string channelId, byte[] data) =>
-        CommandSessionBridge.SendCustomModToHost(channelId, data);
-
-    private static int NextSmartGenRequestId()
-    {
-        int next = Interlocked.Increment(ref _nextSmartGenRequestId);
-        if (next <= 0)
-        {
-            Interlocked.CompareExchange(ref _nextSmartGenRequestId, 1, next);
-            next = Interlocked.Increment(ref _nextSmartGenRequestId);
-        }
-        return next;
-    }
-
-    private static void PruneStaleSmartGenLocked(long nowMs)
-    {
-        if (PendingSmartGen.Count == 0) return;
-        List<int>? expired = null;
-        foreach (var kv in PendingSmartGen)
-        {
-            if (nowMs - kv.Value.CreatedMs > SmartGenTimeoutMs)
-            {
-                expired ??= new List<int>();
-                expired.Add(kv.Key);
-            }
-        }
-        if (expired == null) return;
-        for (int i = 0; i < expired.Count; i++)
-        {
-            if (PendingSmartGen.Remove(expired[i], out var entry))
-                _tcsTrySetResultMethod?.Invoke(entry.Tcs, new object?[] { null });
-        }
-    }
-
     private static bool TryParseEnum(Type enumType, string name, out object? value)
     {
         try
@@ -1039,292 +751,5 @@ public static class RimTalkCompatBridge
                 hi = mid - 1;
         }
         return s.Substring(0, lo);
-    }
-
-    // ==================== Bounded Wire Codecs (Public for Unit Tests) ====================
-
-    public static byte[] EncodeUtterance(in RimTalkUtteranceMessage m)
-    {
-        if (m.Kind is not (1 or 2)) throw new ArgumentOutOfRangeException(nameof(m), "Invalid utterance Kind.");
-        if (m.Kind == 1 && m.InitiatorThingId < 0) throw new ArgumentOutOfRangeException(nameof(m));
-        if (m.RecipientThingId < -1) throw new ArgumentOutOfRangeException(nameof(m));
-
-        byte[] labelBytes = Encoding.UTF8.GetBytes(m.PlayerLabel ?? string.Empty);
-        byte[] textBytes = Encoding.UTF8.GetBytes(m.Text ?? string.Empty);
-        if (labelBytes.Length > MaxLabelBytes) throw new ArgumentOutOfRangeException(nameof(m), "PlayerLabel too long.");
-        if (textBytes.Length == 0 || textBytes.Length > MaxTextBytes)
-            throw new ArgumentOutOfRangeException(nameof(m), "Utterance Text empty or exceeds bound.");
-
-        int total = 1 + 1 + 4 + 4 + 2 + labelBytes.Length + 4 + textBytes.Length + 4 + 4 + 4 + 1 + 4 + 4;
-        byte[] buf = new byte[total];
-        int o = 0;
-        buf[o++] = WireVersion;
-        buf[o++] = m.Kind;
-        WriteI32(buf, ref o, m.InitiatorThingId);
-        WriteI32(buf, ref o, m.RecipientThingId);
-        WriteBytesU16(buf, ref o, labelBytes);
-        WriteBytesI32(buf, ref o, textBytes);
-        WriteI32(buf, ref o, m.ConversationId);
-        WriteI32(buf, ref o, m.InteractionType);
-        WriteI32(buf, ref o, m.TalkType);
-        buf[o++] = m.HasDirective ? (byte)1 : (byte)0;
-        WriteI32(buf, ref o, m.TicksAbs);
-        WriteI32(buf, ref o, m.SpokenTick);
-        return buf;
-    }
-
-    public static bool TryDecodeUtterance(byte[] data, out RimTalkUtteranceMessage msg) =>
-        TryDecodeUtterance(data.AsSpan(), out msg);
-
-    public static bool TryDecodeUtterance(ReadOnlySpan<byte> s, out RimTalkUtteranceMessage msg)
-    {
-        msg = default;
-        int o = 0;
-        if (!ReadVersion(s, ref o)) return false;
-        if (o >= s.Length) return false;
-        byte kind = s[o++];
-        if (kind is not (1 or 2)) return false;
-        if (!TryReadI32(s, ref o, out int initiatorId)) return false;
-        if (kind == 1 && initiatorId < 0) return false;
-        if (!TryReadI32(s, ref o, out int recipientId) || recipientId < -1) return false;
-        if (!TryReadStringU16(s, ref o, MaxLabelBytes, allowEmpty: true, out string playerLabel)) return false;
-        if (!TryReadStringI32(s, ref o, MaxTextBytes, allowEmpty: false, out string text)) return false;
-        if (!TryReadI32(s, ref o, out int convId)) return false;
-        if (!TryReadI32(s, ref o, out int intType)) return false;
-        if (!TryReadI32(s, ref o, out int talkType)) return false;
-        if (o >= s.Length) return false;
-        byte hasDirective = s[o++];
-        if (hasDirective > 1) return false;
-        if (!TryReadI32(s, ref o, out int ticksAbs)) return false;
-        if (!TryReadI32(s, ref o, out int spokenTick)) return false;
-        if (o != s.Length) return false;
-
-        msg = new RimTalkUtteranceMessage(
-            kind, initiatorId, recipientId, playerLabel, text, convId, intType, talkType,
-            hasDirective == 1, ticksAbs, spokenTick);
-        return true;
-    }
-
-    public static byte[] EncodeCustomDialogue(in RimTalkCustomDialogueMessage m)
-    {
-        if (!m.InitiatorIsPlayer && m.InitiatorThingId < 0) throw new ArgumentOutOfRangeException(nameof(m));
-        if (m.RecipientThingId < -1) throw new ArgumentOutOfRangeException(nameof(m));
-
-        byte[] msgBytes = Encoding.UTF8.GetBytes(m.Message ?? string.Empty);
-        byte[] imgBytes = Encoding.UTF8.GetBytes(m.ImageBase64 ?? string.Empty);
-        if (msgBytes.Length == 0 || msgBytes.Length > MaxTextBytes)
-            throw new ArgumentOutOfRangeException(nameof(m), "Message empty or exceeds bound.");
-        if (imgBytes.Length > MaxImageBase64Bytes)
-            throw new ArgumentOutOfRangeException(nameof(m), "ImageBase64 exceeds 180 KiB cap.");
-
-        int total = 1 + 1 + 4 + 4 + 4 + msgBytes.Length + 1 + 4 + imgBytes.Length;
-        byte[] buf = new byte[total];
-        int o = 0;
-        buf[o++] = WireVersion;
-        buf[o++] = m.InitiatorIsPlayer ? (byte)1 : (byte)0;
-        WriteI32(buf, ref o, m.InitiatorThingId);
-        WriteI32(buf, ref o, m.RecipientThingId);
-        WriteBytesI32(buf, ref o, msgBytes);
-        buf[o++] = m.IsAnnouncement ? (byte)1 : (byte)0;
-        WriteBytesI32(buf, ref o, imgBytes);
-        return buf;
-    }
-
-    public static bool TryDecodeCustomDialogue(byte[] data, out RimTalkCustomDialogueMessage msg) =>
-        TryDecodeCustomDialogue(data.AsSpan(), out msg);
-
-    public static bool TryDecodeCustomDialogue(ReadOnlySpan<byte> s, out RimTalkCustomDialogueMessage msg)
-    {
-        msg = default;
-        int o = 0;
-        if (!ReadVersion(s, ref o)) return false;
-        if (o >= s.Length) return false;
-        byte isPlayer = s[o++];
-        if (isPlayer > 1) return false;
-        if (!TryReadI32(s, ref o, out int initiatorId)) return false;
-        if (isPlayer == 0 && initiatorId < 0) return false;
-        if (!TryReadI32(s, ref o, out int recipientId) || recipientId < -1) return false;
-        if (!TryReadStringI32(s, ref o, MaxTextBytes, allowEmpty: false, out string text)) return false;
-        if (o >= s.Length) return false;
-        byte isAnnounce = s[o++];
-        if (isAnnounce > 1) return false;
-        if (!TryReadStringI32(s, ref o, MaxImageBase64Bytes, allowEmpty: true, out string imageBase64)) return false;
-        if (o != s.Length) return false;
-
-        msg = new RimTalkCustomDialogueMessage(isPlayer == 1, initiatorId, recipientId, text, isAnnounce == 1, imageBase64);
-        return true;
-    }
-
-    public static byte[] EncodePersona(in RimTalkPersonaMessage m)
-    {
-        if (m.MapId < -1 || m.PawnThingId < 0) throw new ArgumentOutOfRangeException(nameof(m));
-        byte[] xmlBytes = Encoding.UTF8.GetBytes(m.HediffPersonaXml ?? string.Empty);
-        if (xmlBytes.Length == 0 || xmlBytes.Length > MaxPersonaXmlBytes)
-            throw new ArgumentOutOfRangeException(nameof(m), "HediffPersonaXml empty or exceeds bound.");
-
-        int total = 1 + 4 + 4 + 4 + xmlBytes.Length;
-        byte[] buf = new byte[total];
-        int o = 0;
-        buf[o++] = WireVersion;
-        WriteI32(buf, ref o, m.MapId);
-        WriteI32(buf, ref o, m.PawnThingId);
-        WriteBytesI32(buf, ref o, xmlBytes);
-        return buf;
-    }
-
-    public static bool TryDecodePersona(byte[] data, out RimTalkPersonaMessage msg) =>
-        TryDecodePersona(data.AsSpan(), out msg);
-
-    public static bool TryDecodePersona(ReadOnlySpan<byte> s, out RimTalkPersonaMessage msg)
-    {
-        msg = default;
-        int o = 0;
-        if (!ReadVersion(s, ref o)) return false;
-        if (!TryReadI32(s, ref o, out int mapId) || mapId < -1) return false;
-        if (!TryReadI32(s, ref o, out int pawnId) || pawnId < 0) return false;
-        if (!TryReadStringI32(s, ref o, MaxPersonaXmlBytes, allowEmpty: false, out string xml)) return false;
-        if (o != s.Length) return false;
-
-        msg = new RimTalkPersonaMessage(mapId, pawnId, xml);
-        return true;
-    }
-
-    public static byte[] EncodeSmartGenRequest(in RimTalkSmartGenRequest m)
-    {
-        if (m.MapId < -1 || m.PawnThingId < 0 || m.RequestId <= 0) throw new ArgumentOutOfRangeException(nameof(m));
-        byte[] buf = new byte[1 + 4 + 4 + 4];
-        int o = 0;
-        buf[o++] = WireVersion;
-        WriteI32(buf, ref o, m.MapId);
-        WriteI32(buf, ref o, m.PawnThingId);
-        WriteI32(buf, ref o, m.RequestId);
-        return buf;
-    }
-
-    public static bool TryDecodeSmartGenRequest(byte[] data, out RimTalkSmartGenRequest msg) =>
-        TryDecodeSmartGenRequest(data.AsSpan(), out msg);
-
-    public static bool TryDecodeSmartGenRequest(ReadOnlySpan<byte> s, out RimTalkSmartGenRequest msg)
-    {
-        msg = default;
-        int o = 0;
-        if (!ReadVersion(s, ref o)) return false;
-        if (!TryReadI32(s, ref o, out int mapId) || mapId < -1) return false;
-        if (!TryReadI32(s, ref o, out int pawnId) || pawnId < 0) return false;
-        if (!TryReadI32(s, ref o, out int reqId) || reqId <= 0) return false;
-        if (o != s.Length) return false;
-
-        msg = new RimTalkSmartGenRequest(mapId, pawnId, reqId);
-        return true;
-    }
-
-    public static byte[] EncodeSmartGenResponse(in RimTalkSmartGenResponse m)
-    {
-        if (m.RequestId <= 0) throw new ArgumentOutOfRangeException(nameof(m));
-        if (!float.IsFinite(m.Chattiness)) throw new ArgumentOutOfRangeException(nameof(m));
-
-        byte[] personaBytes = Encoding.UTF8.GetBytes(m.Persona ?? string.Empty);
-        if (personaBytes.Length > MaxTextBytes) throw new ArgumentOutOfRangeException(nameof(m));
-
-        int total = 1 + 4 + 1 + 4 + personaBytes.Length + 4;
-        byte[] buf = new byte[total];
-        int o = 0;
-        buf[o++] = WireVersion;
-        WriteI32(buf, ref o, m.RequestId);
-        buf[o++] = m.Success ? (byte)1 : (byte)0;
-        WriteBytesI32(buf, ref o, personaBytes);
-        BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(o, 4), m.Chattiness);
-        return buf;
-    }
-
-    public static bool TryDecodeSmartGenResponse(byte[] data, out RimTalkSmartGenResponse msg) =>
-        TryDecodeSmartGenResponse(data.AsSpan(), out msg);
-
-    public static bool TryDecodeSmartGenResponse(ReadOnlySpan<byte> s, out RimTalkSmartGenResponse msg)
-    {
-        msg = default;
-        int o = 0;
-        if (!ReadVersion(s, ref o)) return false;
-        if (!TryReadI32(s, ref o, out int reqId) || reqId <= 0) return false;
-        if (o >= s.Length) return false;
-        byte success = s[o++];
-        if (success > 1) return false;
-        if (!TryReadStringI32(s, ref o, MaxTextBytes, allowEmpty: true, out string persona)) return false;
-        if (o + 4 != s.Length) return false;
-        float chattiness = BinaryPrimitives.ReadSingleLittleEndian(s.Slice(o, 4));
-        if (!float.IsFinite(chattiness) || chattiness < 0f || chattiness > 1f) return false;
-
-        msg = new RimTalkSmartGenResponse(reqId, success == 1, persona, chattiness);
-        return true;
-    }
-
-    // ---- Binary Helpers ----
-
-    private static bool ReadVersion(ReadOnlySpan<byte> s, ref int o)
-    {
-        if (o >= s.Length) return false;
-        return s[o++] == WireVersion;
-    }
-
-    private static void WriteI32(byte[] buf, ref int o, int v)
-    {
-        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(o, 4), v);
-        o += 4;
-    }
-
-    private static void WriteBytesU16(byte[] buf, ref int o, byte[] data)
-    {
-        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(o, 2), (ushort)data.Length);
-        o += 2;
-        if (data.Length > 0)
-        {
-            data.CopyTo(buf, o);
-            o += data.Length;
-        }
-    }
-
-    private static void WriteBytesI32(byte[] buf, ref int o, byte[] data)
-    {
-        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(o, 4), data.Length);
-        o += 4;
-        if (data.Length > 0)
-        {
-            data.CopyTo(buf, o);
-            o += data.Length;
-        }
-    }
-
-    private static bool TryReadI32(ReadOnlySpan<byte> s, ref int o, out int v)
-    {
-        if (o + 4 > s.Length)
-        {
-            v = 0;
-            return false;
-        }
-        v = BinaryPrimitives.ReadInt32LittleEndian(s.Slice(o, 4));
-        o += 4;
-        return true;
-    }
-
-    private static bool TryReadStringU16(ReadOnlySpan<byte> s, ref int o, int maxBytes, bool allowEmpty, out string value)
-    {
-        value = string.Empty;
-        if (o + 2 > s.Length) return false;
-        ushort len = BinaryPrimitives.ReadUInt16LittleEndian(s.Slice(o, 2));
-        o += 2;
-        if (len > maxBytes || (!allowEmpty && len == 0) || o + len > s.Length) return false;
-        value = len == 0 ? string.Empty : Encoding.UTF8.GetString(s.Slice(o, len));
-        o += len;
-        return true;
-    }
-
-    private static bool TryReadStringI32(ReadOnlySpan<byte> s, ref int o, int maxBytes, bool allowEmpty, out string value)
-    {
-        value = string.Empty;
-        if (!TryReadI32(s, ref o, out int len) || len < 0 || len > maxBytes) return false;
-        if ((!allowEmpty && len == 0) || o + len > s.Length) return false;
-        value = len == 0 ? string.Empty : Encoding.UTF8.GetString(s.Slice(o, len));
-        o += len;
-        return true;
     }
 }

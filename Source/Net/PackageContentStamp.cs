@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 internal sealed record PackageSource(string PackageId, string Name, string Root, string[] LoadFolders, Guid[] LoadedModules);
 
@@ -27,7 +27,7 @@ internal static class PackageContentStamp
         }
         // All conditional LoadFolders may be inactive. Zero entries differ from an explicit root.
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        hash.AppendData("RimStream:package:1"u8);
+        hash.AppendData("RimCoop:package:1"u8);
         AppendCount(hash, inPackageRelatives.Count);
         foreach (string relative in inPackageRelatives)
             AppendText(hash, relative);
@@ -113,7 +113,7 @@ internal static class PackageContentStamp
             inPackageRelatives.Add(relative);
         }
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        hash.AppendData("RimStream:fast:1"u8);
+        hash.AppendData("RimCoop:fast:1"u8);
         AppendText(hash, (package.PackageId ?? string.Empty).Trim().ToLowerInvariant());
         AppendCount(hash, inPackageRelatives.Count);
         foreach (string relative in inPackageRelatives)

@@ -1,7 +1,12 @@
 using HarmonyLib;
+using RimCoop.Commands;
+using RimCoop.Mirror;
+using RimCoop.Sync;
+using RimWorld;
+using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Core;
+namespace RimCoop.Core;
 
 /// <summary>
 /// Single unified Harmony dispatcher for <see cref="WindowStack.Add"/> and <see cref="WindowStack.TryRemove"/>,
@@ -44,6 +49,7 @@ public static class WindowLifecycleHub
 
             _patched = true;
         }
+        MirrorInteractionGuard.EnsureWindowHookRegistered();
     }
 
     public static void RegisterAddPrefix(string key, Func<Window, bool> handler)
@@ -95,9 +101,82 @@ public static class WindowLifecycleHub
         return false;
     }
 
+    internal static bool IsActiveMultiplayerSession() =>
+        Current.ProgramState == ProgramState.Playing &&
+        ((RimCoopSession.IsHost && RimCoopSession.AuthenticatedPeerCount > 0) ||
+         MirrorWorldBootstrap.IsCurrentGameMirror);
+
+    internal static bool IsPreservedForcePauseWindow(Window? win, IList<Window>? openWindows = null)
+    {
+        if (win == null) return false;
+
+        // 1. System / Esc / Save-Load / Settings / Dev / MainMenu / Credits / Page / Error dialogs
+        if (win is MainTabWindow_Menu or Dialog_Options or Dialog_FileList or Dialog_ModSettings
+                or Dialog_KeyBindings or Dialog_ResolutionConfirm or Page or Screen_Credits
+                or LudeonTK.EditWindow or LudeonTK.Window_Dev or LudeonTK.Dialog_DebugOptionLister)
+        {
+            return true;
+        }
+
+        string typeName = win.GetType().Name;
+        if (typeName.StartsWith("Dialog_Debug", StringComparison.Ordinal) ||
+            typeName.Contains("MainMenu", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // System Quit / Load / Overwrite confirmation opened from Esc menu / Options / FileList
+        if (win is Dialog_MessageBox && WorldEventSync.IsHostSystemMenuOpen(openWindows))
+            return true;
+
+        // 2. Strong-snapshot Trade & Transferable Loading windows
+        if (win is Dialog_Trade or Dialog_FormCaravan or Dialog_SplitCaravan
+                or Dialog_LoadTransporters or Dialog_EnterPortal ||
+            ColonyStateSync.IsTradeSessionWindow(win))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool ShouldSuppressForcePauseInMultiplayer(
+        Window? win,
+        bool? activeMultiplayerOverride = null,
+        IList<Window>? openWindows = null)
+    {
+        if (win == null) return false;
+        bool inMp = activeMultiplayerOverride ?? IsActiveMultiplayerSession();
+        if (!inMp) return false;
+        return !IsPreservedForcePauseWindow(win, openWindows);
+    }
+
+    internal static bool ShouldBlockMirrorMainTabWhileWorldUnready(
+        Window? win,
+        bool? isMirrorGameOverride = null,
+        bool? isMirrorLoadingOverride = null,
+        bool? isMirrorReadyOverride = null,
+        bool? hasCurrentMapOverride = null)
+    {
+        if (win is not MainTabWindow || win is MainTabWindow_Menu)
+            return false;
+        bool isMirror = isMirrorGameOverride ?? MirrorWorldBootstrap.IsCurrentGameMirror;
+        bool isLoading = isMirrorLoadingOverride ?? MirrorWorldBootstrap.IsMirrorWorldLoading;
+        if (!isMirror && !isLoading)
+            return false;
+        bool isReady = isMirrorReadyOverride ?? MirrorWorldBootstrap.IsMirrorWorldReady;
+        bool hasMap = hasCurrentMapOverride ?? (Current.ProgramState == ProgramState.Playing && Find.CurrentMap != null);
+        return isLoading || !isReady || !hasMap;
+    }
+
     private static bool WindowStack_Add_Prefix(Window __0)
     {
         if (__0 == null) return false;
+        if (ShouldBlockMirrorMainTabWhileWorldUnready(__0))
+            return false;
+        if (ShouldSuppressForcePauseInMultiplayer(__0))
+            __0.forcePause = false;
+
         RegisteredHandler<Func<Window, bool>>[] snapshot;
         lock (Gate) snapshot = AddPrefixes.ToArray();
         for (int i = 0; i < snapshot.Length; i++)
@@ -108,9 +187,12 @@ public static class WindowLifecycleHub
         return true;
     }
 
-    private static void WindowStack_Add_Postfix(Window __0)
+    private static void WindowStack_Add_Postfix(Window __0, bool __runOriginal)
     {
-        if (__0 == null) return;
+        if (!__runOriginal || __0 == null) return;
+        if (ShouldSuppressForcePauseInMultiplayer(__0))
+            __0.forcePause = false;
+
         RegisteredHandler<Action<Window>>[] snapshot;
         lock (Gate) snapshot = AddPostfixes.ToArray();
         for (int i = 0; i < snapshot.Length; i++)

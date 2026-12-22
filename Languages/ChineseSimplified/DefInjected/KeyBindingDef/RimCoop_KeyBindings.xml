@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <RimCoop_PlayerList.label>查看在线玩家列表（按住速览 / Shift+按键打开交互面板）</RimCoop_PlayerList.label>
+  <RimCoop_ToggleChat.label>打开/关闭联机聊天</RimCoop_ToggleChat.label>
+  <RimCoop_MapPing.label>标记地图位置（轻按标记 / 按住打开标记罗盘）</RimCoop_MapPing.label>
+</LanguageData>

@@ -1,12 +1,15 @@
+using System.Collections.Concurrent;
 using System.Reflection;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
 using RimWorld;
 using UnityEngine;
 using Verse;
+using Verse.AI.Group;
+using Verse.Sound;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 /// <summary>
 /// Advances pure client-local visual state on an active Mirror Client where authoritative
@@ -22,6 +25,31 @@ namespace RimStream.Sync;
 public static class ClientVisualTicker
 {
     public const int MaxTrackedVisualProjectiles = 256;
+    internal const int ClientVisualThingIdFloor = 2_000_000_000;
+    private static int _nextClientVisualThingId = int.MaxValue;
+
+    /// <summary>
+    /// Allocates a strictly positive ThingID in the high ephemeral client-visual band
+    /// ([2_000_000_000, int.MaxValue - 1]) so local client-only visual proxies (Projectiles,
+    /// MoteProgressBars) never collide with authoritative Host ThingIDs in map.listerThings.
+    /// </summary>
+    internal static int AllocateClientVisualThingId()
+    {
+        int next = Interlocked.Decrement(ref _nextClientVisualThingId);
+        if (next < ClientVisualThingIdFloor)
+        {
+            Volatile.Write(ref _nextClientVisualThingId, int.MaxValue);
+            next = Interlocked.Decrement(ref _nextClientVisualThingId);
+        }
+        return next;
+    }
+
+    internal static void AssignClientVisualThingId(Thing? thing)
+    {
+        if (thing == null || thing.Spawned || thing.def?.HasThingIDNumber != true)
+            return;
+        thing.thingIDNumber = AllocateClientVisualThingId();
+    }
 
     private static readonly FieldInfo? DoorTicksSinceOpenField =
         typeof(Building_Door).GetField("ticksSinceOpen", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -35,9 +63,55 @@ public static class ClientVisualTicker
         typeof(Projectile).GetField("lifetime", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? ListerThingsListsByDefField =
         typeof(ListerThings).GetField("listsByDef", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PawnFlyerTicksFlyingField =
+        typeof(PawnFlyer).GetField("ticksFlying", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PawnFlyerTicksFlightTimeField =
+        typeof(PawnFlyer).GetField("ticksFlightTime", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? StanceWarmupDrawAimPieField =
+        typeof(Stance_Warmup).GetField("drawAimPie", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? StanceBusyPieSizeFactorField =
+        typeof(Stance_Busy).GetField("pieSizeFactor", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly MethodInfo? WeatherManagerAmbientSoundsTickMethod =
+        typeof(WeatherManager).GetMethod("AmbientSoundsTick", BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+    internal static readonly FieldInfo? MultiTileDoorTmpStuckOpenField =
+        typeof(Building_MultiTileDoor).GetField("tmpStuckOpen", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly PropertyInfo? BuildingDoorStuckOpenProp =
+        typeof(Building_Door).GetProperty("StuckOpen", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    internal static readonly FieldInfo? WindPlantSpinPositionField =
+        typeof(CompPowerPlantWind).GetField("spinPosition", BindingFlags.Instance | BindingFlags.NonPublic);
+    internal static readonly FieldInfo? WaterPlantSpinPositionField =
+        typeof(CompPowerPlantWater).GetField("spinPosition", BindingFlags.Instance | BindingFlags.NonPublic);
+    internal static readonly FieldInfo? WaterPlantSpinRateField =
+        typeof(CompPowerPlantWater).GetField("spinRate", BindingFlags.Instance | BindingFlags.NonPublic);
+    internal static readonly FieldInfo? PawnFlightStateField =
+        typeof(Pawn_FlightTracker).GetField("flightState", BindingFlags.Instance | BindingFlags.NonPublic);
+    internal static readonly FieldInfo? PawnFlightLerpTickField =
+        typeof(Pawn_FlightTracker).GetField("lerpTick", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly MethodInfo? PawnFlightCheckFlyAnimationMethod =
+        typeof(Pawn_FlightTracker).GetMethod("CheckFlyAnimation", BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+    private static readonly FieldInfo? MusicalInstrumentSoundPlayingField =
+        typeof(Building_MusicalInstrument).GetField("soundPlaying", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CompLightballRotationMoteField =
+        typeof(CompLightball).GetField("rotationMote", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CompLightballLightsMoteField =
+        typeof(CompLightball).GetField("lightsMote", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CompLightballInRitualField =
+        typeof(CompLightball).GetField("inRitual", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CompLightballNumSpeakersField =
+        typeof(CompLightball).GetField("numActiveSpeakers", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CompLightballSoundToPlayField =
+        typeof(CompLightball).GetField("soundToPlay", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CompLoudspeakerLightsMoteField =
+        typeof(CompLoudspeaker).GetField("lightsMote", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CompLoudspeakerInRitualField =
+        typeof(CompLoudspeaker).GetField("inRitual", BindingFlags.Instance | BindingFlags.NonPublic);
+    private const float WindTurbineSpinRateFactor = 0.035f;
+    private const float WatermillSpinRateFactor = 1f / 150f;
 
     private static float _visualTickAccumulator;
+    private static int _recentMemoryTickCounter;
     private static readonly List<Thing> MoteSnapshotBuffer = new(64);
+    private static readonly HashSet<SkyOverlay> TickedSkyOverlaysScratch = new();
     private static readonly List<Projectile> TrackedVisualProjectiles = new(64);
     private static readonly HashSet<Projectile> TrackedVisualProjectileSet = new();
     private static readonly Dictionary<int, MoteProgressBar> ClientProgressBars = new(32);
@@ -46,9 +120,24 @@ public static class ClientVisualTicker
     public static int TrackedVisualProjectileCount => TrackedVisualProjectiles.Count;
     public static int ClientProgressBarCount => ClientProgressBars.Count;
 
+    /// <summary>
+    /// ARCH-U23: Shared visual render clock primitives consumed by MapVisualAdapter and PawnVisualRegistry
+    /// so third-party visual adapters share a single deterministic playback clock with ClientVisualTicker.
+    /// </summary>
+    internal static float? VisualRealtimeSecondsOverrideForTest;
+    internal static float CurrentRealtimeSeconds => VisualRealtimeSecondsOverrideForTest ?? Time.time;
+
+    internal static int ResolvePlaybackTick(int sampleTick) =>
+        Math.Max(sampleTick, Current.Game?.tickManager?.TicksGame ?? sampleTick);
+
+    internal static int ClampVisualTickDelta(long previousTick, long targetTick, int maxSteps = 6) =>
+        (int)Math.Clamp(targetTick - previousTick, 0, maxSteps);
+
     public static void Reset()
     {
+        VisualRealtimeSecondsOverrideForTest = null;
         _visualTickAccumulator = 0f;
+        _recentMemoryTickCounter = 0;
         for (int i = TrackedVisualProjectiles.Count - 1; i >= 0; i--)
         {
             var proj = TrackedVisualProjectiles[i];
@@ -57,8 +146,9 @@ public static class ClientVisualTicker
                 if (proj != null && !proj.Destroyed && proj.Spawned)
                     proj.Destroy(DestroyMode.Vanish);
             }
-            catch
+            catch (Exception ex)
             {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch13", ex);
             }
         }
         TrackedVisualProjectiles.Clear();
@@ -71,8 +161,9 @@ public static class ClientVisualTicker
                 if (bar != null && !bar.Destroyed && bar.Spawned)
                     bar.Destroy(DestroyMode.Vanish);
             }
-            catch
+            catch (Exception ex)
             {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch14", ex);
             }
         }
         ClientProgressBars.Clear();
@@ -135,6 +226,90 @@ public static class ClientVisualTicker
         return true;
     }
 
+    private static readonly ConcurrentDictionary<Type, bool> SerializedLaunchStateCache = new();
+
+    /// <summary>
+    /// Returns true when a Projectile concrete type declares custom visual rendering overrides
+    /// (Graphic / DrawMat / DrawAt / DrawPos / ExactPosition / ExactRotation) outside Verse/RimWorld,
+    /// OR declares its own ExposeData() AND defines instance fields of its own (beyond vanilla
+    /// Projectile/Bullet fields). Projectiles that only override ExposeData() to scribe inherited
+    /// vanilla fields for impact/damage calculations (with no custom rendering override and no
+    /// subclass instance fields) are purely visual on Mirror Client and should be instantiated via
+    /// ThingMaker.MakeThing(def) instead of Scribe XML roundtripping.
+    /// </summary>
+    public static bool NeedsSerializedLaunchState(Type? projectileType)
+    {
+        if (projectileType == null || !typeof(Projectile).IsAssignableFrom(projectileType))
+            return false;
+
+        return SerializedLaunchStateCache.GetOrAdd(projectileType, static t =>
+        {
+            var graphicDecl = t.GetProperty(nameof(Thing.Graphic), BindingFlags.Instance | BindingFlags.Public)?.GetMethod?.DeclaringType;
+            if (IsCustomNonVanillaDeclaringType(graphicDecl))
+                return true;
+
+            var drawMatDecl = t.GetProperty(nameof(Projectile.DrawMat), BindingFlags.Instance | BindingFlags.Public)?.GetMethod?.DeclaringType;
+            if (IsCustomNonVanillaDeclaringType(drawMatDecl))
+                return true;
+
+            var drawAtDecl = t.GetMethod("DrawAt", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.DeclaringType;
+            if (IsCustomNonVanillaDeclaringType(drawAtDecl))
+                return true;
+
+            var drawPosDecl = t.GetProperty(nameof(Thing.DrawPos), BindingFlags.Instance | BindingFlags.Public)?.GetMethod?.DeclaringType;
+            if (IsCustomNonVanillaDeclaringType(drawPosDecl))
+                return true;
+
+            var exactPosDecl = t.GetProperty(nameof(Projectile.ExactPosition), BindingFlags.Instance | BindingFlags.Public)?.GetMethod?.DeclaringType;
+            if (IsCustomNonVanillaDeclaringType(exactPosDecl))
+                return true;
+
+            var exactRotDecl = t.GetProperty(nameof(Projectile.ExactRotation), BindingFlags.Instance | BindingFlags.Public)?.GetMethod?.DeclaringType;
+            if (IsCustomNonVanillaDeclaringType(exactRotDecl))
+                return true;
+
+            var exposeDecl = t.GetMethod(nameof(Thing.ExposeData), BindingFlags.Instance | BindingFlags.Public)?.DeclaringType;
+            if (exposeDecl != null &&
+                exposeDecl != typeof(Thing) &&
+                exposeDecl != typeof(ThingWithComps) &&
+                exposeDecl != typeof(Projectile) &&
+                exposeDecl != typeof(Projectile_Explosive) &&
+                exposeDecl != typeof(Projectile_SpawnsThing) &&
+                HasCustomNonVanillaInstanceFields(t))
+            {
+                return true;
+            }
+
+            return false;
+        });
+    }
+
+    private static bool HasCustomNonVanillaInstanceFields(Type type)
+    {
+        for (Type? cur = type; cur != null && cur != typeof(Projectile) && cur != typeof(ThingWithComps) && cur != typeof(Thing); cur = cur.BaseType)
+        {
+            if (!IsCustomNonVanillaDeclaringType(cur))
+                continue;
+
+            var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            if (fields.Length > 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsCustomNonVanillaDeclaringType(Type? decl)
+    {
+        if (decl == null) return false;
+        string? ns = decl.Namespace;
+        if (string.IsNullOrEmpty(ns)) return true;
+        return !ns.Equals("Verse", StringComparison.Ordinal) &&
+               !ns.StartsWith("Verse.", StringComparison.Ordinal) &&
+               !ns.Equals("RimWorld", StringComparison.Ordinal) &&
+               !ns.StartsWith("RimWorld.", StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// PLAY-41: Verifies that a Projectile can safely evaluate its DrawPos / ExactPosition / ExactRotation
     /// on Mirror Client without throwing NullReferenceException in DynamicDrawManager or minimap mods.
@@ -155,8 +330,9 @@ public static class ClientVisualTicker
             _ = projectile.ExactRotation;
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch15", ex);
             return false;
         }
     }
@@ -180,8 +356,9 @@ public static class ClientVisualTicker
                 if (oldest != null && !oldest.Destroyed && oldest.Spawned)
                     oldest.Destroy(DestroyMode.Vanish);
             }
-            catch
+            catch (Exception ex)
             {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch16", ex);
             }
         }
 
@@ -208,7 +385,7 @@ public static class ClientVisualTicker
             ProjectileTicksToImpactField.SetValue(projectile, 0);
             if (projectile.Spawned)
             {
-                try { projectile.Destroy(DestroyMode.Vanish); } catch { }
+                try { projectile.Destroy(DestroyMode.Vanish); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch1", ex); }
             }
             return false;
         }
@@ -230,10 +407,11 @@ public static class ClientVisualTicker
                     projectile.Position = cell;
                 }
             }
-            catch
+            catch (Exception drawEx)
             {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.StepVisualProjectile.DrawPos", drawEx);
                 // PLAY-41: Never leave a projectile whose ExactPosition/DrawPos throws alive in DynamicDrawManager.
-                try { projectile.Destroy(DestroyMode.Vanish); } catch { }
+                try { projectile.Destroy(DestroyMode.Vanish); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch2", ex); }
                 return false;
             }
         }
@@ -279,6 +457,7 @@ public static class ClientVisualTicker
 
             bar.exactPosition = new Vector3(x, def.Altitude, z);
             bar.linearScale = new Vector3(0.68f, 1f, 0.12f);
+            AssignClientVisualThingId(bar);
             GenSpawn.Spawn(bar, cell, map);
             ClientProgressBars[barKey] = bar;
             ClientProgressBarSet.Add(bar);
@@ -289,7 +468,44 @@ public static class ClientVisualTicker
         bar.progress = Math.Clamp(progress, 0f, 1f);
         bar.offsetZ = offsetZ;
         bar.alwaysShow = alwaysShow;
-        try { bar.Maintain(); } catch { }
+        try { bar.Maintain(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch3", ex); }
+    }
+
+    public static void PruneRemovedMapVisuals(Map? removedMap)
+    {
+        for (int i = TrackedVisualProjectiles.Count - 1; i >= 0; i--)
+        {
+            var proj = TrackedVisualProjectiles[i];
+            if (proj == null || proj.Destroyed || !proj.Spawned || (removedMap != null && ReferenceEquals(proj.Map, removedMap)))
+            {
+                TrackedVisualProjectiles.RemoveAt(i);
+                if (proj != null)
+                    TrackedVisualProjectileSet.Remove(proj);
+            }
+        }
+
+        if (ClientProgressBars.Count > 0)
+        {
+            List<int>? staleKeys = null;
+            foreach (var kv in ClientProgressBars)
+            {
+                var bar = kv.Value;
+                if (bar == null || bar.Destroyed || !bar.Spawned || (removedMap != null && ReferenceEquals(bar.Map, removedMap)))
+                    (staleKeys ??= new List<int>()).Add(kv.Key);
+            }
+            if (staleKeys != null)
+            {
+                for (int i = 0; i < staleKeys.Count; i++)
+                {
+                    if (ClientProgressBars.TryGetValue(staleKeys[i], out var bar))
+                    {
+                        ClientProgressBars.Remove(staleKeys[i]);
+                        if (bar != null)
+                            ClientProgressBarSet.Remove(bar);
+                    }
+                }
+            }
+        }
     }
 
     public static void ClearClientProgressBar(int barKey)
@@ -306,8 +522,9 @@ public static class ClientVisualTicker
                 if (!bar.Destroyed && bar.Spawned)
                     bar.Destroy(DestroyMode.Vanish);
             }
-            catch
+            catch (Exception ex)
             {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch17", ex);
             }
         }
     }
@@ -340,8 +557,9 @@ public static class ClientVisualTicker
                 if (computed > 0)
                     return computed;
             }
-            catch
+            catch (Exception ex)
             {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch18", ex);
             }
         }
 
@@ -353,6 +571,21 @@ public static class ClientVisualTicker
         if (door == null || steps <= 0 || DoorTicksSinceOpenField == null)
             return false;
 
+        bool changed = false;
+        if (door is Building_MultiTileDoor multiDoor &&
+            MultiTileDoorTmpStuckOpenField != null &&
+            BuildingDoorStuckOpenProp != null &&
+            multiDoor.Spawned && multiDoor.Map?.thingGrid != null && multiDoor.def != null)
+        {
+            bool stuckNow = BuildingDoorStuckOpenProp.GetValue(multiDoor) is true;
+            bool prevStuck = MultiTileDoorTmpStuckOpenField.GetValue(multiDoor) is true;
+            if (stuckNow != prevStuck)
+            {
+                MultiTileDoorTmpStuckOpenField.SetValue(multiDoor, stuckNow);
+                changed = true;
+            }
+        }
+
         int cur = GetDoorTicksSinceOpen(door);
         int targetMax = ResolveDoorTicksToOpen(door, fallbackTicksToOpen);
         int next = door.Open
@@ -360,13 +593,13 @@ public static class ClientVisualTicker
             : Math.Max(0, cur - steps);
 
         if (next == cur)
-            return false;
+            return changed;
 
         DoorTicksSinceOpenField.SetValue(door, next);
         if (door.Spawned && door.Map != null &&
             door.def != null && door.def.drawerType != DrawerType.RealtimeOnly)
         {
-            try { door.Map.mapDrawer?.MapMeshDirty(door.Position, MapMeshFlagDefOf.Things); } catch { }
+            try { door.Map.mapDrawer?.MapMeshDirty(door.Position, MapMeshFlagDefOf.Things); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch4", ex); }
         }
 
         return true;
@@ -374,7 +607,7 @@ public static class ClientVisualTicker
 
     public static void UpdateOnMainThread(float deltaTime)
     {
-        if (!RimStreamSession.IsMirrorClient ||
+        if (!RimCoopSession.IsMirrorClient ||
             !MirrorWorldBootstrap.IsCurrentGameMirror ||
             Current.ProgramState != ProgramState.Playing)
         {
@@ -390,16 +623,30 @@ public static class ClientVisualTicker
         {
             Shader.SetGlobalFloat(ShaderPropertyIDs.GameSeconds, tm.TicksGame.TicksToSeconds());
         }
-        catch
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch19", ex);
         }
 
-        // PLAY-41: Even while paused, DynamicDrawManager and minimap overlays render all spawned Projectiles
-        // every frame. Sweep and vanish any corrupt/unconfigured projectiles immediately.
-        Map? currentMap = Find.CurrentMap;
-        if (currentMap?.listerThings?.ThingsInGroup(ThingRequestGroup.Projectile) is { Count: > 0 })
+        // PLAY-41 & Multi-map: Even while paused, DynamicDrawManager and minimap overlays render spawned Projectiles.
+        // Sweep corrupt/unconfigured projectiles across ALL live maps so off-screen maps cannot leak into the global cap.
+        var allMaps = Current.Game?.Maps;
+        if (allMaps != null && allMaps.Count > 0)
         {
-            MirrorSyncRuntime.RunAsRemoteApply(() => SanitizeMapProjectiles(currentMap));
+            for (int m = 0; m < allMaps.Count; m++)
+            {
+                var liveMap = allMaps[m];
+                if (liveMap != null && !liveMap.Disposed &&
+                    liveMap.listerThings?.ThingsInGroup(ThingRequestGroup.Projectile) is { Count: > 0 })
+                {
+                    MirrorSyncRuntime.RunVisualPlayback(() => SanitizeMapProjectiles(liveMap));
+                }
+            }
+        }
+        else if (Find.CurrentMap is { } fallbackCurMap &&
+                 fallbackCurMap.listerThings?.ThingsInGroup(ThingRequestGroup.Projectile) is { Count: > 0 })
+        {
+            MirrorSyncRuntime.RunVisualPlayback(() => SanitizeMapProjectiles(fallbackCurMap));
         }
 
         if (tm.Paused)
@@ -424,50 +671,318 @@ public static class ClientVisualTicker
             _visualTickAccumulator = 0f;
         }
 
-        Map? map = Find.CurrentMap;
-        if (map == null)
-            return;
+        _recentMemoryTickCounter += steps;
+        bool refreshRecentMemory = false;
+        if (_recentMemoryTickCounter >= 60)
+        {
+            _recentMemoryTickCounter %= 60;
+            refreshRecentMemory = true;
+        }
 
-        StepMapVisuals(map, steps);
+        if (allMaps != null && allMaps.Count > 0)
+        {
+            for (int m = 0; m < allMaps.Count; m++)
+            {
+                var liveMap = allMaps[m];
+                if (liveMap != null && !liveMap.Disposed)
+                    StepMapVisuals(liveMap, steps, refreshRecentMemory);
+            }
+        }
+        else if (Find.CurrentMap is { } map)
+        {
+            StepMapVisuals(map, steps, refreshRecentMemory);
+        }
     }
 
-    public static void StepMapVisuals(Map? map, int steps = 1)
+    public static void StepMapVisuals(Map? map, int steps = 1, bool refreshRecentMemory = false)
     {
         if (map == null || steps <= 0)
             return;
 
-        MirrorSyncRuntime.RunAsRemoteApply(() =>
+        MirrorSyncRuntime.RunVisualPlayback(() =>
         {
-            StepDoorsInList(map.listerBuildings?.allBuildingsColonist, steps);
-            StepDoorsInList(map.listerBuildings?.allBuildingsNonColonist, steps);
+            bool isCurrentMap = Current.Game == null || ReferenceEquals(map, Find.CurrentMap);
+            StepBuildingVisualsInList(map.listerBuildings?.allBuildingsColonist, steps, refreshRecentMemory, isCurrentMap);
+            StepBuildingVisualsInList(map.listerBuildings?.allBuildingsNonColonist, steps, refreshRecentMemory, isCurrentMap);
+            StepSkyfallersAndFlyers(map.listerThings, steps);
+            var spawnedPawns = map.mapPawns?.AllPawnsSpawned;
+            StepPawnStances(spawnedPawns, steps);
+            StepPawnFlights(spawnedPawns, steps);
+            if (isCurrentMap && Find.CameraDriver != null && spawnedPawns != null && spawnedPawns.Count > 0)
+            {
+                StepPawnPostTickVisuals(spawnedPawns, Find.CameraDriver.CurrentViewRect.ExpandedBy(3), steps);
+            }
+            if (refreshRecentMemory)
+                StepPawnRecentMemories(map.mapPawns?.AllHumanlikeSpawned);
             SanitizeMapProjectiles(map);
             StepTrackedProjectilesForMap(map, steps);
 
             MoteSnapshotBuffer.Clear();
             CollectNonRealTimeMotes(map.listerThings, MoteSnapshotBuffer);
+            bool tickWeatherOverlays = Current.Game == null || ReferenceEquals(map, Find.CurrentMap);
 
             for (int s = 0; s < steps; s++)
             {
-                try { map.windManager?.WindManagerTick(); } catch { }
-                try { map.flecks?.FleckManagerTick(); } catch { }
+                try { map.windManager?.WindManagerTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch5", ex); }
+                try { map.flecks?.FleckManagerTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch6", ex); }
+                if (tickWeatherOverlays)
+                    StepWeatherAndConditionOverlays(map);
 
                 for (int i = 0; i < MoteSnapshotBuffer.Count; i++)
                 {
                     if (MoteSnapshotBuffer[i] is Mote { Spawned: true, Destroyed: false } mote)
                     {
-                        try { mote.DoTick(); } catch { }
+                        try { mote.DoTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch7", ex); }
                     }
                 }
             }
 
+            StepWeatherAmbientSounds(map);
             MoteSnapshotBuffer.Clear();
         });
+    }
+
+    internal static void StepWeatherAndConditionOverlays(Map? map)
+    {
+        if (map == null)
+            return;
+
+        TickedSkyOverlaysScratch.Clear();
+        var wm = map.weatherManager;
+        if (wm != null)
+        {
+            float curLerp = wm.TransitionLerpFactor;
+            TickWeatherWorkerOverlays(map, wm.curWeather, curLerp);
+            if (curLerp < 1f && wm.lastWeather != null)
+                TickWeatherWorkerOverlays(map, wm.lastWeather, 1f - curLerp);
+        }
+
+        TickConditionManagerOverlays(map, map.gameConditionManager);
+        TickedSkyOverlaysScratch.Clear();
+    }
+
+    private static void TickWeatherWorkerOverlays(Map map, WeatherDef? weather, float lerpFactor)
+    {
+        if (weather?.workerClass == null)
+            return;
+        var overlays = weather.Worker?.overlays;
+        if (overlays == null)
+            return;
+        for (int i = 0; i < overlays.Count; i++)
+        {
+            var overlay = overlays[i];
+            if (overlay != null && TickedSkyOverlaysScratch.Add(overlay))
+                overlay.TickOverlay(map, lerpFactor);
+        }
+    }
+
+    private static void TickConditionManagerOverlays(Map map, GameConditionManager? mgr)
+    {
+        bool hasWorldGrid = Current.Game?.World?.grid != null;
+        while (mgr != null)
+        {
+            var conditions = mgr.ActiveConditions;
+            if (conditions != null)
+            {
+                for (int i = 0; i < conditions.Count; i++)
+                {
+                    var cond = conditions[i];
+                    if (cond == null)
+                        continue;
+                    if (cond.def != null && hasWorldGrid && !cond.CanApplyOnMap(map))
+                        continue;
+                    var overlays = cond.SkyOverlays(map);
+                    if (overlays == null)
+                        continue;
+                    for (int j = 0; j < overlays.Count; j++)
+                    {
+                        var overlay = overlays[j];
+                        if (overlay != null && TickedSkyOverlaysScratch.Add(overlay))
+                            overlay.TickOverlay(map, 1f);
+                    }
+                }
+            }
+            mgr = (mgr.ownerMap != null && Current.Game?.World != null) ? mgr.Parent : null;
+        }
+    }
+
+    internal static void StepWeatherAmbientSounds(Map? map)
+    {
+        if (map?.weatherManager?.curWeather?.ambientSounds == null || Find.SoundRoot == null)
+            return;
+        if (!ReferenceEquals(map, Find.CurrentMap))
+            return;
+        WeatherManagerAmbientSoundsTickMethod?.Invoke(map.weatherManager, null);
     }
 
     /// <summary>
     /// PLAY-03: Collects spawned non-realTime Motes in O(numDefsOnMap) via ListerThings.listsByDef
     /// instead of linearly scanning all 30k+ map things up to 6 times per frame.
     /// </summary>
+    internal static void ApplyVisualPawnAimStance(
+        Pawn? pawn,
+        byte stanceKind,
+        LocalTargetInfo focusTarg,
+        int ticksLeft,
+        float pieSizeFactor,
+        bool drawAimPie,
+        bool neverAimWeapon)
+    {
+        if (pawn?.stances == null)
+            return;
+
+        if (stanceKind == 0 || ticksLeft <= 0)
+        {
+            pawn.stances.curStance = new Stance_Mobile { stanceTracker = pawn.stances };
+            return;
+        }
+
+        if (stanceKind == 1)
+        {
+            var warmup = Current.Game?.tickManager != null
+                ? new Stance_Warmup()
+                : (Stance_Warmup)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Stance_Warmup));
+            warmup.stanceTracker = pawn.stances;
+            warmup.ticksLeft = ticksLeft;
+            warmup.focusTarg = focusTarg;
+            warmup.neverAimWeapon = neverAimWeapon;
+            warmup.verb = null;
+            StanceWarmupDrawAimPieField?.SetValue(warmup, drawAimPie);
+            StanceBusyPieSizeFactorField?.SetValue(warmup, pieSizeFactor > 0f ? pieSizeFactor : 1f);
+            pawn.stances.curStance = warmup;
+            return;
+        }
+
+        if (stanceKind == 2)
+        {
+            var cooldown = Current.Game?.tickManager != null
+                ? new Stance_Cooldown()
+                : (Stance_Cooldown)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Stance_Cooldown));
+            cooldown.stanceTracker = pawn.stances;
+            cooldown.ticksLeft = ticksLeft;
+            cooldown.focusTarg = focusTarg;
+            cooldown.neverAimWeapon = neverAimWeapon;
+            cooldown.verb = null;
+            pawn.stances.curStance = cooldown;
+        }
+    }
+
+    internal static void RefreshPawnRecentMemory(Pawn? pawn)
+    {
+        if (pawn == null || !pawn.Spawned || pawn.Destroyed || Current.Game?.tickManager == null)
+            return;
+        var map = pawn.Map;
+        if (map == null || !pawn.Position.InBounds(map))
+            return;
+        if (pawn.mindState != null &&
+            map.gasGrid != null &&
+            map.gasGrid.DensityAt(pawn.Position, GasType.RotStink) > 0 &&
+            GasUtility.IsAffectedByExposure(pawn))
+        {
+            pawn.mindState.lastRotStinkTick = Current.Game.tickManager.TicksGame;
+        }
+        var mem = pawn.needs?.mood?.recentMemory;
+        if (mem == null || map.glowGrid == null || map.regionGrid == null)
+            return;
+        mem.RecentMemoryInterval();
+    }
+
+    internal static void StepPawnRecentMemories(IReadOnlyList<Pawn>? pawns)
+    {
+        if (pawns == null || pawns.Count == 0 || Current.Game?.tickManager == null)
+            return;
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            RefreshPawnRecentMemory(pawns[i]);
+            ThingScribeSerializer.RefreshSituationalThoughts(pawns[i]);
+        }
+    }
+
+    internal static void StepPawnStances(IReadOnlyList<Pawn>? pawns, int steps)
+    {
+        if (pawns == null || pawns.Count == 0 || steps <= 0)
+            return;
+
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            Pawn pawn = pawns[i];
+            if (pawn == null || !pawn.Spawned || pawn.Destroyed || pawn.stances == null)
+                continue;
+            if (pawn.stances.curStance is Stance_Busy busy)
+            {
+                busy.ticksLeft -= steps;
+                if (busy.ticksLeft <= 0)
+                {
+                    pawn.stances.curStance = new Stance_Mobile { stanceTracker = pawn.stances };
+                }
+            }
+        }
+    }
+
+    internal static void StepSkyfallersAndFlyers(ListerThings? listerThings, int steps)
+    {
+        if (listerThings == null || steps <= 0)
+            return;
+
+        if (ListerThingsListsByDefField?.GetValue(listerThings) is Dictionary<ThingDef, List<Thing>> listsByDef)
+        {
+            foreach (KeyValuePair<ThingDef, List<Thing>> kv in listsByDef)
+            {
+                Type? tc = kv.Key?.thingClass;
+                if (tc == null) continue;
+                bool isSkyfaller = typeof(Skyfaller).IsAssignableFrom(tc);
+                bool isFlyer = !isSkyfaller && typeof(PawnFlyer).IsAssignableFrom(tc);
+                if (!isSkyfaller && !isFlyer) continue;
+
+                List<Thing>? bucket = kv.Value;
+                if (bucket == null || bucket.Count == 0) continue;
+                for (int i = 0; i < bucket.Count; i++)
+                {
+                    StepSingleAirborneVisual(bucket[i], steps);
+                }
+            }
+            return;
+        }
+
+        List<Thing>? allThings = listerThings.AllThings;
+        if (allThings is not { Count: > 0 })
+            return;
+        for (int i = 0; i < allThings.Count; i++)
+        {
+            StepSingleAirborneVisual(allThings[i], steps);
+        }
+    }
+
+    private static void StepSingleAirborneVisual(Thing? thing, int steps)
+    {
+        if (thing == null || !thing.Spawned || thing.Destroyed)
+            return;
+
+        if (thing is Skyfaller sky)
+        {
+            if (sky.def?.skyfaller?.reversed == true)
+            {
+                int leave = Math.Max(1, sky.LeaveMapAfterTicks);
+                sky.ticksToImpact = Math.Min(leave, sky.ticksToImpact + steps);
+                sky.ageTicks = Math.Min(leave, sky.ageTicks + steps);
+            }
+            else
+            {
+                sky.ticksToImpact = Math.Max(0, sky.ticksToImpact - steps);
+                sky.ageTicks += steps;
+            }
+        }
+        else if (thing is PawnFlyer flyer && PawnFlyerTicksFlyingField != null && PawnFlyerTicksFlightTimeField != null)
+        {
+            int cur = PawnFlyerTicksFlyingField.GetValue(flyer) is int f ? f : 0;
+            int max = PawnFlyerTicksFlightTimeField.GetValue(flyer) is int m ? m : 0;
+            if (max > 0 && cur < max)
+            {
+                PawnFlyerTicksFlyingField.SetValue(flyer, Math.Min(max, cur + steps));
+            }
+        }
+    }
+
     private static void CollectNonRealTimeMotes(ListerThings? listerThings, List<Thing> output)
     {
         if (listerThings == null)
@@ -530,8 +1045,9 @@ public static class ClientVisualTicker
                     if (!proj.Destroyed && proj.Spawned)
                         proj.Destroy(DestroyMode.Vanish);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch20", ex);
                 }
                 vanished++;
                 continue;
@@ -546,8 +1062,9 @@ public static class ClientVisualTicker
                         if (!proj.Destroyed && proj.Spawned)
                             proj.Destroy(DestroyMode.Vanish);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch21", ex);
                     }
                     vanished++;
                 }
@@ -583,17 +1100,310 @@ public static class ClientVisualTicker
         }
     }
 
-    private static void StepDoorsInList(List<Building>? buildings, int steps)
+    private static void StepBuildingVisualsInList(List<Building>? buildings, int steps, bool refreshPeriodic, bool isCurrentMap)
     {
         if (buildings == null)
             return;
 
+        int ticksGame = Current.Game?.tickManager?.TicksGame ?? 0;
+        bool hasWorldGrid = Current.Game?.tickManager != null && Current.Game.World?.grid != null;
+
         for (int i = 0; i < buildings.Count; i++)
         {
-            if (buildings[i] is Building_Door door)
+            Building? b = buildings[i];
+            if (b == null || b.Destroyed || !b.Spawned)
+                continue;
+
+            if (b is Building_Door door)
             {
                 StepDoorVisualTicks(door, steps);
             }
+            else if (b is Building_TurretGun turret)
+            {
+                StepTurretTopVisual(turret, steps, ticksGame);
+            }
+            else if (b is Building_MusicalInstrument instrument)
+            {
+                StepMusicalInstrumentVisual(instrument, isCurrentMap);
+            }
+
+            var comps = b.AllComps;
+            if (comps == null)
+                continue;
+
+            for (int c = 0; c < comps.Count; c++)
+            {
+                ThingComp comp = comps[c];
+                if (comp is CompPowerPlantWind wind)
+                {
+                    StepWindTurbineSpin(wind, steps);
+                }
+                else if (comp is CompPowerPlantWater water)
+                {
+                    StepWatermillSpin(water, steps);
+                }
+                else if (comp is CompLightball lightball)
+                {
+                    StepLightballVisual(lightball, refreshPeriodic, isCurrentMap);
+                }
+                else if (comp is CompLoudspeaker speaker)
+                {
+                    StepLoudspeakerVisual(speaker, refreshPeriodic);
+                }
+                else if (refreshPeriodic)
+                {
+                    if (comp is CompPowerPlantSolar solar)
+                    {
+                        if (solar.props != null && b.Map?.skyManager != null && b.Map.roofGrid != null)
+                            solar.UpdateDesiredPowerOutput();
+                    }
+                    else if (comp is CompPowerPlantElectroharvester electro)
+                    {
+                        if (electro.props != null && b.Map != null)
+                            electro.UpdateDesiredPowerOutput();
+                    }
+                    else if (comp is CompSchedule schedule && schedule.props != null && hasWorldGrid)
+                    {
+                        schedule.RecalculateAllowed();
+                    }
+                }
+            }
+        }
+    }
+
+    internal static void StepWindTurbineSpin(CompPowerPlantWind? wind, int steps)
+    {
+        if (wind == null || steps <= 0 || WindPlantSpinPositionField == null)
+            return;
+        if (!wind.PowerOn || wind.PowerOutput <= 0.01f || wind.Props == null)
+            return;
+        float maxOutput = -wind.Props.PowerConsumption * 1.5f;
+        if (maxOutput <= 0.001f)
+            return;
+        float cur = WindPlantSpinPositionField.GetValue(wind) is float f ? f : 0f;
+        float next = cur + (wind.PowerOutput / maxOutput) * WindTurbineSpinRateFactor * steps;
+        WindPlantSpinPositionField.SetValue(wind, next);
+    }
+
+    internal static void StepWatermillSpin(CompPowerPlantWater? water, int steps)
+    {
+        if (water == null || steps <= 0 || WaterPlantSpinPositionField == null)
+            return;
+        if (water.PowerOutput <= 0.01f)
+            return;
+        const float TwoPi = MathF.PI * 2f;
+        float cur = WaterPlantSpinPositionField.GetValue(water) is float f ? f : 0f;
+        float rate = WaterPlantSpinRateField?.GetValue(water) is float r ? r : 1f;
+        float next = (cur + WatermillSpinRateFactor * rate * steps) % TwoPi;
+        if (next < 0f) next += TwoPi;
+        WaterPlantSpinPositionField.SetValue(water, next);
+    }
+
+    internal static void StepPawnFlightVisual(Pawn? pawn, int steps)
+    {
+        var flight = pawn?.flight;
+        if (flight == null || steps <= 0 || PawnFlightStateField == null || PawnFlightLerpTickField == null)
+            return;
+        int state = PawnFlightStateField.GetValue(flight) is Enum fe ? Convert.ToInt32(fe) : 0;
+        if (state is 2 or 3)
+        {
+            int cur = PawnFlightLerpTickField.GetValue(flight) is int lt ? lt : 0;
+            if (cur < 50)
+                PawnFlightLerpTickField.SetValue(flight, Math.Min(50, cur + steps));
+        }
+        if (pawn!.Drawer?.renderer != null)
+        {
+            try { PawnFlightCheckFlyAnimationMethod?.Invoke(flight, null); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch8", ex); }
+        }
+    }
+
+    private static void StepPawnFlights(IReadOnlyList<Pawn>? pawns, int steps)
+    {
+        if (pawns == null || steps <= 0) return;
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            var p = pawns[i];
+            if (p != null && !p.Destroyed && p.Spawned && p.flight != null)
+                StepPawnFlightVisual(p, steps);
+        }
+    }
+
+    internal static void StepPawnPostTickVisuals(IReadOnlyList<Pawn>? pawns, CellRect viewRect, int steps)
+    {
+        if (pawns == null || pawns.Count == 0 || steps <= 0)
+            return;
+        Rand.PushState();
+        try
+        {
+            for (int i = 0; i < pawns.Count; i++)
+            {
+                var p = pawns[i];
+                if (p == null || p.Destroyed || !p.Spawned || p.Suspended || !viewRect.Contains(p.Position))
+                    continue;
+                try { p.Drawer?.ProcessPostTickVisuals(steps); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch9", ex); }
+            }
+        }
+        finally
+        {
+            Rand.PopState();
+        }
+    }
+
+    internal static void StepMusicalInstrumentVisual(Building_MusicalInstrument? instrument, bool isCurrentMap)
+    {
+        if (instrument == null || MusicalInstrumentSoundPlayingField == null)
+            return;
+        var sustainer = MusicalInstrumentSoundPlayingField.GetValue(instrument) as Sustainer;
+        if (instrument.IsBeingPlayed && isCurrentMap && instrument.Spawned && instrument.Map != null && instrument.def?.soundPlayInstrument != null)
+        {
+            if (sustainer == null || sustainer.Ended)
+            {
+                try
+                {
+                    sustainer = instrument.def.soundPlayInstrument.TrySpawnSustainer(
+                        SoundInfo.InMap(new TargetInfo(instrument.Position, instrument.Map), MaintenanceType.PerTick));
+                    MusicalInstrumentSoundPlayingField.SetValue(instrument, sustainer);
+                }
+                catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch10", ex); }
+            }
+            try { sustainer?.Maintain(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch11", ex); }
+        }
+        else if (sustainer != null)
+        {
+            try { if (!sustainer.Ended) sustainer.End(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch12", ex); }
+            MusicalInstrumentSoundPlayingField.SetValue(instrument, null);
+        }
+    }
+
+    private static void StepLightballVisual(CompLightball lightball, bool refreshPeriodic, bool isCurrentMap)
+    {
+        var parent = lightball.parent;
+        if (parent == null || !parent.Spawned || parent.Map == null || CompLightballInRitualField == null)
+            return;
+        int numSpeakers = CompLightballNumSpeakersField?.GetValue(lightball) is int ns ? ns : -1;
+        bool inRitual = CompLightballInRitualField.GetValue(lightball) is true;
+        if (refreshPeriodic || numSpeakers == -1)
+        {
+            inRitual = parent.IsRitualTarget();
+            CompLightballInRitualField.SetValue(lightball, inRitual);
+            if (lightball.props is CompProperties_Lightball lbProps &&
+                ThingDefOf.Loudspeaker != null &&
+                parent.Map.listerBuldingOfDefInProximity != null)
+            {
+                numSpeakers = 0;
+                Room? parentRoom = parent.GetRoom();
+                foreach (Thing item in parent.Map.listerBuldingOfDefInProximity.GetForCell(parent.Position, lbProps.maxSpeakerDistance, ThingDefOf.Loudspeaker))
+                {
+                    var pwr = item.TryGetComp<CompPowerTrader>();
+                    if (pwr != null && pwr.PowerOn && item.GetRoom() == parentRoom)
+                        numSpeakers++;
+                }
+                CompLightballNumSpeakersField?.SetValue(lightball, numSpeakers);
+            }
+        }
+        var power = parent.GetComp<CompPowerTrader>();
+        if (power != null && power.PowerOn && inRitual)
+        {
+            if (lightball.props is CompProperties_Lightball lbProps)
+            {
+                SoundDef? sDef = isCurrentMap && numSpeakers > 0 && !lbProps.soundDefsPerSpeakerCount.NullOrEmpty()
+                    ? lbProps.soundDefsPerSpeakerCount[Math.Min(numSpeakers, lbProps.soundDefsPerSpeakerCount.Count) - 1]
+                    : null;
+                CompLightballSoundToPlayField?.SetValue(lightball, sDef);
+            }
+            var rotMote = CompLightballRotationMoteField?.GetValue(lightball) as Mote;
+            if ((rotMote == null || rotMote.Destroyed) && ThingDefOf.Mote_LightBall != null)
+            {
+                rotMote = MoteMaker.MakeStaticMote(parent.TrueCenter(), parent.Map, ThingDefOf.Mote_LightBall);
+                CompLightballRotationMoteField?.SetValue(lightball, rotMote);
+            }
+            rotMote?.Maintain();
+
+            var lightsMote = CompLightballLightsMoteField?.GetValue(lightball) as Mote;
+            if ((lightsMote == null || lightsMote.Destroyed) && ThingDefOf.Mote_LightBallLights != null)
+            {
+                lightsMote = MoteMaker.MakeStaticMote(parent.TrueCenter(), parent.Map, ThingDefOf.Mote_LightBallLights);
+                if (lightsMote != null) lightsMote.rotationRate = -3f;
+                CompLightballLightsMoteField?.SetValue(lightball, lightsMote);
+            }
+            lightsMote?.Maintain();
+        }
+        else
+        {
+            CompLightballSoundToPlayField?.SetValue(lightball, null);
+            if (CompLightballRotationMoteField?.GetValue(lightball) is Mote rm && !rm.Destroyed)
+                rm.Destroy();
+            CompLightballRotationMoteField?.SetValue(lightball, null);
+            if (CompLightballLightsMoteField?.GetValue(lightball) is Mote lm && !lm.Destroyed)
+                lm.Destroy();
+            CompLightballLightsMoteField?.SetValue(lightball, null);
+        }
+    }
+
+    private static void StepLoudspeakerVisual(CompLoudspeaker speaker, bool refreshPeriodic)
+    {
+        var parent = speaker.parent;
+        if (parent == null || !parent.Spawned || parent.Map == null || CompLoudspeakerInRitualField == null)
+            return;
+        bool inRitual = CompLoudspeakerInRitualField.GetValue(speaker) is true;
+        if (refreshPeriodic)
+        {
+            inRitual = false;
+            var lords = parent.Map.lordManager?.lords;
+            if (lords != null && ThingDefOf.LightBall != null)
+            {
+                Room? room = parent.GetRoom();
+                for (int i = 0; i < lords.Count; i++)
+                {
+                    if (lords[i]?.LordJob is LordJob_Ritual r &&
+                        r.selectedTarget.Thing != null &&
+                        r.selectedTarget.Thing.def == ThingDefOf.LightBall &&
+                        r.selectedTarget.Thing.GetRoom() == room)
+                    {
+                        inRitual = true;
+                        break;
+                    }
+                }
+            }
+            CompLoudspeakerInRitualField.SetValue(speaker, inRitual);
+        }
+        var power = parent.GetComp<CompPowerTrader>();
+        if (power != null && power.PowerOn && inRitual)
+        {
+            var lightsMote = CompLoudspeakerLightsMoteField?.GetValue(speaker) as Mote;
+            if (parent.Rotation == Rot4.North && (lightsMote == null || lightsMote.Destroyed) && ThingDefOf.Mote_LoudspeakerLights != null)
+            {
+                lightsMote = MoteMaker.MakeStaticMote(parent.TrueCenter(), parent.Map, ThingDefOf.Mote_LoudspeakerLights);
+                CompLoudspeakerLightsMoteField?.SetValue(speaker, lightsMote);
+            }
+            lightsMote?.Maintain();
+        }
+        else
+        {
+            if (CompLoudspeakerLightsMoteField?.GetValue(speaker) is Mote lm && !lm.Destroyed)
+                lm.Destroy();
+            CompLoudspeakerLightsMoteField?.SetValue(speaker, null);
+        }
+    }
+
+    internal static void StepTurretTopVisual(Building_TurretGun? turret, int steps, int ticksGame)
+    {
+        if (turret?.Top == null || steps <= 0 || !turret.Active)
+            return;
+        if (turret.GetComp<CompMannable>() is { MannedNow: false })
+            return;
+        if (turret.GetComp<CompStunnable>()?.StunHandler?.Stunned == true)
+            return;
+
+        Rand.PushState(turret.thingIDNumber ^ ticksGame);
+        try
+        {
+            for (int s = 0; s < steps; s++)
+                turret.Top.TurretTopTick();
+        }
+        finally
+        {
+            Rand.PopState();
         }
     }
 }

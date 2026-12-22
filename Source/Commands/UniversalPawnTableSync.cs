@@ -1,13 +1,13 @@
 using System.Reflection;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Universal synchronizer for all concrete <see cref="PawnColumnWorker_Checkbox"/> subclasses
@@ -54,7 +54,7 @@ public static class UniversalPawnTableSync
             }
             catch (Exception ex)
             {
-                Log.Warning($"[RimStream.Commands] Skip PawnColumnWorker_Checkbox patch {workerType.FullName}: {ex.Message}");
+                Log.Warning($"[RimCoop.Commands] Skip PawnColumnWorker_Checkbox patch {workerType.FullName}: {ex.Message}");
             }
         }
 
@@ -65,8 +65,14 @@ public static class UniversalPawnTableSync
         var twoIntPost = new HarmonyMethod(typeof(UniversalPawnTableSync), nameof(TwoArgIntWorker_SetValue_Postfix));
         var doCellPre = new HarmonyMethod(typeof(UniversalPawnTableSync), nameof(ModColumnWorker_DoCell_Prefix));
         var doCellPost = new HarmonyMethod(typeof(UniversalPawnTableSync), nameof(ModColumnWorker_DoCell_Postfix));
+        var headerPre = new HarmonyMethod(typeof(UniversalPawnTableSync), nameof(ModColumnWorker_HeaderClicked_Prefix));
+        var headerPost = new HarmonyMethod(typeof(UniversalPawnTableSync), nameof(ModColumnWorker_HeaderClicked_Postfix));
+        var doHeaderPre = new HarmonyMethod(typeof(UniversalPawnTableSync), nameof(ModColumnWorker_DoHeader_Prefix));
+        var doHeaderPost = new HarmonyMethod(typeof(UniversalPawnTableSync), nameof(ModColumnWorker_DoHeader_Postfix));
         var patchedTwoArg = new HashSet<MethodInfo>();
         var patchedDoCell = new HashSet<MethodInfo>();
+        var patchedHeader = new HashSet<MethodInfo>();
+        var patchedDoHeader = new HashSet<MethodInfo>();
 
         foreach (var workerType in typeof(PawnColumnWorker).AllSubclasses())
         {
@@ -79,14 +85,14 @@ public static class UniversalPawnTableSync
                 if (setBool2 != null && !setBool2.IsAbstract && patchedTwoArg.Add(setBool2))
                 {
                     try { harmony.Patch(setBool2, prefix: twoBoolPre, postfix: twoBoolPost); }
-                    catch (Exception ex) { Log.Warning($"[RimStream.Commands] Skip 2-arg bool PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
+                    catch (Exception ex) { Log.Warning($"[RimCoop.Commands] Skip 2-arg bool PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
                 }
 
                 var setInt2 = AccessTools.DeclaredMethod(workerType, "SetValue", new[] { typeof(Pawn), typeof(int) });
                 if (setInt2 != null && !setInt2.IsAbstract && patchedTwoArg.Add(setInt2))
                 {
                     try { harmony.Patch(setInt2, prefix: twoIntPre, postfix: twoIntPost); }
-                    catch (Exception ex) { Log.Warning($"[RimStream.Commands] Skip 2-arg int PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
+                    catch (Exception ex) { Log.Warning($"[RimCoop.Commands] Skip 2-arg int PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
                 }
             }
 
@@ -94,7 +100,21 @@ public static class UniversalPawnTableSync
             if (doCell != null && !doCell.IsAbstract && patchedDoCell.Add(doCell))
             {
                 try { harmony.Patch(doCell, prefix: doCellPre, postfix: doCellPost); }
-                catch (Exception ex) { Log.Warning($"[RimStream.Commands] Skip DoCell PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
+                catch (Exception ex) { Log.Warning($"[RimCoop.Commands] Skip DoCell PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
+            }
+
+            var headerClicked = AccessTools.DeclaredMethod(workerType, "HeaderClicked", new[] { typeof(Rect), typeof(PawnTable) });
+            if (headerClicked != null && !headerClicked.IsAbstract && patchedHeader.Add(headerClicked))
+            {
+                try { harmony.Patch(headerClicked, prefix: headerPre, postfix: headerPost); }
+                catch (Exception ex) { Log.Warning($"[RimCoop.Commands] Skip HeaderClicked PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
+            }
+
+            var doHeader = AccessTools.DeclaredMethod(workerType, nameof(PawnColumnWorker.DoHeader), new[] { typeof(Rect), typeof(PawnTable) });
+            if (doHeader != null && !doHeader.IsAbstract && patchedDoHeader.Add(doHeader))
+            {
+                try { harmony.Patch(doHeader, prefix: doHeaderPre, postfix: doHeaderPost); }
+                catch (Exception ex) { Log.Warning($"[RimCoop.Commands] Skip DoHeader PawnColumnWorker {workerType.FullName}: {ex.Message}"); }
             }
         }
     }
@@ -141,7 +161,7 @@ public static class UniversalPawnTableSync
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Commands] UniversalPawnColumnCheckbox apply failed ({act.DefName}/{act.XmlPayload}): {ex.Message}");
+            Log.Warning($"[RimCoop.Commands] UniversalPawnColumnCheckbox apply failed ({act.DefName}/{act.XmlPayload}): {ex.Message}");
             return false;
         }
     }
@@ -150,7 +170,7 @@ public static class UniversalPawnTableSync
     {
         bool isBool = act.XmlPayload.EndsWith("|2bool", StringComparison.Ordinal);
         string typeFullName = act.XmlPayload.Substring(0, act.XmlPayload.Length - (isBool ? 6 : 5));
-        string cacheKey = act.XmlPayload;
+        string cacheKey = $"{act.DefName}\0{act.XmlPayload}";
         if (!FallbackTwoArgWorkerCache.TryGetValue(cacheKey, out var entry))
         {
             PawnColumnWorker? w = null;
@@ -186,7 +206,7 @@ public static class UniversalPawnTableSync
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Commands] Two-arg PawnColumnWorker apply failed ({act.DefName}/{typeFullName}): {ex.Message}");
+            Log.Warning($"[RimCoop.Commands] Two-arg PawnColumnWorker apply failed ({act.DefName}/{typeFullName}): {ex.Message}");
             return false;
         }
     }
@@ -208,7 +228,7 @@ public static class UniversalPawnTableSync
         if (__instance == null || __0 == null) return;
         string workerTypeName = (__instance.GetType().FullName ?? __instance.GetType().Name) + "|2bool";
         ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch, __0.MapHeld?.uniqueID ?? -1, 0,
+            RimCoopSession.HostEpoch, __0.MapHeld?.uniqueID ?? -1, 0,
             ColonyStateActionKind.UniversalPawnColumnCheckbox, __0.thingIDNumber, __1 ? 1 : 0,
             __instance.def?.defName ?? string.Empty, workerTypeName));
     }
@@ -230,7 +250,7 @@ public static class UniversalPawnTableSync
         if (__instance == null || __0 == null) return;
         string workerTypeName = (__instance.GetType().FullName ?? __instance.GetType().Name) + "|2int";
         ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch, __0.MapHeld?.uniqueID ?? -1, 0,
+            RimCoopSession.HostEpoch, __0.MapHeld?.uniqueID ?? -1, 0,
             ColonyStateActionKind.UniversalPawnColumnCheckbox, __0.thingIDNumber, __1,
             __instance.def?.defName ?? string.Empty, workerTypeName));
     }
@@ -254,11 +274,15 @@ public static class UniversalPawnTableSync
         }
     }
 
-    internal static bool ShouldSnapshotDoCell(Rect cellRect, EventType eventType, Vector2 mousePosition)
+    internal static bool ShouldSnapshotDoCell(Rect cellRect, EventType eventType, Vector2 mousePosition) =>
+        ShouldSnapshotDoCell(cellRect, eventType, mousePosition, isMouseButtonHeld: false);
+
+    internal static bool ShouldSnapshotDoCell(Rect cellRect, EventType eventType, Vector2 mousePosition, bool isMouseButtonHeld)
     {
-        if (eventType != EventType.MouseDown && eventType != EventType.MouseUp)
+        if (!cellRect.Contains(mousePosition))
             return false;
-        return cellRect.Contains(mousePosition);
+        return eventType is EventType.MouseDown or EventType.MouseUp or EventType.MouseDrag ||
+               (eventType == EventType.Repaint && isMouseButtonHeld);
     }
 
     private static void ModColumnWorker_DoCell_Prefix(Rect __0, Pawn __1, out DoCellCompSnap __state)
@@ -270,17 +294,25 @@ public static class UniversalPawnTableSync
         if (!isClient && !isHost) return;
 
         var ev = Event.current;
-        if (ev == null || !ShouldSnapshotDoCell(__0, ev.type, ev.mousePosition)) return;
+        bool mouseHeld = Input.GetMouseButton(0) || Input.GetMouseButton(1);
+        if (ev == null || !ShouldSnapshotDoCell(__0, ev.type, ev.mousePosition, mouseHeld)) return;
         if (__1 == null || !__1.Spawned || __1.Map == null) return;
 
         var comps = ExposableDiffSession.CaptureThingComps(__1, nonCoreOnly: true);
         var hediffs = ExposableDiffSession.CapturePawnHediffs(__1, nonCoreOnly: true);
         if (comps.Count > 0 || hediffs.Count > 0)
+        {
             __state = new DoCellCompSnap(__1, comps, hediffs, isClient);
+            // Tag any FloatMenu / Widgets.Dropdown spawned during DoCell with this Pawn so
+            // deferred dropdown option selection syncs its mod ThingComp/Hediff mutations automatically.
+            GenericITabCompSync.SetActiveDropdownTarget(__1);
+        }
     }
 
     private static void ModColumnWorker_DoCell_Postfix(DoCellCompSnap __state)
     {
+        if (__state.Pawn != null)
+            GenericITabCompSync.ClearActiveDropdownTarget();
         if (__state.Pawn == null || !__state.Pawn.Spawned || __state.Pawn.Map == null)
             return;
         if (MirrorSyncRuntime.IsApplyingRemote)
@@ -301,6 +333,135 @@ public static class UniversalPawnTableSync
             ExposableDiffSession.FlushPawnHediffsDiff(
                 mapId, __state.Pawn, __state.Hediffs, __state.IsClient, advanceBaseline: false, detectAddedNonCoreHediffs: false);
         }
+    }
+
+    private readonly struct HeaderSnapState
+    {
+        public readonly List<DoCellCompSnap>? Snaps;
+        public readonly bool SetDropdown;
+        public HeaderSnapState(List<DoCellCompSnap>? snaps, bool setDropdown)
+        {
+            Snaps = snaps;
+            SetDropdown = setDropdown;
+        }
+    }
+
+    private static PawnColumnWorker? _activeHeaderDragWorker;
+
+    internal static bool ShouldSnapshotHeader(
+        Rect headerRect,
+        EventType eventType,
+        Vector2 mousePosition,
+        bool isMouseButtonHeld,
+        bool isDraggingThisHeader)
+    {
+        if (ShouldSnapshotDoCell(headerRect, eventType, mousePosition, isMouseButtonHeld))
+            return true;
+        return isDraggingThisHeader && (eventType is EventType.MouseDrag or EventType.MouseUp || (eventType == EventType.Repaint && isMouseButtonHeld));
+    }
+
+    private static List<DoCellCompSnap>? CaptureTablePawnSnaps(IReadOnlyList<Pawn> pawns, bool isClient, int limit = 128)
+    {
+        int count = Math.Min(pawns.Count, limit);
+        List<DoCellCompSnap>? list = null;
+        for (int i = 0; i < count; i++)
+        {
+            var p = pawns[i];
+            if (p == null || !p.Spawned || p.Map == null) continue;
+            var comps = ExposableDiffSession.CaptureThingComps(p, nonCoreOnly: true);
+            var hediffs = ExposableDiffSession.CapturePawnHediffs(p, nonCoreOnly: true);
+            if (comps.Count > 0 || hediffs.Count > 0)
+                (list ??= new List<DoCellCompSnap>(count)).Add(new DoCellCompSnap(p, comps, hediffs, isClient));
+        }
+        return list;
+    }
+
+    private static void FlushTablePawnSnaps(List<DoCellCompSnap>? snaps)
+    {
+        if (snaps == null || snaps.Count == 0 || MirrorSyncRuntime.IsApplyingRemote) return;
+        for (int i = 0; i < snaps.Count; i++)
+        {
+            var snap = snaps[i];
+            if (snap.Pawn == null || !snap.Pawn.Spawned || snap.Pawn.Map == null) continue;
+            if (snap.IsClient && !MirrorWorldBootstrap.IsCurrentGameMirror) continue;
+            if (!snap.IsClient && !ColonyStateSync.CanBroadcastFromHost) continue;
+            int mapId = snap.Pawn.Map.uniqueID;
+            if (snap.Comps != null)
+            {
+                ExposableDiffSession.FlushThingCompsDiff(
+                    mapId, snap.Pawn, snap.Comps, snap.IsClient, advanceBaseline: false, nonCoreOnlyOnPawn: true);
+            }
+            if (snap.Hediffs != null)
+            {
+                ExposableDiffSession.FlushPawnHediffsDiff(
+                    mapId, snap.Pawn, snap.Hediffs, snap.IsClient, advanceBaseline: false, detectAddedNonCoreHediffs: false);
+            }
+        }
+    }
+
+    private static void ModColumnWorker_DoHeader_Prefix(
+        PawnColumnWorker __instance,
+        Rect __0,
+        PawnTable? __1,
+        out HeaderSnapState __state)
+    {
+        __state = default;
+        if (MirrorSyncRuntime.IsApplyingRemote || __1 == null) return;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        bool isHost = ColonyStateSync.CanBroadcastFromHost;
+        if (!isClient && !isHost) return;
+
+        var ev = Event.current;
+        bool mouseHeld = Input.GetMouseButton(0) || Input.GetMouseButton(1);
+        bool draggingThis = ReferenceEquals(_activeHeaderDragWorker, __instance);
+        if (ev == null || !ShouldSnapshotHeader(__0, ev.type, ev.mousePosition, mouseHeld, draggingThis))
+            return;
+        if (ev.type == EventType.MouseDown && __0.Contains(ev.mousePosition))
+            _activeHeaderDragWorker = __instance;
+
+        var pawns = __1.PawnsListForReading;
+        if (pawns == null || pawns.Count == 0) return;
+
+        GenericITabCompSync.SetActiveDropdownTargets(pawns, 128);
+        __state = new HeaderSnapState(CaptureTablePawnSnaps(pawns, isClient, 128), setDropdown: true);
+    }
+
+    private static void ModColumnWorker_DoHeader_Postfix(PawnColumnWorker __instance, HeaderSnapState __state)
+    {
+        if (ReferenceEquals(_activeHeaderDragWorker, __instance) &&
+            (Event.current?.type == EventType.MouseUp || (!Input.GetMouseButton(0) && !Input.GetMouseButton(1))))
+        {
+            _activeHeaderDragWorker = null;
+        }
+        if (__state.SetDropdown)
+            GenericITabCompSync.ClearActiveDropdownTarget();
+        FlushTablePawnSnaps(__state.Snaps);
+    }
+
+    private static void ModColumnWorker_HeaderClicked_Prefix(PawnTable? __1, out HeaderSnapState __state)
+    {
+        __state = default;
+        if (MirrorSyncRuntime.IsApplyingRemote || __1 == null) return;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        bool isHost = ColonyStateSync.CanBroadcastFromHost;
+        if (!isClient && !isHost) return;
+
+        var ev = Event.current;
+        if (ev == null || (ev.type != EventType.MouseDown && ev.type != EventType.MouseUp))
+            return;
+
+        var pawns = __1.PawnsListForReading;
+        if (pawns == null || pawns.Count == 0) return;
+
+        GenericITabCompSync.SetActiveDropdownTargets(pawns, 128);
+        __state = new HeaderSnapState(CaptureTablePawnSnaps(pawns, isClient, 128), setDropdown: true);
+    }
+
+    private static void ModColumnWorker_HeaderClicked_Postfix(HeaderSnapState __state)
+    {
+        if (__state.SetDropdown)
+            GenericITabCompSync.ClearActiveDropdownTarget();
+        FlushTablePawnSnaps(__state.Snaps);
     }
     private static bool CheckboxWorker_SetValue_Prefix(
         PawnColumnWorker_Checkbox __instance,
@@ -347,7 +508,7 @@ public static class UniversalPawnTableSync
         string workerTypeName = __instance.GetType().FullName ?? __instance.GetType().Name;
 
         ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             mapId,
             0,
             ColonyStateActionKind.UniversalPawnColumnCheckbox,

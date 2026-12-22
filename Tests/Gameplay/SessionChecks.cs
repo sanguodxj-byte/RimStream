@@ -1,4 +1,4 @@
-using RimStream.Gameplay;
+using RimCoop.Gameplay;
 
 internal static class SessionChecks
 {

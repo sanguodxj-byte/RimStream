@@ -1,13 +1,13 @@
 using System.Reflection;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Engine-level ThingFilter synchronizer hooking <see cref="ThingFilterUI.DoThingFilterConfigWindow"/>.
@@ -22,6 +22,8 @@ public static class UniversalFilterRelay
     private static readonly FieldInfo? ListingTreeFilterField =
         typeof(Listing_TreeThingFilter).GetField("filter", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
     private static bool _patched;
+
+    internal static void ResetSessionTracking() => LastFilterHashByKey.Clear();
 
     public static void ApplyAll(Harmony harmony)
     {
@@ -40,6 +42,7 @@ public static class UniversalFilterRelay
     private static void DoThingFilterConfigWindow_Postfix(ThingFilter? filter)
     {
         if (filter == null || MirrorSyncRuntime.IsApplyingRemote) return;
+        if (Current.ProgramState != ProgramState.Playing || Current.Game == null || Current.Root_Play?.uiRoot is not UIRoot_Play) return;
         var ev = Event.current;
         if (ev == null || (ev.type != EventType.MouseUp && ev.type != EventType.Used && ev.type != EventType.KeyUp))
             return;
@@ -47,11 +50,14 @@ public static class UniversalFilterRelay
         bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
         bool isHost = ColonyStateSync.CanBroadcastFromHost;
         if (!isClient && !isHost) return;
+        if (isClient && Sync.CoopPresenceManager.IsLocalSpectator) return;
 
         if (!TryLocateFilterOwner(filter, out int mapId, out int ownerId, out string descriptor))
             return;
-        // IStoreSettingsParent owners (Things & Zones) are already synced via ColonyStateSync.StorageSettings_Changed_Postfix.
-        if (descriptor is "ThingStore" or "ZoneStore")
+        // IStoreSettingsParent owners (Things, ThingComps, Turret gun comps & Zones) are already synced via ColonyStateSync.StorageSettings_Changed_Postfix.
+        if (descriptor is "ThingStore" or "ZoneStore" ||
+            descriptor.StartsWith("CompStore|", StringComparison.Ordinal) ||
+            descriptor.StartsWith("TurretGunCompStore|", StringComparison.Ordinal))
             return;
 
         if (!ThingScribeSerializer.TrySerializeExposable(filter, out string xml))
@@ -71,7 +77,7 @@ public static class UniversalFilterRelay
         else
         {
             ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-                RimStreamSession.HostEpoch, mapId, 0, ColonyStateActionKind.UniversalFilterSync, ownerId, 0, descriptor, xml));
+                RimCoopSession.HostEpoch, mapId, 0, ColonyStateActionKind.UniversalFilterSync, ownerId, 0, descriptor, xml));
         }
     }
 
@@ -109,53 +115,12 @@ public static class UniversalFilterRelay
         mapId = -1;
         ownerId = 0;
         descriptor = string.Empty;
+        if (Current.ProgramState != ProgramState.Playing || Current.Root_Play?.uiRoot is not UIRoot_Play)
+            return false;
 
         // 1. Selected Thing (storage buildings, turrets/shells, pen markers, auto-cut, biosculpters, modded ThingComps)
-        var selThing = Find.Selector?.SingleSelectedThing;
-        if (selThing?.Map != null)
-        {
-            if (selThing is IStoreSettingsParent storeParent &&
-                ReferenceEquals(storeParent.GetStoreSettings()?.filter, target))
-            {
-                mapId = selThing.Map.uniqueID;
-                ownerId = selThing.thingIDNumber;
-                descriptor = "ThingStore";
-                return true;
-            }
-
-            if (TryFindFilterField(selThing, target, out string thingField))
-            {
-                mapId = selThing.Map.uniqueID;
-                ownerId = selThing.thingIDNumber;
-                descriptor = $"ThingField|{thingField}";
-                return true;
-            }
-
-            if (selThing is ThingWithComps twc)
-            {
-                var comps = twc.AllComps;
-                for (int i = 0; i < comps.Count; i++)
-                {
-                    var comp = comps[i];
-                    if (comp == null) continue;
-                    if (comp is IStoreSettingsParent compStore &&
-                        ReferenceEquals(compStore.GetStoreSettings()?.filter, target))
-                    {
-                        mapId = selThing.Map.uniqueID;
-                        ownerId = selThing.thingIDNumber;
-                        descriptor = $"CompStore|{comp.GetType().FullName}";
-                        return true;
-                    }
-                    if (TryFindFilterField(comp, target, out string compField))
-                    {
-                        mapId = selThing.Map.uniqueID;
-                        ownerId = selThing.thingIDNumber;
-                        descriptor = $"CompField|{comp.GetType().FullName}|{compField}";
-                        return true;
-                    }
-                }
-            }
-        }
+        if (TryLocateFilterOnThing(Find.Selector?.SingleSelectedThing, target, out mapId, out ownerId, out descriptor))
+            return true;
 
         // 2. Selected Zone (Stockpile or modded IStoreSettingsParent zone)
         var selZone = Find.Selector?.SelectedZone;
@@ -175,6 +140,97 @@ public static class UniversalFilterRelay
                 ownerId = selZone.ID;
                 descriptor = $"ZoneField|{zoneField}";
                 return true;
+            }
+        }
+
+        // 3. Fallback: scan open Dialog windows' bound Thing/ThingComp (for dialogs opened without map selection)
+        var openWindows = Find.WindowStack?.Windows;
+        if (openWindows != null)
+        {
+            for (int i = openWindows.Count - 1; i >= 0; i--)
+            {
+                var win = openWindows[i];
+                if (win == null || win.layer != WindowLayer.Dialog) continue;
+                var boundThing = UniversalConfigDialogRelay.TryExtractUniqueBoundThingWithComps(win);
+                if (TryLocateFilterOnThing(boundThing, target, out mapId, out ownerId, out descriptor))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryLocateFilterOnThing(Thing? thing, ThingFilter target, out int mapId, out int ownerId, out string descriptor)
+    {
+        mapId = -1;
+        ownerId = 0;
+        descriptor = string.Empty;
+        if (thing?.Map == null) return false;
+
+        if (thing is IStoreSettingsParent storeParent &&
+            ReferenceEquals(storeParent.GetStoreSettings()?.filter, target))
+        {
+            mapId = thing.Map.uniqueID;
+            ownerId = thing.thingIDNumber;
+            descriptor = "ThingStore";
+            return true;
+        }
+
+        if (TryFindFilterField(thing, target, out string thingField))
+        {
+            mapId = thing.Map.uniqueID;
+            ownerId = thing.thingIDNumber;
+            descriptor = $"ThingField|{thingField}";
+            return true;
+        }
+
+        if (thing is ThingWithComps twc)
+        {
+            var comps = twc.AllComps;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var comp = comps[i];
+                if (comp == null) continue;
+                if (comp is IStoreSettingsParent compStore &&
+                    ReferenceEquals(compStore.GetStoreSettings()?.filter, target))
+                {
+                    mapId = thing.Map.uniqueID;
+                    ownerId = thing.thingIDNumber;
+                    descriptor = $"CompStore|{comp.GetType().FullName}";
+                    return true;
+                }
+                if (TryFindFilterField(comp, target, out string compField))
+                {
+                    mapId = thing.Map.uniqueID;
+                    ownerId = thing.thingIDNumber;
+                    descriptor = $"CompField|{comp.GetType().FullName}|{compField}";
+                    return true;
+                }
+            }
+        }
+
+        if (thing is Building_TurretGun turret && turret.gun is ThingWithComps gunTwc)
+        {
+            var gunComps = gunTwc.AllComps;
+            for (int i = 0; i < gunComps.Count; i++)
+            {
+                var comp = gunComps[i];
+                if (comp == null) continue;
+                if (comp is IStoreSettingsParent compStore &&
+                    ReferenceEquals(compStore.GetStoreSettings()?.filter, target))
+                {
+                    mapId = thing.Map.uniqueID;
+                    ownerId = thing.thingIDNumber;
+                    descriptor = $"TurretGunCompStore|{comp.GetType().FullName}";
+                    return true;
+                }
+                if (TryFindFilterField(comp, target, out string compField))
+                {
+                    mapId = thing.Map.uniqueID;
+                    ownerId = thing.thingIDNumber;
+                    descriptor = $"TurretGunCompField|{comp.GetType().FullName}|{compField}";
+                    return true;
+                }
             }
         }
 
@@ -209,6 +265,18 @@ public static class UniversalFilterRelay
                 return comp != null ? ReadFilterField(comp, parts[2]) : null;
             }
 
+            case "TurretGunCompStore" when parts.Length >= 2:
+            {
+                var comp = FindTurretGunComp(map, ownerId, parts[1]);
+                return (comp as IStoreSettingsParent)?.GetStoreSettings()?.filter;
+            }
+
+            case "TurretGunCompField" when parts.Length >= 3:
+            {
+                var comp = FindTurretGunComp(map, ownerId, parts[1]);
+                return comp != null ? ReadFilterField(comp, parts[2]) : null;
+            }
+
             case "ZoneStore":
             {
                 var zone = FindZone(map, ownerId);
@@ -230,6 +298,20 @@ public static class UniversalFilterRelay
     {
         if (ColonyStateSync.FindThingOnMap(map, thingId) is not ThingWithComps twc) return null;
         var comps = twc.AllComps;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            if (comps[i]?.GetType().FullName == compTypeName)
+                return comps[i];
+        }
+        return null;
+    }
+
+    private static ThingComp? FindTurretGunComp(Map map, int turretThingId, string compTypeName)
+    {
+        if (ColonyStateSync.FindThingOnMap(map, turretThingId) is not Building_TurretGun turret ||
+            turret.gun is not ThingWithComps gunTwc)
+            return null;
+        var comps = gunTwc.AllComps;
         for (int i = 0; i < comps.Count; i++)
         {
             if (comps[i]?.GetType().FullName == compTypeName)

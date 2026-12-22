@@ -1,4 +1,4 @@
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 /// <summary>
 /// Item 18: Pure C# bandwidth and performance tuning helpers for large late-game colonies
@@ -6,7 +6,14 @@ namespace RimStream.Sync;
 /// </summary>
 public static class SyncPerfTuning
 {
+    // Soft budgets are checked between complete records. A single callback
+    // can overrun its slice and must never be interrupted inside Scribe.
+    internal const double RefreshBudgetMs = 1.5;
+    internal const double ComponentBudgetMs = 1;
+    internal const int ComponentBatchLimit = 12;
     public const long SubstateCoalesceMs = 150;
+    public const long WorldPawnsSubstateCoalesceMs = 8000;
+    public const long HeavyCasketDirtyScanCooldownMs = 6000;
 
     /// <summary>
     /// Adaptive pose publish interval based on total spawned pawn count

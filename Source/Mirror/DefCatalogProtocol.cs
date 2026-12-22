@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace RimStream.Mirror;
+namespace RimCoop.Mirror;
 
 public enum SurrogateDefKind : byte
 {
@@ -17,6 +17,66 @@ public enum SurrogateDefKind : byte
     Road = 10,
     River = 11,
     TileMutator = 12
+}
+
+public enum DefDegradationReason : byte
+{
+    None = 0,
+    MissingPackage = 1,
+    VersionMismatch = 2,
+    MissingType = 3,
+    CatalogPending = 4,
+    CatalogTruncated = 5,
+    UnverifiedExtension = 6,
+    UnsafeInstantiation = 7
+}
+
+[Flags]
+public enum CatalogTruncationFlags : byte
+{
+    None = 0,
+    EntriesTruncated = 1 << 0,
+    OmittedTruncated = 1 << 1,
+    GridHashesTruncated = 1 << 2,
+    AncestryTruncated = 1 << 3,
+    ExtensionsTruncated = 1 << 4
+}
+
+[Flags]
+public enum MirrorDataDomain : ushort
+{
+    None = 0,
+    EntityCore = 1 << 0,
+    Bills = 1 << 1,
+    StorageFilter = 1 << 2,
+    EquipmentAndInventory = 1 << 3,
+    Health = 1 << 4,
+    JobsAndSkills = 1 << 5,
+    CustomComps = 1 << 6,
+    InspectTabs = 1 << 7,
+    GlobalComponent = 1 << 8,
+    AllWritable = 0xFFFE,
+    All = 0xFFFF
+}
+
+public enum MirrorDisplayMode : byte
+{
+    FullNative = 0,
+    ReadOnlyEntity = 1,
+    VisualPlaceholder = 2,
+    PendingCatalog = 3
+}
+
+public readonly record struct DefCatalogKey(string PackageId, string DefTypeName, string DefName)
+{
+    public string NormalizedPackageId => (PackageId ?? string.Empty).Trim().ToLowerInvariant();
+    public string NormalizedDefTypeName => (DefTypeName ?? string.Empty).Trim();
+    public string NormalizedDefName => (DefName ?? string.Empty).Trim();
+
+    public override string ToString() =>
+        string.IsNullOrEmpty(NormalizedPackageId)
+            ? $"{NormalizedDefTypeName}:{NormalizedDefName}"
+            : $"{NormalizedPackageId}:{NormalizedDefTypeName}:{NormalizedDefName}";
 }
 
 [Flags]
@@ -56,7 +116,34 @@ public readonly record struct SurrogateDefEntry(
     int MaxHitPoints,
     uint ColorRgba,
     ushort Flags,
-    string RelatedDefName);
+    string RelatedDefName,
+    string SourcePackageId = "",
+    string SourcePackageName = "",
+    DefDegradationReason Reason = DefDegradationReason.MissingPackage,
+    string DefTypeName = "")
+{
+    public string EffectiveDefTypeName =>
+        !string.IsNullOrWhiteSpace(DefTypeName) ? DefTypeName : KindToDefaultDefTypeName(Kind);
+
+    public DefCatalogKey Key => new(SourcePackageId, EffectiveDefTypeName, DefName);
+
+    public static string KindToDefaultDefTypeName(SurrogateDefKind kind) => kind switch
+    {
+        SurrogateDefKind.Thing => "ThingDef",
+        SurrogateDefKind.Terrain => "TerrainDef",
+        SurrogateDefKind.PawnKind => "PawnKindDef",
+        SurrogateDefKind.Faction => "FactionDef",
+        SurrogateDefKind.Hediff => "HediffDef",
+        SurrogateDefKind.Color => "ColorDef",
+        SurrogateDefKind.Roof => "RoofDef",
+        SurrogateDefKind.WorldObject => "WorldObjectDef",
+        SurrogateDefKind.Biome => "BiomeDef",
+        SurrogateDefKind.Road => "RoadDef",
+        SurrogateDefKind.River => "RiverDef",
+        SurrogateDefKind.TileMutator => "TileMutatorDef",
+        _ => "Def"
+    };
+}
 
 public readonly record struct GridHashMapping(
     SurrogateDefKind Kind,
@@ -65,7 +152,29 @@ public readonly record struct GridHashMapping(
 
 public readonly record struct ClassAncestryEntry(
     string TypeFullName,
-    IReadOnlyList<string> AncestorFullNames);
+    IReadOnlyList<string> AncestorFullNames,
+    string SourcePackageId = "",
+    DefDegradationReason Reason = DefDegradationReason.MissingPackage);
+
+public readonly record struct OmittedDefRecord(
+    string PackageId,
+    string PackageName,
+    string DefTypeName,
+    string DefName,
+    string Label,
+    DefDegradationReason Reason)
+{
+    public DefCatalogKey Key => new(PackageId, DefTypeName, DefName);
+}
+
+public readonly record struct AffectedDefExtensionRecord(
+    string TargetDefTypeName,
+    string TargetDefName,
+    MirrorDataDomain AffectedDomains,
+    string SourcePackageId,
+    string SourcePackageName,
+    string MemberDetail,
+    DefDegradationReason Reason);
 
 public sealed record DefCatalogPayload(
     long HostEpoch,
@@ -74,21 +183,29 @@ public sealed record DefCatalogPayload(
     IReadOnlyList<SurrogateDefEntry> Entries,
     IReadOnlyList<string> OmittedDefNames,
     IReadOnlyList<GridHashMapping> GridHashTable,
-    IReadOnlyList<ClassAncestryEntry>? HostClassAncestry = null);
+    IReadOnlyList<ClassAncestryEntry>? HostClassAncestry = null,
+    IReadOnlyList<OmittedDefRecord>? OmittedRecords = null,
+    IReadOnlyList<AffectedDefExtensionRecord>? AffectedDefExtensions = null,
+    CatalogTruncationFlags Truncation = CatalogTruncationFlags.None,
+    IReadOnlyList<string>? VersionMismatchModNames = null);
 
 /// <summary>
 /// Bounded binary codec for PacketType.DefCatalogSync (14).
 /// Pure .NET (zero Verse/RimWorld dependency) so MirrorChecks can verify offline.
+/// Supports WireVersion 3 (with per-entry package identity, degradation reason, truncation flags,
+/// structured omitted records, and vanilla Def extensions) and backward-compatible decode of WireVersion 2.
 /// </summary>
 public static class DefCatalogCodec
 {
-    public const byte WireVersion = 2;
+    public const byte LegacyWireVersion = 2;
+    public const byte WireVersion = 3;
     public const int MaxEntries = 65535;
     public const int MaxGridHashes = 65535;
     public const int MaxOmittedNames = 131072;
     public const int MaxMissingMods = 2048;
     public const int MaxClassAncestry = 16384;
     public const int MaxAncestorsPerClass = 16;
+    public const int MaxAffectedExtensions = 32768;
     public const int MaxStringBytes = 512;
 
     public static byte[] Encode(DefCatalogPayload payload)
@@ -107,8 +224,17 @@ public static class DefCatalogCodec
         var ancestry = payload.HostClassAncestry ?? Array.Empty<ClassAncestryEntry>();
         if (ancestry.Count > MaxClassAncestry)
             throw new InvalidDataException($"HostClassAncestry exceeds limit ({MaxClassAncestry}).");
+        var omittedRecords = payload.OmittedRecords ?? Array.Empty<OmittedDefRecord>();
+        if (omittedRecords.Count > MaxOmittedNames)
+            throw new InvalidDataException($"OmittedRecords exceeds limit ({MaxOmittedNames}).");
+        var affectedExts = payload.AffectedDefExtensions ?? Array.Empty<AffectedDefExtensionRecord>();
+        if (affectedExts.Count > MaxAffectedExtensions)
+            throw new InvalidDataException($"AffectedDefExtensions exceeds limit ({MaxAffectedExtensions}).");
+        var versionMismatchMods = payload.VersionMismatchModNames ?? Array.Empty<string>();
+        if (versionMismatchMods.Count > MaxMissingMods)
+            throw new InvalidDataException($"VersionMismatchModNames exceeds limit ({MaxMissingMods}).");
 
-        using var ms = new MemoryStream(1024 + payload.Entries.Count * 48);
+        using var ms = new MemoryStream(1024 + payload.Entries.Count * 64);
         using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
 
         w.Write(WireVersion);
@@ -140,6 +266,10 @@ public static class DefCatalogCodec
             w.Write(e.ColorRgba);
             w.Write(e.Flags);
             WriteString(w, e.RelatedDefName ?? string.Empty);
+            WriteString(w, e.SourcePackageId ?? string.Empty);
+            WriteString(w, e.SourcePackageName ?? string.Empty);
+            w.Write((byte)e.Reason);
+            WriteString(w, e.DefTypeName ?? string.Empty);
         }
 
         w.Write(payload.OmittedDefNames.Count);
@@ -170,6 +300,41 @@ public static class DefCatalogCodec
             {
                 WriteString(w, ancestors[j] ?? string.Empty);
             }
+            WriteString(w, entry.SourcePackageId ?? string.Empty);
+            w.Write((byte)entry.Reason);
+        }
+
+        w.Write((byte)payload.Truncation);
+
+        w.Write((ushort)versionMismatchMods.Count);
+        for (int i = 0; i < versionMismatchMods.Count; i++)
+        {
+            WriteString(w, versionMismatchMods[i] ?? string.Empty);
+        }
+
+        w.Write(omittedRecords.Count);
+        for (int i = 0; i < omittedRecords.Count; i++)
+        {
+            var o = omittedRecords[i];
+            WriteString(w, o.PackageId ?? string.Empty);
+            WriteString(w, o.PackageName ?? string.Empty);
+            WriteString(w, o.DefTypeName ?? string.Empty);
+            WriteString(w, o.DefName ?? string.Empty);
+            WriteString(w, o.Label ?? string.Empty);
+            w.Write((byte)o.Reason);
+        }
+
+        w.Write(affectedExts.Count);
+        for (int i = 0; i < affectedExts.Count; i++)
+        {
+            var ext = affectedExts[i];
+            WriteString(w, ext.TargetDefTypeName ?? string.Empty);
+            WriteString(w, ext.TargetDefName ?? string.Empty);
+            w.Write((ushort)ext.AffectedDomains);
+            WriteString(w, ext.SourcePackageId ?? string.Empty);
+            WriteString(w, ext.SourcePackageName ?? string.Empty);
+            WriteString(w, ext.MemberDetail ?? string.Empty);
+            w.Write((byte)ext.Reason);
         }
 
         w.Flush();
@@ -188,7 +353,8 @@ public static class DefCatalogCodec
             using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
 
             byte ver = r.ReadByte();
-            if (ver != WireVersion) return false;
+            if (ver != WireVersion && ver != LegacyWireVersion) return false;
+            bool isV3 = ver >= WireVersion;
 
             long epoch = r.ReadInt64();
             if (epoch <= 0) return false;
@@ -229,6 +395,21 @@ public static class DefCatalogCodec
                 ushort flags = r.ReadUInt16();
                 if (!TryReadString(r, out string related)) return false;
 
+                string srcPkgId = string.Empty;
+                string srcPkgName = string.Empty;
+                DefDegradationReason reason = DefDegradationReason.MissingPackage;
+                string defTypeName = string.Empty;
+                if (isV3)
+                {
+                    if (!TryReadString(r, out srcPkgId)) return false;
+                    if (!TryReadString(r, out srcPkgName)) return false;
+                    if (ms.Length - ms.Position < 1) return false;
+                    byte reasonByte = r.ReadByte();
+                    if (!Enum.IsDefined(typeof(DefDegradationReason), reasonByte)) return false;
+                    reason = (DefDegradationReason)reasonByte;
+                    if (!TryReadString(r, out defTypeName)) return false;
+                }
+
                 entries.Add(new SurrogateDefEntry(
                     (SurrogateDefKind)kindByte,
                     defName,
@@ -244,7 +425,11 @@ public static class DefCatalogCodec
                     maxHitPoints,
                     colorRgba,
                     flags,
-                    related));
+                    related,
+                    srcPkgId,
+                    srcPkgName,
+                    reason,
+                    defTypeName));
             }
 
             if (ms.Length - ms.Position < 4) return false;
@@ -287,7 +472,81 @@ public static class DefCatalogCodec
                     if (!TryReadString(r, out string ancName) || string.IsNullOrWhiteSpace(ancName)) return false;
                     ancestors[j] = ancName;
                 }
-                ancestryList.Add(new ClassAncestryEntry(typeName, ancestors));
+                string srcPkg = string.Empty;
+                DefDegradationReason reason = DefDegradationReason.MissingPackage;
+                if (isV3)
+                {
+                    if (!TryReadString(r, out srcPkg)) return false;
+                    if (ms.Length - ms.Position < 1) return false;
+                    byte rByte = r.ReadByte();
+                    if (!Enum.IsDefined(typeof(DefDegradationReason), rByte)) return false;
+                    reason = (DefDegradationReason)rByte;
+                }
+                ancestryList.Add(new ClassAncestryEntry(typeName, ancestors, srcPkg, reason));
+            }
+
+            var truncation = CatalogTruncationFlags.None;
+            List<string>? versionMismatchMods = null;
+            List<OmittedDefRecord>? omittedRecords = null;
+            List<AffectedDefExtensionRecord>? affectedExts = null;
+
+            if (isV3)
+            {
+                if (ms.Length - ms.Position < 1 + 2) return false;
+                truncation = (CatalogTruncationFlags)r.ReadByte();
+                if (((byte)truncation & ~0x1F) != 0) return false;
+
+                ushort mismatchCount = r.ReadUInt16();
+                if (mismatchCount > MaxMissingMods) return false;
+                versionMismatchMods = new List<string>(mismatchCount);
+                for (int i = 0; i < mismatchCount; i++)
+                {
+                    if (!TryReadString(r, out string mName)) return false;
+                    versionMismatchMods.Add(mName);
+                }
+
+                if (ms.Length - ms.Position < 4) return false;
+                int omRecCount = r.ReadInt32();
+                if (omRecCount < 0 || omRecCount > MaxOmittedNames) return false;
+                omittedRecords = new List<OmittedDefRecord>(omRecCount);
+                for (int i = 0; i < omRecCount; i++)
+                {
+                    if (!TryReadString(r, out string pkgId)) return false;
+                    if (!TryReadString(r, out string pkgName)) return false;
+                    if (!TryReadString(r, out string defType)) return false;
+                    if (!TryReadString(r, out string defName) || string.IsNullOrWhiteSpace(defName)) return false;
+                    if (!TryReadString(r, out string label)) return false;
+                    if (ms.Length - ms.Position < 1) return false;
+                    byte rByte = r.ReadByte();
+                    if (!Enum.IsDefined(typeof(DefDegradationReason), rByte)) return false;
+                    omittedRecords.Add(new OmittedDefRecord(pkgId, pkgName, defType, defName, label, (DefDegradationReason)rByte));
+                }
+
+                if (ms.Length - ms.Position < 4) return false;
+                int extCount = r.ReadInt32();
+                if (extCount < 0 || extCount > MaxAffectedExtensions) return false;
+                affectedExts = new List<AffectedDefExtensionRecord>(extCount);
+                for (int i = 0; i < extCount; i++)
+                {
+                    if (!TryReadString(r, out string targetType) || string.IsNullOrWhiteSpace(targetType)) return false;
+                    if (!TryReadString(r, out string targetDef) || string.IsNullOrWhiteSpace(targetDef)) return false;
+                    if (ms.Length - ms.Position < 2) return false;
+                    var domains = (MirrorDataDomain)r.ReadUInt16();
+                    if (!TryReadString(r, out string srcPkgId)) return false;
+                    if (!TryReadString(r, out string srcPkgName)) return false;
+                    if (!TryReadString(r, out string detail)) return false;
+                    if (ms.Length - ms.Position < 1) return false;
+                    byte rByte = r.ReadByte();
+                    if (!Enum.IsDefined(typeof(DefDegradationReason), rByte)) return false;
+                    affectedExts.Add(new AffectedDefExtensionRecord(
+                        targetType,
+                        targetDef,
+                        domains,
+                        srcPkgId,
+                        srcPkgName,
+                        detail,
+                        (DefDegradationReason)rByte));
+                }
             }
 
             if (ms.Position != ms.Length) return false;
@@ -299,7 +558,11 @@ public static class DefCatalogCodec
                 entries.AsReadOnly(),
                 omitted.AsReadOnly(),
                 gridHashes.AsReadOnly(),
-                ancestryList.AsReadOnly());
+                ancestryList.AsReadOnly(),
+                omittedRecords?.AsReadOnly(),
+                affectedExts?.AsReadOnly(),
+                truncation,
+                versionMismatchMods?.AsReadOnly());
             return true;
         }
         catch

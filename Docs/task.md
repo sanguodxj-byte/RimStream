@@ -6,6 +6,116 @@
 > **标准 200-Mod 持久化排序档**：[mods_200_profile.xml](profiles/mods_200_profile.xml)（可直接导入 RimWorld / RimSort）｜[可读序号清单](profiles/mods_200_order.txt)｜[结构化清单](profiles/mods_200_manifest.json)｜[再生脚本](../_Work/m4-live-verify/build_200_mod_profile.py)  
 > **协同入口**：所有任务认领、写窗协调与进度汇报统一在 [Round 3 协同开发分配板](task/round3-allocation.md) 与 [待修复项与实机补跑任务清单](task/fix-backlog.md) 进行（M1–M5 与二期通用层历史记录见 [Round 2 分配板](task/round2-allocation.md)）。
 
+<a id="r3-deployed-verification-tasks"></a>
+## Round 4 双端实机回归与批跑验收任务单（已部署 `RimCoop.dll` `2,942,976 B` · SHA-256 `8E4312ACB39E1449118BA4E84B403C28AA3F92315FA2A826C9066D356FB24B9B`）
+
+> **已部署待测基线**：工作区 `D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 与 Steam `D:\Steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll` 已通过 `rimdeploy.py apply` 同步提交并校验一致（大小 **`2,942,976 B`**，SHA-256 **`8E4312ACB39E1449118BA4E84B403C28AA3F92315FA2A826C9066D356FB24B9B`**，静态 `.Patch(` = `235`）。测试会话启动双端前须核验加载哈希与本单一致，全程保持 `1x (Normal)`（非操作期暂停）与隔离配置运行，逐项回填实测证据至 [fix-backlog.md](task/fix-backlog.md#round4-deployed-test-plan-20261222)。
+
+- [ ] **`R3-QA-01` · 离线全套件门禁复核（`8/8` 套件 + 工坊 `--interaction-six`）**：执行 `python Tests/run_offline.py` 与 `UniversalChecks.dll --interaction-six "D:/Steam/steamapps/workshop/content/294100/3846855664/Assemblies/AManaOdyssey.dll"`，确认 `Review_AbortedLoadCannotFreezeSinglePlayer`、`T201_UniversalScribeIlExtraction_*`、`T201_R3UniversalConvergence_*` 及 `SyncChecks`（`259/259`，含 `85e..85g`）全部 **`0` 失败**。
+- [ ] **`R3-QA-02` · `R2-BUG-01` 多轮分块自愈与 0 重载风暴验收（570-Mod `coop_safe_latest.rws`）**：① 客机连续执行 `place_blueprint`、`draft`/`undraft`（`pawnId=889`）及 `SimpleSidearms` 取出/切换武器（覆盖 `RK_Crossbow3013`、`TorchLamp 41654`、`Campfire 41645`、`Stone_Campfire`），随后 `1x` 连续稳态运行 `>= 5 min`；② 通过 `get_diagnostics` 验证 `integrity.snapshotFallbacksTriggered == 0`、无 `RepairBytesExceeded`、无 `EntityRetryExhausted(..., ReferenceDrift)`、客机无 `isMirrorWorldLoading=true` 重载窗；③ 在 `-rimcoop-agent-test` 下依次执行 `test_fault_harness` 五类偏差注入（`comp_value`、`pawn_inventory`、`pawn_health`、`comp_ref`、`missing_thing`），确认超大扇区自动分块在 `1..3` 个 `Reverify` 周期内原位收敛（`repairsConverged` 递增、`snapshotFallbacksTriggered == 0`）。
+- [ ] **`R3-QA-03` · `R2-BUG-02`（`T2-03`）短断线 `32 MiB` 无重载增量恢复验收**：① 客机在 `1x` 推进期执行 `stop_session` -> 等待 `3s` -> `join_room 127.0.0.1:27480`；② 再执行 `test_fault_harness(action="drop_client_socket")` 底层断链自动重连；③ 验证两次恢复全程 `isMirrorWorldLoading == false`（**0 次 `MapInitializing` 全量重载**）、`replay.resumeSucceededCount >= 2`、`replay.lastFallbackReason == "None"`（无 `HistoryGapOrBaselineInvalid` 与 `PostCatchupIntegrityMismatch`），恢复后 `ticksGame`、`send_chat`、`ping_map` 与控制权正常。
+- [ ] **`R3-QA-04` · `R2-BUG-04`（`Catch88`）与 `R2-BUG-05`（`Catch87`）清零及 HAR/加载信号核验**：双端冷启动进入房间 + 执行 `RimCompatBatchRunner` 双端 UI 探索（`ui_explore_host` / `ui_explore_client` >= 140 步）+ `ui_compare_snapshots`；核验 `ui.failures.jsonl` 与 `get_diagnostics` 中 **`ThingScribeSerializer.Things.Catch87 == 0`**、**`ThingScribeSerializer.Things.Catch88 == 0`**、客机冷启动 **`[RimIris] scenario signal refresh failed == 0`**、无 `AlienComp.UpdateColors()` 刷屏。
+- [ ] **`R3-QA-05` · `R2-BUG-03` 镜像未就绪/空地图 `MainTabWindow` 防护验收**：在客机重连追赶或未就绪窗口期尝试触发 `MainTabWindow_Work` / 底部主标签页，确认被 `WindowLifecycleHub` 安全拦截（`worldResyncResets == 0`、无 `MainTabWindow.PostOpen` NRE），且 `Esc` 系统菜单（`MainTabWindow_Menu`）仍可正常呼出。
+- [ ] **`R3-QA-06` · `T3-02` / `T3-03` / `T2-04` / `T2-05` / `ARCH-QA-01` 联机体验与中继审计**：复验 `0ms vs 150ms` RTT 操作预测与双人同格冲突回滚、`Gizmo_Slider`（若有候选建筑/角色则跨帧拖动松手收敛）、`inject_feature_fault`（`component_ongui`/`component_update`/`side_effect_guard`）熔断横幅与自动探测恢复、`ModOperationTracer` 脱敏环、旁观者双端拦截及 `relayMismatches == 0`（辅以随机 5 节点双端配对截图核验后即刻清理）。
+- [ ] **`R3-QA-07` · 通用事务与魔法奥德赛交互验收（`UL-QA-01..03`、`MO-QA-01..07`）**：在含魔法奥德赛功能建筑/军团测试档完成下方 `UL-QA-01..03` 与 `MO-QA-01..07` 双端并发锻造、暂停 `>70s`、双入口收纳召出及 `Inspect mod capabilities` 扫描验收。
+- [ ] **`R3-QA-08` · `T4-08`（`R2-ENV-02`）非对称缺包客机回归**：使用独立 `.verify` 非对称缺包 `ModsConfig.xml`（客机移除 1–2 个非核心内容包）加入 570-Mod 主机，验证缺包只读实体、`PlaceholderMarkerSync (49)` 纯视觉标记、残缺集合禁写保护与退房零残留。
+
+<a id="task5"></a>
+## [Task 5 · 通用层架构与编码任务](task/task5.md)
+
+**待认领 8 项。** 根据启用的 561 个工坊包扫描和源码复核制定，先处理客机可能重复改变世界的路径，再补输入、表现与服务。每项的源码入口、改动文件、实现步骤和验收场景见编号链接。扫描命中仅供排查，开发完成与双端验收分开记录。
+
+| 编码任务 | 优先级 | 具体交付 | 依赖 |
+| --- | --- | --- | --- |
+| [ ] [T5-01 · U1](task/task5.md#t5-01) | P0 | 分析 Update 和 OnGUI 副作用，分离显示与玩法写入 | 先做 |
+| [ ] [T5-02 · U2](task/task5.md#t5-02) | P0 | 统一动画、确认、提前关窗和断线的最终结算 | 01b |
+| [ ] [T5-03 · U3](task/task5.md#t5-03) | P0 | 主机生成资源计划，复核库存与修订，提交后按对象对账 | 可先开发计划，再接 02c |
+| [ ] [T5-04 · U4](task/task5.md#t5-04) | P0 | 统一容器成员、装备、乘员和跨地图转移 | 01～03 |
+| [ ] [T5-05 · U5](task/task5.md#t5-05) | P1 | 动态 Def 依赖排序、替换、退役和引用修复 | 01a、03c |
+| [ ] [T5-06 · U6](task/task5.md#t5-06) | P1 | 自绘 HUD、快捷键与静态字段按操作归属分流 | 01、02，结算接 03 |
+| [ ] [T5-07 · U7](task/task5.md#t5-07) | P1 | 同步持续声源的创建、维护、淡出和清理 | 可独立，通道注册与 08a 串行 |
+| [ ] [T5-08 · U8](task/task5.md#t5-08) | P2 | 扩展临时表现作用域，处理异步服务去重及过期响应 | 01、03 |
+
+从 [T5-01a](task/task5.md#t5-01) 开始，认领前在[协同分配板](task/round3-allocation.md)登记文件。首批复验以跨图转移、同一物品竞争及关窗结算为主，详见[十个模组与验收指标](task/task5.md#task5-acceptance)。
+
+<a id="universal-three-qa"></a>
+## 通用层强化 · 联机复验
+
+[SDK 与能力报告入口](mod-sdk.md#7-多对象事务和运行时状态)。以下项目按 [AGENTS.md](../AGENTS.md) 的部署、双端隔离、日志和随机五节点截图规则执行。记录构建哈希和操作结果，检查完成后清理截图并恢复隔离配置。
+
+- [ ] **UL-QA-01 多对象冲突**。两个控制端从同一容器操作不同成员应均可执行。同一成员交叉收纳、召出、遣散只能有一个占用者。延迟期间切换操作者、暂停超过 65 秒、断线和重连，确认回执、刷新和占用释放各自正确。复测同一法师的锻造和持续能力操作。
+- [ ] **UL-QA-02 临时状态**。观察晚加入、实体先后到达、同 ID 替换、地图组件重建、空帧、断链和换档，检查旧标记及控制按钮消失。用两个不同提供者 ID 复用测试通道，确认不匹配的数据不进入挂接回调。
+- [ ] **UL-QA-03 能力报告**。启用大型模组列表和纯 XML 模组，打开开发者菜单的 Inspect mod capabilities。检查扫描进度、搜索、仅待核查、复制和关闭重开，对照实际日志抽查已注册、候选及待核查项。确认无新增持久文件、无静态字段值泄露、不会持续占用游戏帧。
+
+<a id="mana-interaction-qa"></a>
+## 魔法奥德赛联机交互复审 · 测试任务
+
+适用工坊 `3846855664`（开发对照版本 1.0.5）。[通用接口与离线命令](mod-sdk.md#6-主机事务与临时表现内部适配接口) · [专项检查源码](../Tests/Universal/InteractionSixChecks.cs)。以下复验由测试会话在最新合并版本执行，逐项填写构建哈希、参与端、操作、前后数值和结果。离线通过不勾选双端验收。
+
+| 状态 | 编号 | 操作与通过条件 |
+| --- | --- | --- |
+| [ ] | MO-QA-01 · P1 并发锻造 | 主机和客机同时给同一法师提交不同的同价法术。主机分配 ID，过期草稿不得扣点或覆盖已写配方。刷新后重提，核对两个 ID、名称、法术链、点数。对旧窗口执行删除、双击及回车确认，确认不会误删、重复退款。测试不同 UI 缩放、按下后移出再松开。 |
+| [ ] | MO-QA-02 · P1 暂停与断线 | 收纳或召出后在第 36 或 42 tick 前暂停至少 70 秒，期间再请求同一成员的冲突操作。超时最多提示一次，不应解除占用。恢复后只执行一次，成员只有一个实例。另测发起端断线、重连、目标失效、取消后超过 102 个游戏 tick 可继续操作。 |
+| [ ] | MO-QA-03 · P1 双入口 | 左键选兵和右键军团窗口交叉提交，分别测自身军团和黑旗遗物军团。切图、转交装备、跨容器选人、重复召出、遣散确认与取消。核对容器成员、地图实体、阵营、殖民者栏和操作归属。 |
+| [ ] | MO-QA-04 · P2 动态引用 | 保持锻造窗口有本地草稿，另一端创建或删除法术。检查已学法术、隐藏、自动、冷却、准备中、排队中和持续施法引用，确认中间刷新不会误清除，最终无旧按钮。重连后再创建并立即施法。 |
+| [ ] | MO-QA-05 · P2 失配降级与付款 | 在隔离夹具模拟字段或方法缺失，验证已识别的窗口不会执行本地扣银、删除或遣散，能退出且其他功能正常。正常版本测报价变化、余额不足、连点、观战。对账总银币、通缉和冷却，只允许一次有效付款。 |
+| [ ] | MO-QA-06 · P2 运行时表现 | 持续施法时转向、停止、再施法，旧按钮不得终止新施法。模拟表现先到、同 ID 实体替换、切图、晚加入和重连。对照头顶喊话、感知跟随或原地回退、控制按钮和结束清理，确认不重复、不残留。 |
+| [ ] | MO-QA-07 · 合并回归 | 在统一构建运行八组离线套件及带工坊 DLL 的专项命令，复核 T201 与 T405/T407 在无世界夹具下不抛异常。保留套件退出码与失败名称，另做多人长时间混合操作。 |
+
+实机按 [AGENTS.md](../AGENTS.md) 执行。先核对最终合并产物及测试桥，用 rimdeploy 计划和授权部署，校验 SHA-256。只用隔离双端，随机抽取 5 个节点逐对检查画面，检查后立即清除截图。记录双端 VerseErrors、VerseWarnings、Waylith WARN、launch.log 增量、重复次数和 RimCoop.Status / ModCompat，排除刷屏、卡死和断链，结束恢复两端原配置。
+
+<a id="edge-audit-backlog-20261222"></a>
+## [Phase 55–63 深度边缘排查待修复项（2026-12-22）](task/fix-backlog.md#edge-audit-backlog-20261222)
+
+双端实机与静态只读深度排查（Phase 55–63）累计新增 **22 项待修复缺陷**（`EDGE-01`–`EDGE-22`：3 项 `P1`、17 项 `P2`、2 项 `P3`，全部要求零新增 Harmony 钩子并在 [协同分配板](task/round3-allocation.md) 核对写窗后认领合入）；另 Phase 54–55 的 8 项修复已入工作区代码待统一部署合验。完整逐条文件行号、根因与通用修复方案见 [待修复清单](task/fix-backlog.md#edge-audit-backlog-20261222)。
+
+**EDGE-01～22 均已完成开发并合拢编译（写窗已全部释放）**：`EDGE-01～16` 与 `EDGE-17～22` 已连同 Task 2 / Task 3 / Task 4 全量合拢，修复了 `UniversalChecks` 的 5 项基线问题与全部编译警告；`Source/RimCoop.csproj` 及 `Tests/` 全部 9 个测试工程执行 `dotnet build -c Release -warnaserror --disable-build-servers` 均 **`0W / 0E`**（工作区 `1.7\Assemblies\RimCoop.dll` `2,814,976 B`，SHA-256 `5145D24348C93DAEAB14F7EC3BBA86F52709A76B0E485CE6FB86C58ED8828646`）。遵循开发与测试分离规范，本轮未运行测试、未部署、未启动游戏，已移交独立测试会话统一跑通全套 8 组离线套件与双端实机验收。
+
+## [Task 4 · 兼容模式强化](task/task4.md)
+
+优先保护主机数据。缺模组时保留安全的只读实体，无法实例化时尽量保留地图标记。只禁用受影响的操作，正常内容继续游玩。**`T4-01`～`T4-07` 开发代码与配套测试代码已完成并释放全部开发写窗**（`dev-task4`：Release `-warnaserror` `0W / 0E`，零新增单模组钩子、零第三方模组硬依赖）；**`T4-08` 测试与实机验收作为独立测试任务保持开放**，遵循开发与测试隔离规范，交由独立测试会话统一执行验收。
+
+## [Task 3 · 小团体联机体验优化](task/task3.md)
+
+面向固定好友同时上下线、共同经营一个殖民地的场景。当前活动任务仅为局部状态自愈（`T3-01`）、高频操作预测（`T3-02`）、自动故障隔离（`T3-03`）。`T3-04`～`T3-06` 已按用户请求移除，不再作为待认领任务；任务子文档保留移除前的原文作为设计留档。**`T3-01`～`T3-03` 代码实现、审查缺陷根治与 `Task3ExperienceChecks`（8 组用例）已完成 `0W / 0E` 编译验证并释放全部写窗**（SHA-256 `5145D24348C93DAEAB14F7EC3BBA86F52709A76B0E485CE6FB86C58ED8828646`），离线运行与双端实机验收交由独立测试会话执行。
+
+**Round 3 独立部署与双端实机验收回执（2026-12-22，基线 `B95C634C32D101038CF782C59E599DD78E46CD7C899AAC0C8E630801A3DC9733`，`2,906,112 B`，静态 `.Patch(` = `235`，总评：`PARTIAL / FAIL`，只测不改源码）**：仓库与 Steam `Mods\RimCoop\1.7\Assemblies\RimCoop.dll` SHA-256 一致；离线 `run_offline.py`（`_Work/offline/20261222-092851-048263Z/report.json`）**7/8 PASS，`Universal` FAIL（`382 passed / 2 failed`；总计 `1,308 passed / 2 failed`：`Review_AbortedLoadCannotFreezeSinglePlayer`、`T201_UniversalScribeIlExtraction_And_SymmetricMirrorRenderFaultContainment`）**，`--interaction-six`（`AManaOdyssey.dll`）**`PASS`（20/20）**。双端活体（Host PID `90536` / Client PID `47444`，`-rimcoop-agent-test`，`33` 项工具；磁盘 `-logfile` 未自动生成）：`R2-BUG-01` **`FAIL`**（`unpersistedRuntimeFieldsExcluded=167`，但触发 `snapshotFallbacksTriggered=6, throttled=12`，主因 `RepairBytesExceeded(220492~392305 > 196608)`，客机冷启动仍见 `[RimIris]` 报错）；`R2-BUG-02`（`T2-03`）**`FAIL`**（`stop_session` 报 `HistoryGapOrBaselineInvalid` `40s` 重载、`drop_client_socket` 报 `PostCatchupIntegrityMismatch` `14s` 重载）；`T3-01` 中 `comp_value` **`PASS`**、`pawn_inventory` `PARTIAL`、其余 3 类受 `RepairBytesExceeded` 干扰 **`FAIL`**；`T3-02`（`RTT 0/150ms`）、`T2-04`（`count=3`）、`ARCH-QA-01`（旁观者拒绝与 `relayRegistered=187, 0` 失配）、`T3-03`（`side_effect_guard`）全部 **`PASS`**；`slider_candidates`、`MO-QA-01..06`、`R2-ENV-02`（`T4-08`）标 **`BLOCKED`**。`_Work\r3_shots` 已删除，全局 `ModsConfig.xml` SHA-256 保持 `C5AE714171843FD38D89B74F2E89D27F27290B9167D32B327DFF5F432424CA89` 未改；结束态 `Host`: `PM=10,335.8 MB, verseErrors=7`、`Client`: `PM=10,826.9 MB, verseErrors=4`（重启前长局累计 `481` 条 `AlienComp.UpdateColors()` 异常）。详单见 [fix-backlog.md](task/fix-backlog.md#round2-live-issues-20261222)。
+
+**Round 2 独立部署与实机验收回执（2026-12-22，基线 `F147AB287BA21E1C02ABB5DDB7CDD73C6B878FACEA72BDF505BE6963635376D1`）**：`rimdeploy.py apply` 成功部署并清理 3 份旧 `.bak_pre_*` 备份（仓库与 Steam 侧 SHA-256 一致）。离线报告 `_Work/offline/20261222-074718-255953Z/report.json`：**8/8 套件 PASS（`1,301 passed / 0 failed`）**。`.verify` 双端实机（570 Mod，`1x`）：`T3-02` `PARTIAL`、`T2-03` `PARTIAL / FAIL`、`T3-01`/`T3-03`/`T4-08` `BLOCKED`、`ARCH-QA-01` `PARTIAL`；**新增独立 `OPEN` 问题已写入 [fix-backlog.md](task/fix-backlog.md#round2-live-issues-20261222)**：`R2-BUG-01`（`P1`，客机 `place_blueprint`/`undraft` 后短暂触发镜像重载窗并新增 2 条客机 `verseErrors`）、`R2-BUG-02`（`P1`，`T2-03` 断线重连仍全量重载地图 `142/225`）、`R2-ENV-01`～`R2-ENV-03`（`P2`，测试能力/环境/场景待补）。5 节点成对截图已核验清空，Host `verseErrors` `4->4`，Client `0->2`，`.verify` 进程 `0` 残留，`ModsConfig.xml` SHA-256 未变。
+
+**`T3-01`～`T3-03` 独立测试回执（Round 1 历史，2026-12-22，`FAIL / BLOCKED`）**：基线 `RimCoop.dll`（`2,814,976 B`，SHA-256 `5145D24348C93DAEAB14F7EC3BBA86F52709A76B0E485CE6FB86C58ED8828646`）离线回归 `_Work/offline/20261222-073515-568178Z/report.json` 为 7/8 套件 PASS、`Universal` FAIL（`369 passed, 6 failed`：`Play06`、`M5_ComponentOnGuiCircuitBreaker`、`T202_EdgeGuards`、`EDGE19`、`EDGE05`、`EDGE02_11`）；`Task3ExperienceChecks` 8/8 PASS。`rimdeploy.py plan` 退出 `3`（Steam 侧 3 份旧 `.bak_pre_*` 备份待 `retire`）且离线门禁未过，双端实机验收标注 **`BLOCKED`**。
+
+## [Task 2 · 主客机一致性、断线恢复与模组兼容](task/task2.md)
+
+2026-12-21 新增 8 项待办（`T2-01`～`T2-08`）。已完成全部 8 项代码实现、运行时主链接线（`ModOperationTracer`、`DeclarativeHudAndStaticSync`、组件跨引用大小写重绑）与全工程 `-warnaserror` `0W / 0E` 编译收口并释放全部写窗；完整范围、依赖与待独立测试会话执行的实机验收条件见 [Task 2 任务板](task/task2.md)。
+
+<a id="architecture-followup-20261221"></a>
+## RimCoop 通用层优化后续（2026-12-21）
+
+本轮剩余 **1 项双端验收**（`ARCH-U21`、`ARCH-U22`、`ARCH-U23` 离线开发与 8 套单测已全部完成并释放写窗）。开发认领与写窗见[协同分配板](task/round3-allocation.md#architecture-followup-20261221)，实机结果回填[补跑清单](task/fix-backlog.md#architecture-followup-20261221)。
+
+| 编号 | 优先级与状态 | 工作范围 | 完成条件 |
+|---|---|---|---|
+| ARCH-QA-01 | P1 · 待双端验收 | 验证中继安装与取消、发送失败、跨帧拖动、共享控件和目标预览。 | 按补跑清单逐项记录双端行为、实际部署哈希和日志增量。未覆盖场景单列，离线通过不能代替实机验收。 |
+| ARCH-U21 | P2 · 离线已完成（待实机合验） | 拆分大型同步类。先从 `ColonyStateSync` 分离注册、权威执行和广播，再按同步对象拆分 `HostSyncPublisher`、`ClientSyncApplier`、`ThingScribeSerializer`。 | 已拆分为 15 个职责分片并补齐会话重置与删图队列裁剪，`SyncSplitLifecycleChecks` 5 项回归全过。 |
+| ARCH-U22 | P2 · 离线已完成（待实机合验） | 分类审查空 `catch`。优先检查权威操作、序列化、发送与应用失败，再处理可选反射和视觉回退。 | 已落地 `SyncFaultTracker` 分类累计计数与 10s 限频日志，修复发送失败误报成功与提前提交基线，`ExceptionAuditChecks` 4 项回归全过。 |
+| ARCH-U23 | P2 · 离线已完成（待实机合验） | 盘点 `ModCompatRelayBridge`、`VanillaExpandedCompatBridge` 及视觉适配器中的专用识别逻辑，优先复用通用中继、共享观察器和渲染时钟。 | 已收敛至通用 `ThingSubObject`、`RegisterWindowAction`、共享窗口差分与 `ClientVisualTicker` 时钟（静态 `.Patch(` 维持 `231`），`CompatBridgeAuditChecks` 3 项回归全过。 |
+
+**离线基线**　在 `1,152/1,152` 基线之上合入 `ARCH-U21`、`ARCH-U22`、`ARCH-U23`（工作区 `1.7/Assemblies/RimCoop.dll` SHA-256 `7151F1969ECBF7F9CFE2B73DE09217DB65FA85B813225778ACEE9C4DBED93439`），隔离构建 8 套测试通过 **1,164/1,164**，退出码 0（报告 `_Work/offline/20261221-170145-308163Z/report.json`；历史基线 `_Work/offline/20261221-145559-317284Z-relay-audit/report.json`）。尚未部署覆盖运行中的实机排查环境。
+
+## 架构瘦身与通用化三阶段重构（2026-12-20，待测试会话实机验收）
+
+主机与客机须同步更新部署本版产物。本轮工作区 Release 产物 1.7\Assemblies\RimCoop.dll 的 SHA-256 为 986A837D1AE1A14A3D8F67E8BB3D352F8D5505B2389C2624A952EFB410082803（大小 2,038,272 字节）。尚未执行 rimdeploy 部署与双端实机测试，交由测试会话按项目规范部署并验收。
+
+| 阶段 | 修改文件 | 代码改动内容 | 双端实机验收重点 |
+|---|---|---|---|
+| 阶段 1：消除重复挂钩与冗余初始化 | Source\Commands\UniversalActionRelay.cs、Source\Commands\ColonyStateSync.cs、Source\Commands\GlobalAndDlcDialogSync.cs、Source\Sync\MirrorSyncPatches.cs、Source\Mirror\TolerantMirrorScribePatches.cs、Source\Commands\UniversalGizmoInteractionObserver.cs、Source\Commands\ModCompatRelayBridge.cs、Source\Commands\UniversalConfigDialogRelay.cs | 为 UniversalActionRelay 扩展 afterHostExecute / afterRemoteApply 生命周期回调；合并 Pawn_RoyaltyTracker.SetTitle 等多点重复 Harmony 补丁；清理重复类型定义与重复初始化调用。 | 皇室头衔变更后主客双端头衔、权限与面板刷新一致；全局面板与 Gizmo 拖拽操作无重复触发、无红字及高频黄字。 |
+| 阶段 2：引擎级通用同步能力 | Source\Sync\WorldEventProtocol.cs、Source\Sync\WorldEventSync.cs、Source\Commands\UniversalRelayProtocol.cs、Source\Commands\UniversalActionRelay.cs | 新增 WorldEventKind.PlayLogEntryAdded（8）与 PlayLog.Add 通用增量同步（客机拦截本地杂散写入，主机多态序列化广播，客机按 logID 去重还原，开放 RegisterPlayLogHooks / UnregisterPlayLogHooks）；为 UniversalActionRelay.Register 新增 RelayArgEncoder / RelayArgResolver 按位参数适配器；新增 AsyncRpcRequestEnvelope / AsyncRpcResponseEnvelope 与 RegisterAsyncHostService（频道 rimcoop.async_rpc_req / rimcoop.async_rpc_resp）通用异步主机服务代理。 | 主机新增交互日志实时增量同步至客机且无重复条目；异步主机服务调用的请求回传、失败回落、超时清理与断线重连后状态复位正常。 |
+| 阶段 3a：RimTalk 桥接深度瘦身 | Source\Commands\RimTalkCompatBridge.cs、Source\Commands\UniversalConfigDialogRelay.cs | RimTalkCompatBridge 由 1266 行瘦身至 751 行（减少 515 行），彻底删除 5 条私有频道（rimtalk.utterance、rimtalk.custom_dialogue、rimtalk.persona、rimtalk.persona_smartgen_req、rimtalk.persona_smartgen_resp）、5 套私有二进制编解码结构、私有 HostServiceExchange 队列与 PersonaEditorWindow 轮询监听：角色发言迁入 WorldEventSync.RegisterPlayLogHooks（RT1 伴随元数据）；自定义对话与玩家发言迁入 UniversalActionRelay.Register（保留虚拟玩家映射与 180 KiB 图片附件上限）；人设写入与智能生成分别迁入 UniversalActionRelay.Register 与 RegisterAsyncHostService；UniversalConfigDialogRelay 新增 SyncOpenPawnHediffBaselines，窗口内记忆与人设 Hediff 变更交由通用窗口差分同步。 | 启用 RimTalk 系列模组时：1. 角色发言在双端 PlayLog、气泡与覆盖层一致显示，且热加入保留历史文本；2. 客机发起自定义对话（玩家发言、公告、不超过 180 KiB 附件及超限自动降级纯文本）由主机执行并同步双端；3. 双端修改人设与打开 PersonaEditorWindow 增删记忆时双向同步，不出现打开窗口期间的 Hediff 回声循环；4. 客机点击智能生成人设经通用异步 RPC 由主机执行并正确回填客机界面。 |
+| 阶段 3b：清理冗余单点特判 | Source\Commands\ContainerFishingPortalSync.cs、Source\Commands\UniversalConfigDialogRelay.cs、Source\Commands\ColonyStateSync.cs | 移除 FishingZoneSettings 旧竖线分隔特判解析并清理无用引用，统一收口到通用 ZoneScribe 差异合并路径；统一 PlaySettings.useWorkPriorities 从全局面板发出的路径至 PlaySettingsToggleSync，并确保双端统一下发 Notify_UseWorkPrioritiesChanged。 | 双端调整钓鱼区各项配置（模式、数量、种群占比、暂停阈值）同步一致且不报错；在工作页签或第三方全局面板切换手动优先级开关后，双端所有玩家殖民者工作优先级即时一致切换。 |
+
+本轮离线验证结果：Release 编译启用 warnaserror 零错误零警告（Source\RimCoop.csproj）；运行 Tests\run_offline.py 全 8 组共 1144 项全部 PASS（输出目录 _Work\offline\20261220-161303-162687Z），分别为 Command 39、Gameplay 31、Native 6、Mirror 11、Net 488、Sync 246、UiBridgeTools 15、Universal 308。新增回归测试 Tests\Universal\GenericRelayAndPlayLogChecks.cs（8 项），并同步更新 Tests\Commands\Program.cs（RimTalk_WireCodecs_And_Bounds）与 Tests\Universal\MirrorReferenceChecks.cs。
+
 ## 联机代码审查修复（2026-12-12，协议 v8）
 
 主机与客机需要同时更新。审查中的 9 项 P1 和 7 项 P2 已完成代码修改，双端实机验收待进行。详见 [协议与兼容边界](mod-sdk.md#compat-v8)、[通用回归](../Tests/Universal/ReviewChecks.cs)、[命令回归](../Tests/Commands/Program.cs) 和 [网络回归](../Tests/Net/Program.cs)。

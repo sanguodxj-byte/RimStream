@@ -1,24 +1,48 @@
 using System.Collections;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Unified, declarative method-call forwarding engine for Host-Authoritative Mirror World.
 /// Allows vanilla, DLC, and third-party Mod methods to opt into multiplayer synchronization
-/// in a single <see cref="Register"/> call (or <see cref="RimStreamSyncAttribute"/>) without
+/// in a single <see cref="Register"/> call (or <see cref="RimCoopSyncAttribute"/>) without
 /// adding new protocol enums or hand-written serialization boilerplate.
 /// </summary>
+public delegate bool RelayArgEncoder(int argIndex, object? value, out RelayArgValue encoded, ref int mapId);
+
+public delegate bool RelayArgResolver(
+    int argIndex,
+    in RelayArgValue encoded,
+    Type expectedType,
+    int fallbackMapId,
+    out object? resolved);
+
 public static class UniversalActionRelay
 {
+    public const string ChannelAsyncRpcReq = "rimcoop.async_rpc_req";
+    public const string ChannelAsyncRpcResp = "rimcoop.async_rpc_resp";
+    public const int MaxPendingAsyncRpc = 64;
+    private const long AsyncRpcTimeoutMs = 60_000;
+
+    internal static bool TryRegisterHostOnly(Type type, string methodName, Type[] paramTypes)
+    {
+        var method = AccessTools.Method(type, methodName, paramTypes);
+        return method != null && Register(method, RelayMode.HostOnly);
+    }
+
     private sealed class RegisteredEntry
     {
         public required string Key;
@@ -26,28 +50,94 @@ public static class UniversalActionRelay
         public required RelayMode Mode;
         public Func<object?, RelayArgValue>? CustomTargetEncoder;
         public Func<RelayArgValue, object?>? CustomTargetResolver;
+        public RelayArgEncoder? CustomArgEncoder;
+        public RelayArgResolver? CustomArgResolver;
         public Func<object?, object?[]?, bool>? CallGuard;
+        public Func<object?, object?[]?, Action, bool>? ClientIntercept;
         public Func<object?, object?[]?, bool>? TryDispatchOverride;
+        public Action<object?, object?[]?>? AfterHostExecute;
+        public Action<object?, object?[]?>? AfterRemoteApply;
         public bool BindSelectedPawnSelection;
+        public bool BindMapSelection;
         public bool InjectHostTicksGameLastArg;
     }
 
+    private sealed class AsyncServiceEntry
+    {
+        public required string Key;
+        public required MethodInfo Method;
+        public required Type ResultType;
+        public required Type TcsType;
+        public required PropertyInfo TcsTaskProp;
+        public required MethodInfo TcsTrySetResultMethod;
+        public required PropertyInfo TaskResultProp;
+        public required object? DefaultResult;
+        public Func<object?, RelayArgValue>? CustomTargetEncoder;
+        public Func<RelayArgValue, object?>? CustomTargetResolver;
+        public RelayArgEncoder? CustomArgEncoder;
+        public RelayArgResolver? CustomArgResolver;
+        public Func<object?, object?[]?, bool>? CallGuard;
+        public Func<object?, RelayArgValue>? ResultEncoder;
+        public Func<RelayArgValue, object?>? ResultResolver;
+    }
+
+    private sealed record PendingAsyncCall(AsyncServiceEntry Entry, object Tcs);
+
     private static readonly Dictionary<string, RegisteredEntry> RegistryByKey = new(StringComparer.Ordinal);
     private static readonly Dictionary<MethodBase, RegisteredEntry> RegistryByMethod = new();
-    private static readonly Dictionary<Type, FieldInfo?> PawnFieldCache = new();
-    private static readonly Dictionary<Type, FieldInfo?> WorldObjectFieldCache = new();
-    private static readonly Dictionary<string, Type?> ResolvedTypeCache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, AsyncServiceEntry> AsyncRegistryByKey = new(StringComparer.Ordinal);
+    private static readonly Dictionary<MethodBase, AsyncServiceEntry> AsyncRegistryByMethod = new();
+    private static readonly HostServiceExchange<PendingAsyncCall> AsyncExchange = new(
+        MaxPendingAsyncRpc,
+        AsyncRpcTimeoutMs,
+        static pending => CompleteAsyncTcs(pending.Entry, pending.Tcs, pending.Entry.DefaultResult));
+    private static readonly Dictionary<Type, FieldInfo[]> TrackerOwnerFields = new();
+    private static readonly Dictionary<Type, FieldInfo[]> TrackerSlots = new();
+    private static readonly Dictionary<Type, FieldInfo[]> ThingOrCompOwnerFieldsCache = new();
+    private static readonly Dictionary<Type, FieldInfo[]> SubObjectDiscriminatorFieldsCache = new();
+    private static readonly Dictionary<string, Type> ResolvedTypeCache = new(StringComparer.Ordinal);
     private static readonly HarmonyMethod SharedPrefix =
         new(typeof(UniversalActionRelay), nameof(Universal_Prefix));
     private static readonly HarmonyMethod SharedBoolPrefix =
         new(typeof(UniversalActionRelay), nameof(Universal_BoolPrefix));
     private static readonly HarmonyMethod SharedPostfix =
         new(typeof(UniversalActionRelay), nameof(Universal_Postfix));
+    private static readonly HarmonyMethod SharedAsyncPrefix =
+        new(typeof(UniversalActionRelay), nameof(AsyncHostService_Prefix)) { priority = Priority.First };
 
     private static Harmony? _harmony;
     private static bool _initialized;
 
-    public static int RegisteredCount => RegistryByKey.Count;
+    public static int RegisteredCount => RegistryByKey.Count + AsyncRegistryByKey.Count;
+    internal static int FailedInstallAttempts { get; private set; }
+
+    internal static IEnumerable<(Type? Owner, string Method, bool Installed)> RegistrationDetails()
+    {
+        foreach (var (key, installed) in AuditRegistrations())
+        {
+            MethodBase method = RegistryByKey.TryGetValue(key, out var entry)
+                ? entry.Method : AsyncRegistryByKey[key].Method;
+            yield return (method.DeclaringType, method.Name, installed);
+        }
+    }
+
+    // Only query Harmony on demand, never on the command or rendering hot path.
+    internal static IEnumerable<(string Key, bool Installed)> AuditRegistrations()
+    {
+        foreach (var entry in RegistryByKey.Values)
+        {
+            var patches = Harmony.GetPatchInfo(entry.Method);
+            bool installed = patches != null &&
+                patches.Prefixes.Count(p => p.PatchMethod == PrefixFor(entry).method) == 1 &&
+                patches.Postfixes.Count(p => p.PatchMethod == SharedPostfix.method) == (NeedsPostfix(entry) ? 1 : 0);
+            yield return (entry.Key, installed);
+        }
+        foreach (var entry in AsyncRegistryByKey.Values)
+        {
+            var patches = Harmony.GetPatchInfo(entry.Method);
+            yield return (entry.Key, patches != null && patches.Prefixes.Count(p => p.PatchMethod == SharedAsyncPrefix.method) == 1);
+        }
+    }
 
     public static void Initialize(Harmony harmony)
     {
@@ -55,13 +145,21 @@ public static class UniversalActionRelay
         if (_initialized) return;
         _initialized = true;
 
+        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(ChannelAsyncRpcReq, HandleAsyncRpcRequestOnHost);
+        UniversalIntentRouter.Shared.RegisterCustomModClientHandler(ChannelAsyncRpcResp, HandleAsyncRpcResponseOnClient);
+        RimCoopSession.NetworkPumped += PumpAsyncExchange;
+        CommandSessionBridge.SessionReset += ResetAsyncExchange;
+        RimCoopSession.ClientDisconnected += _ => ResetAsyncExchange();
+
         // Patch any methods registered before Initialize()
-        foreach (var entry in RegistryByKey.Values)
-            PatchEntry(harmony, entry);
+        foreach (var entry in RegistryByKey.Values.ToArray())
+            Install(harmony, entry);
+        foreach (var asyncEntry in AsyncRegistryByKey.Values.ToArray())
+            Install(harmony, asyncEntry);
     }
 
     /// <summary>
-    /// Scans all loaded types in an assembly for <see cref="RimStreamSyncAttribute"/> and registers them.
+    /// Scans all loaded types in an assembly for <see cref="RimCoopSyncAttribute"/> and registers them.
     /// Useful for third-party mods integrating via Item 23 SDK.
     /// </summary>
     public static int RegisterAssemblyAttributes(Assembly assembly)
@@ -77,7 +175,7 @@ public static class UniversalActionRelay
             var methods = types[i].GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly);
             for (int j = 0; j < methods.Length; j++)
             {
-                var attr = methods[j].GetCustomAttribute<RimStreamSyncAttribute>();
+                var attr = methods[j].GetCustomAttribute<RimCoopSyncAttribute>();
                 if (attr != null && Register(methods[j], attr.Mode))
                     count++;
             }
@@ -92,17 +190,21 @@ public static class UniversalActionRelay
         RelayMode mode = RelayMode.HostAndBroadcast,
         Func<object?, RelayArgValue>? customTargetEncoder = null,
         Func<RelayArgValue, object?>? customTargetResolver = null,
-        Func<object?, object?[]?, bool>? callGuard = null)
+        Func<object?, object?[]?, bool>? callGuard = null,
+        Action<object?, object?[]?>? afterHostExecute = null,
+        Action<object?, object?[]?>? afterRemoteApply = null,
+        RelayArgEncoder? customArgEncoder = null,
+        RelayArgResolver? customArgResolver = null)
     {
         MethodBase? method = parameterTypes != null
             ? AccessTools.Method(declaringType, methodName, parameterTypes)
             : AccessTools.Method(declaringType, methodName);
         if (method == null)
         {
-            Log.Warning($"[RimStream.Relay] Could not find method {declaringType.FullName}.{methodName}");
+            Log.Warning($"[RimCoop.Relay] Could not find method {declaringType.FullName}.{methodName}");
             return false;
         }
-        return Register(method, mode, customTargetEncoder, customTargetResolver, callGuard);
+        return Register(method, mode, customTargetEncoder, customTargetResolver, callGuard, afterHostExecute, afterRemoteApply, customArgEncoder, customArgResolver);
     }
 
     public static bool Register(
@@ -110,12 +212,16 @@ public static class UniversalActionRelay
         RelayMode mode = RelayMode.HostAndBroadcast,
         Func<object?, RelayArgValue>? customTargetEncoder = null,
         Func<RelayArgValue, object?>? customTargetResolver = null,
-        Func<object?, object?[]?, bool>? callGuard = null)
+        Func<object?, object?[]?, bool>? callGuard = null,
+        Action<object?, object?[]?>? afterHostExecute = null,
+        Action<object?, object?[]?>? afterRemoteApply = null,
+        RelayArgEncoder? customArgEncoder = null,
+        RelayArgResolver? customArgResolver = null)
     {
         ArgumentNullException.ThrowIfNull(method);
         method = method.GetDeclaredMember();
         string key = UniversalRelayCodec.BuildMethodKey(method);
-        if (RegistryByKey.ContainsKey(key) || LocalEndpoints.ContainsKey(method)) return false;
+        if (RegistryByKey.ContainsKey(key) || AsyncRegistryByKey.ContainsKey(key) || LocalEndpoints.ContainsKey(method)) return false;
 
         var entry = new RegisteredEntry
         {
@@ -124,15 +230,69 @@ public static class UniversalActionRelay
             Mode = mode,
             CustomTargetEncoder = customTargetEncoder,
             CustomTargetResolver = customTargetResolver,
-            CallGuard = callGuard
+            CustomArgEncoder = customArgEncoder,
+            CustomArgResolver = customArgResolver,
+            CallGuard = callGuard,
+            AfterHostExecute = afterHostExecute,
+            AfterRemoteApply = afterRemoteApply
         };
-        RegistryByKey[key] = entry;
-        RegistryByMethod[method] = entry;
+        return AddEntry(entry);
+    }
 
-        if (_harmony != null)
-            PatchEntry(_harmony, entry);
+    public static bool RegisterAsyncHostService(
+        MethodInfo? method,
+        Func<object?, RelayArgValue>? resultEncoder = null,
+        Func<RelayArgValue, object?>? resultResolver = null,
+        Func<object?, object?[]?, bool>? callGuard = null,
+        Func<object?, RelayArgValue>? customTargetEncoder = null,
+        Func<RelayArgValue, object?>? customTargetResolver = null,
+        RelayArgEncoder? customArgEncoder = null,
+        RelayArgResolver? customArgResolver = null)
+    {
+        if (method == null || method.IsAbstract || method.ContainsGenericParameters) return false;
+        var returnType = method.ReturnType;
+        if (!returnType.IsGenericType || returnType.GetGenericTypeDefinition() != typeof(Task<>))
+            return false;
 
-        return true;
+        var declared = method.GetDeclaredMember() as MethodInfo ?? method;
+        string key = UniversalRelayCodec.BuildMethodKey(declared);
+        if (RegistryByKey.ContainsKey(key) || AsyncRegistryByKey.ContainsKey(key) || LocalEndpoints.ContainsKey(declared))
+            return false;
+
+        Type resultType = returnType.GetGenericArguments()[0];
+        Type tcsType = typeof(TaskCompletionSource<>).MakeGenericType(resultType);
+        var tcsTaskProp = tcsType.GetProperty(nameof(TaskCompletionSource<object>.Task));
+        var tcsTrySetResult = tcsType.GetMethod(nameof(TaskCompletionSource<object>.TrySetResult), new[] { resultType });
+        var taskResultProp = returnType.GetProperty(nameof(Task<object>.Result));
+        if (tcsTaskProp == null || tcsTrySetResult == null || taskResultProp == null)
+            return false;
+
+        object? defaultResult = resultType.IsValueType && Nullable.GetUnderlyingType(resultType) == null
+            ? Activator.CreateInstance(resultType)
+            : null;
+
+        var entry = new AsyncServiceEntry
+        {
+            Key = key,
+            Method = declared,
+            ResultType = resultType,
+            TcsType = tcsType,
+            TcsTaskProp = tcsTaskProp,
+            TcsTrySetResultMethod = tcsTrySetResult,
+            TaskResultProp = taskResultProp,
+            DefaultResult = defaultResult,
+            CustomTargetEncoder = customTargetEncoder,
+            CustomTargetResolver = customTargetResolver,
+            CustomArgEncoder = customArgEncoder,
+            CustomArgResolver = customArgResolver,
+            CallGuard = callGuard,
+            ResultEncoder = resultEncoder,
+            ResultResolver = resultResolver
+        };
+        AsyncRegistryByKey[key] = entry;
+        AsyncRegistryByMethod[declared] = entry;
+
+        return _harmony == null || Install(_harmony, entry);
     }
 
     /// <summary>
@@ -149,7 +309,7 @@ public static class UniversalActionRelay
         ArgumentNullException.ThrowIfNull(method);
         method = method.GetDeclaredMember();
         string key = UniversalRelayCodec.BuildMethodKey(method);
-        if (RegistryByKey.ContainsKey(key) || LocalEndpoints.ContainsKey(method)) return false;
+        if (RegistryByKey.ContainsKey(key) || AsyncRegistryByKey.ContainsKey(key) || LocalEndpoints.ContainsKey(method)) return false;
 
         var entry = new RegisteredEntry
         {
@@ -159,13 +319,197 @@ public static class UniversalActionRelay
             BindSelectedPawnSelection = true,
             InjectHostTicksGameLastArg = injectHostTicksGameLastArg
         };
-        RegistryByKey[key] = entry;
-        RegistryByMethod[method] = entry;
+        return AddEntry(entry);
+    }
 
-        if (_harmony != null)
-            PatchEntry(_harmony, entry);
+    public static bool RegisterMapSelectedAction(
+        MethodBase method,
+        RelayMode mode = RelayMode.HostOnly)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        method = method.GetDeclaredMember();
+        string key = UniversalRelayCodec.BuildMethodKey(method);
+        if (RegistryByKey.ContainsKey(key) || AsyncRegistryByKey.ContainsKey(key) || LocalEndpoints.ContainsKey(method)) return false;
 
+        var entry = new RegisteredEntry
+        {
+            Key = key,
+            Method = method,
+            Mode = mode,
+            BindMapSelection = true
+        };
+        return AddEntry(entry);
+    }
+
+    /// <summary>
+    /// ARCH-U23: Registers an instance action method declared on a <see cref="Window"/> hierarchy by
+    /// inspecting the fields read by the method (including base-class fields on derived windows) and
+    /// automatically encoding/reconstructing those fields on the authoritative peer. Fails closed if any
+    /// accessed window field is not wire-encodable.
+    /// </summary>
+    public static bool RegisterWindowAction(
+        MethodInfo? method,
+        RelayMode mode = RelayMode.HostOnly,
+        Func<object?, object?[]?, bool>? callGuard = null)
+    {
+        if (method == null || method.IsStatic || method.IsAbstract || method.ContainsGenericParameters ||
+            method.DeclaringType == null || !typeof(Window).IsAssignableFrom(method.DeclaringType))
+        {
+            return false;
+        }
+
+        if (!TryCollectWindowMethodFields(method, out var stateFields))
+            return false;
+
+        return Register(
+            method,
+            mode,
+            customTargetEncoder: win => EncodeWindowReceiver(win, method.DeclaringType!, stateFields),
+            customTargetResolver: val => ResolveWindowReceiver(val, method.DeclaringType!, stateFields),
+            callGuard: callGuard,
+            afterHostExecute: null,
+            afterRemoteApply: (win, _) => RefreshBoundWindowOwnerThings(win, stateFields));
+    }
+
+    private static bool TryCollectWindowMethodFields(MethodInfo rootMethod, out FieldInfo[] fields)
+    {
+        fields = Array.Empty<FieldInfo>();
+        var declRoot = rootMethod.DeclaringType;
+        if (declRoot == null || rootMethod.GetMethodBody() == null)
+            return false;
+
+        var collected = new List<FieldInfo>();
+        var seenFields = new HashSet<FieldInfo>();
+        var visited = new HashSet<MethodBase> { rootMethod };
+        var queue = new Queue<(MethodInfo Method, int Depth)>();
+        queue.Enqueue((rootMethod, 0));
+
+        while (queue.Count > 0)
+        {
+            var (curMethod, depth) = queue.Dequeue();
+            if (curMethod.GetMethodBody() == null) continue;
+
+            List<CodeInstruction> instructions;
+            try { instructions = PatchProcessor.GetCurrentInstructions(curMethod); }
+            catch { return false; }
+
+            for (int i = 0; i < instructions.Count; i++)
+            {
+                var ins = instructions[i];
+                if ((ins.opcode == OpCodes.Ldfld || ins.opcode == OpCodes.Ldflda) &&
+                    ins.operand is FieldInfo fi &&
+                    !fi.IsStatic &&
+                    fi.DeclaringType != null &&
+                    typeof(Window).IsAssignableFrom(fi.DeclaringType) &&
+                    fi.DeclaringType != typeof(Window) &&
+                    fi.DeclaringType.IsAssignableFrom(declRoot))
+                {
+                    if (!IsWireTypeSupported(fi.FieldType, isTarget: false))
+                        return false;
+                    if (seenFields.Add(fi))
+                        collected.Add(fi);
+                }
+                else if (depth < 2 &&
+                         (ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt) &&
+                         ins.operand is MethodInfo helper &&
+                         !helper.IsGenericMethod &&
+                         helper.DeclaringType != null &&
+                         typeof(Window).IsAssignableFrom(helper.DeclaringType) &&
+                         helper.DeclaringType != typeof(Window) &&
+                         helper.DeclaringType.IsAssignableFrom(declRoot) &&
+                         visited.Add(helper))
+                {
+                    queue.Enqueue((helper, depth + 1));
+                }
+            }
+        }
+
+        if (collected.Count == 0)
+            return false;
+
+        fields = collected.ToArray();
         return true;
+    }
+
+    private static RelayArgValue EncodeWindowReceiver(object? window, Type declaredWindowType, FieldInfo[] stateFields)
+    {
+        if (window == null || !declaredWindowType.IsInstanceOfType(window))
+            return RelayArgValue.NullValue;
+
+        var runtimeType = window.GetType();
+        if (runtimeType.IsAbstract || runtimeType.ContainsGenericParameters || string.IsNullOrEmpty(runtimeType.FullName))
+            return RelayArgValue.NullValue;
+
+        int mapId = Find.CurrentMap?.uniqueID ?? -1;
+        var items = new RelayArgValue[1 + stateFields.Length];
+        items[0] = RelayArgValue.FromString(runtimeType.FullName);
+        for (int i = 0; i < stateFields.Length; i++)
+        {
+            object? val = stateFields[i].GetValue(window);
+            if (val == null && !stateFields[i].FieldType.IsValueType && Nullable.GetUnderlyingType(stateFields[i].FieldType) == null)
+            {
+                // A required entity owner field (e.g. fuel Thing) being null must fail closed.
+                if (typeof(Thing).IsAssignableFrom(stateFields[i].FieldType) ||
+                    typeof(ThingComp).IsAssignableFrom(stateFields[i].FieldType) ||
+                    typeof(WorldObject).IsAssignableFrom(stateFields[i].FieldType))
+                {
+                    return RelayArgValue.NullValue;
+                }
+            }
+            if (!TryEncodeValue(val, out items[1 + i], ref mapId))
+                return RelayArgValue.NullValue;
+        }
+        return RelayArgValue.FromList(typeof(string).FullName!, items);
+    }
+
+    private static object? ResolveWindowReceiver(RelayArgValue encoded, Type declaredWindowType, FieldInfo[] stateFields)
+    {
+        if (encoded.Kind != RelayArgKind.List || encoded.Items == null || encoded.Items.Length != 1 + stateFields.Length)
+            return null;
+        if (encoded.Items[0].Kind != RelayArgKind.String || string.IsNullOrEmpty(encoded.Items[0].StrA))
+            return null;
+
+        var runtimeType = ResolveType(encoded.Items[0].StrA, declaredWindowType);
+        if (runtimeType == null || runtimeType.IsAbstract || runtimeType.ContainsGenericParameters ||
+            !declaredWindowType.IsAssignableFrom(runtimeType))
+        {
+            return null;
+        }
+
+        int fallbackMapId = Find.CurrentMap?.uniqueID ?? -1;
+        var decodedValues = new object?[stateFields.Length];
+        for (int i = 0; i < stateFields.Length; i++)
+        {
+            var ft = stateFields[i].FieldType;
+            if (!TryDecodeValue(encoded.Items[1 + i], ft, fallbackMapId, out decodedValues[i]))
+                return null;
+            if (decodedValues[i] == null &&
+                (typeof(Thing).IsAssignableFrom(ft) ||
+                 typeof(ThingComp).IsAssignableFrom(ft) ||
+                 typeof(WorldObject).IsAssignableFrom(ft)))
+            {
+                return null;
+            }
+        }
+
+        object dialog = RuntimeHelpers.GetUninitializedObject(runtimeType);
+        for (int i = 0; i < stateFields.Length; i++)
+            stateFields[i].SetValue(dialog, decodedValues[i]);
+        return dialog;
+    }
+
+    private static void RefreshBoundWindowOwnerThings(object? window, FieldInfo[] stateFields)
+    {
+        if (window == null || !RimCoopSession.IsHost)
+            return;
+
+        for (int i = 0; i < stateFields.Length; i++)
+        {
+            object? val = stateFields[i].GetValue(window);
+            Thing? owner = val as Thing ?? (val as ThingComp)?.parent;
+            if (owner != null && owner is not Pawn && owner.Spawned && owner.Map != null)
+                MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(owner, owner.Map);
+        }
     }
 
     internal static bool RegisterDispatchOverride(MethodBase method, Func<object?, object?[]?, bool> dispatch)
@@ -176,21 +520,296 @@ public static class UniversalActionRelay
         return true;
     }
 
-    private static void PatchEntry(Harmony harmony, RegisteredEntry entry)
+    internal static bool RegisterClientIntercept(MethodBase method, Func<object?, object?[]?, Action, bool> intercept)
+    {
+        if (!RegistryByMethod.TryGetValue(method.GetDeclaredMember(), out var entry) ||
+            entry.ClientIntercept != null) return false;
+        entry.ClientIntercept = intercept;
+        return true;
+    }
+
+    private static bool AddEntry(RegisteredEntry entry)
+    {
+        if (entry.Method.IsAbstract || entry.Method.ContainsGenericParameters) return false;
+        RegistryByKey.Add(entry.Key, entry);
+        RegistryByMethod.Add(entry.Method, entry);
+        return _harmony == null || Install(_harmony, entry);
+    }
+
+    private static HarmonyMethod PrefixFor(RegisteredEntry entry) =>
+        entry.Method is MethodInfo mi && mi.ReturnType == typeof(bool) ? SharedBoolPrefix : SharedPrefix;
+
+    private static bool NeedsPostfix(RegisteredEntry entry) =>
+        entry.Mode == RelayMode.HostAndBroadcast || entry.AfterHostExecute != null;
+
+    private static bool Install(Harmony harmony, RegisteredEntry entry)
     {
         try
         {
-            var prefix = entry.Method is MethodInfo mi && mi.ReturnType == typeof(bool)
-                ? SharedBoolPrefix
-                : SharedPrefix;
-            harmony.Patch(
-                entry.Method,
-                prefix: prefix,
-                postfix: entry.Mode == RelayMode.HostAndBroadcast ? SharedPostfix : null);
+            harmony.Patch(entry.Method, prefix: PrefixFor(entry), postfix: NeedsPostfix(entry) ? SharedPostfix : null);
+            return true;
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Relay] Failed to patch {entry.Key}: {ex.Message}");
+            RegistryByKey.Remove(entry.Key);
+            RegistryByMethod.Remove(entry.Method);
+            FailedInstallAttempts++;
+            Log.Warning($"[RimCoop.Relay] Failed to patch {entry.Key}: {ex.GetBaseException().Message}");
+            return false;
+        }
+    }
+
+    private static bool Install(Harmony harmony, AsyncServiceEntry entry)
+    {
+        try
+        {
+            harmony.Patch(entry.Method, prefix: SharedAsyncPrefix);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AsyncRegistryByKey.Remove(entry.Key);
+            AsyncRegistryByMethod.Remove(entry.Method);
+            FailedInstallAttempts++;
+            Log.Warning($"[RimCoop.Relay] Failed to patch async host service {entry.Key}: {ex.GetBaseException().Message}");
+            return false;
+        }
+    }
+
+    internal static Action<string, byte[]>? AsyncClientSendOverrideForTest;
+    internal static Action<int, long, string, byte[]>? AsyncHostSendOverrideForTest;
+
+    internal static void PumpAsyncExchange()
+    {
+        AsyncExchange.Expire(RimCoopSession.HostEpoch, Environment.TickCount64);
+        AsyncExchange.Drain(
+            RimCoopSession.IsHost ? RimCoopSession.HostEpoch : 0,
+            static (peer, epoch, data) =>
+            {
+                if (AsyncHostSendOverrideForTest != null)
+                    AsyncHostSendOverrideForTest(peer, epoch, ChannelAsyncRpcResp, data);
+                else
+                    CommandSessionBridge.SendCustomModToPeer(peer, epoch, ChannelAsyncRpcResp, data);
+            });
+    }
+
+    internal static void ResetAsyncExchange() => AsyncExchange.Reset();
+
+    private static void CompleteAsyncTcs(AsyncServiceEntry entry, object tcs, object? value)
+    {
+        try
+        {
+            entry.TcsTrySetResultMethod.Invoke(tcs, new[] { value });
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RimCoop.Relay] Async service completion failed for {entry.Key}: {ex.InnerException?.Message ?? ex.Message}");
+        }
+    }
+
+    private static bool AsyncHostService_Prefix(MethodBase __originalMethod, object? __instance, object?[]? __args, ref object? __result)
+    {
+        if (Scribe.mode != LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+        if (!AsyncRegistryByMethod.TryGetValue(__originalMethod, out var entry))
+            return true;
+
+        object tcs = Activator.CreateInstance(entry.TcsType, TaskCreationOptions.RunContinuationsAsynchronously)!;
+        __result = entry.TcsTaskProp.GetValue(tcs);
+
+        if (CoopPresenceManager.IsLocalSpectator)
+        {
+            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
+            return false;
+        }
+
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady ||
+            RimCoopSession.HostEpoch <= 0 ||
+            !TryBuildEnvelopeCore(
+                entry.Key,
+                entry.Method,
+                RelayMode.HostOnly,
+                bindSelectedPawnSelection: false,
+                bindMapSelection: false,
+                entry.CustomTargetEncoder,
+                entry.CustomArgEncoder,
+                entry.CallGuard,
+                __instance,
+                __args,
+                out var env,
+                out int mapId))
+        {
+            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
+            return false;
+        }
+
+        long epoch = RimCoopSession.HostEpoch;
+        int requestId = AsyncExchange.Begin(new PendingAsyncCall(entry, tcs), epoch, Environment.TickCount64);
+        if (requestId == 0)
+        {
+            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
+            return false;
+        }
+
+        byte[] reqBytes;
+        try
+        {
+            reqBytes = UniversalRelayCodec.EncodeAsyncRequest(new AsyncRpcRequestEnvelope(requestId, mapId, env));
+        }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordCritical(SyncFaultCategory.Serialization, $"UniversalActionRelay.EncodeAsyncRequest.{entry.Key}", ex);
+            AsyncExchange.Take(requestId, epoch, Environment.TickCount64);
+            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
+            return false;
+        }
+
+        if (reqBytes.Length > UniversalIntentProtocol.MaxCustomPayloadBytes)
+        {
+            AsyncExchange.Take(requestId, epoch, Environment.TickCount64);
+            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
+            return false;
+        }
+
+        if (AsyncClientSendOverrideForTest != null)
+        {
+            AsyncClientSendOverrideForTest(ChannelAsyncRpcReq, reqBytes);
+        }
+        else if (!CommandSessionBridge.SendCustomModToHost(ChannelAsyncRpcReq, reqBytes))
+        {
+            AsyncExchange.Take(requestId, epoch, Environment.TickCount64);
+            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
+        }
+        return false;
+    }
+
+    internal static void HandleAsyncRpcRequestOnHost(int peerId, CustomModSyncPayload packet)
+    {
+        if (!RimCoopSession.IsHost) return;
+        long epoch = RimCoopSession.HostEpoch;
+        if (epoch <= 0 || packet.HostEpoch != epoch) return;
+        if (!UniversalRelayCodec.TryDecodeAsyncRequest(packet.Data, out var req)) return;
+
+        if (!AsyncRegistryByKey.TryGetValue(req.Call.MethodKey, out var entry))
+        {
+            EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+            return;
+        }
+
+        if (!TryResolveCallTargetAndArgs(
+                entry.Method,
+                req.Call,
+                req.MapId,
+                entry.CustomTargetResolver,
+                entry.CustomArgResolver,
+                entry.CallGuard,
+                injectHostTicksGameLastArg: false,
+                out object? target,
+                out object?[] resolvedArgs))
+        {
+            EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+            return;
+        }
+
+        Task? task;
+        try
+        {
+            task = entry.Method.Invoke(target, resolvedArgs) as Task;
+        }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordCritical(SyncFaultCategory.AuthoritativeExecution, $"UniversalActionRelay.AsyncInvoke.{entry.Key}", ex);
+            task = null;
+        }
+
+        if (task == null)
+        {
+            EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+            return;
+        }
+
+        task.ContinueWith(completed =>
+        {
+            if (completed.Status != TaskStatus.RanToCompletion)
+            {
+                if (completed.Exception != null)
+                    SyncFaultTracker.RecordCritical(SyncFaultCategory.AuthoritativeExecution, $"UniversalActionRelay.AsyncTask.{entry.Key}", completed.Exception);
+                EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+                return;
+            }
+
+            try
+            {
+                object? rawResult = entry.TaskResultProp.GetValue(completed);
+                RelayArgValue encodedResult;
+                if (rawResult == null)
+                {
+                    encodedResult = RelayArgValue.NullValue;
+                }
+                else if (entry.ResultEncoder != null)
+                {
+                    encodedResult = entry.ResultEncoder(rawResult);
+                }
+                else
+                {
+                    int unusedMapId = req.MapId;
+                    if (!TryEncodeValue(rawResult, out encodedResult, ref unusedMapId))
+                    {
+                        EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+                        return;
+                    }
+                }
+
+                byte[] respBytes = UniversalRelayCodec.EncodeAsyncResponse(
+                    new AsyncRpcResponseEnvelope(req.RequestId, true, encodedResult));
+                if (!AsyncExchange.Enqueue(peerId, epoch, respBytes))
+                    EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordCritical(SyncFaultCategory.Serialization, $"UniversalActionRelay.AsyncResponse.{entry.Key}", ex);
+                EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+            }
+        }, TaskScheduler.Default);
+    }
+
+    private static void EnqueueAsyncFailure(int peerId, long epoch, int requestId)
+    {
+        byte[] respBytes = UniversalRelayCodec.EncodeAsyncResponse(
+            new AsyncRpcResponseEnvelope(requestId, false, RelayArgValue.NullValue));
+        AsyncExchange.Enqueue(peerId, epoch, respBytes);
+    }
+
+    internal static void HandleAsyncRpcResponseOnClient(CustomModSyncPayload packet)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror) return;
+        if (!UniversalRelayCodec.TryDecodeAsyncResponse(packet.Data, out var resp)) return;
+        if (packet.HostEpoch != RimCoopSession.HostEpoch) return;
+        if (AsyncExchange.Take(resp.RequestId, packet.HostEpoch, Environment.TickCount64) is not { } pending)
+            return;
+
+        object? resolved = pending.Entry.DefaultResult;
+        try
+        {
+            if (resp.Success)
+            {
+                if (resp.Result.Kind == RelayArgKind.Null)
+                {
+                    resolved = pending.Entry.DefaultResult;
+                }
+                else if (pending.Entry.ResultResolver != null)
+                {
+                    resolved = pending.Entry.ResultResolver(resp.Result);
+                }
+                else if (TryDecodeValue(resp.Result, pending.Entry.ResultType, Find.CurrentMap?.uniqueID ?? -1, out var decoded))
+                {
+                    resolved = decoded;
+                }
+            }
+        }
+        finally
+        {
+            CompleteAsyncTcs(pending.Entry, pending.Tcs, resolved);
         }
     }
 
@@ -215,7 +834,7 @@ public static class UniversalActionRelay
     {
         if (_harmony == null || method == null || method.IsAbstract || method.ContainsGenericParameters) return false;
         var declared = method.GetDeclaredMember();
-        if (RegistryByMethod.ContainsKey(declared) || !LocalEndpoints.TryAdd(declared, endpoint)) return false;
+        if (RegistryByMethod.ContainsKey(declared) || AsyncRegistryByMethod.ContainsKey(declared) || !LocalEndpoints.TryAdd(declared, endpoint)) return false;
         try
         {
             if (endpoint.Observe != null)
@@ -225,14 +844,17 @@ public static class UniversalActionRelay
                 string handler = endpoint.Suppress ? nameof(AllowLocalService) :
                     method.ReturnType == typeof(void) || method.ReturnType.IsValueType
                     ? nameof(CaptureLocal) : nameof(CaptureLocalResult);
-                _harmony.Patch(declared, prefix: new HarmonyMethod(typeof(UniversalActionRelay), handler));
+                _harmony.Patch(declared, prefix: new HarmonyMethod(typeof(UniversalActionRelay), handler)
+                {
+                    priority = Priority.First
+                });
             }
             return true;
         }
         catch (Exception ex)
         {
             LocalEndpoints.Remove(declared);
-            Log.Warning($"[RimStream.Relay] Could not register {declared}: {ex.Message}");
+            Log.Warning($"[RimCoop.Relay] Could not register {declared}: {ex.Message}");
             return false;
         }
     }
@@ -264,60 +886,98 @@ public static class UniversalActionRelay
 
     // ==================== Unified Harmony Interceptors ====================
 
-    private static bool Universal_Prefix(MethodBase __originalMethod, object? __instance, object?[]? __args)
+    private static bool Universal_Prefix(MethodBase __originalMethod, object? __instance, object?[]? __args, out bool __state) =>
+        Intercept(__originalMethod, __instance, __args, out __state, out _);
+
+    private static bool Universal_BoolPrefix(MethodBase __originalMethod, object? __instance, object?[]? __args, ref bool __result, out bool __state)
     {
-        if (Scribe.mode != LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror)
-            return true;
-        if (!RegistryByMethod.TryGetValue(__originalMethod, out var entry))
-            return true;
-
-        if (!TryBuildEnvelope(entry, __instance, __args, out var env, out int mapId))
-            return false;
-
-        string b64 = UniversalRelayCodec.EncodeEnvelopeToBase64(env);
-        ColonyStateSync.SendClientStateAction(
-            mapId, ColonyStateActionKind.UniversalMethodRelay, 0, (int)entry.Mode, string.Empty, b64);
-        return false;
+        bool run = Intercept(__originalMethod, __instance, __args, out __state, out bool submitted);
+        if (!run) __result = submitted;
+        return run;
     }
 
-    private static bool Universal_BoolPrefix(MethodBase __originalMethod, object? __instance, object?[]? __args, ref bool __result)
+    [ThreadStatic] internal static bool LastClientSubmitSucceeded;
+
+    private static bool Intercept(MethodBase method, object? instance, object?[]? args, out bool broadcast, out bool submitted)
     {
-        if (Scribe.mode != LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror)
-            return true;
-        if (!RegistryByMethod.TryGetValue(__originalMethod, out var entry))
+        broadcast = submitted = false;
+        LastClientSubmitSucceeded = false;
+        if (Scribe.mode != LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote ||
+            !RegistryByMethod.TryGetValue(method, out var entry))
             return true;
 
-        if (!TryBuildEnvelope(entry, __instance, __args, out var env, out int mapId))
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
         {
-            __result = false;
-            return false;
+            broadcast = entry.CallGuard == null || entry.CallGuard(instance, args);
+            return true;
         }
 
-        string b64 = UniversalRelayCodec.EncodeEnvelopeToBase64(env);
-        ColonyStateSync.SendClientStateAction(
-            mapId, ColonyStateActionKind.UniversalMethodRelay, 0, (int)entry.Mode, string.Empty, b64);
-        __result = true;
+        if (entry.ClientIntercept != null && !ConfirmClientCall(entry, instance, args))
+            return false;
+        submitted = SubmitClientCall(entry, instance, args);
         return false;
     }
 
-    private static void Universal_Postfix(MethodBase __originalMethod, object? __instance, object?[]? __args)
+    private static bool ConfirmClientCall(RegisteredEntry entry, object? instance, object?[]? args) =>
+        entry.ClientIntercept!(instance, args, () => SubmitClientCall(entry, instance, args));
+
+    private static bool SubmitClientCall(RegisteredEntry entry, object? instance, object?[]? args)
     {
-        if (Scribe.mode != LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote || !ColonyStateSync.CanBroadcastFromHost)
+        LastClientSubmitSucceeded = false;
+        if (!TryBuildEnvelope(entry, instance, args, out var env, out int mapId)) return false;
+        bool sent = ColonyStateSync.SendClientStateAction(mapId, ColonyStateActionKind.UniversalMethodRelay,
+            0, (int)entry.Mode, string.Empty, UniversalRelayCodec.EncodeEnvelopeToBase64(env));
+        LastClientSubmitSucceeded = sent;
+        return sent;
+    }
+
+    // Harmony still runs postfixes when a different prefix skips the original.
+    // Propagate the outer call's outcome to dispatch so the fallback echo is also suppressed.
+    [ThreadStatic] private static MethodBase? _dispatchMethod;
+    [ThreadStatic] private static bool _dispatchCancelled;
+
+    private static bool InvokeRegistered(RegisteredEntry entry, object? target, object?[] args)
+    {
+        var previous = (_dispatchMethod, _dispatchCancelled);
+        _dispatchMethod = entry.Method;
+        _dispatchCancelled = false;
+        try
+        {
+            entry.Method.Invoke(target, args);
+            return !_dispatchCancelled;
+        }
+        finally
+        {
+            (_dispatchMethod, _dispatchCancelled) = previous;
+        }
+    }
+
+    private static void Universal_Postfix(MethodBase __originalMethod, object? __instance, object?[]? __args, bool __state, bool __runOriginal)
+    {
+        if (_dispatchMethod == __originalMethod) _dispatchCancelled = !__runOriginal;
+        if (!__runOriginal) return;
+        if (Scribe.mode != LoadSaveMode.Inactive)
             return;
-        if (!RegistryByMethod.TryGetValue(__originalMethod, out var entry) || entry.Mode != RelayMode.HostAndBroadcast)
+        if (!RegistryByMethod.TryGetValue(__originalMethod, out var entry))
             return;
 
-        if (!TryBuildEnvelope(entry, __instance, __args, out var env, out int mapId))
+        if (entry.AfterHostExecute != null && RimCoopSession.IsHost)
+            entry.AfterHostExecute(__instance, __args);
+
+        if (!__state || MirrorSyncRuntime.IsApplyingRemote || !ColonyStateSync.CanBroadcastFromHost || entry.Mode != RelayMode.HostAndBroadcast)
+            return;
+
+        if (!TryBuildEnvelope(entry, __instance, __args, out var env, out int mapId, skipCallGuard: true))
             return;
 
         string b64 = UniversalRelayCodec.EncodeEnvelopeToBase64(env);
         ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch, mapId, 0, ColonyStateActionKind.UniversalMethodRelay, 0, (int)entry.Mode, string.Empty, b64));
+            RimCoopSession.HostEpoch, mapId, 0, ColonyStateActionKind.UniversalMethodRelay, 0, (int)entry.Mode, string.Empty, b64));
     }
 
     // ==================== Authoritative Dispatch ====================
 
-    internal static bool TryApplyAction(in ColonyStateActionPayload act, bool isHost)
+    internal static bool TryApplyAction(in ColonyStateActionPayload act, bool isHost, int sourcePeerId = 0)
     {
         if (act.Kind != ColonyStateActionKind.UniversalMethodRelay) return false;
         if (!UniversalRelayCodec.TryDecodeEnvelopeFromBase64(act.XmlPayload, out var env))
@@ -327,58 +987,67 @@ public static class UniversalActionRelay
         if (!isHost && entry.Mode != RelayMode.HostAndBroadcast)
             return true;
 
-        object? target = null;
-        Pawn? contextPawn = null;
+        Thing? contextSelectedThing = null;
         Map? contextMap = null;
+        bool requiresSelectionContext = false;
         if (entry.BindSelectedPawnSelection)
         {
             if (!TryDecodeValue(env.Target, typeof(Pawn), act.MapId, out var decodedPawn) ||
                 decodedPawn is not Pawn p || !p.Spawned || p.Map == null)
                 return false;
-            contextPawn = p;
+            contextSelectedThing = p;
             contextMap = p.Map;
+            requiresSelectionContext = true;
         }
-
-        if (!entry.Method.IsStatic)
+        else if (entry.BindMapSelection)
         {
-            if (entry.CustomTargetResolver != null)
+            if (env.Target.Kind == RelayArgKind.Thing)
             {
-                target = entry.CustomTargetResolver(env.Target);
+                if (!TryDecodeValue(env.Target, typeof(Thing), act.MapId, out var decodedThing) ||
+                    decodedThing is not Thing t || !t.Spawned || t.Map == null)
+                    return false;
+                contextSelectedThing = t;
+                contextMap = t.Map;
+                requiresSelectionContext = true;
             }
-            else if (!TryDecodeValue(env.Target, entry.Method.DeclaringType!, act.MapId, out target))
+            else if (act.MapId >= 0)
             {
-                return false;
+                contextMap = EntityLookup.FindMap(act.MapId);
             }
-            if (target == null) return false;
         }
 
-        var parms = entry.Method.GetParameters();
-        if (env.Args.Length != parms.Length) return false;
-        var resolvedArgs = parms.Length == 0 ? Array.Empty<object?>() : new object?[parms.Length];
-        for (int i = 0; i < parms.Length; i++)
-        {
-            if (!TryDecodeValue(env.Args[i], parms[i].ParameterType, act.MapId, out resolvedArgs[i]))
-                return false;
-        }
-
-        if (entry.InjectHostTicksGameLastArg &&
-            parms.Length > 0 &&
-            parms[^1].ParameterType == typeof(int) &&
-            Find.TickManager != null)
-        {
-            resolvedArgs[^1] = Find.TickManager.TicksGame;
-        }
-
-        if (entry.CallGuard != null && !entry.CallGuard(target, resolvedArgs))
+        if (!TryResolveCallTargetAndArgs(
+                entry.Method,
+                env,
+                act.MapId,
+                entry.CustomTargetResolver,
+                entry.CustomArgResolver,
+                entry.CallGuard,
+                entry.InjectHostTicksGameLastArg,
+                out object? target,
+                out object?[] resolvedArgs))
             return false;
+        if (isHost && sourcePeerId > 0 &&
+            !MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(sourcePeerId, entry.Method, target, resolvedArgs))
+        {
+            return false;
+        }
 
         try
         {
-            using var ctx = contextPawn != null && contextMap != null
-                ? RemoteActionContext.Enter(contextMap, new object[] { contextPawn }) : null;
-            if (contextPawn != null && ctx == null) return false;
-            if (entry.TryDispatchOverride?.Invoke(target, resolvedArgs) != true)
-                entry.Method.Invoke(target, resolvedArgs);
+            object[]? ctxSelection = contextSelectedThing != null
+                ? new object[] { contextSelectedThing }
+                : (entry.BindMapSelection && contextMap != null ? Array.Empty<object>() : null);
+            using var ctx = ctxSelection != null && contextMap != null
+                ? RemoteActionContext.Enter(contextMap, ctxSelection) : null;
+            if (requiresSelectionContext && ctx == null) return false;
+            using var remoteTradeScope = ColonyStateSync.EnterRemoteTradeOrderScope(isHost ? sourcePeerId : 0);
+            if (isHost && sourcePeerId > 0)
+                ColonyStateSync.TrackPendingRemoteWorldTradeFromAction(target, resolvedArgs, sourcePeerId);
+            if (entry.TryDispatchOverride?.Invoke(target, resolvedArgs) != true &&
+                !InvokeRegistered(entry, target, resolvedArgs))
+                return false;
+            entry.AfterRemoteApply?.Invoke(target, resolvedArgs);
             if (isHost)
             {
                 if (target is Caravan_PathFollower && entry.Method.Name == "set_Paused")
@@ -411,12 +1080,20 @@ public static class UniversalActionRelay
                 {
                     MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(compParent, compParent.Map);
                 }
+                else if (contextSelectedThing != null && contextSelectedThing is not Pawn && contextSelectedThing.Spawned && contextSelectedThing.Map != null)
+                {
+                    MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(contextSelectedThing, contextSelectedThing.Map);
+                }
+                else
+                {
+                    NotifyThingSubObjectOwnerRefreshed(env, act.MapId);
+                }
             }
             return true;
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Relay] Invoke failed for {entry.Key}: {ex.InnerException?.Message ?? ex.Message}");
+            Log.Warning($"[RimCoop.Relay] Invoke failed for {entry.Key}: {ex.InnerException?.Message ?? ex.Message}");
             return false;
         }
     }
@@ -424,29 +1101,64 @@ public static class UniversalActionRelay
     // ==================== Generic Value Encoder / Resolver ====================
 
     private static bool TryBuildEnvelope(
-        RegisteredEntry entry, object? instance, object?[]? args, out RelayCallEnvelope env, out int mapId)
+        RegisteredEntry entry, object? instance, object?[]? args, out RelayCallEnvelope env, out int mapId, bool skipCallGuard = false) =>
+        TryBuildEnvelopeCore(
+            entry.Key,
+            entry.Method,
+            entry.Mode,
+            entry.BindSelectedPawnSelection,
+            entry.BindMapSelection,
+            entry.CustomTargetEncoder,
+            entry.CustomArgEncoder,
+            skipCallGuard ? null : entry.CallGuard,
+            instance,
+            args,
+            out env,
+            out mapId);
+
+    private static bool TryBuildEnvelopeCore(
+        string key,
+        MethodBase method,
+        RelayMode mode,
+        bool bindSelectedPawnSelection,
+        bool bindMapSelection,
+        Func<object?, RelayArgValue>? customTargetEncoder,
+        RelayArgEncoder? customArgEncoder,
+        Func<object?, object?[]?, bool>? callGuard,
+        object? instance,
+        object?[]? args,
+        out RelayCallEnvelope env,
+        out int mapId)
     {
         env = default;
         mapId = Find.CurrentMap?.uniqueID ?? -1;
 
-        if (entry.CallGuard != null && !entry.CallGuard(instance, args))
+        if (callGuard != null && !callGuard(instance, args))
             return false;
 
         RelayArgValue targetVal = RelayArgValue.NullValue;
-        if (entry.BindSelectedPawnSelection)
+        if (bindSelectedPawnSelection)
         {
             if (Find.Selector?.SingleSelectedThing is not Pawn selPawn || !selPawn.Spawned || selPawn.Map == null)
                 return false;
             mapId = selPawn.Map.uniqueID;
             targetVal = RelayArgValue.FromThing(mapId, selPawn.thingIDNumber);
         }
-        else if (!entry.Method.IsStatic)
+        else if (bindMapSelection)
         {
-            if (entry.CustomTargetEncoder != null)
+            if (Find.Selector?.SingleSelectedThing is { Spawned: true, Map: not null } selThing)
             {
-                targetVal = entry.CustomTargetEncoder(instance);
+                mapId = selThing.Map.uniqueID;
+                targetVal = RelayArgValue.FromThing(mapId, selThing.thingIDNumber);
             }
-            else if (!TryEncodeValue(instance, out targetVal, ref mapId))
+        }
+        else if (!method.IsStatic)
+        {
+            if (customTargetEncoder != null)
+            {
+                targetVal = customTargetEncoder(instance);
+            }
+            else if (!TryEncodeReceiver(instance, out targetVal, ref mapId))
             {
                 return false;
             }
@@ -456,11 +1168,83 @@ public static class UniversalActionRelay
         var encodedArgs = argc == 0 ? Array.Empty<RelayArgValue>() : new RelayArgValue[argc];
         for (int i = 0; i < argc; i++)
         {
+            if (customArgEncoder != null && customArgEncoder(i, args![i], out encodedArgs[i], ref mapId))
+                continue;
             if (!TryEncodeValue(args![i], out encodedArgs[i], ref mapId))
                 return false;
         }
 
-        env = new RelayCallEnvelope(entry.Key, entry.Mode, targetVal, encodedArgs);
+        if (bindMapSelection && targetVal.Kind == RelayArgKind.Null && mapId < 0)
+            return false;
+
+        env = new RelayCallEnvelope(key, mode, targetVal, encodedArgs);
+        return true;
+    }
+
+    private static bool TryResolveCallTargetAndArgs(
+        MethodBase method,
+        in RelayCallEnvelope env,
+        int mapId,
+        Func<RelayArgValue, object?>? customTargetResolver,
+        RelayArgResolver? customArgResolver,
+        Func<object?, object?[]?, bool>? callGuard,
+        bool injectHostTicksGameLastArg,
+        out object? target,
+        out object?[] resolvedArgs)
+    {
+        target = null;
+        resolvedArgs = Array.Empty<object?>();
+
+        if (!method.IsStatic)
+        {
+            if (customTargetResolver != null)
+            {
+                target = customTargetResolver(env.Target);
+            }
+            else if (env.Target.Kind == RelayArgKind.ExposableXml ||
+                     !TryDecodeValue(env.Target, method.DeclaringType!, mapId, out target))
+            {
+                return false;
+            }
+            if (target == null) return false;
+        }
+
+        var parms = method.GetParameters();
+        if (env.Args.Length != parms.Length) return false;
+        resolvedArgs = parms.Length == 0 ? Array.Empty<object?>() : new object?[parms.Length];
+        for (int i = 0; i < parms.Length; i++)
+        {
+            if (customArgResolver != null &&
+                customArgResolver(i, env.Args[i], parms[i].ParameterType, mapId, out resolvedArgs[i]))
+            {
+                if (resolvedArgs[i] == null)
+                {
+                    var expected = parms[i].ParameterType;
+                    if (expected.IsValueType && Nullable.GetUnderlyingType(expected) == null)
+                        return false;
+                }
+                else if (!parms[i].ParameterType.IsInstanceOfType(resolvedArgs[i]))
+                {
+                    return false;
+                }
+                continue;
+            }
+
+            if (!TryDecodeValue(env.Args[i], parms[i].ParameterType, mapId, out resolvedArgs[i]))
+                return false;
+        }
+
+        if (injectHostTicksGameLastArg &&
+            parms.Length > 0 &&
+            parms[^1].ParameterType == typeof(int) &&
+            Find.TickManager != null)
+        {
+            resolvedArgs[^1] = Find.TickManager.TicksGame;
+        }
+
+        if (callGuard != null && !callGuard(target, resolvedArgs))
+            return false;
+
         return true;
     }
 
@@ -547,7 +1331,15 @@ public static class UniversalActionRelay
         return match;
     }
 
-    public static bool TryEncodeValue(object? val, out RelayArgValue encoded, ref int mapId)
+    // XML is a by-value argument. Invoking a method or writing a watched field on
+    // a deserialized copy would succeed without ever changing the host's object.
+    internal static bool TryEncodeReceiver(object? receiver, out RelayArgValue encoded, ref int mapId) =>
+        TryEncodeCore(receiver, out encoded, ref mapId, allowXml: false, depth: 0) && encoded.Kind != RelayArgKind.Null;
+
+    public static bool TryEncodeValue(object? val, out RelayArgValue encoded, ref int mapId) =>
+        TryEncodeCore(val, out encoded, ref mapId, allowXml: true, depth: 0);
+
+    private static bool TryEncodeCore(object? val, out RelayArgValue encoded, ref int mapId, bool allowXml, int depth)
     {
         encoded = RelayArgValue.NullValue;
         if (val == null) return true;
@@ -560,7 +1352,13 @@ public static class UniversalActionRelay
             case float f: encoded = RelayArgValue.FromFloat(f); return true;
             case double d: encoded = RelayArgValue.FromDouble(d); return true;
             case string s: encoded = RelayArgValue.FromString(s); return true;
-            case Enum e: encoded = RelayArgValue.FromEnum(e.GetType().FullName!, Convert.ToInt64(e)); return true;
+            case Enum e:
+            {
+                // The signed wire field carries the full bit pattern of ulong flags.
+                long bits = e.GetTypeCode() == TypeCode.UInt64 ? unchecked((long)Convert.ToUInt64(e)) : Convert.ToInt64(e);
+                encoded = RelayArgValue.FromEnum(e.GetType().FullName!, bits);
+                return true;
+            }
             case Def def: encoded = RelayArgValue.FromDef(def.GetType().FullName!, def.defName); return true;
             case Thing thing:
             {
@@ -655,12 +1453,16 @@ public static class UniversalActionRelay
                 encoded = RelayArgValue.FromMapComponent(mapId, key);
                 return true;
             }
-            case Bill bill when bill.billStack?.billGiver is Thing billThing:
+            case Bill bill:
             {
+                if (bill.billStack?.billGiver is not Thing billThing || bill.billStack.billGiver.BillStack != bill.billStack)
+                    return false;
+                int idx = bill.billStack.Bills.IndexOf(bill);
+                int id = GetBillLoadId(bill);
+                if (idx < 0 || !ReferenceEquals(ResolveBill(bill.billStack, idx, id), bill)) return false;
                 int m = billThing.MapHeld?.uniqueID ?? mapId;
                 if (m >= 0) mapId = m;
-                int idx = bill.billStack.Bills?.IndexOf(bill) ?? -1;
-                encoded = RelayArgValue.FromBill(m, billThing.thingIDNumber, idx, GetBillLoadId(bill));
+                encoded = RelayArgValue.FromBill(m, billThing.thingIDNumber, idx, id);
                 return true;
             }
             case PlanetTile pt:
@@ -746,27 +1548,13 @@ public static class UniversalActionRelay
 
         // Generic List<T> and 1D T[] arrays
         var type = val.GetType();
-        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>) && val is IList list)
+        if (val is IList list && CollectionElement(type) is { } elemType)
         {
-            if (list.Count > UniversalRelayCodec.MaxListItems) return false;
-            var elemType = type.GetGenericArguments()[0];
+            if (depth >= UniversalRelayCodec.MaxNestingDepth || list.Count > UniversalRelayCodec.MaxListItems) return false;
             var items = new RelayArgValue[list.Count];
             for (int i = 0; i < list.Count; i++)
             {
-                if (!TryEncodeValue(list[i], out items[i], ref mapId))
-                    return false;
-            }
-            encoded = RelayArgValue.FromList(elemType.FullName!, items);
-            return true;
-        }
-        if (type.IsArray && type.GetArrayRank() == 1 && val is Array arr)
-        {
-            if (arr.Length > UniversalRelayCodec.MaxListItems) return false;
-            var elemType = type.GetElementType()!;
-            var items = new RelayArgValue[arr.Length];
-            for (int i = 0; i < arr.Length; i++)
-            {
-                if (!TryEncodeValue(arr.GetValue(i), out items[i], ref mapId))
+                if (!TryEncodeCore(list[i], out items[i], ref mapId, allowXml, depth + 1))
                     return false;
             }
             encoded = RelayArgValue.FromList(elemType.FullName!, items);
@@ -791,24 +1579,34 @@ public static class UniversalActionRelay
             }
         }
 
-        // Pawn sub-trackers (Pawn_MindState, Pawn_StyleTracker, Pawn_TrainingTracker, etc.)
-        if (TryGetOwnerPawn(val, out var ownerPawn) && ownerPawn != null)
+        // A reference to a pawn or world object can also be a destination or a
+        // subject of a value argument. Only a unique back-reference proves ownership.
+        foreach (var ownerField in GetTrackerOwnerFields(type))
         {
-            int m = ownerPawn.MapHeld?.uniqueID ?? mapId;
-            if (m >= 0) mapId = m;
-            encoded = RelayArgValue.FromPawnTracker(m, ownerPawn.thingIDNumber, type.FullName!);
+            var owner = ownerField.GetValue(val);
+            if (owner == null || !ReferenceEquals(FindTrackerOnObject(owner, type.FullName!), val)) continue;
+            if (owner is Pawn pawn)
+            {
+                int m = pawn.MapHeld?.uniqueID ?? mapId;
+                if (m >= 0) mapId = m;
+                encoded = RelayArgValue.FromPawnTracker(m, pawn.thingIDNumber, type.FullName!);
+            }
+            else
+            {
+                encoded = RelayArgValue.FromWorldObjectTracker(((WorldObject)owner).ID, type.FullName!);
+            }
             return true;
         }
 
-        // WorldObject sub-trackers (Caravan_PathFollower, Vehicles.World.VehicleCaravan_PathFollower, etc.)
-        if (TryGetOwnerWorldObject(val, out var ownerWo) && ownerWo != null)
+        // M5: Generic Thing/ThingComp-owned live sub-objects (e.g. SubTurret / module / mount stored on a Thing or ThingComp)
+        // Must run BEFORE the ExposableXml fallback so live Host instances are mutated in-place instead of detached clones.
+        if (IsThingSubObjectCandidateType(type) && TryEncodeThingSubObject(val, out encoded, ref mapId))
         {
-            encoded = RelayArgValue.FromWorldObjectTracker(ownerWo.ID, type.FullName!);
             return true;
         }
 
         // Fallback: any IExposable via Scribe XML (use polymorphic Scribe_Deep for abstract-hierarchy subtypes)
-        if (val is IExposable exp)
+        if (allowXml && val is IExposable exp && CanConstructXmlValue(type))
         {
             if (type.BaseType != null && type.BaseType.IsAbstract &&
                 ThingScribeSerializer.TrySerializeDeepExposable(exp, out string deepXml))
@@ -829,10 +1627,18 @@ public static class UniversalActionRelay
     public static bool TryDecodeValue(in RelayArgValue v, Type expectedType, int fallbackMapId, out object? result)
     {
         result = null;
-        if (v.Kind == RelayArgKind.Null) return true;
+        var underlying = Nullable.GetUnderlyingType(expectedType);
+        if (v.Kind == RelayArgKind.Null) return !expectedType.IsValueType || underlying != null;
+        var type = underlying ?? expectedType;
+        if (!TryResolveValue(v, type, fallbackMapId, out var value) || !type.IsInstanceOfType(value))
+            return false;
+        result = value;
+        return true;
+    }
 
-        var nonNullType = Nullable.GetUnderlyingType(expectedType) ?? expectedType;
-
+    private static bool TryResolveValue(in RelayArgValue v, Type nonNullType, int fallbackMapId, out object? result)
+    {
+        result = null;
         switch (v.Kind)
         {
             case RelayArgKind.Bool:
@@ -863,7 +1669,7 @@ public static class UniversalActionRelay
             case RelayArgKind.Def:
             {
                 var defType = ResolveType(v.StrA, nonNullType);
-                if (defType == null) return false;
+                if (defType == null || !typeof(Def).IsAssignableFrom(defType)) return false;
                 result = GenDefDatabase.GetDefSilentFail(defType, v.StrB);
                 return result != null;
             }
@@ -885,6 +1691,11 @@ public static class UniversalActionRelay
                     HeldTargetKind.Component when held is ThingWithComps owner => ComponentIdentity.Resolve(owner, v.StrB),
                     _ => null
                 };
+                return result != null && nonNullType.IsInstanceOfType(result);
+            }
+            case RelayArgKind.ThingSubObject:
+            {
+                result = ResolveThingSubObject(v, nonNullType, fallbackMapId);
                 return result != null && nonNullType.IsInstanceOfType(result);
             }
             case RelayArgKind.ThingComp:
@@ -988,18 +1799,11 @@ public static class UniversalActionRelay
                 int m = v.IntA >= 0 ? v.IntA : fallbackMapId;
                 var map = ColonyStateSync.FindMap(m);
                 if (map == null || ColonyStateSync.FindThingOnMap(map, v.IntB) is not IBillGiver giver) return false;
-                var bills = giver.BillStack?.Bills;
-                if (bills == null || bills.Count == 0) return false;
-                for (int i = 0; i < bills.Count; i++)
-                {
-                    if (bills[i] != null && v.IntD >= 0 && GetBillLoadId(bills[i]) == v.IntD) { result = bills[i]; return true; }
-                }
-                if (v.IntC >= 0 && v.IntC < bills.Count && bills[v.IntC] != null)
-                {
-                    result = bills[v.IntC];
-                    return true;
-                }
-                return false;
+                if (giver.BillStack is not { } stack || !ReferenceEquals(stack.billGiver, giver)) return false;
+                var bill = ResolveBill(stack, v.IntC, v.IntD);
+                if (bill == null || !nonNullType.IsInstanceOfType(bill)) return false;
+                result = bill;
+                return true;
             }
             case RelayArgKind.Policy:
             {
@@ -1016,12 +1820,13 @@ public static class UniversalActionRelay
                 return matched != null;
             }
             case RelayArgKind.WorldObjectTracker:
+            case RelayArgKind.PawnTracker:
             {
-                var wo = EntityLookup.FindUniqueWorldObject(v.IntA);
-                if (wo == null) return false;
-                var trackerType = ResolveType(v.StrA, nonNullType);
-                if (trackerType == null || trackerType == typeof(object) || trackerType.FullName != v.StrA) return false;
-                var tracker = FindTrackerOnObject(wo, trackerType);
+                object? owner = v.Kind == RelayArgKind.WorldObjectTracker
+                    ? EntityLookup.FindUniqueWorldObject(v.IntA)
+                    : FindThingOrWorldPawn(v.IntA >= 0 ? v.IntA : fallbackMapId, v.IntB) as Pawn;
+                if (owner == null || string.IsNullOrEmpty(v.StrA)) return false;
+                var tracker = FindTrackerOnObject(owner, v.StrA);
                 if (tracker == null || !nonNullType.IsInstanceOfType(tracker)) return false;
                 result = tracker;
                 return true;
@@ -1029,15 +1834,6 @@ public static class UniversalActionRelay
             case RelayArgKind.PlanetTile:
                 result = new PlanetTile(v.IntA, v.IntB);
                 return true;
-            case RelayArgKind.PawnTracker:
-            {
-                var pawn = FindThingOrWorldPawn(v.IntA >= 0 ? v.IntA : fallbackMapId, v.IntB) as Pawn;
-                if (pawn == null) return false;
-                var trackerType = ResolveType(v.StrA, nonNullType);
-                if (trackerType == null || trackerType == typeof(object)) return false;
-                result = FindTrackerOnObject(pawn, trackerType);
-                return result != null;
-            }
             case RelayArgKind.Gene:
             case RelayArgKind.HediffComp:
             case RelayArgKind.AbilityComp:
@@ -1119,16 +1915,11 @@ public static class UniversalActionRelay
             }
             case RelayArgKind.List:
             {
-                bool wantArray = nonNullType.IsArray && nonNullType.GetArrayRank() == 1;
-                Type? elemFallback = wantArray
-                    ? nonNullType.GetElementType()
-                    : (nonNullType.IsGenericType && nonNullType.GetGenericTypeDefinition() == typeof(List<>)
-                        ? nonNullType.GetGenericArguments()[0]
-                        : null);
-                var elemType = ResolveType(v.StrA, elemFallback);
-                if (elemType == null) return false;
+                var elemType = ResolveType(v.StrA, CollectionElement(nonNullType));
+                if (elemType == null || elemType == typeof(void) || elemType.IsByRefLike ||
+                    elemType.IsPointer || elemType.IsByRef || elemType.ContainsGenericParameters) return false;
                 var items = v.Items ?? Array.Empty<RelayArgValue>();
-                if (wantArray)
+                if (nonNullType.IsSZArray)
                 {
                     var arr = Array.CreateInstance(elemType, items.Length);
                     for (int i = 0; i < items.Length; i++)
@@ -1153,21 +1944,24 @@ public static class UniversalActionRelay
             }
             case RelayArgKind.ExposableXml:
             {
+                var expType = ResolveType(v.StrA, nonNullType);
+                if (expType == null || !typeof(IExposable).IsAssignableFrom(expType) || !CanConstructXmlValue(expType))
+                    return false;
                 var map = ColonyStateSync.FindMap(fallbackMapId);
                 if (v.StrB.StartsWith("DEEP:", StringComparison.Ordinal))
                 {
                     string deepXml = v.StrB.Substring(5);
                     if (!ThingScribeSerializer.TryDeserializeDeepExposable<IExposable>(deepXml, map, out var deepExp) || deepExp == null)
                         return false;
-                    if (nonNullType != typeof(object) && !nonNullType.IsInstanceOfType(deepExp))
-                        return false;
+                    if (deepExp.GetType() != expType) return false;
                     result = deepExp;
                     return true;
                 }
 
-                var expType = ResolveType(v.StrA, nonNullType);
-                if (expType == null || expType.IsAbstract || expType.IsInterface) return false;
-                if (Activator.CreateInstance(expType, nonPublic: true) is not IExposable exp) return false;
+                IExposable? exp;
+                try { exp = Activator.CreateInstance(expType, nonPublic: true) as IExposable; }
+                catch (TargetInvocationException) { return false; }
+                if (exp == null) return false;
                 if (!ThingScribeSerializer.TryRefreshExposableInPlace(exp, v.StrB, map)) return false;
                 result = exp;
                 return true;
@@ -1177,89 +1971,83 @@ public static class UniversalActionRelay
         }
     }
 
-    private static Type? ResolveType(string? typeName, Type? fallback = null)
+    private static Type? ResolveType(string? typeName, Type? expected)
     {
-        if (string.IsNullOrEmpty(typeName)) return fallback;
-        if (ResolvedTypeCache.TryGetValue(typeName, out var cached))
-            return cached ?? fallback;
-
-        Type? resolved = GenTypes.GetTypeInAnyAssembly(typeName) ?? Type.GetType(typeName, throwOnError: false);
-        if (resolved == null)
+        if (string.IsNullOrEmpty(typeName)) return null;
+        if (expected?.FullName == typeName) return expected;
+        if (!ResolvedTypeCache.TryGetValue(typeName, out var resolved))
         {
-            var assemblies = AppDomain.CurrentDomain.GetAssemblies();
-            for (int i = 0; i < assemblies.Length; i++)
+            resolved = GenTypes.GetTypeInAnyAssembly(typeName) ?? Type.GetType(typeName, throwOnError: false);
+            if (resolved == null)
             {
-                resolved = assemblies[i].GetType(typeName, throwOnError: false);
-                if (resolved != null) break;
-            }
-        }
-
-        ResolvedTypeCache[typeName] = resolved;
-        return resolved ?? fallback;
-    }
-
-    private static bool TryGetOwnerPawn(object obj, out Pawn? pawn)
-    {
-        pawn = null;
-        var t = obj.GetType();
-        if (!PawnFieldCache.TryGetValue(t, out var field))
-        {
-            field = t.GetField("pawn", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (field != null && field.FieldType != typeof(Pawn))
-                field = null;
-            PawnFieldCache[t] = field;
-        }
-        if (field == null) return false;
-        pawn = field.GetValue(obj) as Pawn;
-        return pawn != null;
-    }
-
-    private static bool TryGetOwnerWorldObject(object obj, out WorldObject? wo)
-    {
-        wo = null;
-        if (obj is WorldObject or WorldObjectComp) return false;
-        var t = obj.GetType();
-        if (!WorldObjectFieldCache.TryGetValue(t, out var field))
-        {
-            for (Type? cur = t; cur != null && cur != typeof(object); cur = cur.BaseType)
-            {
-                var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-                for (int i = 0; i < fields.Length; i++)
+                foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 {
-                    if (typeof(WorldObject).IsAssignableFrom(fields[i].FieldType))
-                    {
-                        field = fields[i];
-                        break;
-                    }
-                }
-                if (field != null) break;
-            }
-            WorldObjectFieldCache[t] = field;
-        }
-        if (field == null) return false;
-        wo = field.GetValue(obj) as WorldObject;
-        return wo != null;
-    }
-
-    private static object? FindTrackerOnObject(object owner, Type trackerType)
-    {
-        for (Type? cur = owner.GetType(); cur != null && cur != typeof(object); cur = cur.BaseType)
-        {
-            var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            for (int i = 0; i < fields.Length; i++)
-            {
-                if (trackerType.IsAssignableFrom(fields[i].FieldType))
-                {
-                    var val = fields[i].GetValue(owner);
-                    if (val != null) return val;
+                    resolved = assembly.GetType(typeName, throwOnError: false);
+                    if (resolved != null) break;
                 }
             }
+            if (resolved?.FullName != typeName || resolved.ContainsGenericParameters) return null;
+            ResolvedTypeCache[typeName] = resolved;
         }
-        return null;
+        return expected == null || expected.IsAssignableFrom(resolved) ? resolved : null;
     }
 
-    public static bool IsWireTypeSupported(Type type, bool isTarget)
+    private static IEnumerable<FieldInfo> InstanceFields(Type type)
     {
+        for (Type? cur = type; cur != null && cur != typeof(object); cur = cur.BaseType)
+            foreach (var field in cur.GetFields(BindingFlags.Instance | BindingFlags.Public |
+                                               BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                yield return field;
+    }
+
+    private static FieldInfo[] GetTrackerOwnerFields(Type type)
+    {
+        if (!TrackerOwnerFields.TryGetValue(type, out var fields))
+        {
+            fields = InstanceFields(type).Where(f =>
+                (f.Name == "pawn" && typeof(Pawn).IsAssignableFrom(f.FieldType)) ||
+                typeof(WorldObject).IsAssignableFrom(f.FieldType)).ToArray();
+            TrackerOwnerFields[type] = fields;
+        }
+        return fields;
+    }
+
+    private static object? FindTrackerOnObject(object owner, string typeName)
+    {
+        var type = owner.GetType();
+        if (!TrackerSlots.TryGetValue(type, out var slots))
+        {
+            slots = InstanceFields(type).Where(f => !f.FieldType.IsValueType && f.FieldType != typeof(string)).ToArray();
+            TrackerSlots[type] = slots;
+        }
+
+        object? match = null;
+        foreach (var slot in slots)
+        {
+            // A mod can put a derived tracker into a vanilla base-typed field.
+            var tracker = slot.GetValue(owner);
+            if (tracker == null || tracker.GetType().FullName != typeName) continue;
+            if (!GetTrackerOwnerFields(tracker.GetType()).Any(f => ReferenceEquals(f.GetValue(tracker), owner)))
+                continue;
+            if (match != null && !ReferenceEquals(match, tracker)) return null;
+            match = tracker;
+        }
+        return match;
+    }
+
+    private static Type? CollectionElement(Type type) => type.IsSZArray ? type.GetElementType()
+        : type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>) ? type.GetGenericArguments()[0] : null;
+
+    private static bool CanConstructXmlValue(Type type) =>
+        !type.IsAbstract && !type.ContainsGenericParameters && (type.IsValueType ||
+            type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null, Type.EmptyTypes, null) != null);
+
+    public static bool IsWireTypeSupported(Type type, bool isTarget) => CheckWireType(type, isTarget, depth: 0);
+
+    private static bool CheckWireType(Type type, bool isTarget, int depth)
+    {
+        if (type.ContainsGenericParameters) return false;
         var t = Nullable.GetUnderlyingType(type) ?? type;
 
         if (!isTarget)
@@ -1275,10 +2063,8 @@ public static class UniversalActionRelay
                 return true;
             }
 
-            if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>))
-                return IsWireTypeSupported(t.GetGenericArguments()[0], isTarget: false);
-            if (t.IsArray && t.GetArrayRank() == 1)
-                return IsWireTypeSupported(t.GetElementType()!, isTarget: false);
+            if (CollectionElement(t) is { } element)
+                return depth < UniversalRelayCodec.MaxNestingDepth && CheckWireType(element, false, depth + 1);
         }
 
         if (typeof(Def).IsAssignableFrom(t) ||
@@ -1303,32 +2089,418 @@ public static class UniversalActionRelay
             return true;
         }
 
-        if (!isTarget && typeof(IExposable).IsAssignableFrom(t))
-        {
-            if (t.IsAbstract)
-                return t == typeof(CaravanArrivalAction) || t == typeof(TransportersArrivalAction) || t == typeof(IExposable);
-            if (!t.IsInterface)
-                return t.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) != null;
-        }
+        // Abstract classes and interfaces describe a value's contract. Only the
+        // concrete type on the wire needs a constructor, checked in both directions.
+        if (!isTarget && typeof(IExposable).IsAssignableFrom(t) &&
+            (t.IsAbstract || t.IsInterface || CanConstructXmlValue(t))) return true;
 
-        for (Type? cur = t; cur != null && cur != typeof(object); cur = cur.BaseType)
+        // Live trackers and modules are retrieved from an owner, never constructed from XML.
+        return GetTrackerOwnerFields(t).Length > 0 || IsThingSubObjectCandidateType(t);
+    }
+
+    internal static bool IsThingSubObjectCandidateType(Type? t)
+    {
+        if (t == null || t == typeof(object) || t.IsValueType || t.IsInterface || t.IsArray || t.IsGenericTypeDefinition)
+            return false;
+        if (t.Name.Contains("<>c", StringComparison.Ordinal) ||
+            t.Name.Contains("DisplayClass", StringComparison.Ordinal) ||
+            t.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), inherit: false))
+            return false;
+        if (typeof(Thing).IsAssignableFrom(t) ||
+            typeof(ThingComp).IsAssignableFrom(t) ||
+            typeof(WorldObject).IsAssignableFrom(t) ||
+            typeof(WorldObjectComp).IsAssignableFrom(t) ||
+            typeof(Window).IsAssignableFrom(t) ||
+            typeof(Gizmo).IsAssignableFrom(t) ||
+            typeof(InspectTabBase).IsAssignableFrom(t) ||
+            typeof(Hediff).IsAssignableFrom(t) ||
+            typeof(Ability).IsAssignableFrom(t) ||
+            typeof(Gene).IsAssignableFrom(t) ||
+            typeof(Verb).IsAssignableFrom(t) ||
+            typeof(Verse.AI.Job).IsAssignableFrom(t) ||
+            typeof(Verse.AI.JobDriver).IsAssignableFrom(t) ||
+            typeof(Verse.AI.Toil).IsAssignableFrom(t) ||
+            typeof(Bill).IsAssignableFrom(t) ||
+            typeof(Def).IsAssignableFrom(t) ||
+            typeof(FloatMenuOption).IsAssignableFrom(t) ||
+            typeof(GameComponent).IsAssignableFrom(t) ||
+            typeof(WorldComponent).IsAssignableFrom(t) ||
+            typeof(MapComponent).IsAssignableFrom(t) ||
+            typeof(Policy).IsAssignableFrom(t) ||
+            typeof(Zone).IsAssignableFrom(t) ||
+            typeof(Area).IsAssignableFrom(t) ||
+            typeof(Faction).IsAssignableFrom(t))
         {
-            var pawnField = cur.GetField("pawn", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            if (pawnField != null && pawnField.FieldType == typeof(Pawn))
-                return true;
-            var declared = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            for (int i = 0; i < declared.Length; i++)
+            return false;
+        }
+        return GetThingOrCompOwnerFields(t).Length > 0;
+    }
+
+    private static FieldInfo[] GetThingOrCompOwnerFields(Type t)
+    {
+        if (ThingOrCompOwnerFieldsCache.TryGetValue(t, out var cached))
+            return cached;
+
+        var preferred = new List<FieldInfo>();
+        var secondary = new List<FieldInfo>();
+        foreach (var field in InstanceFields(t))
+        {
+            var ft = field.FieldType;
+            if (!typeof(ThingComp).IsAssignableFrom(ft) && !typeof(Thing).IsAssignableFrom(ft))
+                continue;
+
+            string fn = field.Name;
+            if (string.Equals(fn, "parent", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fn, "owner", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fn, "parentComp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fn, "comp", StringComparison.OrdinalIgnoreCase))
             {
-                if (typeof(WorldObject).IsAssignableFrom(declared[i].FieldType) && !typeof(WorldObject).IsAssignableFrom(t))
-                    return true;
+                preferred.Add(field);
+            }
+            else
+            {
+                secondary.Add(field);
             }
         }
 
-        return false;
+        preferred.AddRange(secondary);
+        var result = preferred.ToArray();
+        ThingOrCompOwnerFieldsCache[t] = result;
+        return result;
+    }
+
+    private static FieldInfo[] GetSubObjectDiscriminatorFields(Type t)
+    {
+        if (SubObjectDiscriminatorFieldsCache.TryGetValue(t, out var cached))
+            return cached;
+
+        var keyFields = new List<FieldInfo>();
+        var defFields = new List<FieldInfo>();
+        foreach (var field in InstanceFields(t))
+        {
+            string fn = field.Name;
+            if (field.FieldType == typeof(string) &&
+                (string.Equals(fn, "key", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(fn, "uniqueId", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(fn, "id", StringComparison.OrdinalIgnoreCase)))
+            {
+                keyFields.Add(field);
+            }
+            else if (typeof(Def).IsAssignableFrom(field.FieldType) &&
+                     string.Equals(fn, "def", StringComparison.OrdinalIgnoreCase))
+            {
+                defFields.Add(field);
+            }
+        }
+        keyFields.AddRange(defFields);
+        var result = keyFields.ToArray();
+        SubObjectDiscriminatorFieldsCache[t] = result;
+        return result;
+    }
+
+    internal static string GetSubObjectIdentityKey(object subObj)
+    {
+        string baseKey = ComponentIdentity.Key(subObj);
+        if (baseKey.Contains('|', StringComparison.Ordinal))
+            return baseKey;
+
+        foreach (var field in GetSubObjectDiscriminatorFields(subObj.GetType()))
+        {
+            object? raw;
+            try { raw = field.GetValue(subObj); }
+            catch { continue; }
+            if (raw is string s && !string.IsNullOrWhiteSpace(s))
+            {
+                string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
+                return $"{baseKey}|K:{field.Name}:{digest}";
+            }
+            if (raw is Def { defName: { Length: > 0 } defName })
+            {
+                return $"{baseKey}|D:{field.Name}:{defName}";
+            }
+        }
+        return baseKey;
+    }
+
+    private static bool IsIntermediateSubObjectWrapper(object candidate)
+    {
+        var t = candidate.GetType();
+        if (t.IsPrimitive || t.IsEnum || candidate is string or IList or IDictionary or Thing or ThingComp or Def or Window or Gizmo or Map or WorldObject)
+            return false;
+        return ThingScribeSerializer.IsNonCoreModType(t);
+    }
+
+    private static FieldInfo? FindHierarchyField(Type type, string fieldName)
+    {
+        for (Type? cur = type; cur != null && cur != typeof(object); cur = cur.BaseType)
+        {
+            var f = cur.GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            if (f != null) return f;
+        }
+        return null;
+    }
+
+    private static bool TryEncodeThingSubObject(object val, out RelayArgValue encoded, ref int mapId)
+    {
+        encoded = RelayArgValue.NullValue;
+        var ownerFields = GetThingOrCompOwnerFields(val.GetType());
+        if (ownerFields.Length == 0) return false;
+
+        ThingComp? ownerComp = null;
+        Thing? ownerThing = null;
+        for (int i = 0; i < ownerFields.Length; i++)
+        {
+            object? rawOwner;
+            try { rawOwner = ownerFields[i].GetValue(val); }
+            catch { continue; }
+            if (rawOwner is ThingComp tc && tc.parent is { thingIDNumber: >= 0 } tcParent)
+            {
+                ownerComp = tc;
+                ownerThing = tcParent;
+                break;
+            }
+            if (rawOwner is Thing th && th.thingIDNumber >= 0)
+            {
+                ownerThing = th;
+                break;
+            }
+        }
+        if (ownerThing == null || ownerThing.thingIDNumber < 0)
+            return false;
+
+        string? matchedCompKey = null;
+        string? matchedFieldName = null;
+        int matchedIndex = -1;
+
+        bool TryMatchSlot(object? fv, string compKey, string fieldPath)
+        {
+            if (fv == null) return false;
+            if (ReferenceEquals(fv, val))
+            {
+                matchedCompKey = compKey;
+                matchedFieldName = fieldPath;
+                matchedIndex = -1;
+                return true;
+            }
+            if (fv is IList list)
+            {
+                for (int idx = 0; idx < list.Count; idx++)
+                {
+                    if (ReferenceEquals(list[idx], val))
+                    {
+                        matchedCompKey = compKey;
+                        matchedFieldName = fieldPath;
+                        matchedIndex = idx;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        bool SearchObject(object container, string compKey)
+        {
+            foreach (var field in InstanceFields(container.GetType()))
+            {
+                object? fv;
+                try { fv = field.GetValue(container); }
+                catch { continue; }
+                if (fv == null) continue;
+                if (TryMatchSlot(fv, compKey, field.Name))
+                    return true;
+                if (IsIntermediateSubObjectWrapper(fv))
+                {
+                    foreach (var innerField in InstanceFields(fv.GetType()))
+                    {
+                        object? innerVal;
+                        try { innerVal = innerField.GetValue(fv); }
+                        catch { continue; }
+                        if (TryMatchSlot(innerVal, compKey, $"{field.Name}.{innerField.Name}"))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        bool found = false;
+        if (ownerComp != null)
+        {
+            string ck = ComponentIdentity.Key(ownerComp);
+            if (ownerThing is ThingWithComps twcCheck && ReferenceEquals(ComponentIdentity.Resolve(twcCheck, ck), ownerComp))
+                found = SearchObject(ownerComp, ck);
+        }
+        if (!found && ownerThing is ThingWithComps twc && twc.AllComps != null)
+        {
+            for (int i = 0; i < twc.AllComps.Count; i++)
+            {
+                var c = twc.AllComps[i];
+                if (c == null) continue;
+                string ck = ComponentIdentity.Key(c);
+                if (ReferenceEquals(ComponentIdentity.Resolve(twc, ck), c) && SearchObject(c, ck))
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found)
+            found = SearchObject(ownerThing, string.Empty);
+
+        if (!found || string.IsNullOrEmpty(matchedFieldName))
+            return false;
+
+        int ownerMapId;
+        int heldRootId = -1;
+        string heldPath = string.Empty;
+        if (!ownerThing.Spawned && ownerThing.ParentHolder != null &&
+            EntityLookup.TryDescribeHeldThing(ownerThing, out var heldMap, out int hRoot, out string hPath))
+        {
+            ownerMapId = heldMap.uniqueID;
+            heldRootId = hRoot;
+            heldPath = hPath;
+        }
+        else
+        {
+            ownerMapId = ownerThing.MapHeld?.uniqueID ?? mapId;
+        }
+
+        string locator = $"{matchedCompKey ?? string.Empty}|{matchedFieldName}|{heldPath}";
+        var candidate = RelayArgValue.FromThingSubObject(
+            ownerMapId,
+            ownerThing.thingIDNumber,
+            matchedIndex,
+            heldRootId,
+            locator,
+            GetSubObjectIdentityKey(val));
+
+        if (!ReferenceEquals(ResolveThingSubObject(candidate, val.GetType(), ownerMapId), val))
+            return false;
+
+        if (ownerMapId >= 0) mapId = ownerMapId;
+        encoded = candidate;
+        return true;
+    }
+
+    private static object? ResolveThingSubObject(in RelayArgValue v, Type expectedType, int fallbackMapId)
+    {
+        if (v.IntB < 0 || string.IsNullOrEmpty(v.StrA) || string.IsNullOrEmpty(v.StrB))
+            return null;
+        // ComponentIdentity.Key may itself contain a separator before its stable ID.
+        // Only the field name and the holder path have fixed positions from the end.
+        int pathSeparator = v.StrA.LastIndexOf('|');
+        if (pathSeparator <= 0) return null;
+        int fieldSeparator = v.StrA.LastIndexOf('|', pathSeparator - 1);
+        if (fieldSeparator < 0 || fieldSeparator + 1 == pathSeparator) return null;
+        string compKey = v.StrA[..fieldSeparator];
+        string fieldPath = v.StrA[(fieldSeparator + 1)..pathSeparator];
+        string heldPath = v.StrA[(pathSeparator + 1)..];
+        if (heldPath.Length == 0 ? v.IntD != -1 : heldPath.Length != 64) return null;
+
+        int resolvedMapId = v.IntA >= 0 ? v.IntA : fallbackMapId;
+        Thing? ownerThing = !string.IsNullOrEmpty(heldPath)
+            ? EntityLookup.FindHeldThing(resolvedMapId, v.IntB, v.IntD, heldPath)
+            : FindThingOrWorldPawn(resolvedMapId, v.IntB);
+        if (ownerThing == null) return null;
+
+        object? container = ownerThing;
+        if (!string.IsNullOrEmpty(compKey))
+        {
+            if (ownerThing is not ThingWithComps twc) return null;
+            var comp = ComponentIdentity.Resolve(twc, compKey);
+            if (comp == null || comp.parent != twc || ComponentIdentity.Key(comp) != compKey) return null;
+            container = comp;
+        }
+
+        object? fv;
+        int dot = fieldPath.IndexOf('.');
+        if (dot > 0)
+        {
+            if (dot + 1 >= fieldPath.Length || fieldPath.IndexOf('.', dot + 1) >= 0)
+                return null;
+            var outerField = FindHierarchyField(container.GetType(), fieldPath[..dot]);
+            object? wrapper = outerField?.GetValue(container);
+            if (wrapper == null || !IsIntermediateSubObjectWrapper(wrapper))
+                return null;
+            var innerField = FindHierarchyField(wrapper.GetType(), fieldPath[(dot + 1)..]);
+            if (innerField == null) return null;
+            fv = innerField.GetValue(wrapper);
+        }
+        else
+        {
+            var field = FindHierarchyField(container.GetType(), fieldPath);
+            if (field == null) return null;
+            fv = field.GetValue(container);
+        }
+
+        object? candidate = null;
+        if (v.IntC < 0)
+        {
+            candidate = fv;
+        }
+        else if (fv is IList list)
+        {
+            // A module with its own load ID / key / def follows that identity across list reorders.
+            if (v.StrB.Contains('|'))
+            {
+                foreach (var member in list)
+                {
+                    if (member == null || GetSubObjectIdentityKey(member) != v.StrB) continue;
+                    if (candidate != null) return null;
+                    candidate = member;
+                }
+            }
+            else if (v.IntC < list.Count)
+            {
+                candidate = list[v.IntC];
+            }
+        }
+
+        if (candidate == null || GetSubObjectIdentityKey(candidate) != v.StrB) return null;
+        return expectedType.IsInstanceOfType(candidate) ? candidate : null;
+    }
+
+    private static void NotifyThingSubObjectOwnerRefreshed(in RelayCallEnvelope env, int fallbackMapId)
+    {
+        void NotifyArg(in RelayArgValue arg)
+        {
+            if (arg.Kind != RelayArgKind.ThingSubObject) return;
+            int m = arg.IntA >= 0 ? arg.IntA : fallbackMapId;
+            Thing? owner = arg.IntD >= 0
+                ? FindThingOrWorldPawn(m, arg.IntD)
+                : FindThingOrWorldPawn(m, arg.IntB);
+            if (owner != null && owner is not Pawn && owner.Spawned && owner.Map != null)
+            {
+                MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(owner, owner.Map);
+            }
+        }
+
+        NotifyArg(env.Target);
+        for (int i = 0; i < env.Args.Length; i++)
+            NotifyArg(env.Args[i]);
     }
 
     private static Thing? FindThingOrWorldPawn(int mapId, int thingId) =>
         EntityLookup.FindThingOrWorldPawn(mapId, thingId);
+
+    private static Bill? ResolveBill(BillStack stack, int index, int id)
+    {
+        var bills = stack.Bills;
+        if (bills == null) return null;
+        // A reordered stack preserves IDs. A deleted bill must never fall through to its successor.
+        if (id == -1)
+            return index >= 0 && index < bills.Count && bills[index] is { } unassigned &&
+                unassigned.billStack == stack && GetBillLoadId(unassigned) == -1 ? unassigned : null;
+        if (id < 0) return null;
+        Bill? match = null;
+        foreach (var bill in bills)
+        {
+            if (bill == null || GetBillLoadId(bill) != id) continue;
+            if (match != null || bill.billStack != stack) return null;
+            match = bill;
+        }
+        return match;
+    }
 
     private static readonly FieldInfo? BillLoadIdField = AccessTools.Field(typeof(Bill), "loadID");
 

@@ -1,14 +1,14 @@
-using RimStream.Core;
-using RimStream.Gameplay;
-using RimStream.Mirror;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Gameplay;
+using RimCoop.Mirror;
+using RimCoop.Net;
+using RimCoop.Sync;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
-/// Wires M1 RimStreamSession main-thread events to M4 Phase-1 (HostCommandRouter & ClientCommandOutbox)
+/// Wires M1 RimCoopSession main-thread events to M4 Phase-1 (HostCommandRouter & ClientCommandOutbox)
 /// and M4 Phase-2 (UniversalIntentRouter & NativeUniversalExecutors + CustomModSync).
 /// Idempotent Initialize() is invoked once during mod startup (from MirrorClientPatches.ApplyAll).
 /// </summary>
@@ -22,27 +22,29 @@ public static class CommandSessionBridge
         _initialized = true;
 
         NativeUniversalExecutors.InstallInto(UniversalIntentRouter.Shared);
+        DeclarativeHudAndStaticSync.EnsureChannelsRegistered();
+        Task3Session.Initialize();
 
-        RimStreamSession.HostPeerAuthenticated += OnHostPeerAuthenticated;
-        RimStreamSession.HostPeerDisconnected += OnHostPeerDisconnected;
-        RimStreamSession.HostPacketReceived += OnHostPacketReceived;
+        RimCoopSession.HostPeerAuthenticated += OnHostPeerAuthenticated;
+        RimCoopSession.HostPeerDisconnected += OnHostPeerDisconnected;
+        RimCoopSession.HostPacketReceived += OnHostPacketReceived;
 
-        RimStreamSession.ClientAuthenticated += OnClientAuthenticated;
-        RimStreamSession.ClientDisconnected += OnClientDisconnected;
-        RimStreamSession.ClientPacketReceived += OnClientPacketReceived;
+        RimCoopSession.ClientAuthenticated += OnClientAuthenticated;
+        RimCoopSession.ClientDisconnected += OnClientDisconnected;
+        RimCoopSession.ClientPacketReceived += OnClientPacketReceived;
     }
 
     // Keep one sequence per connection across host camera changes.
     private static void BindPeer(int peerId)
     {
-        long epoch = RimStreamSession.HostEpoch;
-        if (!RimStreamSession.IsHost || epoch <= 0) return;
+        long epoch = RimCoopSession.HostEpoch;
+        if (!RimCoopSession.IsHost || epoch <= 0) return;
         if (UniversalIntentRouter.Shared.ActiveHostEpoch != epoch)
             UniversalIntentRouter.Shared.BindHostEpoch(epoch);
         if (HostCommandRouter.Shared.IsBound(peerId, epoch)) return;
         HostCommandRouter.Shared.OpenWithSession(peerId, epoch, authorized =>
             new ColonyOrderSession(epoch, null,
-                () => authorized() && RimStreamSession.IsHost && RimStreamSession.HostEpoch == epoch && IsPeerAuthenticated(peerId),
+                () => authorized() && RimCoopSession.IsHost && RimCoopSession.HostEpoch == epoch && IsPeerAuthenticated(peerId),
                 order => ExecuteOrder(peerId, order), ex => Log.Error(ex.ToString())));
     }
 
@@ -53,10 +55,14 @@ public static class CommandSessionBridge
             return new(OrderStatus.NotAllowed);
         var map = EntityLookup.FindMap(order.MapId);
         if (map == null || map.Disposed) return new(OrderStatus.WrongMap);
+        if (!MirrorInteractionGuard.CanPeerExecuteColonyOrderOnHost(peerId, map, order))
+            return new(OrderStatus.NotAllowed);
         if (game.CurrentMap == map) return ColonyOrderAuthority.ApplyOnCurrentMap(game, map, order);
         using var context = RemoteActionContext.Enter(map, Array.Empty<object>());
         return context == null ? new(OrderStatus.Unavailable) : ColonyOrderAuthority.ApplyOnCurrentMap(game, map, order);
     }
+
+    internal static event Action? SessionReset;
 
     internal static void ResetSession()
     {
@@ -64,12 +70,41 @@ public static class CommandSessionBridge
         ClientCommandOutbox.Shared.Reset();
         UniversalIntentRouter.Shared.ClearHostEpoch();
         UniversalIntentRouter.Shared.ResetClientSequence();
-        ColonyStateSync.ResetTradeSession();
+        ColonyStateSync.ResetSessionState();
+        UniversalConfigDialogRelay.ResetSessionTracking();
+        UniversalFilterRelay.ResetSessionTracking();
+        GlobalAndDlcDialogSync.ResetSessionTracking();
+        UniversalWindowSideEffectRelay.ResetSessionTracking();
+        UniversalGizmoInteractionObserver.ResetSessionTracking();
+        UniversalIntentPatches.ClearMirrorSelection();
+        RemotePromptBridge.ClearPendingMenuGizmoOrigins();
+        MirrorPartialStateGuard.ResetClientState();
+        MirrorInteractionGuard.ResetClientState();
+        UI.MirrorPlaceholderRenderer.ClearAll();
+        MirrorCompatibilityRegistry.ResetAll();
+        DeclarativeHudAndStaticSync.ResetSessionState();
+        SessionReset?.Invoke();
+    }
+
+    internal static void SuspendClientForResume()
+    {
+        ClientCommandOutbox.Shared.Reset();
+        UniversalIntentRouter.Shared.ResetClientSequence();
+        ColonyStateSync.ResetSessionState();
+        UniversalConfigDialogRelay.ResetSessionTracking();
+        UniversalFilterRelay.ResetSessionTracking();
+        GlobalAndDlcDialogSync.ResetSessionTracking();
+        UniversalWindowSideEffectRelay.ResetSessionTracking();
+        UniversalGizmoInteractionObserver.ResetSessionTracking();
+        UniversalIntentPatches.ClearMirrorSelection();
+        RemotePromptBridge.ClearPendingMenuGizmoOrigins();
+        DeclarativeHudAndStaticSync.ResetSessionState();
+        Task3Session.SuspendClientForResume();
     }
 
     private static bool IsPeerAuthenticated(int peerId)
     {
-        var peers = RimStreamSession.GetAuthenticatedPeersSnapshot();
+        var peers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         for (int i = 0; i < peers.Count; i++)
             if (peers[i].PeerId == peerId) return true;
         return false;
@@ -84,7 +119,9 @@ public static class CommandSessionBridge
     {
         HostCommandRouter.Shared.ClosePeer(peerId);
         ColonyStateSync.ForgetPeerTrades(peerId);
+        WorldEventSync.OnPeerDisconnected(peerId);
         UniversalIntentRouter.Shared.OnPeerDisconnected(peerId);
+        MirrorCompatibilityRegistry.ClearHostPeer(peerId);
     }
 
     private static void OnHostPacketReceived(AuthenticatedPeer peer, IncomingPacket packet)
@@ -104,8 +141,8 @@ public static class CommandSessionBridge
             HostCommandRouter.Shared.HandlePacket(peer.PeerId, packet.Type, packet.Payload,
                 static (id, kind, bytes) =>
                 {
-                    if (!RimStreamSession.TrySendToPeer(id, kind, bytes))
-                        RimStreamSession.HostServer?.DisconnectPeer(id);
+                    if (!RimCoopSession.TrySendToPeer(id, kind, bytes))
+                        RimCoopSession.HostServer?.DisconnectPeer(id);
                 });
             if (packet.Type == PacketType.ClientCommand)
                 MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
@@ -139,7 +176,7 @@ public static class CommandSessionBridge
 
         if (packet.Type is PacketType.FloatMenuInvoke or PacketType.GizmoInvoke or PacketType.DesignatorInvoke or PacketType.CustomModSync)
         {
-            long epoch = RimStreamSession.HostEpoch;
+            long epoch = RimCoopSession.HostEpoch;
             if (epoch > 0 && UniversalIntentRouter.Shared.ActiveHostEpoch != epoch)
                 UniversalIntentRouter.Shared.BindHostEpoch(epoch);
             UniversalIntentRouter.Shared.HandleHostPacket(peer.PeerId, packet.Type, packet.Payload);
@@ -156,13 +193,17 @@ public static class CommandSessionBridge
     private static void OnClientAuthenticated(WelcomePayload welcome)
     {
         UniversalIntentRouter.Shared.ResetClientSequence();
+        ColonyStateSync.ResetSessionState();
+        UniversalConfigDialogRelay.ResetSessionTracking();
+        UniversalFilterRelay.ResetSessionTracking();
+        GlobalAndDlcDialogSync.ResetSessionTracking();
         ClientCommandOutbox.Shared.BindTransport(
             welcome.HostEpoch,
             static (type, payload) =>
             {
-                bool sent = RimStreamSession.TrySendToHost(type, payload);
-                if (!sent && type == PacketType.CommandAck && RimStreamSession.IsClientAuthenticated)
-                    RimStreamSession.ClientConnection?.Reconnect();
+                bool sent = RimCoopSession.TrySendToHost(type, payload);
+                if (!sent && type == PacketType.CommandAck && RimCoopSession.IsClientAuthenticated)
+                    RimCoopSession.ClientConnection?.Reconnect();
                 return sent;
             });
     }
@@ -171,7 +212,22 @@ public static class CommandSessionBridge
     {
         UniversalIntentRouter.Shared.ResetClientSequence();
         ClientCommandOutbox.Shared.Reset();
-        ColonyStateSync.ResetTradeSession();
+        ColonyStateSync.ResetSessionState();
+        UniversalConfigDialogRelay.ResetSessionTracking();
+        UniversalFilterRelay.ResetSessionTracking();
+        GlobalAndDlcDialogSync.ResetSessionTracking();
+        UniversalWindowSideEffectRelay.ResetSessionTracking();
+        UniversalGizmoInteractionObserver.ResetSessionTracking();
+        UniversalIntentPatches.ClearMirrorSelection();
+        RemotePromptBridge.ClearPendingMenuGizmoOrigins();
+        if (!ShortDisconnectReplayService.Shared.HasResumableClientTicket)
+        {
+            MirrorPartialStateGuard.ResetClientState();
+            MirrorInteractionGuard.ResetClientState();
+            UI.MirrorPlaceholderRenderer.ClearAll();
+            MirrorCompatibilityRegistry.ClearClientState();
+        }
+        DeclarativeHudAndStaticSync.ResetSessionState();
     }
 
     private static void OnClientPacketReceived(WelcomePayload welcome, IncomingPacket packet)
@@ -218,40 +274,40 @@ public static class CommandSessionBridge
         ClientCommandOutbox.Shared.HandlePacket(packet.Type, packet.Payload);
     }
 
-    public static void SendCustomModToHost(string channelId, byte[] data)
+    public static bool SendCustomModToHost(string channelId, byte[] data)
     {
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady) return;
-        long epoch = RimStreamSession.HostEpoch;
-        if (epoch <= 0) return;
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+        long epoch = RimCoopSession.HostEpoch;
+        if (epoch <= 0) return false;
 
         int seq = UniversalIntentRouter.Shared.NextClientSequence();
         byte[] wire = UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch, seq, channelId, data));
-        RimStreamSession.TrySendToHost(PacketType.CustomModSync, wire);
+        return RimCoopSession.TrySendToHost(PacketType.CustomModSync, wire);
     }
 
     public static void SendCustomModToPeer(int peerId, long epoch, string channelId, byte[] data)
     {
-        if (!RimStreamSession.IsHost || epoch <= 0 || !MirrorWorldBootstrap.CanPublish(peerId))
+        if (!RimCoopSession.IsHost || epoch <= 0 || epoch != RimCoopSession.HostEpoch || !MirrorWorldBootstrap.CanPublish(peerId))
             return;
 
         int seq = UniversalIntentRouter.Shared.NextHostCustomSequence();
         byte[] wire = UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch, seq, channelId, data));
-        RimStreamSession.TrySendToPeer(peerId, PacketType.CustomModSync, wire, dropIfFull: false);
+        RimCoopSession.TrySendToPeer(peerId, PacketType.CustomModSync, wire, dropIfFull: false);
     }
 
     public static void BroadcastCustomModToClients(string channelId, byte[] data)
     {
         if (!ColonyStateSync.CanBroadcastFromHost) return;
-        long epoch = RimStreamSession.HostEpoch;
+        long epoch = RimCoopSession.HostEpoch;
         if (epoch <= 0) return;
 
         int seq = UniversalIntentRouter.Shared.NextHostCustomSequence();
         byte[] wire = UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch, seq, channelId, data));
-        var peers = RimStreamSession.GetAuthenticatedPeersSnapshot();
+        var peers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         for (int i = 0; i < peers.Count; i++)
         {
             if (MirrorWorldBootstrap.CanPublish(peers[i].PeerId))
-                RimStreamSession.TrySendToPeer(peers[i].PeerId, PacketType.CustomModSync, wire, dropIfFull: false);
+                RimCoopSession.TrySendToPeer(peers[i].PeerId, PacketType.CustomModSync, wire, dropIfFull: false);
         }
     }
 }

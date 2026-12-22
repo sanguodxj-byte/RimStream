@@ -2,10 +2,10 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
-using RimStream.Sync;
+using RimCoop.Sync;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Operation identity is derived independently on both ends. Only host-created
@@ -19,13 +19,33 @@ internal static class IntentIdentity
         string.IsNullOrEmpty(name) ? 0 : unchecked((long)SyncPerfTuning.ComputeFnv1a64(name));
     internal static bool Translated(long source, long local) => source != 0 && local != 0 && source != local;
 
-    internal static long CommandKey(Command cmd) => CallbackKey(cmd switch
+    private static readonly Dictionary<Type, FieldInfo?> DirectDefinitions = new();
+
+    internal static long CommandKey(Command cmd) => cmd switch
     {
-        Command_Action c => c.action,
-        Command_Toggle c => c.toggleAction,
-        Command_Target c => c.action,
-        _ => null
-    }, null, false);
+        Command_Action c => CallbackKey(c.action, null, false),
+        Command_Toggle c => CallbackKey(c.toggleAction, null, false),
+        Command_Target c => CallbackKey(c.action, null, false),
+        _ => DirectDefinitionKey(cmd)
+    };
+
+    // Custom Command subclasses may implement ProcessInput directly, without a delegate.
+    // A single Def slot is stable across translations, unlike the localized button label.
+    private static long DirectDefinitionKey(Command cmd)
+    {
+        var type = cmd.GetType();
+        if (!ThingScribeSerializer.IsNonCoreModType(type)) return 0;
+        if (!DirectDefinitions.TryGetValue(type, out var slot))
+        {
+            var slots = type.GetFields(BindingFlags.Instance | BindingFlags.Public)
+                .Where(f => f.DeclaringType?.Assembly != typeof(Command).Assembly &&
+                    typeof(Def).IsAssignableFrom(f.FieldType)).Take(2).ToArray();
+            DirectDefinitions[type] = slot = slots.Length == 1 ? slots[0] : null;
+        }
+        if (slot?.GetValue(cmd) is not Def { defName: { Length: > 0 } } def) return 0;
+        return unchecked((long)SyncPerfTuning.ComputeFnv1a64(
+            $"{type.FullName}|{slot.Name}|{def.GetType().FullName}|{def.defName}"));
+    }
 
     internal static long OptionKey(FloatMenuOption opt) => CallbackKey(opt.action, opt.revalidateClickTarget, true);
 
@@ -68,20 +88,29 @@ internal static class IntentIdentity
         catch { return 0; }
     }
 
-    internal static FloatMenuOption? MatchOption(IEnumerable<FloatMenuOption> options, string label, long key, long language)
+    internal static FloatMenuOption? MatchOption(
+        IEnumerable<FloatMenuOption> options,
+        string label,
+        long key,
+        long language,
+        int optionIndex = -1)
     {
-        FloatMenuOption? exact = null, keyed = null;
-        int exactCount = 0, keyCount = 0;
+        FloatMenuOption? exact = null, keyed = null, exactAtIndex = null;
+        int exactCount = 0, keyCount = 0, idx = 0;
         foreach (var opt in options)
         {
+            int curIdx = idx++;
             if (opt == null || (key != 0 && OptionKey(opt) != key)) continue;
             keyed = opt;
             keyCount++;
             if (!string.Equals(opt.Label, label, StringComparison.Ordinal)) continue;
             exact = opt;
             exactCount++;
+            if (curIdx == optionIndex)
+                exactAtIndex = opt;
         }
-        if (exactCount != 0) return exactCount == 1 ? exact : null;
+        if (exactCount != 0)
+            return exactCount == 1 ? exact : exactAtIndex;
         return key != 0 && keyCount == 1 && Translated(language, Language) ? keyed : null;
     }
 }

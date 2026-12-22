@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 public enum RejectReason : byte
 {
@@ -300,8 +300,8 @@ public readonly record struct PingPongPayload(
 
 public static class HandshakeCodec
 {
-    // Relay v3 carries a world object ID, its definition and the component identity.
-    public const ushort CurrentProtocolVersion = 10;
+    // v14 adds the sequenced Host authority result used by local-only prediction.
+    public const ushort CurrentProtocolVersion = 14;
     public const int MaxDetailBytes = 1024;
     public const int MaxPlayerNameBytes = 128;
 

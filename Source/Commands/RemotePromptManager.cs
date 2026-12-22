@@ -1,4 +1,4 @@
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public readonly record struct PromptTargetContext(int MapId, int[] TargetThingIds);
 
@@ -19,7 +19,8 @@ public sealed class RemotePromptManager
         FloatMenu = 1,
         Slider = 2,
         MapTarget = 3,
-        WorldTarget = 4
+        WorldTarget = 4,
+        MessageBox = 5
     }
 
     private sealed class PromptEntry
@@ -35,6 +36,9 @@ public sealed class RemotePromptManager
         public int SliderMin;
         public int SliderMax;
         public Action<int, int, int>? TargetConfirm;
+        public Action? MessageBoxButtonA;
+        public Action? MessageBoxButtonB;
+        public Action? MessageBoxCancel;
     }
 
     private readonly int _maxPendingPerPeer;
@@ -334,6 +338,71 @@ public sealed class RemotePromptManager
         target = entry.Target;
         confirmAction = entry.TargetConfirm;
         return confirmAction != null;
+    }
+
+    public long RegisterMessageBox(
+        int peerId,
+        long hostEpoch,
+        int mapId,
+        int[] targetThingIds,
+        Action? buttonAAction,
+        Action? buttonBAction,
+        Action? cancelAction,
+        long nowMs)
+    {
+        if (hostEpoch <= 0 || hostEpoch != _activeHostEpoch)
+            throw new InvalidOperationException("Host epoch mismatch when registering Dialog_MessageBox prompt.");
+
+        PruneExpired(nowMs);
+        EnsurePeerCapacity(peerId);
+
+        long sessionId = ++_nextSessionId;
+        var entry = new PromptEntry
+        {
+            SessionId = sessionId,
+            PeerId = peerId,
+            HostEpoch = hostEpoch,
+            Kind = PromptSessionKind.MessageBox,
+            Target = new PromptTargetContext(mapId, targetThingIds ?? Array.Empty<int>()),
+            CreatedAtMs = nowMs,
+            MessageBoxButtonA = buttonAAction,
+            MessageBoxButtonB = buttonBAction,
+            MessageBoxCancel = cancelAction
+        };
+        TrackEntry(entry);
+        return sessionId;
+    }
+
+    public bool TryConsumeMessageBox(
+        int peerId,
+        in RemoteMessageBoxResponse reply,
+        long nowMs,
+        out PromptTargetContext target,
+        out Action? action)
+    {
+        target = default;
+        action = null;
+        if (_activeHostEpoch <= 0 || reply.HostEpoch != _activeHostEpoch || reply.Choice > 2) return false;
+        if (!_sessions.TryGetValue(reply.PromptSessionId, out var entry)) return false;
+        if (entry.PeerId != peerId || entry.HostEpoch != _activeHostEpoch || entry.Kind != PromptSessionKind.MessageBox)
+            return false;
+
+        if (nowMs - entry.CreatedAtMs > _sessionTtlMs)
+        {
+            RemoveSession(entry.SessionId);
+            return false;
+        }
+
+        RemoveSession(entry.SessionId);
+        target = entry.Target;
+        action = reply.Choice switch
+        {
+            0 => entry.MessageBoxButtonA,
+            1 => entry.MessageBoxButtonB,
+            2 => entry.MessageBoxCancel,
+            _ => null
+        };
+        return true;
     }
 
     private void TrackEntry(PromptEntry entry)

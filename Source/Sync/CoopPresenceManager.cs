@@ -1,19 +1,22 @@
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
+using System.Globalization;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 using Verse.Sound;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 public readonly record struct ChatMessageEntry(
     int SenderPeerId,
     string SenderName,
     string Text,
-    long ReceivedMs);
+    long ReceivedMs,
+    long Sequence = 0,
+    long UtcUnixMs = 0);
 
 public readonly record struct MapPingEntry(
     int SenderPeerId,
@@ -21,7 +24,8 @@ public readonly record struct MapPingEntry(
     int MapId,
     float PosX,
     float PosZ,
-    long ExpiresMs);
+    long ExpiresMs,
+    string Label = "");
 
 public readonly record struct PeerPresenceEntry(
     int PeerId,
@@ -41,7 +45,27 @@ public readonly record struct PeerCursorEntry(
     float TargetX,
     float TargetZ,
     bool IsLeftDown,
-    long UpdatedMs);
+    long UpdatedMs,
+    bool IsRightDown = false,
+    bool IsDragging = false,
+    float DragStartX = 0f,
+    float DragStartZ = 0f,
+    string ActionLabel = "");
+
+public readonly record struct VirtualCursorSnapshot(
+    bool Active,
+    bool IsScreenSpace,
+    int MapId,
+    float CurrentX,
+    float CurrentY,
+    float TargetX,
+    float TargetY,
+    bool IsLeftDown,
+    bool IsRightDown,
+    bool IsDragging,
+    float DragStartX,
+    float DragStartY,
+    string Label);
 
 /// <summary>
 /// Item 17: In-game co-op chat, map ping markers, teammate camera/selection presence,
@@ -49,22 +73,57 @@ public readonly record struct PeerCursorEntry(
 /// </summary>
 public static class CoopPresenceManager
 {
-    public const int MaxChatHistory = 64;
+    public const int MaxChatHistory = 128;
     public const long PingDurationMs = 6000;
     public const long PresenceIntervalMs = 500;
     public const long PresenceTtlMs = 5000;
     public const long RosterIntervalMs = 1000;
     public const long CursorIntervalMs = 80;
+    public const long VirtualCursorBroadcastIntervalMs = 50;
     public const long CursorKeepaliveMs = 1000;
     public const long CursorTtlMs = 4000;
     public const float CursorMoveThreshold = 0.08f;
     public const int CursorFlagLeftDown = 1;
+    public const int CursorFlagRightDown = 2;
+    public const int CursorFlagDragging = 4;
+
+    private struct VirtualCursorState
+    {
+        public bool Active;
+        public bool IsScreenSpace;
+        public int MapId;
+        public float StartX;
+        public float StartY;
+        public float TargetX;
+        public float TargetY;
+        public long StartedMs;
+        public long DurationMs;
+        public long ExpiresMs;
+        public bool IsLeftDown;
+        public bool IsRightDown;
+        public bool IsDragging;
+        public float DragStartX;
+        public float DragStartY;
+        public string Label;
+    }
+
+    private readonly record struct VirtualClickRipple(
+        bool IsScreenSpace,
+        int MapId,
+        float X,
+        float Y,
+        bool IsRightClick,
+        long StartedMs,
+        long DurationMs);
 
     private static readonly List<ChatMessageEntry> ChatHistory = new(MaxChatHistory);
+    private static long _chatSeq;
     private static readonly List<MapPingEntry> ActivePings = new(16);
     private static readonly Dictionary<int, PeerPresenceEntry> PeerPresences = new(8);
     private static readonly Dictionary<int, PeerCursorEntry> PeerCursors = new(8);
     private static readonly List<RosterPlayerEntry> RemoteRoster = new(16);
+    private static readonly List<VirtualClickRipple> VirtualRipples = new(12);
+    private static VirtualCursorState _virtualCursor;
     private static readonly Color[] PeerPalette =
     {
         new(1.00f, 0.84f, 0.28f, 1f), // Peer 0 (Host): Gold
@@ -83,22 +142,68 @@ public static class CoopPresenceManager
     private static float _lastCursorX = float.NaN;
     private static float _lastCursorZ = float.NaN;
     private static bool _lastCursorLeftDown;
+    private static int _lastCursorFlags;
+    private static string _lastCursorMeta = string.Empty;
     private static Texture2D? _cachedCursorTex;
     private static bool _cursorTexResolved;
 
     public static bool ShowRemoteCursors { get; set; } = true;
+    public static bool ShowLocalVirtualCursor { get; set; } = true;
+    public static bool ShowRemotePresenceHighlights { get; set; } = true;
     public static IReadOnlyList<ChatMessageEntry> RecentChat => ChatHistory;
+    public static long LatestChatSequence => _chatSeq;
+    public static event Action<ChatMessageEntry>? ChatReceived;
+    public static event Action<MapPingEntry>? PingReceived;
     public static IReadOnlyList<MapPingEntry> Pings => ActivePings;
     public static IReadOnlyDictionary<int, PeerPresenceEntry> Presences => PeerPresences;
     public static IReadOnlyDictionary<int, PeerCursorEntry> Cursors => PeerCursors;
 
+    internal static bool IsPeerSpectatorInRoster(int peerId)
+    {
+        if (peerId <= 0) return false;
+        for (int i = 0; i < RemoteRoster.Count; i++)
+        {
+            if (RemoteRoster[i].PeerId == peerId)
+                return RemoteRoster[i].IsSpectator;
+        }
+        return false;
+    }
+
+    internal static bool? LocalSpectatorOverrideForTest;
+    public static bool IsLocalSpectator => LocalSpectatorOverrideForTest ?? IsPeerSpectatorInRoster(RimCoopSession.LocalPeerId);
+
+    internal static bool ApplyRemoteRoster(IReadOnlyList<RosterPlayerEntry> roster, int? localPeerIdOverride = null)
+    {
+        int localId = localPeerIdOverride ?? RimCoopSession.LocalPeerId;
+        bool wasSpectator = IsPeerSpectatorInRoster(localId);
+        RemoteRoster.Clear();
+        for (int i = 0; i < roster.Count; i++)
+            RemoteRoster.Add(roster[i]);
+        bool isNowSpectator = IsPeerSpectatorInRoster(localId);
+        if (wasSpectator && !isNowSpectator)
+        {
+            RimCoop.Commands.UniversalConfigDialogRelay.ResetSessionTracking();
+            RimCoop.Commands.GlobalAndDlcDialogSync.ResetSessionTracking();
+            RimCoop.Commands.UniversalFilterRelay.ResetSessionTracking();
+            return true;
+        }
+        if (!wasSpectator && isNowSpectator)
+        {
+            RimCoop.Commands.UniversalConfigDialogRelay.HandleLocalDemotedToSpectator();
+        }
+        return false;
+    }
+
     public static void Reset()
     {
         ChatHistory.Clear();
+        _chatSeq = 0;
         ActivePings.Clear();
         PeerPresences.Clear();
         PeerCursors.Clear();
         RemoteRoster.Clear();
+        VirtualRipples.Clear();
+        _virtualCursor = default;
         _lastPresenceSentMs = 0;
         _lastRosterSentMs = 0;
         _rosterDirty = false;
@@ -107,6 +212,396 @@ public static class CoopPresenceManager
         _lastCursorX = float.NaN;
         _lastCursorZ = float.NaN;
         _lastCursorLeftDown = false;
+        _lastCursorFlags = 0;
+        _lastCursorMeta = string.Empty;
+        UI.RimCoopPingOverlay.ResetGesture();
+        UI.RimCoopStatusHud.ResetTransientState();
+    }
+
+    public static float SmoothStep01(float t)
+    {
+        float c = Mathf.Clamp01(t);
+        return c * c * (3f - 2f * c);
+    }
+
+    public static string FormatCursorMetadata(bool isDragging, float dragStartX, float dragStartZ, string? actionLabel = null)
+    {
+        string cleanLabel = string.IsNullOrWhiteSpace(actionLabel) ? string.Empty : actionLabel.Trim().Replace("|", " ");
+        if (isDragging && !float.IsNaN(dragStartX) && !float.IsInfinity(dragStartX) &&
+            !float.IsNaN(dragStartZ) && !float.IsInfinity(dragStartZ))
+        {
+            string coords = string.Format(CultureInfo.InvariantCulture, "D:{0:F2},{1:F2}", dragStartX, dragStartZ);
+            return string.IsNullOrEmpty(cleanLabel) ? coords : $"{coords}|{cleanLabel}";
+        }
+        return string.IsNullOrEmpty(cleanLabel) ? string.Empty : $"|{cleanLabel}";
+    }
+
+    public static void ParseCursorMetadata(
+        string? text,
+        out bool hasDragStart,
+        out float dragStartX,
+        out float dragStartZ,
+        out string actionLabel)
+    {
+        hasDragStart = false;
+        dragStartX = 0f;
+        dragStartZ = 0f;
+        actionLabel = string.Empty;
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        int sep = text.IndexOf('|');
+        string head = sep >= 0 ? text.Substring(0, sep) : text;
+        if (sep >= 0 && sep + 1 < text.Length)
+            actionLabel = text.Substring(sep + 1).Trim();
+
+        if (head.StartsWith("D:", StringComparison.Ordinal) && head.Length > 4)
+        {
+            int comma = head.IndexOf(',', 2);
+            if (comma > 2 && comma + 1 < head.Length &&
+                float.TryParse(head.AsSpan(2, comma - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float dx) &&
+                float.TryParse(head.AsSpan(comma + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out float dz) &&
+                !float.IsNaN(dx) && !float.IsInfinity(dx) && !float.IsNaN(dz) && !float.IsInfinity(dz))
+            {
+                hasDragStart = true;
+                dragStartX = dx;
+                dragStartZ = dz;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Smoothly moves and holds a local virtual cursor in RimWorld map world coordinates.
+    /// Automatically overrides the outgoing CoopEventKind.Cursor stream so remote peers see the live AI pointer &amp; drag box.
+    /// </summary>
+    public static void SetVirtualCursorMap(
+        int mapId,
+        float targetX,
+        float targetZ,
+        int durationMs = 320,
+        bool isLeftDown = false,
+        bool isRightDown = false,
+        bool isDragging = false,
+        float dragStartX = float.NaN,
+        float dragStartZ = float.NaN,
+        int ttlMs = 6000,
+        string? label = null,
+        long? nowOverrideMs = null)
+    {
+        if (float.IsNaN(targetX) || float.IsInfinity(targetX) || float.IsNaN(targetZ) || float.IsInfinity(targetZ))
+            return;
+
+        long nowMs = nowOverrideMs ?? Environment.TickCount64;
+        float startX = targetX - 1.4f;
+        float startZ = targetZ + 0.9f;
+
+        if (_virtualCursor.Active && nowMs <= _virtualCursor.ExpiresMs)
+        {
+            EvaluateVirtualCursorXY(_virtualCursor, nowMs, out float curX, out float curY);
+            if (!_virtualCursor.IsScreenSpace && (_virtualCursor.MapId == mapId || _virtualCursor.MapId < 0))
+            {
+                startX = curX;
+                startZ = curY;
+            }
+            else if (_virtualCursor.IsScreenSpace && TryProjectUiToMap(curX, curY, out float projX, out float projZ))
+            {
+                startX = projX;
+                startZ = projZ;
+            }
+        }
+        else if (Find.CameraDriver != null)
+        {
+            var cam = Find.CameraDriver.MapPosition;
+            float dx = cam.x - targetX;
+            float dz = cam.z - targetZ;
+            float dist = Mathf.Sqrt(dx * dx + dz * dz);
+            if (dist > 0.25f && dist < 14f)
+            {
+                startX = cam.x;
+                startZ = cam.z;
+            }
+        }
+
+        int clampedDur = Math.Clamp(durationMs, 0, 5000);
+        int clampedTtl = Math.Clamp(ttlMs, Math.Max(500, clampedDur + 400), 30000);
+        float dsx = isDragging ? (float.IsNaN(dragStartX) ? startX : dragStartX) : 0f;
+        float dsz = isDragging ? (float.IsNaN(dragStartZ) ? startZ : dragStartZ) : 0f;
+
+        _virtualCursor = new VirtualCursorState
+        {
+            Active = true,
+            IsScreenSpace = false,
+            MapId = mapId,
+            StartX = startX,
+            StartY = startZ,
+            TargetX = targetX,
+            TargetY = targetZ,
+            StartedMs = nowMs,
+            DurationMs = clampedDur,
+            ExpiresMs = nowMs + clampedTtl,
+            IsLeftDown = isLeftDown || isDragging,
+            IsRightDown = isRightDown,
+            IsDragging = isDragging,
+            DragStartX = dsx,
+            DragStartY = dsz,
+            Label = label?.Trim() ?? string.Empty
+        };
+        _lastCursorSentMs = 0;
+    }
+
+    /// <summary>
+    /// Smoothly moves and holds a local virtual cursor in RimWorld IMGUI screen coordinates (top-down UI space).
+    /// Drawn above MainTabs and dialogs via Root_OnGUI_Postfix.
+    /// </summary>
+    public static void SetVirtualCursorScreen(
+        float uiX,
+        float uiY,
+        int durationMs = 280,
+        bool isLeftDown = false,
+        bool isRightDown = false,
+        bool isDragging = false,
+        float dragStartX = float.NaN,
+        float dragStartY = float.NaN,
+        int ttlMs = 6000,
+        string? label = null,
+        long? nowOverrideMs = null)
+    {
+        if (float.IsNaN(uiX) || float.IsInfinity(uiX) || float.IsNaN(uiY) || float.IsInfinity(uiY))
+            return;
+
+        long nowMs = nowOverrideMs ?? Environment.TickCount64;
+        float startX = Math.Max(8f, uiX - 64f);
+        float startY = Math.Max(8f, uiY - 40f);
+
+        if (_virtualCursor.Active && nowMs <= _virtualCursor.ExpiresMs)
+        {
+            EvaluateVirtualCursorXY(_virtualCursor, nowMs, out float curX, out float curY);
+            if (_virtualCursor.IsScreenSpace)
+            {
+                startX = curX;
+                startY = curY;
+            }
+            else if (TryProjectMapToUi(curX, curY, out float projX, out float projY))
+            {
+                startX = projX;
+                startY = projY;
+            }
+        }
+
+        int clampedDur = Math.Clamp(durationMs, 0, 5000);
+        int clampedTtl = Math.Clamp(ttlMs, Math.Max(500, clampedDur + 400), 30000);
+        float dsx = isDragging ? (float.IsNaN(dragStartX) ? startX : dragStartX) : 0f;
+        float dsy = isDragging ? (float.IsNaN(dragStartY) ? startY : dragStartY) : 0f;
+
+        _virtualCursor = new VirtualCursorState
+        {
+            Active = true,
+            IsScreenSpace = true,
+            MapId = Current.Game?.CurrentMap?.uniqueID ?? -1,
+            StartX = startX,
+            StartY = startY,
+            TargetX = uiX,
+            TargetY = uiY,
+            StartedMs = nowMs,
+            DurationMs = clampedDur,
+            ExpiresMs = nowMs + clampedTtl,
+            IsLeftDown = isLeftDown || isDragging,
+            IsRightDown = isRightDown,
+            IsDragging = isDragging,
+            DragStartX = dsx,
+            DragStartY = dsy,
+            Label = label?.Trim() ?? string.Empty
+        };
+        _lastCursorSentMs = 0;
+    }
+
+    public static void TriggerVirtualClick(
+        bool isScreenSpace,
+        int mapId,
+        float x,
+        float y,
+        bool isRightClick = false,
+        bool playSound = true,
+        int rippleDurationMs = 420,
+        long? nowOverrideMs = null)
+    {
+        if (float.IsNaN(x) || float.IsInfinity(x) || float.IsNaN(y) || float.IsInfinity(y))
+            return;
+
+        long nowMs = nowOverrideMs ?? Environment.TickCount64;
+        if (VirtualRipples.Count >= 12)
+            VirtualRipples.RemoveAt(0);
+        VirtualRipples.Add(new VirtualClickRipple(
+            isScreenSpace,
+            mapId,
+            x,
+            y,
+            isRightClick,
+            nowMs,
+            Math.Clamp(rippleDurationMs, 120, 1500)));
+
+        if (_virtualCursor.Active)
+        {
+            _virtualCursor.IsLeftDown = !isRightClick;
+            _virtualCursor.IsRightDown = isRightClick;
+            _virtualCursor.ExpiresMs = Math.Max(_virtualCursor.ExpiresMs, nowMs + 2500);
+            _lastCursorSentMs = 0;
+        }
+
+        if (playSound && Current.ProgramState != ProgramState.MapInitializing)
+        {
+            try
+            {
+                var sdef = isRightClick ? SoundDefOf.Tick_Tiny : SoundDefOf.Click;
+                sdef?.PlayOneShotOnCamera();
+            }
+            catch
+            {
+                // Ignore sound errors in headless unit test environments.
+            }
+        }
+    }
+
+    public static void ClearVirtualCursor()
+    {
+        _virtualCursor = default;
+    }
+
+    public static VirtualCursorSnapshot GetVirtualCursorSnapshot(long? nowOverrideMs = null)
+    {
+        long nowMs = nowOverrideMs ?? Environment.TickCount64;
+        if (!_virtualCursor.Active || nowMs > _virtualCursor.ExpiresMs)
+            return default;
+
+        EvaluateVirtualCursorXY(_virtualCursor, nowMs, out float curX, out float curY);
+        return new VirtualCursorSnapshot(
+            Active: true,
+            IsScreenSpace: _virtualCursor.IsScreenSpace,
+            MapId: _virtualCursor.MapId,
+            CurrentX: curX,
+            CurrentY: curY,
+            TargetX: _virtualCursor.TargetX,
+            TargetY: _virtualCursor.TargetY,
+            IsLeftDown: _virtualCursor.IsLeftDown,
+            IsRightDown: _virtualCursor.IsRightDown,
+            IsDragging: _virtualCursor.IsDragging,
+            DragStartX: _virtualCursor.DragStartX,
+            DragStartY: _virtualCursor.DragStartY,
+            Label: _virtualCursor.Label);
+    }
+
+    public static bool TryGetVirtualCursorMapSample(
+        long nowMs,
+        int activeMapId,
+        out float worldX,
+        out float worldZ,
+        out bool isLeftDown,
+        out bool isRightDown,
+        out bool isDragging,
+        out float dragStartX,
+        out float dragStartZ,
+        out string actionLabel)
+    {
+        worldX = 0f;
+        worldZ = 0f;
+        isLeftDown = false;
+        isRightDown = false;
+        isDragging = false;
+        dragStartX = 0f;
+        dragStartZ = 0f;
+        actionLabel = string.Empty;
+
+        if (!_virtualCursor.Active || nowMs > _virtualCursor.ExpiresMs)
+            return false;
+
+        EvaluateVirtualCursorXY(_virtualCursor, nowMs, out float curX, out float curY);
+        isLeftDown = _virtualCursor.IsLeftDown;
+        isRightDown = _virtualCursor.IsRightDown;
+        actionLabel = _virtualCursor.Label;
+
+        if (!_virtualCursor.IsScreenSpace)
+        {
+            if (_virtualCursor.MapId >= 0 && activeMapId >= 0 && _virtualCursor.MapId != activeMapId)
+                return false;
+            worldX = curX;
+            worldZ = curY;
+            isDragging = _virtualCursor.IsDragging;
+            dragStartX = _virtualCursor.DragStartX;
+            dragStartZ = _virtualCursor.DragStartY;
+            return true;
+        }
+
+        if (TryProjectUiToMap(curX, curY, out float projX, out float projZ))
+        {
+            worldX = projX;
+            worldZ = projZ;
+            if (_virtualCursor.IsDragging && TryProjectUiToMap(_virtualCursor.DragStartX, _virtualCursor.DragStartY, out float dsx, out float dsz))
+            {
+                isDragging = true;
+                dragStartX = dsx;
+                dragStartZ = dsz;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void EvaluateVirtualCursorXY(in VirtualCursorState st, long nowMs, out float curX, out float curY)
+    {
+        if (st.DurationMs <= 0 || nowMs >= st.StartedMs + st.DurationMs)
+        {
+            curX = st.TargetX;
+            curY = st.TargetY;
+            return;
+        }
+        float rawT = (nowMs - st.StartedMs) / (float)st.DurationMs;
+        float t = SmoothStep01(rawT);
+        curX = Mathf.Lerp(st.StartX, st.TargetX, t);
+        curY = Mathf.Lerp(st.StartY, st.TargetY, t);
+    }
+
+    private static bool TryProjectUiToMap(float uiX, float uiY, out float worldX, out float worldZ)
+    {
+        worldX = 0f;
+        worldZ = 0f;
+        try
+        {
+            if (Current.ProgramState != ProgramState.Playing || Find.Camera == null || WorldRendererUtility.WorldRendered)
+                return false;
+            // Verse.UI.UIToMapPosition expects bottom-up UI coordinates (MousePositionOnUI).
+            Vector3 world = Verse.UI.UIToMapPosition(uiX, Verse.UI.screenHeight - uiY);
+            if (float.IsNaN(world.x) || float.IsInfinity(world.x) || float.IsNaN(world.z) || float.IsInfinity(world.z))
+                return false;
+            worldX = world.x;
+            worldZ = world.z;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryProjectMapToUi(float worldX, float worldZ, out float uiX, out float uiY)
+    {
+        uiX = 0f;
+        uiY = 0f;
+        try
+        {
+            if (Current.ProgramState != ProgramState.Playing || Find.Camera == null || WorldRendererUtility.WorldRendered)
+                return false;
+            Vector2 ui = new Vector3(worldX, 0f, worldZ).MapToUIPosition();
+            if (float.IsNaN(ui.x) || float.IsInfinity(ui.x) || float.IsNaN(ui.y) || float.IsInfinity(ui.y))
+                return false;
+            uiX = ui.x;
+            uiY = ui.y;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static void NotifyRosterChanged()
@@ -114,19 +609,40 @@ public static class CoopPresenceManager
         _rosterDirty = true;
     }
 
+    public static void NotifyLocalPlayerNameChanged()
+    {
+        _rosterDirty = true;
+        _lastPresenceSentMs = 0;
+        _lastCursorSentMs = 0;
+        if (RimCoopSession.IsMirrorClient && RimCoopSession.IsClientAuthenticated && RimCoopSession.HostEpoch > 0)
+        {
+            var renamePresence = new CoopEventPayload(
+                RimCoopSession.HostEpoch,
+                CoopEventKind.Presence,
+                RimCoopSession.LocalPeerId,
+                -1,
+                0f,
+                0f,
+                -1,
+                RimCoopSession.LocalPlayerName,
+                string.Empty);
+            RimCoopSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(renamePresence), dropIfFull: true);
+        }
+    }
+
     public static IReadOnlyList<RosterPlayerEntry> GetPlayerRosterSnapshot()
     {
-        if (RimStreamSession.IsHost)
+        if (RimCoopSession.IsHost)
         {
             return BuildHostRosterSnapshot();
         }
 
-        if (RimStreamSession.IsMirrorClient)
+        if (RimCoopSession.IsMirrorClient)
         {
             if (RemoteRoster.Count > 0)
             {
-                int localId = RimStreamSession.LocalPeerId;
-                long localRtt = Math.Max(0L, RimStreamSession.ClientRttMs);
+                int localId = RimCoopSession.LocalPeerId;
+                long localRtt = Math.Max(0L, RimCoopSession.ClientRttMs);
                 var copy = new List<RosterPlayerEntry>(RemoteRoster.Count);
                 for (int i = 0; i < RemoteRoster.Count; i++)
                 {
@@ -142,13 +658,13 @@ public static class CoopPresenceManager
             {
                 new(0, "Host", 0L, true, false, true)
             };
-            int myPeerId = RimStreamSession.LocalPeerId;
+            int myPeerId = RimCoopSession.LocalPeerId;
             if (myPeerId > 0)
             {
                 fallback.Add(new RosterPlayerEntry(
                     myPeerId,
-                    RimStreamSession.LocalPlayerName,
-                    Math.Max(0L, RimStreamSession.ClientRttMs),
+                    RimCoopSession.LocalPlayerName,
+                    Math.Max(0L, RimCoopSession.ClientRttMs),
                     false,
                     false,
                     MirrorWorldBootstrap.IsMirrorWorldReady));
@@ -174,10 +690,10 @@ public static class CoopPresenceManager
 
     private static List<RosterPlayerEntry> BuildHostRosterSnapshot()
     {
-        var peers = RimStreamSession.GetAuthenticatedPeersSnapshot();
+        var peers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         var list = new List<RosterPlayerEntry>(1 + peers.Count)
         {
-            new(0, RimStreamSession.LocalPlayerName, 0L, true, false, true)
+            new(0, RimCoopSession.LocalPlayerName, 0L, true, false, true)
         };
 
         for (int i = 0; i < peers.Count; i++)
@@ -203,42 +719,103 @@ public static class CoopPresenceManager
         PeerCursors.Remove(peerId);
     }
 
-    public static void SendChat(string text)
+    public static string SanitizeChatText(string? text)
     {
-        if (string.IsNullOrWhiteSpace(text)) return;
-        string trimmed = text.Trim();
-        long epoch = RimStreamSession.HostEpoch;
-        if (epoch <= 0) return;
-
-        if (RimStreamSession.IsHost)
-        {
-            var msg = new CoopEventPayload(epoch, CoopEventKind.Chat, 0, -1, 0f, 0f, -1, "Host", trimmed);
-            RecordChat(msg);
-            BroadcastFromHost(msg, excludePeerId: -1);
-        }
-        else if (RimStreamSession.IsMirrorClient && RimStreamSession.IsClientAuthenticated)
-        {
-            var msg = new CoopEventPayload(epoch, CoopEventKind.Chat, RimStreamSession.LocalPeerId, -1, 0f, 0f, -1, Environment.UserName, trimmed);
-            RimStreamSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(msg), dropIfFull: false);
-        }
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+        string cleaned = text.Replace("\r", string.Empty).Replace('\n', ' ').Replace('\t', ' ').Trim();
+        if (cleaned.Length == 0)
+            return string.Empty;
+        return PackageContentStamp.TruncateUtf8(cleaned, CoopProtocol.MaxTextBytes);
     }
 
-    public static void SendMapPing(Map? map, IntVec3 cell)
+    public static List<ChatMessageEntry> GetChatSnapshot(long sinceSequence = 0, int limit = MaxChatHistory)
+    {
+        int clampedLimit = Math.Clamp(limit, 1, MaxChatHistory);
+        var result = new List<ChatMessageEntry>(Math.Min(ChatHistory.Count, clampedLimit));
+        for (int i = 0; i < ChatHistory.Count; i++)
+        {
+            var entry = ChatHistory[i];
+            if (entry.Sequence > sinceSequence)
+                result.Add(entry);
+        }
+        if (result.Count > clampedLimit)
+            result.RemoveRange(0, result.Count - clampedLimit);
+        return result;
+    }
+
+    public static void SendChat(string text)
+    {
+        TrySendChat(text, out _);
+    }
+
+    public static bool TrySendChat(string text, out string error)
+    {
+        string trimmed = SanitizeChatText(text);
+        if (trimmed.Length == 0)
+        {
+            error = "Chat message is empty.";
+            return false;
+        }
+
+        long epoch = RimCoopSession.HostEpoch;
+        if (epoch <= 0)
+        {
+            error = "Not in an active RimCoop multiplayer session.";
+            return false;
+        }
+
+        string senderName = RimCoopSession.LocalPlayerName;
+        if (RimCoopSession.IsHost)
+        {
+            var msg = new CoopEventPayload(epoch, CoopEventKind.Chat, 0, -1, 0f, 0f, -1, senderName, trimmed);
+            RecordChat(msg);
+            BroadcastFromHost(msg, excludePeerId: -1);
+            error = string.Empty;
+            return true;
+        }
+
+        if (RimCoopSession.IsMirrorClient)
+        {
+            if (!RimCoopSession.IsClientAuthenticated)
+            {
+                error = "Client is not authenticated yet.";
+                return false;
+            }
+            var msg = new CoopEventPayload(epoch, CoopEventKind.Chat, RimCoopSession.LocalPeerId, -1, 0f, 0f, -1, senderName, trimmed);
+            if (!RimCoopSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(msg), dropIfFull: false))
+            {
+                error = "Failed to send chat packet to host.";
+                return false;
+            }
+            error = string.Empty;
+            return true;
+        }
+
+        error = "Not in an active RimCoop multiplayer session.";
+        return false;
+    }
+
+    public static void SendMapPing(Map? map, IntVec3 cell, string? label = null)
     {
         if (map == null || !cell.InBounds(map)) return;
-        long epoch = RimStreamSession.HostEpoch;
+        long epoch = RimCoopSession.HostEpoch;
         if (epoch <= 0) return;
 
-        if (RimStreamSession.IsHost)
+        string cleanLabel = string.IsNullOrWhiteSpace(label) ? string.Empty : label.Trim();
+        if (cleanLabel.Length > 48) cleanLabel = cleanLabel[..48];
+
+        string senderName = RimCoopSession.LocalPlayerName;
+        if (RimCoopSession.IsHost)
         {
-            var msg = new CoopEventPayload(epoch, CoopEventKind.Ping, 0, map.uniqueID, cell.x + 0.5f, cell.z + 0.5f, -1, "Host", string.Empty);
+            var msg = new CoopEventPayload(epoch, CoopEventKind.Ping, 0, map.uniqueID, cell.x + 0.5f, cell.z + 0.5f, -1, senderName, cleanLabel);
             ApplyPingLocally(msg);
             BroadcastFromHost(msg, excludePeerId: -1);
         }
-        else if (RimStreamSession.IsMirrorClient && RimStreamSession.IsClientAuthenticated)
+        else if (RimCoopSession.IsMirrorClient && RimCoopSession.IsClientAuthenticated)
         {
-            var msg = new CoopEventPayload(epoch, CoopEventKind.Ping, RimStreamSession.LocalPeerId, map.uniqueID, cell.x + 0.5f, cell.z + 0.5f, -1, Environment.UserName, string.Empty);
-            RimStreamSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(msg), dropIfFull: true);
+            var msg = new CoopEventPayload(epoch, CoopEventKind.Ping, RimCoopSession.LocalPeerId, map.uniqueID, cell.x + 0.5f, cell.z + 0.5f, -1, senderName, cleanLabel);
+            RimCoopSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(msg), dropIfFull: true);
         }
     }
 
@@ -246,10 +823,10 @@ public static class CoopPresenceManager
     {
         PruneExpired(nowMs);
 
-        long epoch = RimStreamSession.HostEpoch;
+        long epoch = RimCoopSession.HostEpoch;
         if (epoch <= 0) return;
 
-        bool isHost = RimStreamSession.IsHost && RimStreamSession.AuthenticatedPeerCount > 0;
+        bool isHost = RimCoopSession.IsHost && RimCoopSession.AuthenticatedPeerCount > 0;
         if (isHost && (_rosterDirty || nowMs - _lastRosterSentMs >= RosterIntervalMs))
         {
             _rosterDirty = false;
@@ -263,33 +840,57 @@ public static class CoopPresenceManager
                 0f,
                 0f,
                 -1,
-                RimStreamSession.LocalPlayerName,
+                RimCoopSession.LocalPlayerName,
                 packedRoster);
             BroadcastFromHost(rosterMsg, excludePeerId: -1);
         }
 
         if (Current.ProgramState != ProgramState.Playing || Current.Game?.CurrentMap == null) return;
 
-        bool isClient = RimStreamSession.IsMirrorClient && MirrorWorldBootstrap.IsMirrorWorldReady;
+        bool isClient = RimCoopSession.IsMirrorClient && MirrorWorldBootstrap.IsMirrorWorldReady;
         if (!isHost && !isClient) return;
 
         var map = Current.Game.CurrentMap;
-        string localName = isHost ? "Host" : Environment.UserName;
-        int localPeerId = isHost ? 0 : RimStreamSession.LocalPeerId;
+        string localName = RimCoopSession.LocalPlayerName;
+        int localPeerId = isHost ? 0 : RimCoopSession.LocalPeerId;
 
-        // 1. Live map mouse cursor broadcast (~12.5 Hz, delta-filtered, dropIfFull)
-        if (!WorldRendererUtility.WorldRendered && nowMs - _lastCursorSentMs >= CursorIntervalMs)
+        // 1. Live map mouse cursor broadcast (prefers active virtual AI cursor at 20 Hz; falls back to OS mouse at 12.5 Hz)
+        bool hasVirtualCursor = TryGetVirtualCursorMapSample(
+            nowMs,
+            map.uniqueID,
+            out float vWorldX,
+            out float vWorldZ,
+            out bool vLeftDown,
+            out bool vRightDown,
+            out bool vDragging,
+            out float vDragStartX,
+            out float vDragStartZ,
+            out string vActionLabel);
+        long sendInterval = hasVirtualCursor ? VirtualCursorBroadcastIntervalMs : CursorIntervalMs;
+
+        if (!WorldRendererUtility.WorldRendered && nowMs - _lastCursorSentMs >= sendInterval)
         {
-            Vector3 mouseWorld = Verse.UI.MouseMapPosition();
+            Vector3 mouseWorld = hasVirtualCursor ? new Vector3(vWorldX, 0f, vWorldZ) : Verse.UI.MouseMapPosition();
             if (!float.IsNaN(mouseWorld.x) && !float.IsInfinity(mouseWorld.x) &&
                 !float.IsNaN(mouseWorld.z) && !float.IsInfinity(mouseWorld.z))
             {
-                bool leftDown = Input.GetMouseButton(0);
+                bool leftDown = hasVirtualCursor ? vLeftDown : Input.GetMouseButton(0);
+                bool rightDown = hasVirtualCursor ? vRightDown : Input.GetMouseButton(1);
+                bool dragging = hasVirtualCursor && vDragging;
+                int flags = (leftDown ? CursorFlagLeftDown : 0) |
+                            (rightDown ? CursorFlagRightDown : 0) |
+                            (dragging ? CursorFlagDragging : 0);
+                string meta = hasVirtualCursor
+                    ? FormatCursorMetadata(dragging, vDragStartX, vDragStartZ, vActionLabel)
+                    : string.Empty;
+
                 bool moved = _lastCursorMapId != map.uniqueID ||
                              float.IsNaN(_lastCursorX) ||
                              Math.Abs(mouseWorld.x - _lastCursorX) >= CursorMoveThreshold ||
                              Math.Abs(mouseWorld.z - _lastCursorZ) >= CursorMoveThreshold ||
                              leftDown != _lastCursorLeftDown ||
+                             flags != _lastCursorFlags ||
+                             !string.Equals(meta, _lastCursorMeta, StringComparison.Ordinal) ||
                              nowMs - _lastCursorSentMs >= CursorKeepaliveMs;
                 if (moved)
                 {
@@ -298,6 +899,8 @@ public static class CoopPresenceManager
                     _lastCursorX = mouseWorld.x;
                     _lastCursorZ = mouseWorld.z;
                     _lastCursorLeftDown = leftDown;
+                    _lastCursorFlags = flags;
+                    _lastCursorMeta = meta;
 
                     var cursorMsg = new CoopEventPayload(
                         epoch,
@@ -306,14 +909,14 @@ public static class CoopPresenceManager
                         map.uniqueID,
                         mouseWorld.x,
                         mouseWorld.z,
-                        leftDown ? CursorFlagLeftDown : 0,
+                        flags,
                         localName,
-                        string.Empty);
+                        meta);
 
                     if (isHost)
                         BroadcastFromHost(cursorMsg, excludePeerId: -1);
                     else
-                        RimStreamSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(cursorMsg), dropIfFull: true);
+                        RimCoopSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(cursorMsg), dropIfFull: true);
                 }
             }
         }
@@ -339,14 +942,18 @@ public static class CoopPresenceManager
         if (isHost)
             BroadcastFromHost(msg, excludePeerId: -1);
         else
-            RimStreamSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(msg), dropIfFull: true);
+            RimCoopSession.TrySendToHost(PacketType.CoopEvent, CoopProtocol.Encode(msg), dropIfFull: true);
     }
 
     public static void HandleOnHost(AuthenticatedPeer peer, ReadOnlySpan<byte> payload)
     {
         if (!UnityData.IsInMainThread || !CoopProtocol.TryDecode(payload, out var msg)) return;
-        if (msg.HostEpoch != RimStreamSession.HostEpoch) return;
+        if (msg.HostEpoch != RimCoopSession.HostEpoch) return;
 
+        if (!string.IsNullOrWhiteSpace(msg.SenderName) && peer.TryUpdatePlayerName(msg.SenderName))
+        {
+            NotifyRosterChanged();
+        }
         string senderName = !string.IsNullOrWhiteSpace(peer.PlayerName)
             ? peer.PlayerName
             : (!string.IsNullOrWhiteSpace(msg.SenderName) ? msg.SenderName : $"Peer {peer.PeerId}");
@@ -364,7 +971,8 @@ public static class CoopPresenceManager
             case CoopEventKind.Ping:
                 if (!PeerPermissionManager.Shared.CanPing(peer.PeerId))
                     return;
-                ApplyPingLocally(stamped);
+                if (!ApplyPingLocally(stamped))
+                    return;
                 BroadcastFromHost(stamped, excludePeerId: -1);
                 break;
 
@@ -396,49 +1004,113 @@ public static class CoopPresenceManager
                 break;
 
             case CoopEventKind.Presence:
-                if (msg.SenderPeerId != RimStreamSession.LocalPeerId)
+                if (msg.SenderPeerId != RimCoopSession.LocalPeerId)
                     RecordPresence(msg);
                 break;
 
             case CoopEventKind.Cursor:
-                if (msg.SenderPeerId != RimStreamSession.LocalPeerId)
+                if (msg.SenderPeerId != RimCoopSession.LocalPeerId)
                     RecordCursor(msg);
                 break;
 
             case CoopEventKind.Roster:
                 if (CoopProtocol.TryUnpackRoster(msg.Text, out var roster))
-                {
-                    RemoteRoster.Clear();
-                    RemoteRoster.AddRange(roster);
-                }
+                    ApplyRemoteRoster(roster);
                 break;
         }
     }
 
     private static void RecordChat(in CoopEventPayload msg)
     {
+        string cleanText = SanitizeChatText(msg.Text);
+        if (cleanText.Length == 0)
+            return;
         if (ChatHistory.Count >= MaxChatHistory)
             ChatHistory.RemoveAt(0);
-        ChatHistory.Add(new ChatMessageEntry(msg.SenderPeerId, msg.SenderName, msg.Text, Environment.TickCount64));
-        if (Current.ProgramState == ProgramState.Playing)
-            Messages.Message($"[{msg.SenderName}] {msg.Text}", MessageTypeDefOf.SilentInput, historical: false);
+        var entry = new ChatMessageEntry(
+            msg.SenderPeerId,
+            UI.RimCoopChatOverlay.ResolvePlayerDisplayName(msg.SenderPeerId, msg.SenderName),
+            cleanText,
+            Environment.TickCount64,
+            ++_chatSeq,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        ChatHistory.Add(entry);
+        ChatReceived?.Invoke(entry);
     }
 
-    private static void ApplyPingLocally(in CoopEventPayload msg)
+    internal const int MaxActivePings = 32;
+
+    internal static bool TryValidatePingTarget(int mapId, float posX, float posZ, out Map? map, out IntVec3 cell)
     {
+        map = null;
+        cell = IntVec3.Invalid;
+        if (!float.IsFinite(posX) || !float.IsFinite(posZ))
+            return false;
+        if (Current.ProgramState != ProgramState.Playing)
+            return false;
+        map = EntityLookup.FindMap(mapId);
+        if (map == null)
+            return false;
+        cell = new IntVec3(Mathf.FloorToInt(posX), 0, Mathf.FloorToInt(posZ));
+        return cell.InBounds(map);
+    }
+
+    internal static bool ApplyPingLocally(in CoopEventPayload msg)
+    {
+        if (!TryValidatePingTarget(msg.MapId, msg.PosX, msg.PosZ, out Map? map, out IntVec3 cell) || map == null)
+            return false;
+
         long nowMs = Environment.TickCount64;
-        ActivePings.Add(new MapPingEntry(msg.SenderPeerId, msg.SenderName, msg.MapId, msg.PosX, msg.PosZ, nowMs + PingDurationMs));
+        for (int i = ActivePings.Count - 1; i >= 0; i--)
+        {
+            if (ActivePings[i].ExpiresMs <= nowMs)
+                ActivePings.RemoveAt(i);
+        }
+        while (ActivePings.Count >= MaxActivePings)
+            ActivePings.RemoveAt(0);
 
-        if (Current.ProgramState != ProgramState.Playing) return;
-        Map? map = EntityLookup.FindMap(msg.MapId);
-        if (map == null) return;
+        string cleanLabel = string.IsNullOrWhiteSpace(msg.Text) ? string.Empty : msg.Text.Trim();
+        string senderName = UI.RimCoopChatOverlay.ResolvePlayerDisplayName(msg.SenderPeerId, msg.SenderName);
+        var entry = new MapPingEntry(msg.SenderPeerId, senderName, msg.MapId, msg.PosX, msg.PosZ, nowMs + PingDurationMs, cleanLabel);
+        ActivePings.Add(entry);
+        PingReceived?.Invoke(entry);
 
-        var cell = new IntVec3((int)msg.PosX, 0, (int)msg.PosZ);
-        if (!cell.InBounds(map)) return;
+        if (PlayDataLoader.Loaded && UnityData.IsInMainThread)
+        {
+            var pingX = msg.PosX;
+            var pingZ = msg.PosZ;
+            MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+            {
+                if (FleckDefOf.FeedbackGoto != null && map.flecks != null)
+                    FleckMaker.Static(new Vector3(pingX, 0f, pingZ), map, FleckDefOf.FeedbackGoto, 2.5f);
+                SoundDefOf.Click?.PlayOneShotOnCamera();
+                string pingMsg = string.IsNullOrEmpty(cleanLabel)
+                    ? "RimCoop_CoopPinged".Translate(senderName, cell.x, cell.z)
+                    : "RimCoop_CoopPingedLabeled".Translate(senderName, cell.x, cell.z, cleanLabel);
+                Messages.Message(pingMsg, new TargetInfo(cell, map), MessageTypeDefOf.NeutralEvent, historical: false);
+            });
+        }
+        return true;
+    }
 
-        FleckMaker.Static(new Vector3(msg.PosX, 0f, msg.PosZ), map, FleckDefOf.FeedbackGoto, 2.5f);
-        SoundDefOf.Click?.PlayOneShotOnCamera();
-        Messages.Message("RimStream_CoopPinged".Translate(msg.SenderName, cell.x, cell.z), new TargetInfo(cell, map), MessageTypeDefOf.NeutralEvent, historical: false);
+    internal static bool TryGetRemotePeerSelectingThing(int mapId, int thingId, long nowMs, out PeerPresenceEntry peer)
+    {
+        peer = default;
+        if (thingId <= 0 || PeerPresences.Count == 0)
+            return false;
+
+        int localPeerId = RimCoopSession.IsHost ? 0 : RimCoopSession.LocalPeerId;
+        foreach (var kv in PeerPresences)
+        {
+            if (kv.Key == localPeerId) continue;
+            var pres = kv.Value;
+            if (pres.MapId == mapId && pres.SelectedThingId == thingId && nowMs - pres.LastSeenMs <= PresenceTtlMs)
+            {
+                peer = pres;
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void RecordPresence(in CoopEventPayload msg)
@@ -465,6 +1137,9 @@ public static class CoopPresenceManager
             prevZ = Mathf.Lerp(existing.PrevZ, existing.TargetZ, t);
         }
 
+        ParseCursorMetadata(msg.Text, out bool hasDragStart, out float dragStartX, out float dragStartZ, out string actionLabel);
+        bool isDragging = ((msg.TargetId & CursorFlagDragging) != 0) && hasDragStart;
+
         PeerCursors[msg.SenderPeerId] = new PeerCursorEntry(
             msg.SenderPeerId,
             string.IsNullOrWhiteSpace(msg.SenderName) ? $"Peer {msg.SenderPeerId}" : msg.SenderName,
@@ -474,21 +1149,29 @@ public static class CoopPresenceManager
             msg.PosX,
             msg.PosZ,
             (msg.TargetId & CursorFlagLeftDown) != 0,
-            nowMs);
+            nowMs,
+            (msg.TargetId & CursorFlagRightDown) != 0,
+            isDragging,
+            dragStartX,
+            dragStartZ,
+            actionLabel);
     }
 
     /// <summary>
-    /// Renders interpolated teammate mouse cursors and colored name badges on the active map.
+    /// Renders interpolated teammate mouse cursors, live drag-selection boxes, selection highlights,
+    /// and colored name badges on the active map.
     /// Invoked from MapInterface.MapInterfaceOnGUI_BeforeMainTabs (Repaint pass only).
     /// </summary>
     public static void DrawRemoteCursorsOnGUI()
     {
-        if (!ShowRemoteCursors || PeerCursors.Count == 0) return;
+        if (!ShowRemoteCursors && !ShowRemotePresenceHighlights) return;
+        if (PeerCursors.Count == 0 && PeerPresences.Count == 0) return;
         if (Event.current == null || Event.current.type != EventType.Repaint) return;
         if (Current.ProgramState != ProgramState.Playing || Current.Game?.CurrentMap == null) return;
         if (WorldRendererUtility.WorldRendered) return;
 
-        int activeMapId = Current.Game.CurrentMap.uniqueID;
+        Map activeMap = Current.Game.CurrentMap;
+        int activeMapId = activeMap.uniqueID;
         long nowMs = Environment.TickCount64;
         Texture2D? cursorTex = ResolveCursorTexture();
 
@@ -503,50 +1186,93 @@ public static class CoopPresenceManager
             Text.Anchor = TextAnchor.MiddleLeft;
             Text.WordWrap = false;
 
-            foreach (var kv in PeerCursors)
+            // 1. Subtle teammate selection highlights on map (from PeerPresences)
+            if (ShowRemotePresenceHighlights && PeerPresences.Count > 0)
             {
-                var cur = kv.Value;
-                if (cur.MapId != activeMapId) continue;
-
-                long ageMs = nowMs - cur.UpdatedMs;
-                if (ageMs > CursorTtlMs) continue;
-
-                float alpha = ageMs > CursorTtlMs - 1000
-                    ? Mathf.Clamp01((CursorTtlMs - ageMs) / 1000f)
-                    : 1f;
-
-                float lerpT = Mathf.Clamp01(ageMs / (float)CursorIntervalMs);
-                float wx = Mathf.Lerp(cur.PrevX, cur.TargetX, lerpT);
-                float wz = Mathf.Lerp(cur.PrevZ, cur.TargetZ, lerpT);
-
-                Vector2 uiPos = new Vector3(wx, 0f, wz).MapToUIPosition();
-                if (uiPos.x < -40f || uiPos.y < -40f || uiPos.x > Verse.UI.screenWidth + 40f || uiPos.y > Verse.UI.screenHeight + 40f)
-                    continue;
-
-                Color peerColor = GetPeerColor(cur.PeerId);
-                peerColor.a = alpha;
-
-                float iconSize = cur.IsLeftDown ? 26f : 22f;
-                var iconRect = new Rect(uiPos.x, uiPos.y, iconSize, iconSize);
-                if (cursorTex != null)
+                foreach (var kv in PeerPresences)
                 {
-                    GUI.color = new Color(0f, 0f, 0f, 0.55f * alpha);
-                    GUI.DrawTexture(new Rect(iconRect.x + 1f, iconRect.y + 1f, iconRect.width, iconRect.height), cursorTex);
-                    GUI.color = peerColor;
-                    GUI.DrawTexture(iconRect, cursorTex);
-                }
-                else
-                {
-                    Widgets.DrawBoxSolid(new Rect(uiPos.x - 4f, uiPos.y - 4f, 8f, 8f), peerColor);
-                }
+                    var pres = kv.Value;
+                    if (pres.MapId != activeMapId || pres.SelectedThingId <= 0) continue;
+                    long ageMs = nowMs - pres.LastSeenMs;
+                    if (ageMs > PresenceTtlMs) continue;
 
-                Vector2 textSize = Text.CalcSize(cur.Name);
-                float badgeW = Mathf.Clamp(textSize.x + 8f, 24f, 140f);
-                var badgeRect = new Rect(uiPos.x + iconSize - 2f, uiPos.y + 4f, badgeW, 18f);
-                Widgets.DrawBoxSolid(badgeRect, new Color(0.08f, 0.09f, 0.12f, 0.72f * alpha));
-                GUI.color = peerColor;
-                Widgets.DrawBox(badgeRect, 1);
-                Widgets.Label(new Rect(badgeRect.x + 4f, badgeRect.y, badgeRect.width - 6f, badgeRect.height), cur.Name);
+                    Thing? selThing = EntityLookup.FindThingOnMap(activeMap, pres.SelectedThingId);
+                    if (selThing == null || !selThing.Spawned) continue;
+
+                    Vector2 selUi = selThing.DrawPos.MapToUIPosition();
+                    if (selUi.x < -60f || selUi.y < -60f || selUi.x > Verse.UI.screenWidth + 60f || selUi.y > Verse.UI.screenHeight + 60f)
+                        continue;
+
+                    float alpha = ageMs > PresenceTtlMs - 1000
+                        ? Mathf.Clamp01((PresenceTtlMs - ageMs) / 1000f)
+                        : 0.85f;
+                    Color peerColor = GetPeerColor(pres.PeerId);
+                    float boxSize = Mathf.Clamp(Verse.UI.CurUICellSize() * 1.15f, 26f, 68f);
+                    var selRect = new Rect(selUi.x - boxSize * 0.5f, selUi.y - boxSize * 0.5f, boxSize, boxSize);
+
+                    GUI.color = new Color(peerColor.r, peerColor.g, peerColor.b, 0.10f * alpha);
+                    Widgets.DrawBoxSolid(selRect, GUI.color);
+                    GUI.color = new Color(peerColor.r, peerColor.g, peerColor.b, 0.78f * alpha);
+                    Widgets.DrawBox(selRect, 2);
+
+                    // Draw compact owner tag above selection unless their cursor badge is already right next to it
+                    bool cursorNearby = false;
+                    if (PeerCursors.TryGetValue(pres.PeerId, out var pCur) && pCur.MapId == activeMapId && nowMs - pCur.UpdatedMs <= CursorTtlMs)
+                    {
+                        Vector2 curUi = new Vector3(pCur.TargetX, 0f, pCur.TargetZ).MapToUIPosition();
+                        cursorNearby = (curUi - selUi).sqrMagnitude < 52f * 52f;
+                    }
+
+                    if (!cursorNearby && !string.IsNullOrWhiteSpace(pres.Name))
+                    {
+                        Vector2 tsz = Text.CalcSize(pres.Name);
+                        float bw = Mathf.Clamp(tsz.x + 8f, 24f, 120f);
+                        var tagRect = new Rect(selRect.center.x - bw * 0.5f, selRect.y - 19f, bw, 17f);
+                        Widgets.DrawBoxSolid(tagRect, new Color(0.08f, 0.09f, 0.12f, 0.70f * alpha));
+                        GUI.color = new Color(peerColor.r, peerColor.g, peerColor.b, 0.90f * alpha);
+                        Widgets.DrawBox(tagRect, 1);
+                        Widgets.Label(new Rect(tagRect.x + 4f, tagRect.y, tagRect.width - 6f, tagRect.height), pres.Name);
+                    }
+                }
+            }
+
+            // 2. Remote teammate live map cursors & live drag-selection boxes
+            if (ShowRemoteCursors && PeerCursors.Count > 0)
+            {
+                foreach (var kv in PeerCursors)
+                {
+                    var cur = kv.Value;
+                    if (cur.MapId != activeMapId) continue;
+
+                    long ageMs = nowMs - cur.UpdatedMs;
+                    if (ageMs > CursorTtlMs) continue;
+
+                    float alpha = ageMs > CursorTtlMs - 1000
+                        ? Mathf.Clamp01((CursorTtlMs - ageMs) / 1000f)
+                        : 1f;
+
+                    float lerpT = Mathf.Clamp01(ageMs / (float)CursorIntervalMs);
+                    float wx = Mathf.Lerp(cur.PrevX, cur.TargetX, lerpT);
+                    float wz = Mathf.Lerp(cur.PrevZ, cur.TargetZ, lerpT);
+
+                    Vector2 uiPos = new Vector3(wx, 0f, wz).MapToUIPosition();
+                    Color peerColor = GetPeerColor(cur.PeerId);
+                    peerColor.a = alpha;
+
+                    if (cur.IsDragging)
+                    {
+                        Vector2 startUi = new Vector3(cur.DragStartX, 0f, cur.DragStartZ).MapToUIPosition();
+                        DrawDragBox(startUi, uiPos, peerColor, alpha);
+                    }
+
+                    if (uiPos.x < -40f || uiPos.y < -40f || uiPos.x > Verse.UI.screenWidth + 40f || uiPos.y > Verse.UI.screenHeight + 40f)
+                        continue;
+
+                    string badgeText = string.IsNullOrEmpty(cur.ActionLabel)
+                        ? cur.Name
+                        : $"{cur.Name} · {cur.ActionLabel}";
+                    DrawCursorPointerAndBadge(uiPos, peerColor, alpha, cur.IsLeftDown, cur.IsRightDown, badgeText, cursorTex);
+                }
             }
         }
         finally
@@ -555,6 +1281,182 @@ public static class CoopPresenceManager
             Text.Font = prevFont;
             Text.Anchor = prevAnchor;
             Text.WordWrap = prevWordWrap;
+        }
+    }
+
+    /// <summary>
+    /// Renders the local AI virtual cursor, drag box, and click ripples above all RimWorld windows/tabs.
+    /// Invoked from MirrorClientPatches.Root_OnGUI_Postfix (Repaint pass only, zero extra Harmony hooks).
+    /// </summary>
+    public static void DrawVirtualCursorOverlayOnGUI()
+    {
+        if (!ShowLocalVirtualCursor) return;
+        if (!_virtualCursor.Active && VirtualRipples.Count == 0) return;
+        if (Event.current == null || Event.current.type != EventType.Repaint) return;
+
+        long nowMs = Environment.TickCount64;
+        if (_virtualCursor.Active && nowMs > _virtualCursor.ExpiresMs)
+            _virtualCursor.Active = false;
+
+        for (int i = VirtualRipples.Count - 1; i >= 0; i--)
+        {
+            if (nowMs - VirtualRipples[i].StartedMs >= VirtualRipples[i].DurationMs)
+                VirtualRipples.RemoveAt(i);
+        }
+
+        if (!_virtualCursor.Active && VirtualRipples.Count == 0) return;
+
+        int localPeerId = RimCoopSession.IsHost ? 0 : (RimCoopSession.IsMirrorClient ? Math.Max(1, RimCoopSession.LocalPeerId) : 0);
+        Color localColor = GetPeerColor(localPeerId);
+        Texture2D? cursorTex = ResolveCursorTexture();
+        int activeMapId = Current.Game?.CurrentMap?.uniqueID ?? -1;
+
+        Color prevColor = GUI.color;
+        GameFont prevFont = Text.Font;
+        TextAnchor prevAnchor = Text.Anchor;
+        bool prevWordWrap = Text.WordWrap;
+
+        try
+        {
+            Text.Font = GameFont.Tiny;
+            Text.Anchor = TextAnchor.MiddleLeft;
+            Text.WordWrap = false;
+
+            // 1. Click ripples
+            for (int i = 0; i < VirtualRipples.Count; i++)
+            {
+                var rip = VirtualRipples[i];
+                float progress = Mathf.Clamp01((nowMs - rip.StartedMs) / (float)Math.Max(1L, rip.DurationMs));
+                Vector2 ripUi;
+                if (rip.IsScreenSpace)
+                {
+                    ripUi = new Vector2(rip.X, rip.Y);
+                }
+                else
+                {
+                    if (rip.MapId >= 0 && activeMapId >= 0 && rip.MapId != activeMapId) continue;
+                    if (!TryProjectMapToUi(rip.X, rip.Y, out float rx, out float ry)) continue;
+                    ripUi = new Vector2(rx, ry);
+                }
+
+                float radius = Mathf.Lerp(7f, 28f, SmoothStep01(progress));
+                float alpha = (1f - progress) * 0.9f;
+                Color ripCol = rip.IsRightClick
+                    ? new Color(1.00f, 0.56f, 0.34f, alpha)
+                    : new Color(localColor.r, localColor.g, localColor.b, alpha);
+                var ripRect = new Rect(ripUi.x - radius, ripUi.y - radius, radius * 2f, radius * 2f);
+                GUI.color = new Color(ripCol.r, ripCol.g, ripCol.b, alpha * 0.18f);
+                Widgets.DrawBoxSolid(ripRect, GUI.color);
+                GUI.color = ripCol;
+                Widgets.DrawBox(ripRect, 2);
+            }
+
+            // 2. Local virtual cursor + active drag box
+            if (_virtualCursor.Active)
+            {
+                long remMs = _virtualCursor.ExpiresMs - nowMs;
+                float alpha = remMs < 800 ? Mathf.Clamp01(remMs / 800f) : 1f;
+                EvaluateVirtualCursorXY(_virtualCursor, nowMs, out float curX, out float curY);
+
+                Vector2 uiPos;
+                bool hasStart = false;
+                Vector2 startUi = default;
+
+                if (_virtualCursor.IsScreenSpace)
+                {
+                    uiPos = new Vector2(curX, curY);
+                    if (_virtualCursor.IsDragging)
+                    {
+                        hasStart = true;
+                        startUi = new Vector2(_virtualCursor.DragStartX, _virtualCursor.DragStartY);
+                    }
+                }
+                else
+                {
+                    if (_virtualCursor.MapId >= 0 && activeMapId >= 0 && _virtualCursor.MapId != activeMapId)
+                        return;
+                    if (!TryProjectMapToUi(curX, curY, out float ux, out float uy))
+                        return;
+                    uiPos = new Vector2(ux, uy);
+                    if (_virtualCursor.IsDragging && TryProjectMapToUi(_virtualCursor.DragStartX, _virtualCursor.DragStartY, out float sx, out float sy))
+                    {
+                        hasStart = true;
+                        startUi = new Vector2(sx, sy);
+                    }
+                }
+
+                if (hasStart)
+                    DrawDragBox(startUi, uiPos, localColor, alpha);
+
+                if (uiPos.x >= -40f && uiPos.y >= -40f && uiPos.x <= Verse.UI.screenWidth + 40f && uiPos.y <= Verse.UI.screenHeight + 40f)
+                {
+                    string ownerName = RimCoopSession.LocalPlayerName;
+                    string badgeText = string.IsNullOrEmpty(_virtualCursor.Label)
+                        ? ownerName
+                        : $"{ownerName} · {_virtualCursor.Label}";
+                    DrawCursorPointerAndBadge(uiPos, localColor, alpha, _virtualCursor.IsLeftDown, _virtualCursor.IsRightDown, badgeText, cursorTex);
+                }
+            }
+        }
+        finally
+        {
+            GUI.color = prevColor;
+            Text.Font = prevFont;
+            Text.Anchor = prevAnchor;
+            Text.WordWrap = prevWordWrap;
+        }
+    }
+
+    private static void DrawDragBox(Vector2 startUi, Vector2 endUi, Color peerColor, float alpha)
+    {
+        float xMin = Mathf.Min(startUi.x, endUi.x);
+        float yMin = Mathf.Min(startUi.y, endUi.y);
+        float w = Mathf.Max(8f, Mathf.Abs(endUi.x - startUi.x));
+        float h = Mathf.Max(8f, Mathf.Abs(endUi.y - startUi.y));
+        var dragRect = new Rect(xMin, yMin, w, h);
+        GUI.color = new Color(peerColor.r, peerColor.g, peerColor.b, 0.14f * alpha);
+        Widgets.DrawBoxSolid(dragRect, GUI.color);
+        GUI.color = new Color(peerColor.r, peerColor.g, peerColor.b, 0.85f * alpha);
+        Widgets.DrawBox(dragRect, 2);
+    }
+
+    private static void DrawCursorPointerAndBadge(
+        Vector2 uiPos,
+        Color peerColor,
+        float alpha,
+        bool isLeftDown,
+        bool isRightDown,
+        string badgeText,
+        Texture2D? cursorTex)
+    {
+        bool pressed = isLeftDown || isRightDown;
+        float iconSize = pressed ? 26f : 22f;
+        var iconRect = new Rect(uiPos.x, uiPos.y, iconSize, iconSize);
+        Color drawCol = isRightDown && !isLeftDown
+            ? new Color(1.00f, 0.62f, 0.36f, alpha)
+            : new Color(peerColor.r, peerColor.g, peerColor.b, alpha);
+
+        if (cursorTex != null)
+        {
+            GUI.color = new Color(0f, 0f, 0f, 0.58f * alpha);
+            GUI.DrawTexture(new Rect(iconRect.x + 1.5f, iconRect.y + 1.5f, iconRect.width, iconRect.height), cursorTex);
+            GUI.color = drawCol;
+            GUI.DrawTexture(iconRect, cursorTex);
+        }
+        else
+        {
+            Widgets.DrawBoxSolid(new Rect(uiPos.x - 4f, uiPos.y - 4f, 8f, 8f), drawCol);
+        }
+
+        if (!string.IsNullOrWhiteSpace(badgeText))
+        {
+            Vector2 textSize = Text.CalcSize(badgeText);
+            float badgeW = Mathf.Clamp(textSize.x + 10f, 24f, 168f);
+            var badgeRect = new Rect(uiPos.x + iconSize - 2f, uiPos.y + 4f, badgeW, 18f);
+            Widgets.DrawBoxSolid(badgeRect, new Color(0.08f, 0.09f, 0.12f, 0.76f * alpha));
+            GUI.color = drawCol;
+            Widgets.DrawBox(badgeRect, 1);
+            Widgets.Label(new Rect(badgeRect.x + 4f, badgeRect.y, badgeRect.width - 6f, badgeRect.height), badgeText);
         }
     }
 
@@ -576,7 +1478,7 @@ public static class CoopPresenceManager
 
     private static void BroadcastFromHost(in CoopEventPayload msg, int excludePeerId)
     {
-        var peers = RimStreamSession.GetAuthenticatedPeersSnapshot();
+        var peers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         if (peers.Count == 0) return;
         byte[] encoded = CoopProtocol.Encode(msg);
         bool dropIfFull = msg.Kind == CoopEventKind.Presence || msg.Kind == CoopEventKind.Cursor;
@@ -585,7 +1487,7 @@ public static class CoopPresenceManager
             int peerId = peers[i].PeerId;
             if (peerId == excludePeerId) continue;
             if (MirrorWorldBootstrap.CanPublish(peerId))
-                RimStreamSession.TrySendToPeer(peerId, PacketType.CoopEvent, encoded, dropIfFull: dropIfFull);
+                RimCoopSession.TrySendToPeer(peerId, PacketType.CoopEvent, encoded, dropIfFull: dropIfFull);
         }
     }
 

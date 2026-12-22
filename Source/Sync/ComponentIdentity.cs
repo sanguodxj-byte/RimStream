@@ -1,6 +1,7 @@
+using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 /// <summary>
 /// A component type only identifies a slot when unique on the parent. For repeated
@@ -28,6 +29,30 @@ internal static class ComponentIdentity
     public static ThingComp? Resolve(ThingWithComps parent, string key, int? requiredSlot = null)
     {
         return Resolve(parent.AllComps, key, requiredSlot);
+    }
+
+    internal static bool TryGetUniqueKey<T>(List<T> components, T component, out string key) where T : class
+    {
+        key = Key(component);
+        return ReferenceEquals(Resolve(components, key), component);
+    }
+
+    // Periodic updates and dialog edits must address the same instance. A missing
+    // stable ID cannot be replaced by a type-only match, even after a list shrinks.
+    internal static IExposable? ResolveModComponent(int scope, Map? map, string key)
+    {
+        IExposable? component = scope switch
+        {
+            0 => Resolve(Current.Game?.components, key),
+            1 => Resolve(Current.Game?.World?.components, key),
+            2 => Resolve(map?.components, key),
+            _ => null
+        };
+        if (component == null || !ThingScribeSerializer.IsSyncableComponentType(component.GetType()) ||
+            component is MapComponent mc && mc.map != map ||
+            component is WorldComponent wc && wc.world != Current.Game?.World ||
+            Key(component) != key) return null;
+        return component;
     }
 
     internal static T? Resolve<T>(List<T>? list, string key, int? requiredSlot = null) where T : class

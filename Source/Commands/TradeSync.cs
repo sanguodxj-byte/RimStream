@@ -1,22 +1,45 @@
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public static partial class ColonyStateSync
 {
     private sealed record PendingTrade(int Sequence, TradeDeal Deal, Window? Window);
     private readonly record struct PendingRemoteTradeJob(int PeerId, int JobLoadId, string JobDefName, long CreatedAtMs);
+    private readonly record struct PendingRemoteWorldTrade(int PeerId, long CreatedAtMs);
     private static PendingTrade? _pendingTrade;
+    internal static bool HasPendingTrade => _pendingTrade != null;
+
+    internal static bool HasActivePeerTrade(int peerId)
+    {
+        if (peerId <= 0) return false;
+        foreach (var kv in PendingRemoteTradeJobsByPawnId)
+            if (kv.Value.PeerId == peerId) return true;
+        foreach (var kv in PendingRemoteWorldTrades)
+            if (kv.Value.PeerId == peerId) return true;
+        return false;
+    }
     // TCP orders requests. Only the highest sequence on this connection can be retried.
     private static readonly Dictionary<int, TradeResultPayload> TradeReceipts = new();
     private static readonly Dictionary<int, PendingRemoteTradeJob> PendingRemoteTradeJobsByPawnId = new();
+    private static readonly Dictionary<(int SettlementId, int PawnId), PendingRemoteWorldTrade> PendingRemoteWorldTrades = new();
+    private static readonly System.Reflection.FieldInfo? CaravanPatherCaravanField =
+        AccessTools.Field(typeof(Caravan_PathFollower), "caravan");
+    private static readonly System.Reflection.FieldInfo? CaravanTradeActionSettlementField =
+        AccessTools.Field(typeof(CaravanArrivalAction_Trade), "settlement");
+    private static readonly System.Reflection.FieldInfo? CaravanOfferGiftsActionSettlementField =
+        AccessTools.Field(typeof(CaravanArrivalAction_OfferGifts), "settlement");
+    private static readonly System.Reflection.FieldInfo? TransportersVisitSettlementField =
+        AccessTools.Field(typeof(TransportersArrivalAction_VisitSettlement), "settlement");
+    private static readonly System.Reflection.PropertyInfo? CompLaunchableTransportersInGroupProp =
+        AccessTools.Property(typeof(CompLaunchable), "TransportersInGroup");
     private static int _activeRemoteOrderPeerId;
 
     internal readonly struct RemoteTradeOrderScope : IDisposable
@@ -46,18 +69,34 @@ public static partial class ColonyStateSync
             for (int i = 0; i < toRemove.Count; i++)
                 PendingRemoteTradeJobsByPawnId.Remove(toRemove[i]);
         }
+        if (PendingRemoteWorldTrades.Count > 0)
+        {
+            var toRemove = new List<(int, int)>();
+            foreach (var kv in PendingRemoteWorldTrades)
+            {
+                if (kv.Value.PeerId == id)
+                    toRemove.Add(kv.Key);
+            }
+            for (int i = 0; i < toRemove.Count; i++)
+                PendingRemoteWorldTrades.Remove(toRemove[i]);
+        }
     }
 
     internal static void ResetTradeSession()
     {
         TradeReceipts.Clear();
         PendingRemoteTradeJobsByPawnId.Clear();
+        PendingRemoteWorldTrades.Clear();
         if (_pendingTrade == null) return;
         _pendingTrade = null;
-        TradeFeedback("RimStream_TradeUnknown");
+        TradeFeedback("RimCoop_TradeUnknown");
     }
 
-    public static void ClearTrackedRemoteTradeJobs() => PendingRemoteTradeJobsByPawnId.Clear();
+    public static void ClearTrackedRemoteTradeJobs()
+    {
+        PendingRemoteTradeJobsByPawnId.Clear();
+        PendingRemoteWorldTrades.Clear();
+    }
 
     public static bool IsTradeSessionWindow(Window? win)
     {
@@ -91,6 +130,141 @@ public static partial class ColonyStateSync
             new PendingRemoteTradeJob(peerId, jobLoadId, resolvedDef, Environment.TickCount64);
     }
 
+    internal static void TrackPendingRemoteWorldTradeFromAction(object? target, object?[]? args, int peerId)
+    {
+        if (peerId <= 0 || args == null) return;
+
+        if (target is Caravan_PathFollower pather && args.Length >= 2)
+        {
+            var caravan = CaravanPatherCaravanField?.GetValue(pather) as Caravan;
+            var pawns = caravan?.PawnsListForReading;
+            if (pawns == null || pawns.Count == 0) return;
+
+            ClearPendingWorldTradesForPawns(pawns);
+            Settlement? settlement = args[1] switch
+            {
+                CaravanArrivalAction_Trade tradeAct => CaravanTradeActionSettlementField?.GetValue(tradeAct) as Settlement,
+                CaravanArrivalAction_OfferGifts giftAct => CaravanOfferGiftsActionSettlementField?.GetValue(giftAct) as Settlement,
+                _ => null
+            };
+            if (settlement != null && settlement.ID >= 0)
+                RecordPendingRemoteWorldTradePawns(settlement, pawns, peerId);
+            return;
+        }
+
+        if (target is CompLaunchable launchable && args.Length >= 2 && args[1] is TransportersArrivalAction_Trade launchTrade)
+        {
+            var settlement = TransportersVisitSettlementField?.GetValue(launchTrade) as Settlement;
+            if (settlement == null || settlement.ID < 0) return;
+
+            var transporters = CompLaunchableTransportersInGroupProp?.GetValue(launchable) as List<CompTransporter>;
+            if (transporters == null) return;
+            for (int i = 0; i < transporters.Count; i++)
+            {
+                var tp = transporters[i];
+                if (tp == null) continue;
+                ThingOwner? held = tp.innerContainer;
+                if (CaravanShuttleUtility.IsCaravanShuttle(tp) && tp.parent?.GetCaravan() is { } shuttleCaravan)
+                {
+                    RecordPendingRemoteWorldTradePawns(settlement, shuttleCaravan.PawnsListForReading, peerId);
+                }
+                else if (held != null)
+                {
+                    for (int j = 0; j < held.Count; j++)
+                    {
+                        if (held[j] is Pawn p && IsEligibleWorldTradeNegotiator(p))
+                        {
+                            PendingRemoteWorldTrades[(settlement.ID, p.thingIDNumber)] =
+                                new PendingRemoteWorldTrade(peerId, Environment.TickCount64);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if (target == null && args.Length >= 3 && args[0] is Caravan launchCaravan && args[2] is TransportersArrivalAction_Trade shuttleTrade)
+        {
+            var settlement = TransportersVisitSettlementField?.GetValue(shuttleTrade) as Settlement;
+            if (settlement != null && settlement.ID >= 0)
+            {
+                RecordPendingRemoteWorldTradePawns(settlement, launchCaravan.PawnsListForReading, peerId);
+            }
+        }
+    }
+
+    private static bool IsEligibleWorldTradeNegotiator(Pawn? pawn) =>
+        pawn != null && (pawn.def?.race == null || pawn.def.race.Humanlike);
+
+    private static void RecordPendingRemoteWorldTradePawns(Settlement settlement, List<Pawn>? pawns, int peerId)
+    {
+        if (settlement == null || settlement.ID < 0 || pawns == null || peerId <= 0) return;
+        long nowMs = Environment.TickCount64;
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            var p = pawns[i];
+            if (IsEligibleWorldTradeNegotiator(p))
+            {
+                PendingRemoteWorldTrades[(settlement.ID, p.thingIDNumber)] = new PendingRemoteWorldTrade(peerId, nowMs);
+            }
+        }
+    }
+
+    private static void ClearPendingWorldTradesForPawns(List<Pawn> pawns)
+    {
+        if (PendingRemoteWorldTrades.Count == 0 || pawns.Count == 0) return;
+        var pawnIds = new HashSet<int>();
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            if (pawns[i] != null) pawnIds.Add(pawns[i].thingIDNumber);
+        }
+        if (pawnIds.Count == 0) return;
+        var toRemove = new List<(int, int)>();
+        foreach (var kv in PendingRemoteWorldTrades)
+        {
+            if (pawnIds.Contains(kv.Key.PawnId))
+                toRemove.Add(kv.Key);
+        }
+        for (int i = 0; i < toRemove.Count; i++)
+            PendingRemoteWorldTrades.Remove(toRemove[i]);
+    }
+
+    internal static bool TryConsumeRemoteWorldTradeInitiator(
+        Settlement? settlement,
+        Pawn? negotiator,
+        out int peerId,
+        bool skipConnectivityCheckForTest = false)
+    {
+        peerId = 0;
+        if (settlement == null || settlement.ID < 0 || negotiator == null)
+            return false;
+
+        var key = (settlement.ID, negotiator.thingIDNumber);
+        if (!PendingRemoteWorldTrades.TryGetValue(key, out var entry))
+            return false;
+
+        // Clear all pending entries for this settlement + peer (sibling caravan pawns).
+        var toRemove = new List<(int, int)> { key };
+        foreach (var kv in PendingRemoteWorldTrades)
+        {
+            if (kv.Key.SettlementId == settlement.ID && kv.Value.PeerId == entry.PeerId && kv.Key != key)
+                toRemove.Add(kv.Key);
+        }
+        for (int i = 0; i < toRemove.Count; i++)
+            PendingRemoteWorldTrades.Remove(toRemove[i]);
+
+        if (Environment.TickCount64 - entry.CreatedAtMs > 1_800_000L)
+            return false;
+        if (!skipConnectivityCheckForTest &&
+            (!MirrorWorldBootstrap.CanControl(entry.PeerId) || !PeerPermissionManager.Shared.CanControl(entry.PeerId)))
+        {
+            return false;
+        }
+
+        peerId = entry.PeerId;
+        return true;
+    }
+
     internal static bool TryConsumeRemoteTradeInitiator(
         Pawn? negotiator,
         out int peerId,
@@ -100,28 +274,29 @@ public static partial class ColonyStateSync
         if (negotiator == null)
             return false;
 
-        if (!PendingRemoteTradeJobsByPawnId.TryGetValue(negotiator.thingIDNumber, out var entry))
+        if (_activeRemoteOrderPeerId > 0 &&
+            (skipConnectivityCheckForTest ||
+             (MirrorWorldBootstrap.CanControl(_activeRemoteOrderPeerId) &&
+              PeerPermissionManager.Shared.CanControl(_activeRemoteOrderPeerId))))
         {
-            if (_activeRemoteOrderPeerId > 0 &&
-                (skipConnectivityCheckForTest ||
-                 (MirrorWorldBootstrap.CanControl(_activeRemoteOrderPeerId) &&
-                  PeerPermissionManager.Shared.CanControl(_activeRemoteOrderPeerId))))
-            {
-                peerId = _activeRemoteOrderPeerId;
-                return true;
-            }
-            return false;
+            PendingRemoteTradeJobsByPawnId.Remove(negotiator.thingIDNumber);
+            peerId = _activeRemoteOrderPeerId;
+            return true;
         }
+
+        if (!PendingRemoteTradeJobsByPawnId.TryGetValue(negotiator.thingIDNumber, out var entry))
+            return false;
 
         PendingRemoteTradeJobsByPawnId.Remove(negotiator.thingIDNumber);
         if (Environment.TickCount64 - entry.CreatedAtMs > 300_000L)
             return false;
         if (negotiator.CurJob != null)
         {
-            bool idMatches = entry.JobLoadId >= 0 && negotiator.CurJob.loadID == entry.JobLoadId;
-            bool defMatches = !string.IsNullOrEmpty(entry.JobDefName) &&
-                              string.Equals(negotiator.CurJob.def?.defName, entry.JobDefName, StringComparison.Ordinal);
-            if (!idMatches && !defMatches)
+            bool matches = entry.JobLoadId >= 0
+                ? negotiator.CurJob.loadID == entry.JobLoadId
+                : (!string.IsNullOrEmpty(entry.JobDefName) &&
+                   string.Equals(negotiator.CurJob.def?.defName, entry.JobDefName, StringComparison.Ordinal));
+            if (!matches)
                 return false;
         }
         if (!skipConnectivityCheckForTest &&
@@ -163,16 +338,128 @@ public static partial class ColonyStateSync
         return false;
     }
 
+    internal const string GravshipLaunchDialogTag = "GravshipLaunch";
+
+    private static readonly System.Reflection.FieldInfo? DialogNegotiationNegotiatorField =
+        AccessTools.Field(typeof(Dialog_Negotiation), "negotiator");
+    private static readonly System.Reflection.FieldInfo? DialogStylingStationPawnField =
+        AccessTools.Field(typeof(Dialog_StylingStation), "pawn");
+    private static readonly System.Reflection.FieldInfo? DialogStylingStationThingField =
+        AccessTools.Field(typeof(Dialog_StylingStation), "stylingStation");
+    private static readonly System.Reflection.FieldInfo? DialogBeginRitualTargetField =
+        AccessTools.Field(typeof(Dialog_BeginRitual), "target");
+    private static readonly System.Reflection.FieldInfo? DialogBeginRitualAssignmentsField =
+        AccessTools.Field(typeof(Dialog_BeginRitual), "assignments");
+    private static readonly System.Reflection.FieldInfo? DialogBeginRitualOrganizerField =
+        AccessTools.Field(typeof(Dialog_BeginRitual), "organizer");
+    private static readonly System.Reflection.FieldInfo? RitualRoleAssignmentsSelectedPawnField =
+        AccessTools.Field(typeof(RitualRoleAssignments), "selectedPawn");
+
+    internal static bool TryExtractGravshipLaunchDialogContext(
+        Dialog_BeginGravshipLaunch? dialog,
+        out Pawn? pilotPawn,
+        out Thing? consoleThing)
+    {
+        pilotPawn = null;
+        consoleThing = null;
+        if (dialog == null)
+            return false;
+
+        consoleThing = DialogBeginRitualTargetField?.GetValue(dialog) is TargetInfo ti ? ti.Thing : null;
+        var assignments = DialogBeginRitualAssignmentsField?.GetValue(dialog) as RitualRoleAssignments;
+        pilotPawn = (assignments != null ? RitualRoleAssignmentsSelectedPawnField?.GetValue(assignments) as Pawn : null)
+                    ?? (DialogBeginRitualOrganizerField?.GetValue(dialog) as Pawn);
+
+        if (pilotPawn == null && consoleThing?.Map?.mapPawns?.FreeColonistsSpawned is { } colonists)
+        {
+            for (int i = 0; i < colonists.Count; i++)
+            {
+                var p = colonists[i];
+                if (p?.CurJob?.def == JobDefOf.PilotConsole &&
+                    ReferenceEquals(p.CurJob.targetA.Thing, consoleThing))
+                {
+                    pilotPawn = p;
+                    break;
+                }
+            }
+        }
+
+        return pilotPawn != null && consoleThing != null;
+    }
+
     internal static bool WindowStack_Add_RemoteDialogTrade_Prefix(Window __0)
     {
+        if (__0 is Dialog_BeginGravshipLaunch gravDlg &&
+            RimCoopSession.IsHost && !MirrorSyncRuntime.IsApplyingRemote && RimCoopSession.HostEpoch > 0)
+        {
+            if (TryExtractGravshipLaunchDialogContext(gravDlg, out var pilotPawn, out var consoleThing) &&
+                pilotPawn != null && consoleThing != null &&
+                TryConsumeRemoteTradeInitiator(pilotPawn, out int gravPeerId))
+            {
+                int gravMapId = consoleThing.MapHeld?.uniqueID ?? pilotPawn.MapHeld?.uniqueID ?? -1;
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                var openGrav = new ColonyStateActionPayload(
+                    RimCoopSession.HostEpoch,
+                    gravMapId,
+                    0,
+                    ColonyStateActionKind.OpenRemoteDialogStylingStation,
+                    pilotPawn.thingIDNumber,
+                    consoleThing.thingIDNumber,
+                    GravshipLaunchDialogTag,
+                    string.Empty);
+                RimCoopSession.TrySendToPeer(gravPeerId, PacketType.ColonyStateAction, ColonyStateProtocol.EncodeColonyStateAction(openGrav));
+                return false;
+            }
+            return true;
+        }
+        if (__0 is Dialog_Negotiation negotiation &&
+            RimCoopSession.IsHost && !MirrorSyncRuntime.IsApplyingRemote && RimCoopSession.HostEpoch > 0)
+        {
+            var negPawn = DialogNegotiationNegotiatorField?.GetValue(negotiation) as Pawn;
+            if (negPawn != null &&
+                TryConsumeRemoteTradeInitiator(negPawn, out int negPeerId) &&
+                WorldEventSync.TryOpenPeerScopedDialogOnHost(negotiation, negPeerId))
+            {
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                return false;
+            }
+            return true;
+        }
+        if (__0 is Dialog_StylingStation styling &&
+            RimCoopSession.IsHost && !MirrorSyncRuntime.IsApplyingRemote && RimCoopSession.HostEpoch > 0)
+        {
+            var stylePawn = DialogStylingStationPawnField?.GetValue(styling) as Pawn;
+            var stationThing = DialogStylingStationThingField?.GetValue(styling) as Thing;
+            if (stylePawn != null && TryConsumeRemoteTradeInitiator(stylePawn, out int stylePeerId))
+            {
+                int styleMapId = stationThing?.MapHeld?.uniqueID ?? stylePawn.MapHeld?.uniqueID ?? -1;
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                var openStyling = new ColonyStateActionPayload(
+                    RimCoopSession.HostEpoch,
+                    styleMapId,
+                    0,
+                    ColonyStateActionKind.OpenRemoteDialogStylingStation,
+                    stylePawn.thingIDNumber,
+                    stationThing?.thingIDNumber ?? -1,
+                    string.Empty,
+                    string.Empty);
+                RimCoopSession.TrySendToPeer(stylePeerId, PacketType.ColonyStateAction, ColonyStateProtocol.EncodeColonyStateAction(openStyling));
+                return false;
+            }
+            return true;
+        }
         if (!IsTradeSessionWindow(__0)) return true;
-        if (!RimStreamSession.IsHost || MirrorSyncRuntime.IsApplyingRemote || RimStreamSession.HostEpoch <= 0)
+        if (!RimCoopSession.IsHost || MirrorSyncRuntime.IsApplyingRemote || RimCoopSession.HostEpoch <= 0)
             return true;
 
         var negotiator = TradeSession.playerNegotiator;
         var trader = TradeSession.trader;
         bool giftMode = TradeSession.giftMode;
-        if (negotiator == null || trader == null || !TryConsumeRemoteTradeInitiator(negotiator, out int peerId))
+        if (negotiator == null || trader == null)
+            return true;
+        bool isRemote = TryConsumeRemoteTradeInitiator(negotiator, out int peerId) ||
+            (trader is Settlement tradeSettlement && TryConsumeRemoteWorldTradeInitiator(tradeSettlement, negotiator, out peerId));
+        if (!isRemote)
             return true;
 
         if (!TryEncodeTraderTarget(trader, out var traderKind, out int traderId, out int traderMapId))
@@ -183,11 +470,13 @@ public static partial class ColonyStateSync
 
         if (Current.Game?.tickManager != null && !Current.Game.tickManager.Paused)
             Current.Game.tickManager.CurTimeSpeed = TimeSpeed.Paused;
+        if (traderKind == TradeTraderKind.Settlement)
+            MirrorSyncRuntime.HostPublisher.FlushWorldTradeSubstatesToPeerNow(peerId);
         MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
 
         int packedFlags = ((int)traderKind & 0xFF) | (giftMode ? 0x100 : 0);
         var openMsg = new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             mapId,
             0,
             ColonyStateActionKind.OpenRemoteDialogTrade,
@@ -195,7 +484,7 @@ public static partial class ColonyStateSync
             packedFlags,
             traderId.ToString(System.Globalization.CultureInfo.InvariantCulture),
             string.Empty);
-        RimStreamSession.TrySendToPeer(peerId, PacketType.ColonyStateAction, ColonyStateProtocol.EncodeColonyStateAction(openMsg));
+        RimCoopSession.TrySendToPeer(peerId, PacketType.ColonyStateAction, ColonyStateProtocol.EncodeColonyStateAction(openMsg));
         return false;
     }
 
@@ -204,8 +493,8 @@ public static partial class ColonyStateSync
         if (Current.ProgramState == ProgramState.Playing && Find.WindowStack != null)
             Messages.Message(key.Translate(), key switch
             {
-                "RimStream_TradeCompleted" => MessageTypeDefOf.PositiveEvent,
-                "RimStream_TradeWaiting" => MessageTypeDefOf.NeutralEvent,
+                "RimCoop_TradeCompleted" => MessageTypeDefOf.PositiveEvent,
+                "RimCoop_TradeWaiting" => MessageTypeDefOf.NeutralEvent,
                 _ => MessageTypeDefOf.RejectInput
             }, historical: false);
     }
@@ -215,6 +504,25 @@ public static partial class ColonyStateSync
     private static Thing? SourceThing(Tradeable row, int count) =>
         (count > 0) == (row.PositiveCountDirection == TransferablePositiveCountDirection.Source)
             ? row.FirstThingTrader : row.FirstThingColony;
+
+    private static List<Thing>? SourceThings(Tradeable row, int count) =>
+        (count > 0) == (row.PositiveCountDirection == TransferablePositiveCountDirection.Source)
+            ? row.thingsTrader : row.thingsColony;
+
+    private static bool ContainsSourceThing(Tradeable row, int count, int thingId)
+    {
+        var list = SourceThings(row, count);
+        if (list != null && list.Count > 0)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i]?.thingIDNumber == thingId)
+                    return true;
+            }
+            return false;
+        }
+        return SourceThing(row, count)?.thingIDNumber == thingId;
+    }
 
     internal static bool TryCollectTradeItems(IReadOnlyList<Tradeable> rows, out List<TradeItemDelta> items)
     {
@@ -242,7 +550,7 @@ public static partial class ColonyStateSync
             Tradeable? match = null;
             foreach (var row in rows)
             {
-                if (SourceThing(row, item.CountToTransfer)?.thingIDNumber != item.ThingId ||
+                if (!ContainsSourceThing(row, item.CountToTransfer, item.ThingId) ||
                     row.ThingDef?.defName != item.DefName) continue;
                 if (match != null) return false;
                 match = row;
@@ -265,14 +573,14 @@ public static partial class ColonyStateSync
         var result = new TradeResultPayload(req.HostEpoch, req.Sequence, TradeOutcome.Unknown);
         TradeReceipts[peerId] = result;
         try { result = result with { Outcome = execute() }; }
-        catch (Exception ex) { Log.Warning($"[RimStream.Trade] Failed to settle trade: {ex}"); }
+        catch (Exception ex) { Log.Warning($"[RimCoop.Trade] Failed to settle trade: {ex}"); }
         return TradeReceipts[peerId] = result;
     }
 
     public static void HandleTradeExecuteOnHost(int peerId, ReadOnlySpan<byte> payload)
     {
         if (!ColonyStateProtocol.TryDecodeTradeExecute(payload, out var req) || req == null ||
-            req.HostEpoch != RimStreamSession.HostEpoch) return;
+            req.HostEpoch != RimCoopSession.HostEpoch) return;
         var result = SettleOnce(peerId, req, () =>
         {
             if (!UnityData.IsInMainThread || Current.ProgramState != ProgramState.Playing ||
@@ -284,10 +592,12 @@ public static partial class ColonyStateSync
             if (trader == null || !trader.CanTradeNow || pawn == null || pawn.Dead || !CanPlayerOrderPawn(pawn) ||
                 (req.MapId >= 0 && pawn.MapHeld?.uniqueID != req.MapId))
                 return TradeOutcome.Rejected;
+            if (!MirrorInteractionGuard.CanPeerExecuteTradeOnHost(peerId, trader, pawn, req.Items))
+                return TradeOutcome.Rejected;
             return ExecuteIsolatedTrade(trader, pawn, req);
         });
-        if (!RimStreamSession.TrySendToPeer(peerId, PacketType.TradeResult, ColonyStateProtocol.EncodeTradeResult(result)))
-            RimStreamSession.HostServer?.DisconnectPeer(peerId);
+        if (!RimCoopSession.TrySendToPeer(peerId, PacketType.TradeResult, ColonyStateProtocol.EncodeTradeResult(result)))
+            RimCoopSession.HostServer?.DisconnectPeer(peerId);
         if (result.Outcome != TradeOutcome.Rejected) MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
     }
 
@@ -321,6 +631,27 @@ public static partial class ColonyStateSync
         }
     }
 
+    internal static bool TradeUtility_ReceiveQuestFromTrader_Prefix(Pawn trader, Pawn negotiator)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
+            return true;
+        if (trader == null || negotiator == null || !MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch <= 0)
+            return false;
+        var trDec = MirrorInteractionGuard.EvaluateClientEntity(trader);
+        if (!trDec.CanMutate) { MirrorInteractionGuard.NotifyBlockedOnce(trDec.LocalizedReason); return false; }
+        var negDec = MirrorInteractionGuard.EvaluateClientEntity(negotiator);
+        if (!negDec.CanMutate) { MirrorInteractionGuard.NotifyBlockedOnce(negDec.LocalizedReason); return false; }
+        int mapId = trader.MapHeld?.uniqueID ?? negotiator.MapHeld?.uniqueID ?? -1;
+        SendClientStateAction(
+            mapId,
+            ColonyStateActionKind.ReceiveTraderQuest,
+            trader.thingIDNumber,
+            negotiator.thingIDNumber,
+            string.Empty,
+            string.Empty);
+        return false;
+    }
+
     internal static void HandleTradeResult(long epoch, ReadOnlySpan<byte> payload)
     {
         if (_pendingTrade is not { } pending || !ColonyStateProtocol.TryDecodeTradeResult(payload, out var result) ||
@@ -328,9 +659,9 @@ public static partial class ColonyStateSync
         _pendingTrade = null;
         TradeFeedback(result.Outcome switch
         {
-            TradeOutcome.Completed => "RimStream_TradeCompleted",
-            TradeOutcome.Unknown => "RimStream_TradeUnknown",
-            _ => "RimStream_TradeRejected"
+            TradeOutcome.Completed => "RimCoop_TradeCompleted",
+            TradeOutcome.Unknown => "RimCoop_TradeUnknown",
+            _ => "RimCoop_TradeRejected"
         });
         if (pending.Window == null || pending.Deal != TradeSession.deal ||
             FindActiveTradeWindow() != pending.Window) return;
@@ -345,7 +676,7 @@ public static partial class ColonyStateSync
                     return;
                 }
             }
-            catch (Exception ex) { Log.Warning($"[RimStream.Trade] Offer refresh failed: {ex.Message}"); }
+            catch (Exception ex) { Log.Warning($"[RimCoop.Trade] Offer refresh failed: {ex.Message}"); }
         }
         Find.WindowStack?.TryRemove(pending.Window);
         if (TradeSession.Active)

@@ -3,12 +3,12 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using static OfflineSession;
 using HarmonyLib;
-using RimStream.Commands;
-using RimStream.Core;
-using RimStream.Gameplay;
-using RimStream.Mirror;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Commands;
+using RimCoop.Core;
+using RimCoop.Gameplay;
+using RimCoop.Mirror;
+using RimCoop.Net;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
@@ -32,12 +32,125 @@ internal static class ReviewChecks
         run("Review_TradeSessionRestoredAfterException", () => WithMirror(TradeRollback));
         run("Review_TradeDedupAndWindowWait", () => WithMirror(Trade));
         run("Review_SharedAdaptersAndMirrorSaveIsolation", () => WithMirror(Adapters));
+        run("Review_RelayFailedPatchCanRetry", FailedPatch);
+        run("Review_RelaySubmissionReflectsTransport", () => WithMirror(Submission));
+        run("Review_RelayCancelledOriginalCannotEcho", () => WithHost(Cancelled));
+        run("Review_AsymmetricExposableOverwriteRejectedWithUnicastOnlyCorrection", () => WithHost(AsymmetricExposableProtection));
+    }
+
+    private static bool rejectPatch;
+    private static IEnumerable<CodeInstruction> RejectPatch(IEnumerable<CodeInstruction> instructions) =>
+        rejectPatch ? throw new InvalidOperationException("synthetic incompatible transpiler") : instructions;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RetryTarget(int value) { }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Task<int> RetryAsync(int value) => Task.FromResult(value);
+
+    private static void FailedPatch()
+    {
+        var h = new Harmony("rimcoop.review.registration");
+        var mod = new Harmony("rimcoop.review.incompatible");
+        UniversalActionRelay.Initialize(h);
+        try
+        {
+            foreach (bool async in new[] { false, true })
+            {
+                var method = typeof(ReviewChecks).GetMethod(async ? nameof(RetryAsync) : nameof(RetryTarget), All)!;
+                bool Register() => async ? UniversalActionRelay.RegisterAsyncHostService(method)
+                    : UniversalActionRelay.Register(method);
+                mod.Patch(method, transpiler: new HarmonyMethod(typeof(ReviewChecks), nameof(RejectPatch)));
+                int before = UniversalActionRelay.RegisteredCount;
+                int failures = UniversalActionRelay.FailedInstallAttempts;
+                rejectPatch = true;
+                Check(!Register() && UniversalActionRelay.RegisteredCount == before, "failed install retained its key");
+                Check(UniversalActionRelay.FailedInstallAttempts == failures + 1, "registration failure was not counted");
+                rejectPatch = false;
+                Check(Register() && UniversalActionRelay.RegisteredCount == before + 1, "retry blocked by stale method");
+                Check(Harmony.GetPatchInfo(method)!.Prefixes.Count(p => p.owner == h.Id) == 1, "duplicate or missing relay");
+                bool Installed() => UniversalActionRelay.AuditRegistrations()
+                    .Single(item => item.Key == UniversalRelayCodec.BuildMethodKey(method)).Installed;
+                Check(Installed(), "registration audit missed a live hook");
+                h.Unpatch(method, HarmonyPatchType.Prefix, h.Id);
+                Check(!Installed(), "registration audit missed a removed prefix");
+            }
+        }
+        finally
+        {
+            rejectPatch = false;
+            mod.UnpatchAll(mod.Id);
+            h.UnpatchAll(h.Id);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool Submit(int value) => throw new InvalidOperationException("mirror executed a host action");
+
+    private static void Submission(BlockingCollection<byte[]> queue)
+    {
+        var h = new Harmony("rimcoop.review.submission");
+        UniversalActionRelay.Initialize(h);
+        var prior = CoopPresenceManager.LocalSpectatorOverrideForTest;
+        try
+        {
+            Set(typeof(Game), "maps", new List<Map>(), Current.Game);
+            Current.Game.currentMapIndex = -1;
+            Check(UniversalActionRelay.Register(typeof(ReviewChecks).GetMethod(nameof(Submit), All)!, RelayMode.HostOnly), "submit hook");
+            CoopPresenceManager.LocalSpectatorOverrideForTest = true;
+            Check(!Submit(1) && queue.Count == 0, "spectator reported success");
+            CoopPresenceManager.LocalSpectatorOverrideForTest = false;
+            Set(typeof(StreamClientConnection), "_inboxOverflowed", 1, RimCoopSession.ClientConnection);
+            Check(!Submit(2) && queue.Count == 0, "refused enqueue reported success");
+            Set(typeof(StreamClientConnection), "_inboxOverflowed", 0, RimCoopSession.ClientConnection);
+            Check(Submit(3) && queue.Count == 1, "accepted enqueue not reported exactly once");
+        }
+        finally
+        {
+            CoopPresenceManager.LocalSpectatorOverrideForTest = prior;
+            h.UnpatchAll(h.Id);
+        }
+    }
+
+    private static int executed;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Cancellable(int n) => executed += n;
+    private static bool AllowPositive(int n) => n > 0;
+
+    private static void Cancelled(Fixture fixture)
+    {
+        var h = new Harmony("rimcoop.review.cancelled");
+        UniversalActionRelay.Initialize(h);
+        var started = Read<HashSet<int>>(Bootstrap, "SnapshotStartedPeers");
+        started.Add(fixture.Peer.PeerId);
+        try
+        {
+            executed = 0;
+            int after = 0, applied = 0;
+            var method = typeof(ReviewChecks).GetMethod(nameof(Cancellable), All)!;
+            Check(UniversalActionRelay.Register(method, afterHostExecute: (_, _) => after++,
+                afterRemoteApply: (_, _) => applied++), "cancel relay registration");
+            h.Patch(method, prefix: new HarmonyMethod(typeof(ReviewChecks), nameof(AllowPositive)) { priority = Priority.Last });
+            ColonyStateActionPayload Action(int n) => new(708, 9, 1, ColonyStateActionKind.UniversalMethodRelay,
+                0, (int)RelayMode.HostAndBroadcast, "", UniversalRelayCodec.EncodeEnvelopeToBase64(
+                    new RelayCallEnvelope(UniversalRelayCodec.BuildMethodKey(method), RelayMode.HostAndBroadcast,
+                        RelayArgValue.NullValue, [RelayArgValue.FromInt32(n)])));
+            Cancellable(-1);
+            Check(!UniversalActionRelay.TryApplyAction(Action(-2), true), "cancelled call eligible for fallback echo");
+            Check(executed == 0 && after == 0 && applied == 0 && fixture.Queue.Count == 0, "cancelled call leaked");
+            Check(UniversalActionRelay.TryApplyAction(Action(2), true) &&
+                executed == 2 && after == 1 && applied == 1 && fixture.Queue.Count == 1, "valid relay after cancellation");
+        }
+        finally
+        {
+            started.Remove(fixture.Peer.PeerId);
+            h.UnpatchAll(h.Id);
+        }
     }
 
     private static void Resume(Fixture f)
     {
         Call(Session, "OnHostPeerAuthenticated", f.Peer);
-        RimStreamSession.RememberApproval(f.Peer);
+        RimCoopSession.RememberApproval(f.Peer);
         PeerPermissionManager.Shared.SetSpectatorMode(1, true);
         Call(Session, "OnHostPeerDisconnected", 1);
         var returned = new AuthenticatedPeer(2, f.Peer.ClientNonce, "review", 1, f.Peer.ResumeKey);
@@ -159,7 +272,7 @@ internal static class ReviewChecks
             Call(typeof(TolerantMirrorScribePatches), "GenScene_GoToMainMenu_Prefix");
             Check(!MirrorWorldBootstrap.IsMirrorWorldLoading, "loading stuck after menu");
             Set(Bootstrap, "_isLoadingMirror", true);
-            RimStreamSession.StopAll();
+            RimCoopSession.StopAll();
             Current.Game = Bare<Game>();
             Call(typeof(MirrorClientPatches), "Game_FinalizeInit_Postfix", Current.Game);
             Check(!MirrorWorldBootstrap.IsCurrentGameMirror &&
@@ -231,7 +344,7 @@ internal static class ReviewChecks
             Set(typeof(ClientHandshakeCoordinator), "Phase", ClientHandshakePhase.Authenticated, ch);
             Set(typeof(ClientHandshakeCoordinator), "CurrentWelcome", new WelcomePayload(HandshakeCodec.CurrentProtocolVersion,
                 Guid.NewGuid(), 708, 2, "1.7", 1, Guid.NewGuid(), Mods.FingerprintHex), ch);
-            Set(Session, "Role", RimStreamRole.Client);
+            Set(Session, "Role", RimCoopRole.Client);
             Set(Session, "ClientConnection", client);
             Set(Session, "_clientHandshake", ch);
             Current.Game = Bare<Game>();
@@ -245,7 +358,7 @@ internal static class ReviewChecks
         {
             (TradeSession.trader, TradeSession.playerNegotiator, TradeSession.deal, TradeSession.giftMode) = trade;
             Set(Session, "ClientConnection", null);
-            RimStreamSession.StopAll();
+            RimCoopSession.StopAll();
             MirrorWorldBootstrap.ClearMirrorGameBinding();
             Current.Game = game;
             Current.ProgramState = state;
@@ -298,7 +411,7 @@ internal static class ReviewChecks
 
     private static void Trade(BlockingCollection<byte[]> q)
     {
-        var harmony = new Harmony("rimstream.review.trade");
+        var harmony = new Harmony("rimcoop.review.trade");
         try
         {
             harmony.Patch(typeof(TradeDeal).GetMethod(nameof(TradeDeal.TryExecute))!,
@@ -340,6 +453,13 @@ internal static class ReviewChecks
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static Task<int> AsyncService(int n) => Task.FromResult(n);
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Task<int> ReplacedAsyncService(int n) => Task.FromResult(n);
+    private static bool ThirdPartyReplaceAsync_Prefix(int n, ref Task<int> __result)
+    {
+        __result = Task.FromResult(900 + n);
+        return false;
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Event(int n) { }
 
     private static void Adapters(BlockingCollection<byte[]> _)
@@ -347,22 +467,86 @@ internal static class ReviewChecks
         Check(!(bool)Call(typeof(MirrorClientPatches), "BlockDuringMirrorLoad_Prefix")!, "permadeath rename allowed");
         object?[] args = { false };
         Check(!(bool)Call(typeof(MirrorClientPatches), "SavingDisabled_Prefix", args)! && args[0] is true, "manual mirror save enabled");
-        var h = new Harmony("rimstream.review.relay");
+        var h = new Harmony("rimcoop.review.relay");
+        var hMod = new Harmony("thirdparty.replace.prefix");
         try
         {
             UniversalActionRelay.Initialize(h);
             MethodInfo FindMethod(string name) => typeof(ReviewChecks).GetMethod(name, All)!;
+            var replacedMethod = FindMethod(nameof(ReplacedAsyncService));
+            hMod.Patch(replacedMethod, prefix: new HarmonyMethod(FindMethod(nameof(ThirdPartyReplaceAsync_Prefix))));
             int observed = 0;
             Check(UniversalActionRelay.SuppressMirrorService(FindMethod(nameof(Service))) && !Service(), "service not suppressed");
             Check(UniversalActionRelay.CaptureMirrorInput(FindMethod(nameof(AsyncService)),
                 (_, a) => Task.FromResult(10 + (int)a[0]!)) && AsyncService(6).Result == 16, "async service not relayed");
+            Check(UniversalActionRelay.CaptureMirrorInput(replacedMethod,
+                (_, a) => Task.FromResult(20 + (int)a[0]!)) && ReplacedAsyncService(6).Result == 26,
+                "third-party replacing prefix preempted mirror relay");
             Check(UniversalActionRelay.ObserveCall(FindMethod(nameof(Event)), false, (_, a) => observed += (int)a[0]!), "observe");
             Event(2);
             MirrorSyncRuntime.RunAsRemoteApply(() => Event(3));
             Check(observed == 2, "observer recaptured remote changes");
             MirrorWorldBootstrap.ClearMirrorGameBinding();
             Check(Service() && AsyncService(6).Result == 6, "single player intercepted");
+            Check(ReplacedAsyncService(6).Result == 906, "single player / host third-party prefix blocked");
         }
-        finally { h.UnpatchAll(h.Id); }
+        finally
+        {
+            hMod.UnpatchAll(hMod.Id);
+            h.UnpatchAll(h.Id);
+        }
+    }
+
+    private sealed class ReviewProtectedListHolder : IExposable
+    {
+        public List<string> Entries = new();
+        public void ExposeData() => Scribe_Collections.Look(ref Entries, "entries", LookMode.Value);
+    }
+
+    private static void AsymmetricExposableProtection(Fixture f)
+    {
+        ThingDef? hiddenDef = null;
+        try
+        {
+            MirrorCompatibilityRegistry.ClearAllHostState();
+            var pack = Bare<ModContentPack>();
+            Set(typeof(ModContentPack), "packageIdPlayerFacingInt", "review.hiddenmod", pack);
+            Set(typeof(ModContentPack), "packageIdInt", "review.hiddenmod", pack);
+            Set(typeof(ModContentPack), "nameInt", "Review Hidden Mod", pack);
+
+            hiddenDef = new ThingDef
+            {
+                defName = "Review_HiddenModToken",
+                thingClass = typeof(ThingWithComps),
+                category = ThingCategory.Item,
+                modContentPack = pack
+            };
+            DefDatabase<ThingDef>.Add(hiddenDef);
+
+            MirrorCompatibilityRegistry.RegisterHostPeerCompatibility(
+                f.Peer.PeerId, 708L, isExactMatch: false, orderOnlyDiff: false,
+                [("review.hiddenmod", "Review Hidden Mod")], null);
+
+            var live = new ReviewProtectedListHolder { Entries = ["VanillaAlpha", "Review_HiddenModToken", "VanillaOmega"] };
+            var partialClient = new ReviewProtectedListHolder { Entries = ["VanillaAlpha", "VanillaOmega"] };
+            Check(ThingScribeSerializer.TrySerializeExposable(partialClient, out string partialXml), "serialize partial");
+            Check(ThingScribeSerializer.TrySerializeExposable(live, out string fullXml), "serialize full");
+
+            var badAct = new ColonyStateActionPayload(
+                708L, f.Map.uniqueID, 9, ColonyStateActionKind.StorageSettingsScribe, 1, 0, string.Empty, partialXml);
+            Check(!MirrorPartialStateGuard.ValidateHostFullExposableWrite(f.Peer.PeerId, badAct, live),
+                "ValidateHostFullExposableWrite must reject partial payload dropping hidden mod def");
+            Check(f.Queue.Count == 1, "ValidateHostFullExposableWrite must unicast authoritative correction to origin peer");
+            while (f.Queue.TryTake(out _)) { }
+
+            var okAct = badAct with { XmlPayload = fullXml };
+            Check(MirrorPartialStateGuard.ValidateHostFullExposableWrite(f.Peer.PeerId, okAct, live) && f.Queue.Count == 0,
+                "ValidateHostFullExposableWrite must accept payload preserving all protected tokens");
+        }
+        finally
+        {
+            if (hiddenDef != null) typeof(DefDatabase<ThingDef>).GetMethod("Remove", All)?.Invoke(null, [hiddenDef]);
+            MirrorCompatibilityRegistry.ClearAllHostState();
+        }
     }
 }

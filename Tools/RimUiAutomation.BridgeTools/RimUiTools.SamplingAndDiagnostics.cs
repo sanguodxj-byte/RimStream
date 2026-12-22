@@ -76,8 +76,131 @@ public static class TimeSeriesAnalyzer
     }
 }
 
+public sealed class EngineLogEntry
+{
+    public string Source { get; init; } = "engine";
+    public string Type { get; init; } = "Warning";
+    public string Text { get; init; } = string.Empty;
+    public string? StackTrace { get; set; }
+    public int Repeats { get; set; } = 1;
+    public long LastSeenMs { get; set; }
+}
+
+/// <summary>
+/// Thread-safe bounded ring aggregator for Unity/Waylith engine log warnings and errors
+/// (e.g. GUI.DrawTexture null texture warnings that bypass Verse.Log.Messages).
+/// </summary>
+public static class EngineLogMonitor
+{
+    public const int MaxUniqueEntries = 256;
+    private static readonly object Sync = new();
+    private static readonly Dictionary<string, EngineLogEntry> Entries = new(StringComparer.Ordinal);
+    private static readonly List<string> InsertionOrder = new(MaxUniqueEntries);
+    private static bool _hookInstalled;
+
+    public static void EnsureInstalled()
+    {
+        lock (Sync)
+        {
+            if (_hookInstalled) return;
+            _hookInstalled = true;
+        }
+        try
+        {
+            Application.logMessageReceivedThreaded += OnUnityLogReceived;
+        }
+        catch
+        {
+            // Offline unit tests run without Unity player runtime.
+        }
+    }
+
+    private static void OnUnityLogReceived(string condition, string stackTrace, LogType type)
+    {
+        if (type == LogType.Log) return;
+        string level = type == LogType.Warning ? "Warning" : "Error";
+        Record(level, condition, stackTrace);
+    }
+
+    public static void Record(string level, string condition, string? stackTrace = null, long? nowMs = null)
+    {
+        string text = string.IsNullOrWhiteSpace(condition) ? "(empty)" : condition.Trim();
+        if (text.Length > 400) text = text.Substring(0, 400);
+        string normLevel = string.Equals(level, "Warning", StringComparison.OrdinalIgnoreCase) ? "Warning" : "Error";
+        string key = normLevel + "|" + text;
+        long ts = nowMs ?? Environment.TickCount64;
+
+        lock (Sync)
+        {
+            if (Entries.TryGetValue(key, out var existing))
+            {
+                existing.Repeats++;
+                existing.LastSeenMs = ts;
+                if (string.IsNullOrEmpty(existing.StackTrace) && !string.IsNullOrEmpty(stackTrace))
+                    existing.StackTrace = stackTrace;
+                return;
+            }
+
+            if (InsertionOrder.Count >= MaxUniqueEntries)
+            {
+                string oldest = InsertionOrder[0];
+                InsertionOrder.RemoveAt(0);
+                Entries.Remove(oldest);
+            }
+
+            InsertionOrder.Add(key);
+            Entries[key] = new EngineLogEntry
+            {
+                Source = "engine",
+                Type = normLevel,
+                Text = text,
+                StackTrace = stackTrace,
+                Repeats = 1,
+                LastSeenMs = ts
+            };
+        }
+    }
+
+    public static void Reset()
+    {
+        lock (Sync)
+        {
+            Entries.Clear();
+            InsertionOrder.Clear();
+        }
+    }
+
+    public static IReadOnlyList<EngineLogEntry> Snapshot()
+    {
+        lock (Sync)
+        {
+            var copy = new List<EngineLogEntry>(InsertionOrder.Count);
+            for (int i = 0; i < InsertionOrder.Count; i++)
+            {
+                if (Entries.TryGetValue(InsertionOrder[i], out var e))
+                {
+                    copy.Add(new EngineLogEntry
+                    {
+                        Source = e.Source,
+                        Type = e.Type,
+                        Text = e.Text,
+                        StackTrace = e.StackTrace,
+                        Repeats = e.Repeats,
+                        LastSeenMs = e.LastSeenMs
+                    });
+                }
+            }
+            return copy;
+        }
+    }
+}
+
 public sealed partial class RimUiTools
 {
+    static RimUiTools()
+    {
+        EngineLogMonitor.EnsureInstalled();
+    }
     [Tool("rimui/sample_timeseries",
         Description = "Capture a high-frequency main-thread time series (default 15 samples @ 100ms = 1.5s) of Thing/Pawn DrawPos, Position, Job, Drafted, Fuel/TargetFuelLevel, WorkPriority, open dialogs, TickAbs, and Verse errors, automatically computing flickerCount & rollbackCount.",
         ResultDescription = "{ ok, sampleCount, intervalMs, flickerCount, rollbackCount, maxDialogCount, errorDelta, samples }")]
@@ -212,43 +335,110 @@ public sealed partial class RimUiTools
     }
 
     [Tool("rimui/list_verse_errors",
-        Description = "Read Verse.Log.Messages directly (capturing early startup/Mod ctor errors before RimBridge connected) with level filtering and stacktraces.",
-        ResultDescription = "{ errorCount, warningCount, totalMatching, messages }")]
+        Description = "Read Verse.Log.Messages AND Unity/Waylith engine warnings/errors (Application.logMessageReceivedThreaded) with repeat-weighted totals, top warning spam summary, level filtering, and optional stacktraces.",
+        ResultDescription = "{ errorCount, errorRepeatTotal, warningCount, warningRepeatTotal, engineErrorCount, engineErrorRepeatTotal, engineWarningCount, engineWarningRepeatTotal, topWarnings, totalMatching, messages }")]
     public Task<object> ListVerseErrors(
         IRimBridgeContext ctx,
-        [ToolParameter(Description = "Include warnings as well as errors (default false = errors only).", Required = false)] bool includeWarnings = false,
+        [ToolParameter(Description = "Include warnings (Verse + Engine) as well as errors in messages[] (default false = errors only; warning counts & topWarnings are ALWAYS returned).", Required = false)] bool includeWarnings = false,
         [ToolParameter(Description = "Maximum trailing messages to return (default 50).", Required = false)] int limit = 50,
         [ToolParameter(Description = "Include full stackTrace per message (default false).", Required = false)] bool includeStackTrace = false,
+        [ToolParameter(Description = "Include Unity/Waylith engine Application.logMessageReceivedThreaded warnings/errors (default true).", Required = false)] bool includeEngineLogs = true,
         CancellationToken cancellationToken = default) =>
         ctx.MainThread.InvokeAsync<object>(() =>
         {
+            EngineLogMonitor.EnsureInstalled();
             int errCount = 0;
+            int errRepeatTotal = 0;
             int warnCount = 0;
+            int warnRepeatTotal = 0;
+            int engErrCount = 0;
+            int engErrRepeatTotal = 0;
+            int engWarnCount = 0;
+            int engWarnRepeatTotal = 0;
             var matched = new List<object>();
+            var allWarnings = new List<(string Source, int Repeats, string Text)>();
 
             foreach (var m in Verse.Log.Messages)
             {
-                if (m.type == LogMessageType.Error) errCount++;
-                else if (m.type == LogMessageType.Warning) warnCount++;
+                int reps = Math.Max(1, m.repeats);
+                if (m.type == LogMessageType.Error)
+                {
+                    errCount++;
+                    errRepeatTotal += reps;
+                }
+                else if (m.type == LogMessageType.Warning)
+                {
+                    warnCount++;
+                    warnRepeatTotal += reps;
+                    allWarnings.Add(("verse", reps, m.text ?? string.Empty));
+                }
 
                 if (m.type == LogMessageType.Error || (includeWarnings && m.type == LogMessageType.Warning))
                 {
                     matched.Add(new
                     {
+                        source = "verse",
                         type = m.type.ToString(),
-                        repeats = m.repeats,
+                        repeats = reps,
                         text = m.text,
                         stackTrace = includeStackTrace ? m.StackTrace : null
                     });
                 }
             }
 
+            if (includeEngineLogs)
+            {
+                var engSnap = EngineLogMonitor.Snapshot();
+                for (int i = 0; i < engSnap.Count; i++)
+                {
+                    var e = engSnap[i];
+                    int reps = Math.Max(1, e.Repeats);
+                    bool isWarn = string.Equals(e.Type, "Warning", StringComparison.OrdinalIgnoreCase);
+                    if (isWarn)
+                    {
+                        engWarnCount++;
+                        engWarnRepeatTotal += reps;
+                        allWarnings.Add(("engine", reps, e.Text));
+                    }
+                    else
+                    {
+                        engErrCount++;
+                        engErrRepeatTotal += reps;
+                    }
+
+                    if (!isWarn || includeWarnings)
+                    {
+                        matched.Add(new
+                        {
+                            source = "engine",
+                            type = e.Type,
+                            repeats = reps,
+                            text = e.Text,
+                            stackTrace = includeStackTrace ? e.StackTrace : null
+                        });
+                    }
+                }
+            }
+
             int take = Math.Clamp(limit, 1, 500);
             var tail = matched.Count > take ? matched.Skip(matched.Count - take).ToArray() : matched.ToArray();
+            var topWarnings = allWarnings
+                .OrderByDescending(w => w.Repeats)
+                .Take(10)
+                .Select(w => new { source = w.Source, repeats = w.Repeats, text = w.Text })
+                .ToArray();
+
             return new
             {
                 errorCount = errCount,
+                errorRepeatTotal = errRepeatTotal,
                 warningCount = warnCount,
+                warningRepeatTotal = warnRepeatTotal,
+                engineErrorCount = engErrCount,
+                engineErrorRepeatTotal = engErrRepeatTotal,
+                engineWarningCount = engWarnCount,
+                engineWarningRepeatTotal = engWarnRepeatTotal,
+                topWarnings,
                 totalMatching = matched.Count,
                 messages = tail
             };

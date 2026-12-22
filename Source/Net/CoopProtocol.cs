@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 public enum CoopEventKind : byte
 {
@@ -47,12 +47,8 @@ public static class CoopProtocol
         if (float.IsNaN(p.PosX) || float.IsInfinity(p.PosX) || float.IsNaN(p.PosZ) || float.IsInfinity(p.PosZ))
             throw new ArgumentOutOfRangeException(nameof(p));
 
-        byte[] nameBytes = Encoding.UTF8.GetBytes(p.SenderName ?? string.Empty);
-        byte[] textBytes = Encoding.UTF8.GetBytes(p.Text ?? string.Empty);
-        if (nameBytes.Length > MaxNameBytes)
-            nameBytes = nameBytes.AsSpan(0, MaxNameBytes).ToArray();
-        if (textBytes.Length > MaxTextBytes)
-            textBytes = textBytes.AsSpan(0, MaxTextBytes).ToArray();
+        byte[] nameBytes = TruncateUtf8Bytes(p.SenderName, MaxNameBytes);
+        byte[] textBytes = TruncateUtf8Bytes(p.Text, MaxTextBytes);
 
         using var ms = new MemoryStream(34 + nameBytes.Length + textBytes.Length);
         using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
@@ -113,6 +109,19 @@ public static class CoopProtocol
             return true;
         }
         catch { return false; }
+    }
+
+    private static byte[] TruncateUtf8Bytes(string? value, int maxBytes)
+    {
+        if (string.IsNullOrEmpty(value) || maxBytes <= 0)
+            return Array.Empty<byte>();
+        byte[] raw = Encoding.UTF8.GetBytes(value);
+        if (raw.Length <= maxBytes)
+            return raw;
+        int len = maxBytes;
+        while (len > 0 && (raw[len] & 0xC0) == 0x80)
+            len--;
+        return raw.AsSpan(0, len).ToArray();
     }
 
     private const int RosterFlagHost = 1;

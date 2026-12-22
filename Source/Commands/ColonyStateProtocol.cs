@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public enum TimeControlAction : byte
 {
@@ -85,7 +85,14 @@ public enum ColonyStateActionKind : byte
     PawnAppearanceWindowSync = 58,
     PlantDefToGrow = 59,
     ModGlobalComponentScribe = 60,
-    OpenRemoteDialogTrade = 61
+    OpenRemoteDialogTrade = 61,
+    AgentModAction = 62,
+    PawnMedicalCareUpdate = 63,
+    AreaManagerScribe = 64,
+    PlaySettingsToggleSync = 65,
+    IdeoManagerScribe = 66,
+    ReceiveTraderQuest = 67,
+    OpenRemoteDialogStylingStation = 68
 }
 
 public enum TradeTraderKind : byte

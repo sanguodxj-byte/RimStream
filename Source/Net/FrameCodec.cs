@@ -2,7 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using K4os.Compression.LZ4;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 public static class FrameCodec
 {

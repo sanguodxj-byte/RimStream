@@ -11,6 +11,8 @@
   <ItemGroup>
     <Compile Include="Checks.cs" />
     <Compile Include="SessionChecks.cs" />
+    <Compile Include="MultiColonyAutonomyChecks.cs" />
     <Compile Include="..\..\Source\Gameplay\ColonyOrderSession.cs" />
+    <Compile Include="..\..\Source\Gameplay\MultiColonyAutonomySystem.cs" />
   </ItemGroup>
 </Project>

@@ -2,13 +2,14 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
+using RimWorld;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Universal synchronizer for all <see cref="Gizmo_Slider"/> subclasses
@@ -27,7 +28,10 @@ public static class UniversalGizmoSliderSync
     private readonly record struct SliderGuiState(
         bool Active,
         bool IsClient,
-        float BaselineTarget);
+        float BaselineTarget,
+        bool HasHeaderBool = false,
+        bool BaselineHeaderBool = false,
+        bool AppliedTempPrediction = false);
 
     private static readonly PropertyInfo? TargetProp =
         typeof(Gizmo_Slider).GetProperty("Target", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
@@ -37,6 +41,19 @@ public static class UniversalGizmoSliderSync
         typeof(Gizmo_Slider).GetProperty("DragRange", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
     private static readonly PropertyInfo? DraggingBarProp =
         typeof(Gizmo_Slider).GetProperty("DraggingBar", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? GeneGizmoGeneField =
+        typeof(GeneGizmo_Resource).GetField("gene", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? ActivityGizmoThingField =
+        typeof(ActivityGizmo).GetField("thing", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PsychicGizmoTrackerField =
+        typeof(PsychicEntropyGizmo).GetField("tracker", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? MechCarrierGizmoCarrierField =
+        typeof(MechCarrierGizmo).GetField("carrier", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? MechCarrierGizmoDraggingField =
+        typeof(MechCarrierGizmo).GetField("draggingBar", BindingFlags.Static | BindingFlags.NonPublic);
+    private static readonly Dictionary<CompMechCarrier, int> ControlDrags = new(ReferenceEqualityComparer.Instance);
+
+    internal static void ResetControlDrags() => ControlDrags.Clear();
 
     private static readonly ConditionalWeakTable<Gizmo_Slider, DragBaseline> ActiveDrags = new();
     private static readonly Dictionary<Type, FieldInfo[]> SliderOwnerFieldsCache = new();
@@ -60,6 +77,7 @@ public static class UniversalGizmoSliderSync
         var targetPrefix = new HarmonyMethod(typeof(UniversalGizmoSliderSync), nameof(GizmoSlider_Target_Set_Prefix));
         var targetPostfix = new HarmonyMethod(typeof(UniversalGizmoSliderSync), nameof(GizmoSlider_Target_Set_Postfix));
         var togglePrefix = new HarmonyMethod(typeof(UniversalGizmoSliderSync), nameof(GizmoSlider_ToggleAutoRefuel_Prefix));
+        var togglePostfix = new HarmonyMethod(typeof(UniversalGizmoSliderSync), nameof(GizmoSlider_ToggleAutoRefuel_Postfix));
         var patchedMethods = new HashSet<MethodInfo>();
         var patchedDragSetters = new HashSet<MethodInfo>();
         var patchedTargetSetters = new HashSet<MethodInfo>();
@@ -79,7 +97,7 @@ public static class UniversalGizmoSliderSync
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"[RimStream.Commands] Skip Gizmo_Slider patch {type.FullName}: {ex.Message}");
+                    Log.Warning($"[RimCoop.Commands] Skip Gizmo_Slider patch {type.FullName}: {ex.Message}");
                 }
             }
 
@@ -92,7 +110,7 @@ public static class UniversalGizmoSliderSync
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"[RimStream.Commands] Skip Gizmo_Slider.DraggingBar setter patch {type.FullName}: {ex.Message}");
+                    Log.Warning($"[RimCoop.Commands] Skip Gizmo_Slider.DraggingBar setter patch {type.FullName}: {ex.Message}");
                 }
             }
 
@@ -105,7 +123,7 @@ public static class UniversalGizmoSliderSync
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"[RimStream.Commands] Skip Gizmo_Slider.Target setter patch {type.FullName}: {ex.Message}");
+                    Log.Warning($"[RimCoop.Commands] Skip Gizmo_Slider.Target setter patch {type.FullName}: {ex.Message}");
                 }
             }
 
@@ -116,11 +134,11 @@ public static class UniversalGizmoSliderSync
                 SliderToggleAutoRefuelCache[type] = toggleAutoRefuel;
                 try
                 {
-                    harmony.Patch(toggleAutoRefuel, prefix: togglePrefix);
+                    harmony.Patch(toggleAutoRefuel, prefix: togglePrefix, postfix: togglePostfix);
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"[RimStream.Commands] Skip Gizmo_Slider.ToggleAutoRefuel patch {type.FullName}: {ex.Message}");
+                    Log.Warning($"[RimCoop.Commands] Skip Gizmo_Slider.ToggleAutoRefuel patch {type.FullName}: {ex.Message}");
                 }
             }
         }
@@ -268,19 +286,73 @@ public static class UniversalGizmoSliderSync
                 or EventType.KeyDown
                 or EventType.KeyUp
                 or EventType.Used);
-        if (!interactive) return;
+        if (!interactive)
+        {
+            if (isClient && !CoopPresenceManager.IsLocalSpectator && ev?.type == EventType.Repaint &&
+                TryGetTarget(__instance, out float repaintBase))
+            {
+                Thing? owner = TryExtractSliderOwnerThing(__instance) ?? Find.Selector?.SingleSelectedThing;
+                int mapId = (owner?.Map ?? Find.CurrentMap)?.uniqueID ?? -1;
+                if (owner != null && mapId >= 0 &&
+                    Task3Session.TryGetPredictedColonyActionValue(
+                        mapId, ColonyStateActionKind.UniversalGizmoSlider, owner.thingIDNumber, __instance.GetType().Name, out int predBits))
+                {
+                    float predTarget = ClampToSliderRange(__instance, BitConverter.Int32BitsToSingle(predBits));
+                    if (!float.IsNaN(predTarget) && !float.IsInfinity(predTarget) && Math.Abs(predTarget - repaintBase) > 1e-5f)
+                    {
+                        bool setOk = false;
+                        MirrorSyncRuntime.RunAsRemoteApply(() => setOk = TrySetTarget(__instance, predTarget));
+                        if (setOk)
+                            __state = new SliderGuiState(false, true, repaintBase, AppliedTempPrediction: true);
+                    }
+                }
+            }
+            return;
+        }
 
         if (!TryGetTarget(__instance, out float curTarget))
             return;
 
+        bool hasHeader = TryReadSliderHeaderToggle(__instance, out bool headerVal);
         float baseline = wasDragging && dragBaseline != null ? dragBaseline.InitialTarget : curTarget;
-        __state = new SliderGuiState(true, isClient, baseline);
+        __state = new SliderGuiState(true, isClient, baseline, hasHeader, headerVal);
     }
 
     private static void GizmoSlider_GizmoOnGUI_Postfix(Gizmo_Slider __instance, SliderGuiState __state)
     {
         if (_onGuiDepth != 1 || !__state.Active || __instance == null || MirrorSyncRuntime.IsApplyingRemote)
             return;
+
+        if (__state.HasHeaderBool &&
+            TryReadSliderHeaderToggle(__instance, out bool afterHeaderVal) &&
+            afterHeaderVal != __state.BaselineHeaderBool)
+        {
+            if (__state.IsClient && CoopPresenceManager.IsLocalSpectator)
+            {
+                RestoreSliderHeaderToggle(__instance, __state.BaselineHeaderBool);
+            }
+            else if (__state.IsClient && !EmitSliderHeaderToggleChange(__instance, __state.IsClient, afterHeaderVal))
+            {
+                RestoreSliderHeaderToggle(__instance, __state.BaselineHeaderBool);
+                NotifySendFailed();
+            }
+            else if (!__state.IsClient)
+            {
+                EmitSliderHeaderToggleChange(__instance, isClient: false, afterHeaderVal);
+            }
+        }
+
+        if (__state.IsClient && CoopPresenceManager.IsLocalSpectator)
+        {
+            ActiveDrags.Remove(__instance);
+            if (TryGetTarget(__instance, out float specAfter) &&
+                !float.IsNaN(specAfter) && !float.IsInfinity(specAfter) &&
+                Math.Abs(specAfter - __state.BaselineTarget) > 1e-5f)
+            {
+                MirrorSyncRuntime.RunAsRemoteApply(() => TrySetTarget(__instance, __state.BaselineTarget));
+            }
+            return;
+        }
 
         if (IsDraggingBar(__instance))
         {
@@ -300,11 +372,15 @@ public static class UniversalGizmoSliderSync
         if (Math.Abs(afterTarget - __state.BaselineTarget) <= 1e-5f)
             return;
 
-        EmitSliderChange(__instance, __state.IsClient, afterTarget);
+        CommitSliderChangeOrRollback(__instance, __state.IsClient, afterTarget, __state.BaselineTarget);
     }
 
-    private static Exception? GizmoSlider_GizmoOnGUI_Finalizer(Exception? __exception)
+    private static Exception? GizmoSlider_GizmoOnGUI_Finalizer(Gizmo_Slider? __instance, SliderGuiState __state, Exception? __exception)
     {
+        if (__state.AppliedTempPrediction && __instance != null)
+        {
+            MirrorSyncRuntime.RunAsRemoteApply(() => TrySetTarget(__instance, __state.BaselineTarget));
+        }
         _onGuiDepth = Math.Max(0, _onGuiDepth - 1);
         return __exception;
     }
@@ -360,7 +436,13 @@ public static class UniversalGizmoSliderSync
         if (Math.Abs(afterTarget - baseline.InitialTarget) <= 1e-5f)
             return;
 
-        EmitSliderChange(__instance, isClient, afterTarget);
+        if (isClient && CoopPresenceManager.IsLocalSpectator)
+        {
+            MirrorSyncRuntime.RunAsRemoteApply(() => TrySetTarget(__instance, baseline.InitialTarget));
+            return;
+        }
+
+        CommitSliderChangeOrRollback(__instance, isClient, afterTarget, baseline.InitialTarget);
     }
 
     private static void GizmoSlider_Target_Set_Prefix(Gizmo_Slider __instance, out SliderGuiState __state)
@@ -394,13 +476,21 @@ public static class UniversalGizmoSliderSync
         if (Math.Abs(afterTarget - __state.BaselineTarget) <= 1e-5f)
             return;
 
-        EmitSliderChange(__instance, __state.IsClient, afterTarget);
+        if (__state.IsClient && CoopPresenceManager.IsLocalSpectator)
+        {
+            MirrorSyncRuntime.RunAsRemoteApply(() => TrySetTarget(__instance, __state.BaselineTarget));
+            return;
+        }
+
+        CommitSliderChangeOrRollback(__instance, __state.IsClient, afterTarget, __state.BaselineTarget);
     }
 
     private static bool GizmoSlider_ToggleAutoRefuel_Prefix(Gizmo_Slider __instance)
     {
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote || __instance == null)
             return true;
+        if (CoopPresenceManager.IsLocalSpectator)
+            return false;
         if (!MirrorWorldBootstrap.IsMirrorWorldReady)
             return false;
 
@@ -423,7 +513,166 @@ public static class UniversalGizmoSliderSync
         return false;
     }
 
-    [RimStreamSync(RelayMode.HostAndBroadcast)]
+    private static void GizmoSlider_ToggleAutoRefuel_Postfix(Gizmo_Slider __instance)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !ColonyStateSync.CanBroadcastFromHost || __instance == null)
+            return;
+
+        Thing? owner = TryExtractSliderOwnerThing(__instance);
+        if (owner == null)
+        {
+            var map = Find.CurrentMap;
+            int[] sel = CaptureSelectedThingIds();
+            if (map != null && sel.Length > 0)
+                owner = ColonyStateSync.FindThingOnMap(map, sel[0]);
+        }
+        if (owner == null || !owner.Spawned || owner.Map == null)
+            return;
+
+        if (owner is not Pawn)
+            MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(owner, owner.Map);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+    }
+
+    private static bool TryReadSliderHeaderToggle(Gizmo_Slider slider, out bool value)
+    {
+        value = false;
+        if (slider is GeneGizmo_ResourceHemogen &&
+            GeneGizmoGeneField?.GetValue(slider) is Gene_Hemogen hemogen)
+        {
+            value = hemogen.hemogenPacksAllowed;
+            return true;
+        }
+        if (slider is ActivityGizmo &&
+            ActivityGizmoThingField?.GetValue(slider) is ThingWithComps actThing &&
+            actThing.TryGetComp<CompActivity>() is CompActivity compAct)
+        {
+            value = compAct.suppressionEnabled;
+            return true;
+        }
+        return false;
+    }
+
+    internal static void RestoreSliderHeaderToggle(Gizmo_Slider slider, bool priorValue)
+    {
+        if (slider is GeneGizmo_ResourceHemogen &&
+            GeneGizmoGeneField?.GetValue(slider) is Gene_Hemogen hemogen)
+        {
+            hemogen.hemogenPacksAllowed = priorValue;
+            return;
+        }
+        if (slider is ActivityGizmo &&
+            ActivityGizmoThingField?.GetValue(slider) is ThingWithComps actThing &&
+            actThing.TryGetComp<CompActivity>() is CompActivity compAct)
+        {
+            compAct.suppressionEnabled = priorValue;
+        }
+    }
+
+    private static bool EmitSliderHeaderToggleChange(Gizmo_Slider slider, bool isClient, bool newValue)
+    {
+        if (slider is GeneGizmo_ResourceHemogen &&
+            GeneGizmoGeneField?.GetValue(slider) is Gene_Hemogen { pawn: not null } hemogen)
+        {
+            return ColonyStateSync.EmitStateAction(
+                isClient,
+                hemogen.pawn.MapHeld?.uniqueID ?? -1,
+                ColonyStateActionKind.PawnMedicalCareUpdate,
+                hemogen.pawn.thingIDNumber,
+                newValue ? 1 : 0,
+                "hemogenPacksAllowed");
+        }
+
+        if (slider is ActivityGizmo &&
+            ActivityGizmoThingField?.GetValue(slider) is ThingWithComps actThing &&
+            actThing.MapHeld != null)
+        {
+            return ColonyStateSync.EmitStateAction(
+                isClient,
+                actThing.MapHeld.uniqueID,
+                ColonyStateActionKind.PawnMedicalCareUpdate,
+                actThing.thingIDNumber,
+                newValue ? 1 : 0,
+                "activitySuppression");
+        }
+        return false;
+    }
+
+    // Direct controls outside Gizmo_Slider share the existing grid hook. Keep the
+    // original field keys so peers using the current protocol can still apply them.
+    internal readonly record struct ControlSnapshot(object Owner, int Value);
+
+    internal static List<ControlSnapshot>? CaptureControls(IList<Gizmo> grid, EventType? input)
+    {
+        bool click = input is EventType.MouseDown or EventType.MouseUp or EventType.Used;
+        if (!click && input != EventType.MouseDrag && ControlDrags.Count == 0) return null;
+        if (input == EventType.MouseDown) ResetControlDrags();
+
+        List<ControlSnapshot>? captured = null;
+        for (int i = 0; i < grid.Count; i++)
+        {
+            ControlSnapshot snapshot;
+            if (click && grid[i] is PsychicEntropyGizmo psychic &&
+                PsychicGizmoTrackerField?.GetValue(psychic) is Pawn_PsychicEntropyTracker { Pawn: not null } tracker)
+                snapshot = new(tracker, tracker.limitEntropyAmount ? 1 : 0);
+            else if (grid[i] is MechCarrierGizmo mech &&
+                     MechCarrierGizmoCarrierField?.GetValue(mech) is CompMechCarrier { parent: not null } carrier)
+                snapshot = new(carrier, ControlDrags.GetValueOrDefault(carrier, carrier.maxToFill));
+            else continue;
+
+            captured ??= new(2);
+            bool duplicate = false;
+            foreach (var prior in captured)
+                if (ReferenceEquals(prior.Owner, snapshot.Owner)) { duplicate = true; break; }
+            if (!duplicate) captured.Add(snapshot);
+        }
+        return captured;
+    }
+
+    internal static void CommitControls(List<ControlSnapshot> controls, bool isClient)
+    {
+        bool spectator = isClient && CoopPresenceManager.IsLocalSpectator;
+        bool sendFailed = false;
+        foreach (var (owner, before) in controls)
+        {
+            Thing target;
+            string field;
+            int after;
+            if (owner is Pawn_PsychicEntropyTracker { Pawn: { } pawn } tracker)
+            {
+                if (spectator) { tracker.limitEntropyAmount = before != 0; continue; }
+                target = pawn;
+                field = "limitEntropyAmount";
+                after = tracker.limitEntropyAmount ? 1 : 0;
+            }
+            else if (owner is CompMechCarrier { parent: { } parent } carrier)
+            {
+                if (!spectator && MechCarrierGizmoDraggingField?.GetValue(null) is true)
+                {
+                    ControlDrags.TryAdd(carrier, before);
+                    continue;
+                }
+                ControlDrags.Remove(carrier);
+                if (spectator) { carrier.maxToFill = before; continue; }
+                target = parent;
+                field = "mechCarrierMaxToFill";
+                after = carrier.maxToFill;
+            }
+            else continue;
+            if (before == after) continue;
+            bool sent = ColonyStateSync.EmitStateAction(isClient, target.MapHeld?.uniqueID ?? -1,
+                ColonyStateActionKind.PawnMedicalCareUpdate, target.thingIDNumber, after, field);
+            if (sent || !isClient) continue;
+            if (owner is Pawn_PsychicEntropyTracker failedTracker)
+                failedTracker.limitEntropyAmount = before != 0;
+            else if (owner is CompMechCarrier failedCarrier)
+                failedCarrier.maxToFill = before;
+            sendFailed = true;
+        }
+        if (sendFailed) NotifySendFailed();
+    }
+
+    [RimCoopSync(RelayMode.HostAndBroadcast)]
     public static void ExecuteSliderToggleAutoRefuel(Thing owner, string gizmoTypeFullName, string title, float order)
     {
         if (owner == null || !owner.Spawned || owner.Map == null)
@@ -441,21 +690,35 @@ public static class UniversalGizmoSliderSync
         if (toggle == null) return;
 
         toggle.Invoke(slider, Array.Empty<object>());
-        if (RimStreamSession.IsHost && owner is not Pawn)
+        if (RimCoopSession.IsHost && owner is not Pawn)
             MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(owner, owner.Map);
     }
 
-    private static void EmitSliderChange(Gizmo_Slider slider, bool isClient, float afterTarget)
+    private static void NotifySendFailed()
+    {
+        if (CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null) return;
+        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+    }
+
+    private static void CommitSliderChangeOrRollback(Gizmo_Slider slider, bool isClient, float afterTarget, float baselineTarget)
+    {
+        if (EmitSliderChange(slider, isClient, afterTarget) || !isClient) return;
+        MirrorSyncRuntime.RunAsRemoteApply(() => TrySetTarget(slider, baselineTarget));
+        NotifySendFailed();
+    }
+
+    private static bool EmitSliderChange(Gizmo_Slider slider, bool isClient, float afterTarget)
     {
         Thing? explicitOwner = TryExtractSliderOwnerThing(slider);
         var map = explicitOwner?.Map ?? Find.CurrentMap;
-        if (map == null) return;
+        if (map == null) return false;
         int[] selectedIds = CaptureSelectedThingIds();
         if (selectedIds.Length == 0 && explicitOwner != null && explicitOwner.Spawned)
             selectedIds = new[] { explicitOwner.thingIDNumber };
         else if (explicitOwner != null && explicitOwner.Spawned && Array.IndexOf(selectedIds, explicitOwner.thingIDNumber) < 0)
             selectedIds = new[] { explicitOwner.thingIDNumber };
-        if (selectedIds.Length == 0) return;
+        if (selectedIds.Length == 0) return false;
         string typeName = slider.GetType().FullName ?? slider.GetType().Name;
         string title = GetTitle(slider);
         string payload = EncodeSliderPayload(typeName, title, slider.Order, afterTarget, selectedIds);
@@ -464,29 +727,34 @@ public static class UniversalGizmoSliderSync
 
         if (isClient)
         {
+            if (CoopPresenceManager.IsLocalSpectator) return false;
+            if (!ColonyStateSync.SendClientStateAction(
+                    map.uniqueID,
+                    ColonyStateActionKind.UniversalGizmoSlider,
+                    selectedIds[0],
+                    targetBits,
+                    shortName,
+                    payload))
+            {
+                return false;
+            }
             for (int i = 0; i < selectedIds.Length; i++)
                 MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(selectedIds[i], 350);
-
-            ColonyStateSync.SendClientStateAction(
-                map.uniqueID,
-                ColonyStateActionKind.UniversalGizmoSlider,
-                selectedIds[0],
-                targetBits,
-                shortName,
-                payload);
+            return true;
         }
-        else if (ColonyStateSync.CanBroadcastFromHost)
+        if (ColonyStateSync.CanBroadcastFromHost)
         {
-            ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-                RimStreamSession.HostEpoch,
+            return ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
+                RimCoopSession.HostEpoch,
                 map.uniqueID,
                 0,
                 ColonyStateActionKind.UniversalGizmoSlider,
                 selectedIds[0],
                 targetBits,
                 shortName,
-                payload));
+                payload)) >= 0;
         }
+        return false;
     }
 
     private static Gizmo_Slider? FindMatchingSlider(Thing thing, string gizmoTypeName, string title, float order)
@@ -551,7 +819,7 @@ public static class UniversalGizmoSliderSync
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Commands] Failed to set Gizmo_Slider.Target on {slider.GetType().FullName}: {ex.Message}");
+            Log.Warning($"[RimCoop.Commands] Failed to set Gizmo_Slider.Target on {slider.GetType().FullName}: {ex.Message}");
         }
         return false;
     }

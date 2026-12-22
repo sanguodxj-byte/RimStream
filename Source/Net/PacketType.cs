@@ -1,4 +1,4 @@
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 public enum PacketType : byte
 {
@@ -41,5 +41,10 @@ public enum PacketType : byte
     CoopEvent = 42,
     RemotePromptSync = 43,
     TradeResult = 44,
-    MapSubstateChunk = 45
+    MapSubstateChunk = 45,
+    MapVisualFrame = 46,
+    StateIntegritySync = 47,
+    ReplayResumeSync = 48,
+    PlaceholderMarkerSync = 49,
+    IntentResult = 50
 }

@@ -1,13 +1,14 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 public sealed class AuthenticatedPeer
 {
     public int PeerId { get; }
     public Guid ClientNonce { get; }
     internal Guid ResumeKey { get; }
-    public string PlayerName { get; }
+    public string PlayerName { get; private set; }
     public long AuthenticatedAtMs { get; }
     public long LastSeenMs { get; internal set; }
     public long LastRttMs { get; internal set; }
@@ -31,6 +32,17 @@ public sealed class AuthenticatedPeer
         LastSeenMs = authenticatedAtMs;
         Manifest = manifest;
         Compatibility = compatibility ?? ModCompatibilityReport.ExactMatch;
+    }
+
+    internal bool TryUpdatePlayerName(string? newName)
+    {
+        if (string.IsNullOrWhiteSpace(newName))
+            return false;
+        string clean = PackageContentStamp.TruncateUtf8(newName.Trim(), HandshakeCodec.MaxPlayerNameBytes);
+        if (clean.Length == 0 || string.Equals(PlayerName, clean, StringComparison.Ordinal))
+            return false;
+        PlayerName = clean;
+        return true;
     }
 }
 
@@ -148,12 +160,58 @@ public sealed class HostHandshakeCoordinator
         _approvalOrder.Clear();
     }
 
+    internal WelcomePayload RegisterExternalAuthenticatedPeer(
+        int peerId,
+        HelloPayload hello,
+        ModCompatibilityReport compatibility,
+        long nowMs)
+    {
+        var welcome = new WelcomePayload(
+            HandshakeCodec.CurrentProtocolVersion,
+            ServerId,
+            HostEpoch,
+            peerId,
+            HostManifest.GameVersion,
+            nowMs,
+            hello.ClientNonce,
+            hello.Manifest.FingerprintHex);
+
+        var peer = new AuthenticatedPeer(
+            peerId,
+            hello.ClientNonce,
+            hello.PlayerName,
+            nowMs,
+            hello.ResumeKey,
+            hello.Manifest,
+            compatibility);
+        lock (_authenticated)
+        {
+            _authenticated[peerId] = peer;
+        }
+        PeerAuthenticated?.Invoke(peer);
+        return welcome;
+    }
+
+    internal void RemoveExternalAuthenticatedPeer(int peerId)
+    {
+        bool removed;
+        lock (_authenticated)
+        {
+            removed = _authenticated.Remove(peerId);
+        }
+        if (removed)
+            PeerDisconnected?.Invoke(peerId);
+    }
+
     public int Pump(StreamHostServer server, long nowMs, int maxPackets = 256)
     {
         SyncOnlinePeers(server, nowMs);
 
         int processed = 0;
-        while (processed < maxPackets && server.TryDequeue(out var packet) && packet != null)
+        long started = Stopwatch.GetTimestamp();
+        while (processed < maxPackets &&
+               (processed == 0 || Stopwatch.GetElapsedTime(started).TotalMilliseconds < 1.5) &&
+               server.TryDequeue(out var packet) && packet != null)
         {
             processed++;
             HandlePacket(server, packet, nowMs);
@@ -351,11 +409,12 @@ public sealed class ClientHandshakeCoordinator
     private ModManifest _localManifest;
     private readonly string _playerName;
     private readonly Guid _clientNonce;
-    private readonly Guid _resumeKey = Guid.NewGuid();
+    private readonly Guid _resumeKey;
     private readonly long _pingIntervalMs;
     private uint _pingSeq;
     private long _lastPingSentMs;
 
+    public Guid ResumeKey => _resumeKey;
     public ClientHandshakePhase Phase { get; private set; } = ClientHandshakePhase.Connecting;
     public int BoundGeneration { get; private set; }
     public WelcomePayload? CurrentWelcome { get; private set; }
@@ -378,12 +437,14 @@ public sealed class ClientHandshakeCoordinator
         ModManifest localManifest,
         string playerName = "",
         Guid? clientNonce = null,
-        long pingIntervalMs = DefaultPingIntervalMs)
+        long pingIntervalMs = DefaultPingIntervalMs,
+        Guid? resumeKey = null)
     {
         ArgumentNullException.ThrowIfNull(localManifest);
         _localManifest = localManifest;
         _playerName = playerName ?? string.Empty;
         _clientNonce = clientNonce is { } g && g != Guid.Empty ? g : Guid.NewGuid();
+        _resumeKey = resumeKey is { } rk && rk != Guid.Empty ? rk : Guid.NewGuid();
         _pingIntervalMs = Math.Max(250, pingIntervalMs);
     }
 
@@ -434,7 +495,10 @@ public sealed class ClientHandshakeCoordinator
         }
 
         int processed = 0;
-        while (processed < maxPackets && client.TryDequeue(out var packet) && packet != null)
+        long started = Stopwatch.GetTimestamp();
+        while (processed < maxPackets &&
+               (processed == 0 || Stopwatch.GetElapsedTime(started).TotalMilliseconds < 2) &&
+               client.TryDequeue(out var packet) && packet != null)
         {
             processed++;
             // Strict generation isolation: discard stale frames from any previous TCP generation.

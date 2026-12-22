@@ -1,8 +1,8 @@
 using System.Buffers.Binary;
 using System.Text;
-using RimStream.Gameplay;
+using RimCoop.Gameplay;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public enum CommandOp : byte
 {

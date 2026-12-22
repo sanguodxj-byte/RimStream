@@ -12,7 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\Source\RimStream.csproj" />
+    <ProjectReference Include="..\..\Source\RimCoop.csproj" />
   </ItemGroup>
 
   <ItemGroup>

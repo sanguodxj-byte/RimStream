@@ -1,18 +1,19 @@
 using System.Collections;
 using System.Reflection;
-using System.Xml;
 using HarmonyLib;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Mirror;
+namespace RimCoop.Mirror;
 
 /// <summary>
 /// Client-side scoped registry of vanilla-backed Surrogate Defs synthesized from Host catalog
 /// metadata (or lazily during tolerant Scribe deserialization). Cleanly unregisters all surrogate
 /// Defs upon leaving the Mirror Game so single-player games have zero leftover pollution.
+/// Integrates with <see cref="MirrorCompatibilityRegistry"/> (T4-01, T4-05) to track same-named
+/// version-mismatched Defs and validate safe instantiation preconditions before constructing entities.
 /// </summary>
 public static class MirrorSurrogateDefRegistry
 {
@@ -32,7 +33,17 @@ public static class MirrorSurrogateDefRegistry
 
     public static bool HasActiveCatalog
     {
-        get { lock (Gate) return ActiveMissingModNames.Count > 0 || CatalogEntries.Count > 0 || OmittedDefNames.Count > 0 || HostShortHashToDefName.Count > 0; }
+        get
+        {
+            lock (Gate)
+            {
+                return ActiveMissingModNames.Count > 0 ||
+                       CatalogEntries.Count > 0 ||
+                       OmittedDefNames.Count > 0 ||
+                       HostShortHashToDefName.Count > 0 ||
+                       MirrorCompatibilityRegistry.IsClientCompatibilityActive;
+            }
+        }
     }
 
     public static int ActiveSurrogateCount
@@ -51,10 +62,39 @@ public static class MirrorSurrogateDefRegistry
         lock (Gate) return SurrogateSet.Contains(def);
     }
 
+    public static bool IsDegradedOrSurrogate(Def? def, out ClientDefDegradationInfo info)
+    {
+        info = default;
+        if (def == null) return false;
+        if (MirrorCompatibilityRegistry.TryGetClientDefDegradation(def.GetType().Name, def.defName, out info) &&
+            info.Reason != DefDegradationReason.None)
+        {
+            return true;
+        }
+        if (IsSurrogate(def))
+        {
+            info = new ClientDefDegradationInfo(
+                new DefCatalogKey(string.Empty, def.GetType().Name, def.defName),
+                string.IsNullOrWhiteSpace(def.label) ? def.defName : def.label,
+                string.Empty,
+                DefDegradationReason.MissingPackage,
+                IsSynthesizedSurrogate: true);
+            return true;
+        }
+        return false;
+    }
+
     public static bool IsOmittedDefName(string defName)
     {
         if (string.IsNullOrEmpty(defName)) return false;
         lock (Gate) return OmittedDefNames.Contains(defName);
+    }
+
+    public static bool TryGetCatalogEntry(SurrogateDefKind kind, string defName, out SurrogateDefEntry entry)
+    {
+        entry = default;
+        if (string.IsNullOrEmpty(defName)) return false;
+        lock (Gate) return CatalogEntries.TryGetValue((kind, defName), out entry);
     }
 
     public static void ApplyCatalog(DefCatalogPayload catalog)
@@ -62,7 +102,11 @@ public static class MirrorSurrogateDefRegistry
         ArgumentNullException.ThrowIfNull(catalog);
 
         if (catalog.IsFullSnapshotCatalog)
-            ClearAll();
+            ClearSurrogateDefsOnly();
+
+        // Record into MirrorCompatibilityRegistry BEFORE registering surrogate Defs so localDefAlreadyExists
+        // accurately distinguishes already-installed same-named version-mismatched Defs from missing Defs!
+        MirrorCompatibilityRegistry.ApplyClientCatalog(catalog, DoesNonSurrogateDefExistLocally);
 
         var dirtyDefTypes = new HashSet<Type>();
         lock (Gate)
@@ -137,11 +181,25 @@ public static class MirrorSurrogateDefRegistry
 
         if (catalog.IsFullSnapshotCatalog)
         {
-            Log.Message($"[RimStream.Mirror] Applied Host DefCatalog (missingMods={catalog.MissingModNames.Count}, entries={catalog.Entries.Count}, surrogates={ActiveSurrogateCount}, omitted={catalog.OmittedDefNames.Count}, gridHashes={catalog.GridHashTable.Count}).");
+            Log.Message($"[RimCoop.Mirror] Applied Host DefCatalog (missingMods={catalog.MissingModNames.Count}, versionDiffMods={catalog.VersionMismatchModNames?.Count ?? 0}, entries={catalog.Entries.Count}, surrogates={ActiveSurrogateCount}, omitted={catalog.OmittedDefNames.Count}, extensions={catalog.AffectedDefExtensions?.Count ?? 0}, trunc={catalog.Truncation}).");
         }
     }
 
+    private static bool DoesNonSurrogateDefExistLocally(SurrogateDefKind kind, string defName)
+    {
+        var defType = KindToDefType(kind);
+        if (defType == null || string.IsNullOrEmpty(defName)) return false;
+        var existing = GenDefDatabase.GetDefSilentFail(defType, defName, specialCaseForSoundDefs: false);
+        return existing != null && !IsSurrogate(existing);
+    }
+
     public static void ClearAll()
+    {
+        ClearSurrogateDefsOnly();
+        MirrorCompatibilityRegistry.ClearClientState();
+    }
+
+    private static void ClearSurrogateDefsOnly()
     {
         Dictionary<Type, List<Def>> snapshot;
         lock (Gate)
@@ -188,6 +246,11 @@ public static class MirrorSurrogateDefRegistry
         if (!IsSurrogateSupportedDefType(defType))
             return false;
 
+        // T4-04 / T4-06: Do not synthesize blind lazy Thing surrogates when a Def was explicitly omitted
+        // or while waiting on catalog if uninstantiable; allow catalog-backed surrogates cleanly.
+        if (defType == typeof(ThingDef) && IsOmittedDefName(defName))
+            return false;
+
         return EnsureLazySurrogate(defType, defName);
     }
 
@@ -217,10 +280,19 @@ public static class MirrorSurrogateDefRegistry
         }
     }
 
-    public static MirrorXmlSanitizerContext CreateSanitizerContext()
+    public static MirrorXmlSanitizerContext CreateSanitizerContext(
+        int defaultMapId = -1,
+        SanitizeHolderKind defaultHolderKind = SanitizeHolderKind.Unknown,
+        int defaultHolderId = -1,
+        string defaultHolderDefName = "")
     {
         return new MirrorXmlSanitizerContext
         {
+            DefaultMapId = defaultMapId,
+            DefaultHolderKind = defaultHolderKind,
+            DefaultHolderId = defaultHolderId,
+            DefaultHolderDefName = defaultHolderDefName,
+            IsCatalogPending = MirrorCompatibilityRegistry.IsClientWaitingForInitialCatalog,
             TypeExists = static typeName => GenTypes.GetTypeInAnyAssembly(typeName) != null,
             ResolveMissingClass = ResolveMissingClassForXml,
             RemapShortHash = RemapHostShortHash,
@@ -231,6 +303,8 @@ public static class MirrorSurrogateDefRegistry
             DictionaryKeyExists = CheckDictionaryKeyExists,
             DefExistsForContainer = CheckDefExistsForContainer,
             ResolveTagTextFallback = ResolveMissingTagTextFallback,
+            ResolveDegradationReason = MirrorCompatibilityRegistry.ResolveClientReasonForXml,
+            ResolveKnownEntityMeta = LookupKnownEntityVisualMeta,
             GetSurrogateThingClass = static defName =>
             {
                 var td = DefDatabase<ThingDef>.GetNamedSilentFail(defName);
@@ -240,6 +314,29 @@ public static class MirrorSurrogateDefRegistry
                 (string.Equals(tagName, "mechanitor", StringComparison.Ordinal) && !ModsConfig.BiotechActive) ||
                 (string.Equals(tagName, "monolith", StringComparison.Ordinal) && !ModsConfig.AnomalyActive)
         };
+    }
+
+    private static KnownEntityVisualMeta? LookupKnownEntityVisualMeta(string defName)
+    {
+        if (string.IsNullOrEmpty(defName)) return null;
+        lock (Gate)
+        {
+            if (CatalogEntries.TryGetValue((SurrogateDefKind.Thing, defName), out var e))
+            {
+                return new KnownEntityVisualMeta(
+                    Math.Clamp(e.SizeX, (byte)1, (byte)32),
+                    Math.Clamp(e.SizeZ, (byte)1, (byte)32),
+                    e.Category,
+                    string.IsNullOrWhiteSpace(e.Label) ? e.DefName : e.Label,
+                    e.SourcePackageName ?? string.Empty,
+                    e.Reason);
+            }
+        }
+        if (MirrorCompatibilityRegistry.TryGetClientDefDegradation("ThingDef", defName, out var deg))
+        {
+            return new KnownEntityVisualMeta(1, 1, 0, deg.Label, deg.SourcePackageName, deg.Reason);
+        }
+        return null;
     }
 
     private static bool CheckDictionaryKeyExists(string dictTagName, string key)
@@ -301,11 +398,91 @@ public static class MirrorSurrogateDefRegistry
         }
     }
 
+    /// <summary>
+    /// T4-05: Verifies that a candidate local ancestor/surrogate C# class is safely constructible
+    /// and that its required <see cref="ThingDef"/> sub-properties exist on the target definition.
+    /// Finding a non-abstract ancestor is necessary, not sufficient (e.g. Building_TurretGun crashes
+    /// without building.turretGunDef; Blueprint/Frame classes crash without entityDefToBuild).
+    /// </summary>
+    internal static bool IsSafeSurrogateTargetClass(Type? candidateType, ThingDef? targetDef, string? parentTagName)
+    {
+        if (candidateType == null || candidateType.IsAbstract || candidateType.IsInterface || candidateType.ContainsGenericParameters)
+            return false;
+
+        // Require parameterless constructor for Scribe instantiation (except Zone which takes ZoneManager).
+        if (parentTagName != "allZones" &&
+            candidateType.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) == null)
+        {
+            return false;
+        }
+
+        if (!typeof(Thing).IsAssignableFrom(candidateType))
+            return true;
+
+        // Plain base classes are safe whenever their basic ThingDef properties exist.
+        if (candidateType == typeof(Thing) || candidateType == typeof(ThingWithComps))
+            return true;
+
+        if (candidateType == typeof(Building))
+            return targetDef == null || targetDef.building != null;
+
+        if (typeof(Blueprint).IsAssignableFrom(candidateType) || typeof(Frame).IsAssignableFrom(candidateType))
+            return targetDef?.entityDefToBuild != null;
+
+        if (typeof(Building_TurretGun).IsAssignableFrom(candidateType))
+            return targetDef?.building?.turretGunDef != null;
+
+        if (typeof(Building_PlantGrower).IsAssignableFrom(candidateType))
+            return targetDef?.building?.defaultPlantToGrow != null;
+
+        if (typeof(Building_Door).IsAssignableFrom(candidateType))
+            return targetDef != null && !IsSurrogate(targetDef) && targetDef.building != null;
+
+        if (typeof(Building_Bed).IsAssignableFrom(candidateType))
+            return targetDef != null && !IsSurrogate(targetDef) && targetDef.building != null;
+
+        if (typeof(Pawn).IsAssignableFrom(candidateType))
+            return candidateType == typeof(Pawn) && (targetDef == null || targetDef.race != null);
+
+        if (typeof(Apparel).IsAssignableFrom(candidateType))
+            return candidateType == typeof(Apparel) && (targetDef == null || targetDef.apparel != null);
+
+        if (typeof(Plant).IsAssignableFrom(candidateType))
+            return candidateType == typeof(Plant) && (targetDef == null || targetDef.plant != null);
+
+        if (typeof(Filth).IsAssignableFrom(candidateType))
+            return candidateType == typeof(Filth) && (targetDef == null || targetDef.filth != null);
+
+        if (typeof(Corpse).IsAssignableFrom(candidateType))
+            return candidateType == typeof(Corpse) && (targetDef == null || targetDef.ingestible != null);
+
+        // For any other specialized Building/Thing subclass on a synthesized surrogate Def, step up to Verse.Building / ThingWithComps.
+        if (targetDef != null && IsSurrogate(targetDef))
+            return false;
+
+        return true;
+    }
+
     internal static string? ResolveMissingClassForXml(string missingClassName, string? parentTagName, string? childDefName)
     {
         if (string.IsNullOrWhiteSpace(missingClassName)) return null;
 
-        // First consult Host class inheritance chain (closest existing non-abstract ancestor on Client)
+        // If the Def itself was explicitly omitted or catalog is still pending for an unknown surface Thing,
+        // do not guess a fake Thing class — let T4-06 render a clean visual placeholder marker instead.
+        if (parentTagName == "things" && !string.IsNullOrEmpty(childDefName))
+        {
+            if (IsOmittedDefName(childDefName))
+                return null;
+            if (MirrorCompatibilityRegistry.IsClientWaitingForInitialCatalog &&
+                DefDatabase<ThingDef>.GetNamedSilentFail(childDefName) == null)
+                return null;
+        }
+
+        ThingDef? resolvedThingDef = !string.IsNullOrEmpty(childDefName)
+            ? DefDatabase<ThingDef>.GetNamedSilentFail(childDefName)
+            : null;
+
+        // 1. Consult Host class inheritance chain and verify T4-05 safe construction preconditions.
         string[]? ancestors;
         lock (Gate)
         {
@@ -316,12 +493,12 @@ public static class MirrorSurrogateDefRegistry
             for (int i = 0; i < ancestors.Length; i++)
             {
                 var candType = GenTypes.GetTypeInAnyAssembly(ancestors[i]);
-                if (candType != null && !candType.IsAbstract && !candType.IsInterface)
-                    return candType.FullName;
+                if (IsSafeSurrogateTargetClass(candType, resolvedThingDef, parentTagName))
+                    return candType!.FullName;
             }
         }
 
-        // Next consult Host catalog metadata when a child <def> is present
+        // 2. Consult Host catalog metadata when a child <def> is present.
         if (!string.IsNullOrEmpty(childDefName))
         {
             SurrogateDefEntry entry;
@@ -349,27 +526,27 @@ public static class MirrorSurrogateDefRegistry
             }
         }
 
-        string lower = missingClassName.ToLowerInvariant();
+        // 3. T4-05: Never blindly guess Thing classes by substring alone when catalog metadata is missing for a surface map entity;
+        // degrade unknown missing-Def surface entities to T4-06 visual placeholders, while preserving safe Hediff/WorldObject/Zone fallbacks.
         if (parentTagName is "hediffs")
             return typeof(Hediff).FullName;
-        if (parentTagName is "things" or "innerList")
+        if (parentTagName is "things" or "innerList" && resolvedThingDef != null)
         {
-            if (lower.Contains("vehicle") || lower.Contains("pawn")) return typeof(Pawn).FullName;
-            if (lower.Contains("apparel")) return typeof(Apparel).FullName;
-            if (lower.Contains("plant")) return typeof(Plant).FullName;
-            if (lower.Contains("filth")) return typeof(Filth).FullName;
-            if (lower.Contains("corpse")) return typeof(Corpse).FullName;
-            if (lower.Contains("building") || lower.Contains("turret") || lower.Contains("generator") ||
-                lower.Contains("blueprint") || lower.Contains("frame"))
+            if (resolvedThingDef.thingClass != null && IsSafeSurrogateTargetClass(resolvedThingDef.thingClass, resolvedThingDef, parentTagName))
+                return resolvedThingDef.thingClass.FullName;
+            if (resolvedThingDef.category == ThingCategory.Building)
                 return typeof(Building).FullName;
-            return typeof(ThingWithComps).FullName;
+            if (resolvedThingDef.category == ThingCategory.Item)
+                return typeof(ThingWithComps).FullName;
         }
-        if (parentTagName is "worldObjects")
+        if (parentTagName is "worldObjects" && !string.IsNullOrEmpty(childDefName) &&
+            DefDatabase<WorldObjectDef>.GetNamedSilentFail(childDefName) != null)
+        {
             return typeof(WorldObject).FullName;
+        }
         if (parentTagName is "allZones")
             return typeof(Zone_Stockpile).FullName;
 
-        // Abstract or component/mod-only classes (GameComponent, MapComponent, WorldComponent, QuestPart, LordToil, Bill, Precept, Gene, Ability, HediffComp...)
         return null;
     }
 
@@ -698,7 +875,7 @@ public static class MirrorSurrogateDefRegistry
         var flags = (SurrogateThingFlags)entry.Flags;
         var category = (ThingCategory)entry.Category;
         Color color = UnpackColor(entry.ColorRgba);
-        if (color.a <= 0.01f) color = new Color(0.85f, 0.85f, 0.85f, 1f);
+        if (color.a <= 0.01f) color = new Color(0.78f, 0.82f, 0.86f, 1f);
 
         int sizeX = Math.Clamp((int)entry.SizeX, 1, 32);
         int sizeZ = Math.Clamp((int)entry.SizeZ, 1, 32);
@@ -720,24 +897,27 @@ public static class MirrorSurrogateDefRegistry
             designationCategory = null,
             drawGUIOverlay = true,
             comps = new List<CompProperties>(),
+            inspectorTabs = new List<Type>(),
+            inspectorTabsResolved = new List<InspectTabBase>(),
             statBases = entry.MaxHitPoints > 0
                 ? new List<StatModifier> { new StatModifier { stat = StatDefOf.MaxHitPoints, value = entry.MaxHitPoints } }
                 : new List<StatModifier>(),
             generated = true
         };
 
-        bool isPawn = category == ThingCategory.Pawn || (flags & SurrogateThingFlags.IsVehicle) != 0;
+        bool isVehicle = (flags & SurrogateThingFlags.IsVehicle) != 0;
+        bool isPawn = category == ThingCategory.Pawn || isVehicle;
         if (isPawn)
         {
             td.category = ThingCategory.Pawn;
             td.thingClass = typeof(Pawn);
-            td.size = IntVec2.One;
+            td.size = isVehicle ? new IntVec2(sizeX, sizeZ) : IntVec2.One;
             td.selectable = true;
             td.useHitPoints = false;
             td.drawerType = DrawerType.RealtimeOnly;
             td.altitudeLayer = AltitudeLayer.Pawn;
 
-            bool humanlike = (flags & SurrogateThingFlags.IsHumanlike) != 0 && (flags & SurrogateThingFlags.IsVehicle) == 0;
+            bool humanlike = (flags & SurrogateThingFlags.IsHumanlike) != 0 && !isVehicle;
             var templateRace = humanlike
                 ? ThingDefOf.Human
                 : (PawnKindDefOf.Muffalo?.race ?? ThingDefOf.Human);
@@ -748,13 +928,20 @@ public static class MirrorSurrogateDefRegistry
                 clonedRace.packAnimal = false;
                 td.race = clonedRace;
             }
-            if (templateRace?.inspectorTabs != null)
+
+            // T4-05: Do not inherit third-party mod ITabs or humanlike character/gear tabs onto vehicles/surrogate races.
+            // Keep only core read-safe health/needs tabs on non-vehicle surrogate pawns.
+            if (!isVehicle && templateRace?.inspectorTabs != null)
             {
-                td.inspectorTabs = new List<Type>(templateRace.inspectorTabs);
-                td.inspectorTabsResolved = new List<InspectTabBase>(td.inspectorTabs.Count);
-                for (int i = 0; i < td.inspectorTabs.Count; i++)
+                var coreAsm = typeof(ITab_Pawn_Health).Assembly;
+                for (int i = 0; i < templateRace.inspectorTabs.Count; i++)
                 {
-                    try { td.inspectorTabsResolved.Add(InspectTabManager.GetSharedInstance(td.inspectorTabs[i])); } catch { }
+                    var tabType = templateRace.inspectorTabs[i];
+                    if (tabType == null || tabType.Assembly != coreAsm) continue;
+                    if (tabType != typeof(ITab_Pawn_Health) && tabType != typeof(ITab_Pawn_Needs) && tabType != typeof(ITab_Pawn_Log))
+                        continue;
+                    td.inspectorTabs.Add(tabType);
+                    try { td.inspectorTabsResolved.Add(InspectTabManager.GetSharedInstance(tabType)); } catch { }
                 }
             }
         }
@@ -767,7 +954,7 @@ public static class MirrorSurrogateDefRegistry
                 bodyPartGroups = BodyPartGroupDefOf.Torso != null ? new List<BodyPartGroupDef> { BodyPartGroupDefOf.Torso } : new List<BodyPartGroupDef>(),
                 layers = ApparelLayerDefOf.OnSkin != null ? new List<ApparelLayerDef> { ApparelLayerDefOf.OnSkin } : new List<ApparelLayerDef>()
             };
-            td.comps.Add(new CompProperties_Forbiddable());
+            td.alwaysHaulable = false;
             td.drawerType = DrawerType.MapMeshOnly;
         }
         else if ((flags & SurrogateThingFlags.IsPlant) != 0)
@@ -813,13 +1000,18 @@ public static class MirrorSurrogateDefRegistry
                 maxNumToIngestAtOnce = 1,
                 defaultNumToIngestAtOnce = 1
             };
-            td.comps.Add(new CompProperties_Forbiddable());
+            td.alwaysHaulable = false;
         }
         else if ((flags & SurrogateThingFlags.IsBuilding) != 0 || (flags & SurrogateThingFlags.IsBlueprintOrFrame) != 0)
         {
             td.category = ThingCategory.Building;
             td.thingClass = typeof(Building);
-            td.building = new BuildingProperties();
+            td.building = new BuildingProperties
+            {
+                claimable = false,
+                repairable = false
+            };
+            td.leaveResourcesWhenKilled = false;
             td.drawerType = DrawerType.MapMeshAndRealTime;
             if (td.altitudeLayer == AltitudeLayer.Item)
                 td.altitudeLayer = AltitudeLayer.Building;
@@ -834,20 +1026,16 @@ public static class MirrorSurrogateDefRegistry
             if (td.category == ThingCategory.None)
                 td.category = ThingCategory.Item;
             td.thingClass = typeof(ThingWithComps);
-            td.alwaysHaulable = td.category == ThingCategory.Item;
+            td.alwaysHaulable = false;
             td.drawerType = DrawerType.MapMeshOnly;
-            if (td.category == ThingCategory.Item)
+            if (td.category == ThingCategory.Item && (flags & SurrogateThingFlags.IsWeapon) == 0)
             {
-                td.comps.Add(new CompProperties_Forbiddable());
-                if ((flags & SurrogateThingFlags.IsWeapon) == 0)
+                td.stuffProps = new StuffProperties
                 {
-                    td.stuffProps = new StuffProperties
-                    {
-                        color = color,
-                        allowColorGenerators = true,
-                        categories = new List<StuffCategoryDef>()
-                    };
-                }
+                    color = color,
+                    allowColorGenerators = true,
+                    categories = new List<StuffCategoryDef>()
+                };
             }
         }
 
@@ -963,7 +1151,7 @@ public static class MirrorSurrogateDefRegistry
             if (existing[i].shortHash != 0) used.Add(existing[i].shortHash);
         }
 
-        ushort candidate = (ushort)(GenText.StableStringHash("RimStreamSurrogate:" + defName) % 65535);
+        ushort candidate = (ushort)(GenText.StableStringHash("RimCoopSurrogate:" + defName) % 65535);
         while (candidate == 0 || used.Contains(candidate))
             candidate++;
         return candidate;
@@ -981,7 +1169,7 @@ public static class MirrorSurrogateDefRegistry
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Mirror] Failed to rebuild shortHash dictionary for {defType.Name}: {ex.Message}");
+            Log.Warning($"[RimCoop.Mirror] Failed to rebuild shortHash dictionary for {defType.Name}: {ex.Message}");
         }
     }
 
@@ -1009,7 +1197,7 @@ public static class MirrorSurrogateDefRegistry
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Mirror] Failed to clean surrogate Defs for {defType.Name}: {ex.Message}");
+            Log.Warning($"[RimCoop.Mirror] Failed to clean surrogate Defs for {defType.Name}: {ex.Message}");
         }
     }
 

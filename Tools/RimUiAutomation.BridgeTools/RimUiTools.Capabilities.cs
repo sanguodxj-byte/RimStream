@@ -83,7 +83,11 @@ public static class CapabilityDiscovery
 
 public sealed partial class RimUiTools
 {
+#if RIMCOOP_CHECKS
+    [Tool("rimcoop/discover_capabilities",
+#else
     [Tool("rimui/discover_capabilities",
+#endif
         Description = "Read loaded mod assemblies in load order. Returns candidate scenarios only. Does not invoke mod commands or edit the map.",
         ResultDescription = "{ ok, totalPackages, nextOffset, packages: [{ packageId, assemblies, status }] }")]
     public Task<object> DiscoverCapabilities(IRimBridgeContext ctx,

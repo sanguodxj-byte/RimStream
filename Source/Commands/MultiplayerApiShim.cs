@@ -2,21 +2,21 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// ARCH-U12: Zero-hard-dependency reflection bridge for third-party mods that embed or reference
 /// <c>0MultiplayerAPI</c> (<c>Multiplayer.API.SyncMethodAttribute</c>, <c>Multiplayer.API.SyncFieldAttribute</c>,
 /// <c>MP.RegisterSyncMethod</c>, <c>MP.RegisterSyncField</c>, <c>MP.WatchBegin/Watch/WatchEnd</c>).
 ///
-/// Design invariants for RimStream's Host-Authoritative Mirror World:
+/// Design invariants for RimCoop's Host-Authoritative Mirror World:
 /// 1. Does NOT flip <c>MP.enabled</c> or <c>MP.IsInMultiplayer</c> globally (which would activate lockstep
 ///    deterministic-RNG / pipe-grid assumptions designed for Zetrith Multiplayer).
 /// 2. Scans all loaded non-core assemblies for <c>[SyncMethod]</c> and <c>[SyncField]</c> attributes, AND
@@ -67,7 +67,7 @@ public static class MultiplayerApiShim
 
         if (BridgedMethodCount > 0 || BridgedFieldCount > 0)
         {
-            Log.Message($"[RimStream.MPShim] 0MultiplayerAPI universal bridge active ({BridgedMethodCount} sync methods, {BridgedFieldCount} sync fields).");
+            Log.Message($"[RimCoop.MPShim] 0MultiplayerAPI universal bridge active ({BridgedMethodCount} sync methods, {BridgedFieldCount} sync fields).");
         }
     }
 
@@ -77,7 +77,7 @@ public static class MultiplayerApiShim
             return 0;
 
         string asmName = assembly.GetName().Name ?? string.Empty;
-        if (asmName is "RimStream" or "0Harmony" or "0MultiplayerAPI" or "Multiplayer" ||
+        if (asmName is "RimCoop" or "0Harmony" or "0MultiplayerAPI" or "Multiplayer" ||
             asmName.StartsWith("System", StringComparison.Ordinal) ||
             asmName.StartsWith("Microsoft", StringComparison.Ordinal) ||
             asmName.StartsWith("Unity", StringComparison.Ordinal) ||
@@ -88,27 +88,6 @@ public static class MultiplayerApiShim
             assembly == typeof(object).Assembly)
         {
             return 0;
-        }
-
-        // Fast skip if the assembly neither references 0MultiplayerAPI nor defines SyncMethodAttribute
-        bool referencesMpApi = false;
-        try
-        {
-            var refs = assembly.GetReferencedAssemblies();
-            for (int i = 0; i < refs.Length; i++)
-            {
-                string? rn = refs[i].Name;
-                if (rn != null && rn.Contains("Multiplayer", StringComparison.OrdinalIgnoreCase))
-                {
-                    referencesMpApi = true;
-                    break;
-                }
-            }
-        }
-        catch
-        {
-            // Proceed to type scan if GetReferencedAssemblies fails
-            referencesMpApi = true;
         }
 
         Type[] types;
@@ -143,9 +122,9 @@ public static class MultiplayerApiShim
                     added++;
             }
 
-            // Replay explicit MP.RegisterSyncMethod / RegisterSyncField calls in dedicated MP compat static classes
-            // (e.g., Hospitality.Multiplayer..cctor which skips registration when MP.enabled == false at startup)
-            if (referencesMpApi && IsDedicatedMpBootstrapType(t))
+            // Replay explicit MP.RegisterSyncMethod / RegisterSyncField calls in dedicated MP compat classes
+            // (including soft-reflection HarmonyLib.Traverse registrations with no hard 0MultiplayerAPI reference)
+            if (IsDedicatedMpBootstrapType(t))
             {
                 added += TryHarvestExplicitMpRegistrationsFromType(t);
             }
@@ -191,9 +170,9 @@ public static class MultiplayerApiShim
         if (!IsEligibleMpSyncMethod(method))
             return false;
 
-        // SyncContext.MapSelected == 2 in 0MultiplayerAPI (operates implicitly on selected map pawn/object)
+        // SyncContext.MapSelected == 2 in 0MultiplayerAPI (operates implicitly on selected map pawn/building/object)
         bool registered = (syncContext == 2 && method!.IsStatic && method.GetParameters().Length > 0)
-            ? UniversalActionRelay.RegisterSelectedPawnSlotAction(method, injectHostTicksGameLastArg: false, mode: RelayMode.HostOnly)
+            ? UniversalActionRelay.RegisterMapSelectedAction(method, mode: RelayMode.HostOnly)
             : UniversalActionRelay.Register(method!, RelayMode.HostOnly);
 
         if (registered)
@@ -296,7 +275,7 @@ public static class MultiplayerApiShim
         }
     }
 
-    [RimStreamSync(RelayMode.HostAndBroadcast)]
+    [RimCoopSync(RelayMode.HostAndBroadcast)]
     public static void ApplySyncedFieldEnvelope(int mapId, string envelopeB64)
     {
         if (string.IsNullOrEmpty(envelopeB64))
@@ -306,7 +285,8 @@ public static class MultiplayerApiShim
             env.Args.Length != 1)
             return;
 
-        if (!UniversalActionRelay.TryDecodeValue(env.Target, typeof(object), mapId, out var holder) || holder == null)
+        if (env.Target.Kind == RelayArgKind.ExposableXml ||
+            !UniversalActionRelay.TryDecodeValue(env.Target, typeof(object), mapId, out var holder) || holder == null)
             return;
 
         if (!TryResolveFieldChain(holder.GetType(), env.MethodKey, out var chain) || chain.Length == 0)
@@ -327,7 +307,7 @@ public static class MultiplayerApiShim
 
         SetFieldChainValue(owners, chain, decoded);
 
-        if (RimStreamSession.IsHost)
+        if (RimCoopSession.IsHost)
         {
             if (holder is Thing t && t.Map != null && t is not Pawn)
                 MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(t, t.Map);
@@ -362,7 +342,7 @@ public static class MultiplayerApiShim
             return;
 
         int mapId = Find.CurrentMap?.uniqueID ?? -1;
-        if (!UniversalActionRelay.TryEncodeValue(target, out var holderVal, ref mapId))
+        if (!UniversalActionRelay.TryEncodeReceiver(target, out var holderVal, ref mapId))
             return;
         if (!UniversalActionRelay.TryEncodeValue(afterValue, out var argVal, ref mapId))
             return;
@@ -436,7 +416,7 @@ public static class MultiplayerApiShim
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.MPShim] Optional MP hook skipped in {asm.GetName().Name}: {ex.Message}");
+            Log.Warning($"[RimCoop.MPShim] Optional MP hook skipped in {asm.GetName().Name}: {ex.Message}");
         }
     }
 
@@ -471,12 +451,12 @@ public static class MultiplayerApiShim
     /// and <c>MP.RegisterSyncField(typeof(T), "field")</c> literals from static MP registration constructors
     /// that skipped execution at game startup because <c>MP.enabled</c> was false.
     /// </summary>
-    private static int TryHarvestExplicitMpRegistrationsFromType(Type bootstrapType)
+    internal static int TryHarvestExplicitMpRegistrationsFromType(Type bootstrapType)
     {
         int count = 0;
-        var methods = bootstrapType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly)
+        var methods = bootstrapType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly)
             .Cast<MethodBase>()
-            .Concat(bootstrapType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly));
+            .Concat(bootstrapType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly));
 
         foreach (var mb in methods)
         {
@@ -487,6 +467,7 @@ public static class MultiplayerApiShim
 
             Type? lastLoadedType = null;
             string? lastLoadedString = null;
+            string? pendingTraverseRegistration = null;
 
             for (int i = 0; i < instructions.Count; i++)
             {
@@ -497,7 +478,15 @@ public static class MultiplayerApiShim
                 }
                 else if (ins.opcode == OpCodes.Ldstr)
                 {
-                    if (ins.operand is string s) lastLoadedString = s;
+                    if (ins.operand is string s)
+                    {
+                        if (string.Equals(s, "RegisterSyncMethod", StringComparison.Ordinal) ||
+                            string.Equals(s, "RegisterSyncField", StringComparison.Ordinal))
+                        {
+                            pendingTraverseRegistration = s;
+                        }
+                        lastLoadedString = s;
+                    }
                 }
                 else if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt) && ins.operand is MethodBase called)
                 {
@@ -522,6 +511,26 @@ public static class MultiplayerApiShim
                                 count++;
                         }
                         else if (called.Name == "RegisterSyncField")
+                        {
+                            if (TryRegisterMpSyncField(lastLoadedType, lastLoadedString))
+                                count++;
+                        }
+                        lastLoadedType = null;
+                        lastLoadedString = null;
+                    }
+                    else if (declName == "HarmonyLib.Traverse" && called.Name == "GetValue" &&
+                             !string.IsNullOrEmpty(pendingTraverseRegistration) &&
+                             lastLoadedType != null && !string.IsNullOrEmpty(lastLoadedString) &&
+                             !string.Equals(lastLoadedString, pendingTraverseRegistration, StringComparison.Ordinal))
+                    {
+                        if (string.Equals(pendingTraverseRegistration, "RegisterSyncMethod", StringComparison.Ordinal))
+                        {
+                            var targetMethod = AccessTools.Method(lastLoadedType, lastLoadedString) ??
+                                               AccessTools.PropertySetter(lastLoadedType, lastLoadedString);
+                            if (TryRegisterMpSyncMethod(targetMethod))
+                                count++;
+                        }
+                        else if (string.Equals(pendingTraverseRegistration, "RegisterSyncField", StringComparison.Ordinal))
                         {
                             if (TryRegisterMpSyncField(lastLoadedType, lastLoadedString))
                                 count++;

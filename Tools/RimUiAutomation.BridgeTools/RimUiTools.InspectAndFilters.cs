@@ -4,6 +4,7 @@ using RimBridgeServer.Sdk;
 using RimWorld;
 using UnityEngine;
 using Verse;
+using Verse.Sound;
 
 namespace RimUiAutomation.BridgeTools;
 
@@ -19,6 +20,7 @@ public sealed partial class RimUiTools
         [ToolParameter(Description = "Optional Zone ID to select (-1 if selecting Thing).", Required = false)] int zoneId = -1,
         [ToolParameter(Description = "Clear existing selection first (default true; pass false to multi-select).", Required = false)] bool clearFirst = true,
         [ToolParameter(Description = "Jump camera to selected object (default false).", Required = false)] bool jumpCamera = false,
+        [ToolParameter(Description = "Play native RimWorld click/select sound (default false).", Required = false)] bool playSound = false,
         CancellationToken cancellationToken = default) =>
         ctx.MainThread.InvokeAsync<object>(() =>
         {
@@ -44,8 +46,12 @@ public sealed partial class RimUiTools
                 return new { ok = false, error = "Target Thing or Zone not found on current map." };
 
             if (clearFirst) sel.ClearSelection();
-            sel.Select(target, playSound: false, forceDesignatorDeselect: true);
+            sel.Select(target, playSound: playSound, forceDesignatorDeselect: true);
 
+            if (target is Thing thCursor && thCursor.Spawned)
+                PulseAutoCoopCursorMap(map.uniqueID, thCursor.DrawPos.x, thCursor.DrawPos.z, thCursor.LabelShortCap);
+            else if (target is Zone znCursor && znCursor.Cells.Count > 0)
+                PulseAutoCoopCursorMap(map.uniqueID, znCursor.Cells[0].x + 0.5f, znCursor.Cells[0].z + 0.5f, znCursor.label);
             if (jumpCamera)
             {
                 if (target is Thing th) CameraJumper.TryJump(th);
@@ -68,6 +74,7 @@ public sealed partial class RimUiTools
     public Task<object> InspectOpenITab(
         IRimBridgeContext ctx,
         [ToolParameter(Description = "Optional ITab type or translated label substring to open (e.g. 'Gear', '装备', 'Character', 'Storage').", Required = false)] string? tabTypeOrLabel = null,
+        [ToolParameter(Description = "Play native RimWorld tab sound when opening ITab (default false).", Required = false)] bool playSound = false,
         CancellationToken cancellationToken = default) =>
         ctx.MainThread.InvokeAsync<object>(() =>
         {
@@ -98,8 +105,14 @@ public sealed partial class RimUiTools
                 if (matchedTab != null)
                 {
                     if (inspectBtn != null && Find.MainTabsRoot != null && Find.MainTabsRoot.OpenTab != inspectBtn)
-                        Find.MainTabsRoot.SetCurrentTab(inspectBtn, playSound: false);
-                    inspect.OpenTabType = matchedTab.GetType();
+                        Find.MainTabsRoot.SetCurrentTab(inspectBtn, playSound: playSound);
+                    if (inspect.OpenTabType != matchedTab.GetType())
+                    {
+                        matchedTab.OnOpen();
+                        inspect.OpenTabType = matchedTab.GetType();
+                        if (playSound)
+                            SoundDefOf.TabOpen.PlayOneShotOnCamera();
+                    }
                 }
             }
 

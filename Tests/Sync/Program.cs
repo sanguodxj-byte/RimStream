@@ -1,6 +1,9 @@
+extern alias Runtime;
+using ClientSyncApplier = Runtime::RimCoop.Sync.ClientSyncApplier;
+using LiveFlags = Runtime::RimCoop.Sync.PawnPoseFlags;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using RimStream.Sync;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
@@ -47,7 +50,7 @@ const long epoch = 9001;
 
 // 3. ThingScribe & ThingDespawn codecs
 {
-    var msg = new ThingScribeMessage(epoch, 0, 777, 12, 34, 2, "<RimStreamThing><thing Class=\"Building\" /></RimStreamThing>");
+    var msg = new ThingScribeMessage(epoch, 0, 777, 12, 34, 2, "<RimCoopThing><thing Class=\"Building\" /></RimCoopThing>");
     byte[] raw = SyncWireCodec.EncodeThingScribe(msg);
     Assert(SyncWireCodec.TryDecodeThingScribe(raw, out var dec) && dec == msg, "07 ThingScribe round-trip exact");
 
@@ -446,12 +449,12 @@ const long epoch = 9001;
            ReferenceEquals(hostBuilding.AllComps[1], siblingComp) && siblingComp.SiblingTag == "Intact",
         "51 TryRefreshThingCompInPlace updates changed fields while preserving Host live FuelTicks, runtime speedFactor, sibling comps, and avoiding PostDeSpawn/PostSpawnSetup");
 
-    // Reverted-to-default tag omitted by Scribe_Values must record rimstream_removed and reset Host value
+    // Reverted-to-default tag omitted by Scribe_Values must record rimcoop_removed and reset Host value
     clientComp.AutoMode = false;
     string revertDiffXml = string.Empty;
     Assert(ThingScribeSerializer.TrySerializeThingComp(clientComp, out string revertedXml) &&
            ThingScribeSerializer.TryBuildExposableTopLevelDiff(editedXml, revertedXml, out revertDiffXml) &&
-           revertDiffXml.Contains("rimstream_removed") && revertDiffXml.Contains("autoMode"),
+           revertDiffXml.Contains("rimcoop_removed") && revertDiffXml.Contains("autoMode"),
         "52 TryBuildExposableTopLevelDiff tracks removed/defaulted top-level XML nodes");
     string hostMergedRevert = string.Empty;
     Assert(ThingScribeSerializer.TrySerializeThingComp(hostComp, out string hostXmlBeforeRevert) &&
@@ -470,7 +473,7 @@ const long epoch = 9001;
         "56 TryRefreshThingCompInPlace rejects out-of-range compIndex");
     var pawnParent = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
     compsField.SetValue(pawnParent, new List<ThingComp> { new DummySiblingComp { parent = pawnParent } });
-    Assert(!ThingScribeSerializer.TryRefreshThingCompInPlace(pawnParent, 0, typeof(DummySiblingComp).FullName!, "<RimStreamExposable />", null),
+    Assert(!ThingScribeSerializer.TryRefreshThingCompInPlace(pawnParent, 0, typeof(DummySiblingComp).FullName!, "<RimCoopExposable />", null),
         "57 TryRefreshThingCompInPlace rejects Pawn ThingWithComps");
 
     // 58–61. U5 TryRefreshPawnCustomCompInPlace refreshes non-core Mod Pawn comps while rejecting core vanilla comps
@@ -484,13 +487,13 @@ const long epoch = 9001;
 
     Assert(ThingScribeSerializer.TryRefreshPawnCustomCompInPlace(
                pawnParent, 0, typeof(DummyProcessorLikeComp).FullName!,
-               "<RimStreamExposable><fuelTicks>500</fuelTicks><autoMode>True</autoMode><targetQuality>Legendary</targetQuality></RimStreamExposable>", null) &&
+               "<RimCoopExposable><fuelTicks>500</fuelTicks><autoMode>True</autoMode><targetQuality>Legendary</targetQuality></RimCoopExposable>", null) &&
            modPawnComp.AutoMode && modPawnComp.TargetQuality == "Legendary" &&
            modPawnComp.FuelTicks == 500 && Math.Abs(modPawnComp.RuntimeSpeedFactor - 2.5f) < 1e-5f,
         "59 TryRefreshPawnCustomCompInPlace refreshes non-core Mod ThingComp on Pawn in place");
 
     Assert(!ThingScribeSerializer.TryRefreshPawnCustomCompInPlace(
-               pawnParent, 1, typeof(CompForbiddable).FullName!, "<RimStreamExposable />", null),
+               pawnParent, 1, typeof(CompForbiddable).FullName!, "<RimCoopExposable />", null),
         "60 TryRefreshPawnCustomCompInPlace rejects core vanilla ThingComp on Pawn");
 
     // 61–62. U5 Extended PawnInspectSync codec (AbilitiesXml, PsychicEntropyXml, CustomComps + legacy compatibility)
@@ -504,9 +507,9 @@ const long epoch = 9001;
         epoch, 0, 299, "Casting ability.",
         [new PawnNeedEntry("Food", 0.75f)],
         "<h/>", "<e/>", "<a/>",
-        AbilitiesXml: "<RimStreamExposable><abilities /></RimStreamExposable>",
-        PsychicEntropyXml: "<RimStreamExposable><currentEntropy>12.5</currentEntropy></RimStreamExposable>",
-        CustomComps: [new PawnCustomCompEntry(0, typeof(DummyProcessorLikeComp).FullName!, "<RimStreamExposable><autoMode>True</autoMode></RimStreamExposable>")]);
+        AbilitiesXml: "<RimCoopExposable><abilities /></RimCoopExposable>",
+        PsychicEntropyXml: "<RimCoopExposable><currentEntropy>12.5</currentEntropy></RimCoopExposable>",
+        CustomComps: [new PawnCustomCompEntry(0, typeof(DummyProcessorLikeComp).FullName!, "<RimCoopExposable><autoMode>True</autoMode></RimCoopExposable>")]);
     byte[] extRaw = SyncWireCodec.EncodePawnInspectSync(extendedInspect);
     Assert(SyncWireCodec.TryDecodePawnInspectSync(extRaw, out var decExt) && decExt != null &&
            decExt.AbilitiesXml.Contains("abilities") &&
@@ -518,9 +521,9 @@ const long epoch = 9001;
     // 63–64. U6 MapSubstateKind.ModComponents XML bundle pack/unpack & wire round-trip
     var modCompEntries = new ModComponentStateEntry[]
     {
-        new(0, "NivarianStarryRoad.NivarianStarryRoadGameComponent", "<RimStreamExposable><stage>3</stage></RimStreamExposable>"),
-        new(1, "Vehicles.VehicleWorldObjectsHolder", "<RimStreamExposable><active>True</active></RimStreamExposable>"),
-        new(2, "Milira.MapComponent_SunLightFuel", "<RimStreamExposable><energy>420.5</energy></RimStreamExposable>")
+        new(0, "NivarianStarryRoad.NivarianStarryRoadGameComponent", "<RimCoopExposable><stage>3</stage></RimCoopExposable>"),
+        new(1, "Vehicles.VehicleWorldObjectsHolder", "<RimCoopExposable><active>True</active></RimCoopExposable>"),
+        new(2, "Milira.MapComponent_SunLightFuel", "<RimCoopExposable><energy>420.5</energy></RimCoopExposable>")
     };
     string packedModComps = SyncWireCodec.PackModComponentsXml(modCompEntries);
     var modSubMsg = new MapSubstateScribeMessage(epoch, -1, MapSubstateKind.ModComponents, packedModComps);
@@ -532,11 +535,11 @@ const long epoch = 9001;
            unpackedModComps[0].Scope == 0 && unpackedModComps[0].Xml.Contains("<stage>3</stage>") &&
            unpackedModComps[2].Scope == 2 && unpackedModComps[2].TypeFullName == "Milira.MapComponent_SunLightFuel",
         "63 MapSubstateKind.ModComponents bundle pack/wire/unpack round-trip exact");
-    Assert(!SyncWireCodec.TryUnpackModComponentsXml("<RimStreamModComponents><Component scope=\"9\" type=\"X\">a</Component></RimStreamModComponents>", out _),
+    Assert(!SyncWireCodec.TryUnpackModComponentsXml("<RimCoopModComponents><Component scope=\"9\" type=\"X\">a</Component></RimCoopModComponents>", out _),
         "64 TryUnpackModComponentsXml rejects out-of-range component scope");
 
     // 65. U4 TrySerializeJob / TryDeserializeJob polymorphic Job Scribe round-trip
-    var fakeJobDef = new JobDef { defName = "RimStream_TestPolymorphicJob" };
+    var fakeJobDef = new JobDef { defName = "RimCoop_TestPolymorphicJob" };
     DefDatabase<JobDef>.Add(fakeJobDef);
     var customJob = new DummyModJob
     {
@@ -588,7 +591,7 @@ const long epoch = 9001;
 
             var txDef = new ThingDef
             {
-                defName = "RimStream_TestPowerTransmitter_66",
+                defName = "RimCoop_TestPowerTransmitter_66",
                 thingClass = typeof(Building),
                 category = ThingCategory.Building,
                 useHitPoints = true,
@@ -598,7 +601,7 @@ const long epoch = 9001;
             };
             var connDef = new ThingDef
             {
-                defName = "RimStream_TestPowerConnector_66",
+                defName = "RimCoop_TestPowerConnector_66",
                 thingClass = typeof(Building),
                 category = ThingCategory.Building,
                 useHitPoints = true,
@@ -772,9 +775,9 @@ const long epoch = 9001;
 
             Assert(map.zoneManager.AllZones.Count == 1, "67d ZoneManager.AllZones count must stay 1");
             var newZone = map.zoneManager.AllZones[0] as Zone_Stockpile;
-            Assert(newZone != null && !ReferenceEquals(newZone, oldZone) &&
+            Assert(newZone != null && ReferenceEquals(newZone, oldZone) &&
                    newZone.settings.Priority == StoragePriority.Important,
-                "67e ZoneManager must replace old Zone_Stockpile with updated instance");
+                "67e ZoneManager must preserve Zone_Stockpile instance identity while updating settings in place");
             Assert(map.haulDestinationManager.AllHaulDestinationsListForReading.Count == 1 &&
                    ReferenceEquals(map.haulDestinationManager.AllHaulDestinationsListForReading[0], newZone),
                 "67f HaulDestinationManager must contain only new Zone_Stockpile");
@@ -804,7 +807,7 @@ const long epoch = 9001;
         string? prevModsPath = (string?)modsPathField.GetValue(null);
         string? prevOfficialModsPath = (string?)officialModsPathField.GetValue(null);
         string? prevUnityDataPath = UnityData.dataPath;
-        string tempSaveDir = Path.Combine(Path.GetTempPath(), $"rimstream_synccheck_{Guid.NewGuid():N}");
+        string tempSaveDir = Path.Combine(Path.GetTempPath(), $"rimcoop_synccheck_{Guid.NewGuid():N}");
         try
         {
             Directory.CreateDirectory(tempSaveDir);
@@ -821,7 +824,7 @@ const long epoch = 9001;
 
             var abDef = new AbilityDef
             {
-                defName = "RimStream_TestPsycast_68",
+                defName = "RimCoop_TestPsycast_68",
                 verbProperties = new VerbProperties { verbClass = typeof(Verb_CastAbility) }
             };
             DefDatabase<AbilityDef>.Add(abDef);
@@ -857,7 +860,7 @@ const long epoch = 9001;
             // 69. Item 32/33 ResearchManager completion + gravEngineInspected sync & Harmony patch coverage
             var projDef = new ResearchProjectDef
             {
-                defName = "RimStream_TestPsychicRituals_69",
+                defName = "RimCoop_TestPsychicRituals_69",
                 baseCost = 100f
             };
             DefDatabase<ResearchProjectDef>.Add(projDef);
@@ -908,7 +911,7 @@ const long epoch = 9001;
         {
             var hostBuildingDef = new ThingDef
             {
-                defName = "RimStream_TestAffectedHost_70",
+                defName = "RimCoop_TestAffectedHost_70",
                 thingClass = typeof(Building),
                 category = ThingCategory.Building,
                 useHitPoints = true,
@@ -916,7 +919,7 @@ const long epoch = 9001;
             };
             var facDef = new ThingDef
             {
-                defName = "RimStream_TestFacility_70",
+                defName = "RimCoop_TestFacility_70",
                 thingClass = typeof(Building),
                 category = ThingCategory.Building,
                 useHitPoints = true,
@@ -1003,7 +1006,7 @@ const long epoch = 9001;
         {
             var holderDef = new ThingDef
             {
-                defName = "RimStream_TestHolderParent_71",
+                defName = "RimCoop_TestHolderParent_71",
                 thingClass = typeof(FakeParentHolderThing),
                 category = ThingCategory.Building
             };
@@ -1057,14 +1060,14 @@ const long epoch = 9001;
         {
             var chunkDef = new ThingDef
             {
-                defName = "RimStream_TestChunk_72",
+                defName = "RimCoop_TestChunk_72",
                 thingClass = typeof(Thing),
                 category = ThingCategory.Item,
                 saveCompressible = true
             };
             var mechDef = new ThingDef
             {
-                defName = "RimStream_ClientMech_72",
+                defName = "RimCoop_ClientMech_72",
                 thingClass = typeof(Pawn),
                 category = ThingCategory.Pawn,
                 saveCompressible = false
@@ -1110,7 +1113,7 @@ const long epoch = 9001;
                 Scribe.loader.crossRefs = prevCrossRefs;
             }
 
-            const string xmlWithHostPawnAndChunk = "<RimStreamExposable><targetPawn>Thing_HostMech_11514</targetPawn><exactChunk>Thing_RimStream_TestChunk_7211514</exactChunk></RimStreamExposable>";
+            const string xmlWithHostPawnAndChunk = "<RimCoopExposable><targetPawn>Thing_HostMech_11514</targetPawn><exactChunk>Thing_RimCoop_TestChunk_7211514</exactChunk></RimCoopExposable>";
             var clientOnlyChunk = new FakePawnAndChunkRefExposable();
             Assert(ThingScribeSerializer.TryRefreshExposableInPlace(clientOnlyChunk, xmlWithHostPawnAndChunk, map),
                 "72c TryRefreshExposableInPlace with colliding host Pawn ID and client saveCompressible chunk must succeed");
@@ -1147,7 +1150,7 @@ const long epoch = 9001;
             StatDefOf.MaxHitPoints = maxHpStat;
             var bldDef = new ThingDef
             {
-                defName = "RimStream_GravLikeBuilding_73",
+                defName = "RimCoop_GravLikeBuilding_73",
                 thingClass = typeof(FakeCachedCompBuilding),
                 category = ThingCategory.Building,
                 useHitPoints = true,
@@ -1284,12 +1287,12 @@ const long epoch = 9001;
                    ReferenceEquals(cgf.engine, ge),
                 "73d RefreshMapGravshipFacilities dirties non-colonist/colonist GravEngine, resets lastGotEnginesTick=-1, and binds engine");
 
-            // 73e: MirrorSyncPatches in built RimStream.dll declares Thing_SetFaction_Postfix and resolves Thing.SetFaction / SetFactionDirect
+            // 73e: MirrorSyncPatches in built RimCoop.dll declares Thing_SetFaction_Postfix and resolves Thing.SetFaction / SetFactionDirect
             var setFacTarget = typeof(Thing).GetMethod(nameof(Thing.SetFaction), BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(Faction), typeof(Pawn) }, null);
             var setFacDirectTarget = typeof(Thing).GetMethod(nameof(Thing.SetFactionDirect), BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(Faction) }, null);
-            string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimStream.dll"));
-            var rimStreamAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
-            var setFacHook = rimStreamAsm?.GetType("RimStream.Sync.MirrorSyncPatches")?.GetMethod("Thing_SetFaction_Postfix", BindingFlags.Static | BindingFlags.NonPublic);
+            string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimCoop.dll"));
+            var rimCoopAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
+            var setFacHook = rimCoopAsm?.GetType("RimCoop.Sync.MirrorSyncPatches")?.GetMethod("Thing_SetFaction_Postfix", BindingFlags.Static | BindingFlags.NonPublic);
             Assert(setFacTarget != null && setFacDirectTarget != null && setFacHook != null,
                 "73e MirrorSyncPatches resolves Thing.SetFaction, Thing.SetFactionDirect, and Thing_SetFaction_Postfix");
         }
@@ -1391,11 +1394,11 @@ const long epoch = 9001;
         }
     }
 
-    // 75. FIX-C11 & ARCH-P1 built RimStream.dll verification (fuel consumption quantization, BroadcastCompSignal & Door hooks, ClientVisualTicker)
+    // 75. FIX-C11 & ARCH-P1 built RimCoop.dll verification (fuel consumption quantization, BroadcastCompSignal & Door hooks, ClientVisualTicker)
     {
-        string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimStream.dll"));
-        var rimStreamAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
-        var patchesType = rimStreamAsm?.GetType("RimStream.Sync.MirrorSyncPatches");
+        string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimCoop.dll"));
+        var rimCoopAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
+        var patchesType = rimCoopAsm?.GetType("RimCoop.Sync.MirrorSyncPatches");
         var shouldPubMethod = patchesType?.GetMethod("ShouldPublishFuelConsumptionDelta", BindingFlags.Static | BindingFlags.Public);
         Assert(shouldPubMethod != null, "75a MirrorSyncPatches exposes ShouldPublishFuelConsumptionDelta");
 
@@ -1420,7 +1423,7 @@ const long epoch = 9001;
         var consumeHook = patchesType?.GetMethod("CompRefuelable_ConsumeFuel_Postfix", BindingFlags.Static | BindingFlags.NonPublic);
         var doorOpenHook = patchesType?.GetMethod("Building_Door_DoorOpen_Postfix", BindingFlags.Static | BindingFlags.NonPublic);
         var doorCloseHook = patchesType?.GetMethod("Building_Door_DoorTryClose_Postfix", BindingFlags.Static | BindingFlags.NonPublic);
-        var visualTickerType = rimStreamAsm?.GetType("RimStream.Sync.ClientVisualTicker");
+        var visualTickerType = rimCoopAsm?.GetType("RimCoop.Sync.ClientVisualTicker");
 
         Assert(broadcastTarget != null && consumeTarget != null && doorOpenTarget != null && doorCloseTarget != null &&
                broadcastHook != null && consumeHook != null && doorOpenHook != null && doorCloseHook != null &&
@@ -1428,7 +1431,7 @@ const long epoch = 9001;
             "75b MirrorSyncPatches resolves BroadcastCompSignal, CompRefuelable.ConsumeFuel, Building_Door open/close hooks, and ClientVisualTicker");
     }
 
-    // 76. FIX-C13: Corpse deserialization & in-place refresh with recently-despawned Client Pawn and embedded rimStreamInnerPawn fallback
+    // 76. FIX-C13: Corpse deserialization & in-place refresh with recently-despawned Client Pawn and embedded rimCoopInnerPawn fallback
     {
         var prevGame = Current.Game;
         var prevMaxHp = StatDefOf.MaxHitPoints;
@@ -1440,7 +1443,7 @@ const long epoch = 9001;
 
             var corpseDef = new ThingDef
             {
-                defName = "RimStream_Corpse_76",
+                defName = "RimCoop_Corpse_76",
                 thingClass = typeof(Corpse),
                 category = ThingCategory.Item,
                 selectable = true,
@@ -1448,7 +1451,7 @@ const long epoch = 9001;
             };
             var pawnDef = new ThingDef
             {
-                defName = "RimStream_TestPawn_76",
+                defName = "RimCoop_TestPawn_76",
                 thingClass = typeof(FakeEmbeddedTestPawn),
                 category = ThingCategory.Pawn,
                 race = new RaceProperties { corpseDef = corpseDef },
@@ -1456,7 +1459,7 @@ const long epoch = 9001;
             };
             var pawnKindDef = new PawnKindDef
             {
-                defName = "RimStream_TestPawnKind_76",
+                defName = "RimCoop_TestPawnKind_76",
                 race = pawnDef
             };
             DefDatabase<ThingDef>.Add(corpseDef);
@@ -1492,8 +1495,8 @@ const long epoch = 9001;
             hostCorpse.InnerPawn = hostDeadPawn;
             Assert(!hostCorpse.Bugged, "76a Host Corpse with InnerPawn is not Bugged");
             Assert(ThingScribeSerializer.TrySerializeThing(hostCorpse, out string corpseXml) &&
-                   corpseXml.Contains("<rimStreamInnerPawn"),
-                "76a-2 TrySerializeThing embeds rimStreamInnerPawn fallback alongside Corpse");
+                   corpseXml.Contains("<rimCoopInnerPawn"),
+                "76a-2 TrySerializeThing embeds rimCoopInnerPawn fallback alongside Corpse");
 
             // Client pawn was still alive when ApplyThingDespawn removed it from map.listerThings right before ApplyThingSpawn(corpse)
             var clientLivePawn = new FakeEmbeddedTestPawn
@@ -1522,7 +1525,7 @@ const long epoch = 9001;
                 "76d TryRefreshThingInPlace (InspectRefresh) on existing Corpse preserves InnerPawn without turning Bugged");
             map.listerThings.Remove(resolvedClientCorpse);
 
-            // 76e-f: Never-seen off-map/pre-spawned Corpse (Pawn never existed on Client) reconstructs InnerPawn from embedded rimStreamInnerPawn
+            // 76e-f: Never-seen off-map/pre-spawned Corpse (Pawn never existed on Client) reconstructs InnerPawn from embedded rimCoopInnerPawn
             ThingScribeSerializer.ClearRecentlyDespawnedPawns();
             var hostUnseenPawn = new FakeEmbeddedTestPawn
             {
@@ -1546,7 +1549,7 @@ const long epoch = 9001;
             var unseenCorpse = unseenDeserialized as Corpse;
             Assert(ok76f &&
                    unseenCorpse is { Bugged: false, InnerPawn: FakeEmbeddedTestPawn { thingIDNumber: 76999, Dead: true } },
-                $"76f Client deserializes unseen-pawn Corpse via embedded rimStreamInnerPawn (ok={ok76f}, bugged={unseenCorpse?.Bugged}, innerType={unseenCorpse?.InnerPawn?.GetType().Name}, id={unseenCorpse?.InnerPawn?.thingIDNumber}, dead={unseenCorpse?.InnerPawn?.Dead}, xml={unseenCorpseXml})");
+                $"76f Client deserializes unseen-pawn Corpse via embedded rimCoopInnerPawn (ok={ok76f}, bugged={unseenCorpse?.Bugged}, innerType={unseenCorpse?.InnerPawn?.GetType().Name}, id={unseenCorpse?.InnerPawn?.thingIDNumber}, dead={unseenCorpse?.InnerPawn?.Dead}, xml={unseenCorpseXml})");
         }
         finally
         {
@@ -1584,7 +1587,7 @@ const long epoch = 9001;
 
             var mechPawnDef = new ThingDef
             {
-                defName = "RimStream_MilianLikeMech_77",
+                defName = "RimCoop_MilianLikeMech_77",
                 thingClass = typeof(FakeAllegianceTestPawn),
                 category = ThingCategory.Pawn,
                 race = raceProps,
@@ -1592,14 +1595,14 @@ const long epoch = 9001;
             };
             var mechKindDef = new PawnKindDef
             {
-                defName = "RimStream_MilianLikeKind_77",
+                defName = "RimCoop_MilianLikeKind_77",
                 race = mechPawnDef
             };
             DefDatabase<ThingDef>.Add(mechPawnDef);
             DefDatabase<PawnKindDef>.Add(mechKindDef);
 
-            var playerFacDef = new FactionDef { defName = "RimStream_PlayerColony_77", isPlayer = true };
-            var hostileFacDef = new FactionDef { defName = "RimStream_HostileMech_77", isPlayer = false };
+            var playerFacDef = new FactionDef { defName = "RimCoop_PlayerColony_77", isPlayer = true };
+            var hostileFacDef = new FactionDef { defName = "RimCoop_HostileMech_77", isPlayer = false };
             var playerFac = (Faction)RuntimeHelpers.GetUninitializedObject(typeof(Faction));
             playerFac.def = playerFacDef;
             playerFac.loadID = 7701;
@@ -1668,7 +1671,7 @@ const long epoch = 9001;
 
             var mechTabDef = new MainButtonDef
             {
-                defName = "RimStream_Mechs_77",
+                defName = "RimCoop_Mechs_77",
                 workerClass = typeof(MainButtonWorker_ToggleMechTab)
             };
             DefDatabase<MainButtonDef>.Add(mechTabDef);
@@ -1699,9 +1702,9 @@ const long epoch = 9001;
             Assert(!mechWorker.Disabled && mechWorker.Visible,
                 "77g MainButtonWorker_ToggleMechTab 180-tick cache invalidated immediately at same tick 5000 (Mechs tab Visible=true)");
 
-            string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimStream.dll"));
-            var rimStreamAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
-            var patchesType = rimStreamAsm?.GetType("RimStream.Sync.MirrorSyncPatches");
+            string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimCoop.dll"));
+            var rimCoopAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
+            var patchesType = rimCoopAsm?.GetType("RimCoop.Sync.MirrorSyncPatches");
             var guestHook = patchesType?.GetMethod("Pawn_GuestTracker_SetGuestStatus_Postfix", BindingFlags.Static | BindingFlags.NonPublic);
             var relHook = patchesType?.GetMethod("Pawn_RelationsTracker_Mutated_Postfix", BindingFlags.Static | BindingFlags.NonPublic);
             Assert(guestHook != null && relHook != null,
@@ -1761,16 +1764,16 @@ const long epoch = 9001;
         }
     }
 
-    // 79-82. Batch 4.3 runtime hooks via compiled RimStream.dll
+    // 79-82. Batch 4.3 runtime hooks via compiled RimCoop.dll
     {
-        string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimStream.dll"));
-        var rimStreamAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
-        Assert(rimStreamAsm != null, "79pre Loaded built RimStream.dll for Sync integration checks");
+        string builtDll = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimCoop.dll"));
+        var rimCoopAsm = File.Exists(builtDll) ? Assembly.LoadFrom(builtDll) : null;
+        Assert(rimCoopAsm != null, "79pre Loaded built RimCoop.dll for Sync integration checks");
 
-        var worldEventType = rimStreamAsm!.GetType("RimStream.Sync.WorldEventSync")!;
-        var hostPubType = rimStreamAsm.GetType("RimStream.Sync.HostSyncPublisher")!;
-        var clientAppType = rimStreamAsm.GetType("RimStream.Sync.ClientSyncApplier")!;
-        var patchesType = rimStreamAsm.GetType("RimStream.Sync.MirrorSyncPatches")!;
+        var worldEventType = rimCoopAsm!.GetType("RimCoop.Sync.WorldEventSync")!;
+        var hostPubType = rimCoopAsm.GetType("RimCoop.Sync.HostSyncPublisher")!;
+        var clientAppType = rimCoopAsm.GetType("RimCoop.Sync.ClientSyncApplier")!;
+        var patchesType = rimCoopAsm.GetType("RimCoop.Sync.MirrorSyncPatches")!;
 
         const BindingFlags AnyStatic = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -1904,8 +1907,8 @@ const long epoch = 9001;
                 ?? Assembly.LoadFrom(harmonyDll);
             var harmonyType = harmonyAsm.GetType("HarmonyLib.Harmony", throwOnError: true)!;
             var harmonyMethodType = harmonyAsm.GetType("HarmonyLib.HarmonyMethod", throwOnError: true)!;
-            var tolerantType = rimStreamAsm.GetType("RimStream.Mirror.TolerantMirrorScribePatches", throwOnError: true)!;
-            var rimSerializerType = rimStreamAsm.GetType("RimStream.Sync.ThingScribeSerializer", throwOnError: true)!;
+            var tolerantType = rimCoopAsm.GetType("RimCoop.Mirror.TolerantMirrorScribePatches", throwOnError: true)!;
+            var rimSerializerType = rimCoopAsm.GetType("RimCoop.Sync.ThingScribeSerializer", throwOnError: true)!;
 
             var tryResolveSingleton = rimSerializerType.GetMethod("TryResolveLiveSingletonExposable", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
             var rimTrySerialize = rimSerializerType.GetMethod("TrySerializeExposable", BindingFlags.Public | BindingFlags.Static)!;
@@ -1913,7 +1916,7 @@ const long epoch = 9001;
             var createInstTarget = typeof(ScribeExtractor).GetMethod("CreateInstance", BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Type), typeof(object[]) }, null)!;
             var createInstPrefix = tolerantType.GetMethod("ScribeExtractor_CreateInstance_Prefix", BindingFlags.NonPublic | BindingFlags.Static)!;
 
-            string hId = $"RimStream.Sync.SingletonTest.{Guid.NewGuid():N}";
+            string hId = $"RimCoop.Sync.SingletonTest.{Guid.NewGuid():N}";
             object harmony = Activator.CreateInstance(harmonyType, hId)!;
             var patchM = harmonyType.GetMethod("Patch", new[] { typeof(MethodBase), harmonyMethodType, harmonyMethodType, harmonyMethodType, harmonyMethodType })!;
             var unpatchM = harmonyType.GetMethod("UnpatchAll", new[] { typeof(string) })!;
@@ -2001,7 +2004,7 @@ const long epoch = 9001;
             var game83 = (Game)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Game));
             var world83 = (World)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(World));
             var facMgr83 = new FactionManager();
-            var playerFacDef83 = new FactionDef { defName = "RimStream_PlayerFac_83", isPlayer = true };
+            var playerFacDef83 = new FactionDef { defName = "RimCoop_PlayerFac_83", isPlayer = true };
             var playerFac83 = (Faction)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Faction));
             playerFac83.def = playerFacDef83;
             playerFac83.loadID = 8301;
@@ -2012,13 +2015,13 @@ const long epoch = 9001;
 
             var adultStageDef83 = new LifeStageDef
             {
-                defName = "RimStream_AdultStage_83",
+                defName = "RimCoop_AdultStage_83",
                 workerClass = typeof(LifeStageWorker_HumanlikeAdult),
                 developmentalStage = DevelopmentalStage.Adult,
             };
             var pawnDef83 = new ThingDef
             {
-                defName = "RimStream_ColonistPawn_83",
+                defName = "RimCoop_ColonistPawn_83",
                 thingClass = typeof(FakeLifeStageSensitivePawn),
                 category = ThingCategory.Pawn,
                 race = new RaceProperties
@@ -2032,19 +2035,19 @@ const long epoch = 9001;
             };
             var pawnKind83 = new PawnKindDef
             {
-                defName = "RimStream_ColonistKind_83",
+                defName = "RimCoop_ColonistKind_83",
                 race = pawnDef83,
             };
             var holderDef83 = new ThingDef
             {
-                defName = "RimStream_AeroHolder_83",
+                defName = "RimCoop_AeroHolder_83",
                 thingClass = typeof(FakeTransporterHolderBuilding),
                 category = ThingCategory.Building,
                 useHitPoints = true,
             };
             if (DefDatabase<PawnCapacityDef>.DefCount == 0)
             {
-                DefDatabase<PawnCapacityDef>.Add(new PawnCapacityDef { defName = "RimStream_TestCap_83" });
+                DefDatabase<PawnCapacityDef>.Add(new PawnCapacityDef { defName = "RimCoop_TestCap_83" });
             }
             if (DefDatabase<ThingDef>.GetNamedSilentFail(pawnDef83.defName) == null)
                 DefDatabase<ThingDef>.Add(pawnDef83);
@@ -2131,16 +2134,16 @@ const long epoch = 9001;
     }
 }
 
-// 84. SYNC-P0b: LookMode.Deep omits duplicate <rimStreamInnerPawn> AND TryRefreshThingInPlace preserves
+// 84. SYNC-P0b: LookMode.Deep omits duplicate <rimCoopInnerPawn> AND TryRefreshThingInPlace preserves
 //     exact C# object reference identity of container-held & recently-despawned Pawns across repeated refreshes
 {
     const System.Reflection.BindingFlags AnyInstance =
         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
     var prevGame84 = Current.Game;
     var prevState84 = Current.ProgramState;
-    var holderDef84 = DefDatabase<ThingDef>.GetNamedSilentFail("RimStream_AeroHolder_83");
-    var pawnDef84 = DefDatabase<ThingDef>.GetNamedSilentFail("RimStream_ColonistPawn_83");
-    var pawnKind84 = DefDatabase<PawnKindDef>.GetNamedSilentFail("RimStream_ColonistKind_83");
+    var holderDef84 = DefDatabase<ThingDef>.GetNamedSilentFail("RimCoop_AeroHolder_83");
+    var pawnDef84 = DefDatabase<ThingDef>.GetNamedSilentFail("RimCoop_ColonistPawn_83");
+    var pawnKind84 = DefDatabase<PawnKindDef>.GetNamedSilentFail("RimCoop_ColonistKind_83");
     Assert(holderDef84 != null && pawnDef84 != null && pawnKind84 != null,
         "84a SYNC-P0b reuses Check 83 Humanlike + transporter holder fixtures");
 
@@ -2164,8 +2167,8 @@ const long epoch = 9001;
         hostBoardedPawn.holdingOwner = hostPod.InnerContainer;
 
         Assert(ThingScribeSerializer.TrySerializeThing(hostPod, out string podXml1) &&
-               !podXml1.Contains("<rimStreamInnerPawn", StringComparison.Ordinal),
-            "84b LookMode.Deep ThingOwner omits duplicate <rimStreamInnerPawn> XML payload");
+               !podXml1.Contains("<rimCoopInnerPawn", StringComparison.Ordinal),
+            "84b LookMode.Deep ThingOwner omits duplicate <rimCoopInnerPawn> XML payload");
 
         // Simulate colonist having just despawned on Mirror Client right before boarding the pod
         var clientLiveColonist = new FakeLifeStageSensitivePawn
@@ -2232,9 +2235,81 @@ const long epoch = 9001;
         "85d InvokeCompUpdateOverlaysIfPresent returns 0 for comps without overlay refresh methods");
 
     var realForbidComp = new CompForbiddable();
+    long serFaultsBefore85e = SyncFaultTracker.GetSiteCount("ThingScribeSerializer.Things.Catch87");
     int realInvoked = ThingScribeSerializer.InvokeCompUpdateOverlaysIfPresent(realForbidComp);
-    Assert(realInvoked == 0 || realInvoked == 1,
-        "85e InvokeCompUpdateOverlaysIfPresent handles real RimWorld.CompForbiddable safely without throwing");
+    Assert(realInvoked == 0 && SyncFaultTracker.GetSiteCount("ThingScribeSerializer.Things.Catch87") == serFaultsBefore85e,
+        "85e InvokeCompUpdateOverlaysIfPresent guards detached RimWorld.CompForbiddable with 0 Catch87 faults");
+
+    // 85f. R2-BUG-05: Spawned CompAutoPowered building WITHOUT CompFlickable returns 0 cleanly without Catch87 NRE
+    var prevGame85 = Current.Game;
+    var prevState85 = Current.ProgramState;
+    try
+    {
+        const BindingFlags Any85 = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var map85 = (Map)RuntimeHelpers.GetUninitializedObject(typeof(Map));
+        map85.uniqueID = 8501;
+        map85.overlayDrawer = new OverlayDrawer();
+        map85.gameConditionManager = new GameConditionManager(map85);
+        var game85 = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
+        typeof(Game).GetField("maps", Any85)!.SetValue(game85, new List<Map> { map85 });
+        Current.Game = game85;
+        Current.ProgramState = ProgramState.Playing;
+
+        var lightDef85 = new ThingDef { defName = "RimCoop_TestAutoPoweredNoFlick_85", thingClass = typeof(Building), category = ThingCategory.Building };
+        var lightBldg85 = (Building)RuntimeHelpers.GetUninitializedObject(typeof(Building));
+        lightBldg85.def = lightDef85;
+        typeof(Thing).GetField("mapIndexOrState", Any85)!.SetValue(lightBldg85, (sbyte)0);
+        var autoPowered85 = new CompLightball { parent = lightBldg85, props = new CompProperties_Lightball() };
+        typeof(ThingWithComps).GetField("comps", Any85)!.SetValue(lightBldg85, new List<ThingComp> { autoPowered85 });
+
+        long serBefore85f = SyncFaultTracker.GetSiteCount("ThingScribeSerializer.Things.Catch87");
+        int autoInvoked = ThingScribeSerializer.InvokeCompUpdateOverlaysIfPresent(autoPowered85);
+        Assert(autoInvoked == 0 && SyncFaultTracker.GetSiteCount("ThingScribeSerializer.Things.Catch87") == serBefore85f,
+            "85f InvokeCompUpdateOverlaysIfPresent skips CompAutoPowered without CompFlickable cleanly (0 Catch87 faults)");
+
+        // 85g. R2-BUG-04: WarmUpDeserializedPawnLifeStages enforces internal ProgramState.MapInitializing when called during Playing
+        var adultStageDef85 = new LifeStageDef
+        {
+            defName = "RimCoop_TestHumanlikeAdult_85",
+            workerClass = typeof(LifeStageWorker_HumanlikeAdult),
+            developmentalStage = DevelopmentalStage.Adult,
+            visible = true
+        };
+        var pawnDef85 = new ThingDef
+        {
+            defName = "RimCoop_TestHumanPawn_85",
+            thingClass = typeof(Pawn),
+            category = ThingCategory.Pawn,
+            race = new RaceProperties
+            {
+                intelligence = Intelligence.Humanlike,
+                lifeStageAges = new List<LifeStageAge>
+                {
+                    new LifeStageAge { def = adultStageDef85, minAge = 0f }
+                }
+            }
+        };
+        var pawn85 = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+        pawn85.def = pawnDef85;
+        var age85 = (Pawn_AgeTracker)RuntimeHelpers.GetUninitializedObject(typeof(Pawn_AgeTracker));
+        typeof(Pawn_AgeTracker).GetField("pawn", Any85)!.SetValue(age85, pawn85);
+        typeof(Pawn_AgeTracker).GetField("ageBiologicalTicksInt", Any85)!.SetValue(age85, 72_000_000L);
+        typeof(Pawn_AgeTracker).GetField("cachedLifeStageIndex", Any85)!.SetValue(age85, -1);
+        pawn85.ageTracker = age85;
+
+        long serBefore85g = SyncFaultTracker.GetSiteCount("ThingScribeSerializer.Things.Catch88");
+        ThingScribeSerializer.WarmUpDeserializedPawnLifeStages(pawn85);
+        int warmedStageIdx = (int)typeof(Pawn_AgeTracker).GetField("cachedLifeStageIndex", Any85)!.GetValue(age85)!;
+        Assert(warmedStageIdx == 0 &&
+               Current.ProgramState == ProgramState.Playing &&
+               SyncFaultTracker.GetSiteCount("ThingScribeSerializer.Things.Catch88") == serBefore85g,
+            "85g WarmUpDeserializedPawnLifeStages warms LifeStageWorker_HumanlikeAdult during ProgramState.Playing with 0 Catch88 faults and restores ProgramState");
+    }
+    finally
+    {
+        Current.ProgramState = prevState85;
+        Current.Game = prevGame85;
+    }
 }
 
 // 86. PLAY-03: SeedLiveCrossReferenceDirectory O(1) zero-wanted skip, targeted O(K) cache hit,
@@ -2247,7 +2322,7 @@ const long epoch = 9001;
         var game86 = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
         var world86 = (World)RuntimeHelpers.GetUninitializedObject(typeof(World));
         var facMgr86 = new FactionManager();
-        var facDef86 = new FactionDef { defName = "RimStream_Play03FacDef_86", isPlayer = true };
+        var facDef86 = new FactionDef { defName = "RimCoop_Play03FacDef_86", isPlayer = true };
         var fac86 = new Faction { def = facDef86, loadID = 8601 };
         ((List<Faction>)typeof(FactionManager).GetField("allFactions", AnyInstance86)!.GetValue(facMgr86)!).Add(fac86);
         world86.factionManager = facMgr86;
@@ -2287,7 +2362,7 @@ const long epoch = 9001;
             "86c Repeated wanted reference resolves from live cache without full map rescan");
 
         // 86d. Permanently missing historical ref does not thrash cache within 250ms TTL
-        string missingRefXml86 = "<rimStreamExposable><refFaction>Faction_999999</refFaction></rimStreamExposable>";
+        string missingRefXml86 = "<rimCoopExposable><refFaction>Faction_999999</refFaction></rimCoopExposable>";
         var missingDst1 = new FakeFactionAndThingRefExposable();
         var missingDst2 = new FakeFactionAndThingRefExposable();
         Assert(ThingScribeSerializer.TryRefreshExposableInPlace(missingDst1, missingRefXml86, targetMap: null) &&
@@ -2299,7 +2374,7 @@ const long epoch = 9001;
         // 86e. RegisterLiveCrossRefObject makes newly spawned Thing resolvable without rebuilding cache
         var spawnedThing86 = new Building
         {
-            def = new ThingDef { defName = "RimStream_Play03Bench_86", category = ThingCategory.Building },
+            def = new ThingDef { defName = "RimCoop_Play03Bench_86", category = ThingCategory.Building },
             thingIDNumber = 86200,
         };
         ThingScribeSerializer.RegisterLiveCrossRefObject(spawnedThing86);
@@ -2346,15 +2421,15 @@ const long epoch = 9001;
 // 87. PLAY-03 & PLAY-09: ClientAnimationDriver pather cost normalization, generic visual render-node
 // CompTick classification, side-effect scope nesting, and 3-fault circuit breaker
 {
-    string builtDll87 = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimStream.dll"));
-    var rimStreamAsm87 = File.Exists(builtDll87) ? Assembly.LoadFrom(builtDll87) : null;
-    Assert(rimStreamAsm87 != null, "87pre Loaded built RimStream.dll for ClientAnimationDriver checks");
+    string builtDll87 = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\1.7\Assemblies\RimCoop.dll"));
+    var rimCoopAsm87 = File.Exists(builtDll87) ? Assembly.LoadFrom(builtDll87) : null;
+    Assert(rimCoopAsm87 != null, "87pre Loaded built RimCoop.dll for ClientAnimationDriver checks");
 
     const BindingFlags AnyStatic87 = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
     const BindingFlags AnyInstance87 = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-    var driverType = rimStreamAsm87!.GetType("RimStream.Sync.ClientAnimationDriver", throwOnError: true)!;
-    var mirrorPatchesType = rimStreamAsm87.GetType("RimStream.Core.MirrorClientPatches", throwOnError: true)!;
+    var driverType = rimCoopAsm87!.GetType("RimCoop.Sync.ClientAnimationDriver", throwOnError: true)!;
+    var mirrorPatchesType = rimCoopAsm87.GetType("RimCoop.Core.MirrorClientPatches", throwOnError: true)!;
 
     var computeCost = driverType.GetMethod("ComputeEffectiveMoveCostTicks", AnyStatic87)!;
     var normalizePather = driverType.GetMethod("NormalizeMovingPawnPatherForAnimation", AnyStatic87)!;
@@ -2435,6 +2510,244 @@ const long epoch = 9001;
     resetDriver.Invoke(null, null);
     Assert(!(bool)isFaulted.Invoke(null, [typeof(FakeVisualRigComp)])!,
         "87d-3 ClientAnimationDriver.Reset clears tripped visual comp circuit breaker");
+}
+
+// 88. Non-colonist monster/animal PawnPosture & stale LayDown job reconciliation from PawnPoseFlags
+{
+    var decodePosture = typeof(ClientSyncApplier).GetMethod(
+        "DecodePostureFromPoseFlags",
+        BindingFlags.Static | BindingFlags.NonPublic)!;
+    var reconcilePosture = typeof(ClientSyncApplier).GetMethod(
+        "ReconcilePawnPostureFromPoseFlags",
+        BindingFlags.Static | BindingFlags.NonPublic)!;
+
+    Assert((PawnPosture)decodePosture.Invoke(null, [LiveFlags.None])! == PawnPosture.Standing &&
+           (PawnPosture)decodePosture.Invoke(null, [LiveFlags.LayingPosture])! == PawnPosture.LayingOnGroundNormal &&
+           (PawnPosture)decodePosture.Invoke(null, [LiveFlags.LayingPosture | LiveFlags.LayingInBed])! == PawnPosture.LayingInBed &&
+           (PawnPosture)decodePosture.Invoke(null, [LiveFlags.LayingPosture | LiveFlags.LayingFaceUp])! == PawnPosture.LayingOnGroundFaceUp,
+        "88a DecodePostureFromPoseFlags maps Standing / LayingOnGroundNormal / LayingInBed / LayingOnGroundFaceUp");
+
+    var monster = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+    var jobs = (Pawn_JobTracker)RuntimeHelpers.GetUninitializedObject(typeof(Pawn_JobTracker));
+    jobs.posture = PawnPosture.LayingOnGroundNormal;
+    jobs.curJob = new Job { def = new JobDef { defName = "LayDown" } };
+    monster.jobs = jobs;
+
+    var resolvedWake = (PawnPosture)reconcilePosture.Invoke(null, [monster, LiveFlags.Moving])!;
+    Assert(resolvedWake == PawnPosture.Standing &&
+           monster.jobs.posture == PawnPosture.Standing &&
+           monster.jobs.curJob == null &&
+           monster.jobs.curDriver == null,
+        "88b ReconcilePawnPostureFromPoseFlags wakes sleeping non-colonist monster to Standing and clears stale LayDown job");
+
+    var huntJob = new Job { def = new JobDef { defName = "PredatoryHunt" } };
+    monster.jobs.curJob = huntJob;
+    var resolvedHunt = (PawnPosture)reconcilePosture.Invoke(null, [monster, LiveFlags.None])!;
+    Assert(resolvedHunt == PawnPosture.Standing &&
+           ReferenceEquals(monster.jobs.curJob, huntJob),
+        "88c ReconcilePawnPostureFromPoseFlags preserves non-LayDown job when Standing");
+
+    var resolvedSleep = (PawnPosture)reconcilePosture.Invoke(null, [monster, LiveFlags.LayingPosture | LiveFlags.DownedBodyAngle])!;
+    Assert(resolvedSleep == PawnPosture.LayingOnGroundNormal &&
+           monster.jobs.posture == PawnPosture.LayingOnGroundNormal,
+        "88d ReconcilePawnPostureFromPoseFlags restores LayingOnGroundNormal when monster lays down again");
+}
+
+// 89. Editable LocalPlayerName resolution (ModSettings.PlayerName + CLI override + fallback)
+{
+    string savedSetting = Runtime::RimCoop.UI.RimCoopMod.Settings.PlayerName;
+    try
+    {
+        Runtime::RimCoop.Core.RimCoopSession.ClearLocalPlayerNameOverride();
+        Runtime::RimCoop.UI.RimCoopMod.Settings.PlayerName = "  Gemini  ";
+        Assert(Runtime::RimCoop.Core.RimCoopSession.LocalPlayerName == "Gemini",
+            "89a RimCoopSession.LocalPlayerName resolves trimmed RimCoopMod.Settings.PlayerName");
+
+        Runtime::RimCoop.Core.RimCoopSession.SetLocalPlayerNameOverride("  GPT  ");
+        Assert(Runtime::RimCoop.Core.RimCoopSession.LocalPlayerName == "GPT",
+            "89b RimCoopSession.SetLocalPlayerNameOverride takes precedence until cleared");
+
+        Runtime::RimCoop.Core.RimCoopSession.ClearLocalPlayerNameOverride();
+        Assert(Runtime::RimCoop.Core.RimCoopSession.LocalPlayerName == "Gemini",
+            "89c RimCoopSession.ClearLocalPlayerNameOverride restores ModSettings.PlayerName");
+
+        Runtime::RimCoop.UI.RimCoopMod.Settings.PlayerName = "   ";
+        Assert(!string.IsNullOrWhiteSpace(Runtime::RimCoop.Core.RimCoopSession.LocalPlayerName),
+            "89d RimCoopSession.LocalPlayerName falls back cleanly when ModSettings.PlayerName is blank");
+    }
+    finally
+    {
+        Runtime::RimCoop.Core.RimCoopSession.ClearLocalPlayerNameOverride();
+        Runtime::RimCoop.UI.RimCoopMod.Settings.PlayerName = savedSetting;
+    }
+}
+
+// 90. CoopPresenceManager virtual cursor smooth interpolation, drag metadata, and remote broadcast sample
+{
+    Runtime::RimCoop.Sync.CoopPresenceManager.Reset();
+    try
+    {
+        string packed = Runtime::RimCoop.Sync.CoopPresenceManager.FormatCursorMetadata(true, 118.5f, 108.25f, "建造");
+        Assert(packed == "D:118.50,108.25|建造", $"90a FormatCursorMetadata encodes drag origin and label ({packed})");
+        Runtime::RimCoop.Sync.CoopPresenceManager.ParseCursorMetadata(packed, out bool hasDrag, out float dsx, out float dsz, out string lbl);
+        Assert(hasDrag && Math.Abs(dsx - 118.5f) < 0.01f && Math.Abs(dsz - 108.25f) < 0.01f && lbl == "建造",
+            "90b ParseCursorMetadata round-trips drag origin and label");
+
+        long t0 = 50_000;
+        Runtime::RimCoop.Sync.CoopPresenceManager.SetVirtualCursorMap(
+            mapId: 7, targetX: 100f, targetZ: 100f, durationMs: 0, nowOverrideMs: t0);
+        Runtime::RimCoop.Sync.CoopPresenceManager.SetVirtualCursorMap(
+            mapId: 7, targetX: 110f, targetZ: 120f, durationMs: 400,
+            isLeftDown: true, isDragging: true, dragStartX: 100f, dragStartZ: 100f,
+            ttlMs: 3000, label: "规划", nowOverrideMs: t0 + 10);
+
+        bool midOk = Runtime::RimCoop.Sync.CoopPresenceManager.TryGetVirtualCursorMapSample(
+            t0 + 210, 7,
+            out float mx, out float mz, out bool mLeft, out bool mRight, out bool mDrag,
+            out float mDsx, out float mDsz, out string mLbl);
+        Assert(midOk && Math.Abs(mx - 105f) < 0.1f && Math.Abs(mz - 110f) < 0.1f &&
+               mLeft && !mRight && mDrag && Math.Abs(mDsx - 100f) < 0.01f && Math.Abs(mDsz - 100f) < 0.01f && mLbl == "规划",
+            $"90c VirtualCursorMap interpolates midpoint smoothly and exports drag flags ({mx:F2},{mz:F2})");
+
+        bool wrongMap = Runtime::RimCoop.Sync.CoopPresenceManager.TryGetVirtualCursorMapSample(
+            t0 + 210, 99, out _, out _, out _, out _, out _, out _, out _, out _);
+        Assert(!wrongMap, "90d VirtualCursorMap sample respects active mapId filter");
+
+        bool expired = Runtime::RimCoop.Sync.CoopPresenceManager.TryGetVirtualCursorMapSample(
+            t0 + 5000, 7, out _, out _, out _, out _, out _, out _, out _, out _);
+        Assert(!expired, "90e VirtualCursorMap sample expires cleanly after TTL");
+
+        Runtime::RimCoop.Sync.CoopPresenceManager.ClearVirtualCursor();
+        Assert(!Runtime::RimCoop.Sync.CoopPresenceManager.GetVirtualCursorSnapshot(t0 + 200).Active,
+            "90f ClearVirtualCursor deactivates local virtual cursor");
+    }
+    finally
+    {
+        Runtime::RimCoop.Sync.CoopPresenceManager.Reset();
+    }
+}
+
+// 91. Task 4 (T4-08 D) single-representation entity vs. placeholder marker lifecycle, tombstone anti-resurrection, and saveCompressible identity collision protection
+{
+    Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ClearAll();
+    Runtime::RimCoop.Mirror.MirrorCompatibilityRegistry.ClearClientState();
+    try
+    {
+        Runtime::RimCoop.Mirror.MirrorCompatibilityRegistry.BeginClientSession(
+            hostEpoch: 708L,
+            isAsymmetricManifest: true);
+
+        // 91a. Initial placeholder marker creation & rotated non-square footprint
+        bool created = Runtime::RimCoop.UI.MirrorPlaceholderRenderer.UpsertDirectMarker(
+            mapId: 9,
+            thingId: 6601,
+            posX: 40,
+            posZ: 50,
+            rot4: 1, // East: 3x2 rotated -> 2x3
+            sizeX: 3,
+            sizeZ: 2,
+            category: (byte)ThingCategory.Building,
+            reason: Runtime::RimCoop.Mirror.DefDegradationReason.MissingPackage,
+            defName: "ModTurret_Heavy",
+            label: "重型炮塔",
+            sourcePackageName: "author.heavyturret",
+            explicitRevision: 10UL);
+        Assert(created && Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ActiveCount == 1,
+            "91a UpsertDirectMarker registers visual placeholder marker (ActiveCount == 1)");
+        Assert(Runtime::RimCoop.UI.MirrorPlaceholderRenderer.TryFindMarkerAtCell(9, new IntVec3(40, 0, 50), out var m0) &&
+               m0.OccupiedRect.Width == 2 && m0.OccupiedRect.Height == 3,
+            "91b Rotated non-square 3x2 placeholder computes accurate 2x3 OccupiedRect");
+
+        // 91c. Stale revision rejected; newer revision updates pose/rotation in-place (single representation)
+        bool staleIgnored = Runtime::RimCoop.UI.MirrorPlaceholderRenderer.UpsertDirectMarker(
+            9, 6601, 10, 10, 0, 3, 2, (byte)ThingCategory.Building,
+            Runtime::RimCoop.Mirror.DefDegradationReason.MissingPackage,
+            "ModTurret_Heavy", "重型炮塔", "author.heavyturret", explicitRevision: 9UL);
+        Assert(!staleIgnored &&
+               Runtime::RimCoop.UI.MirrorPlaceholderRenderer.HasActiveMarker(9, 6601, out var mUnchanged) &&
+               mUnchanged.PosX == 40 && mUnchanged.PosZ == 50,
+            "91c Stale marker revision (<10) is ignored without overwriting newer pose");
+
+        var moveBatch = new Runtime::RimCoop.Net.PlaceholderMarkerBatchPayload(
+            708L, 9, 0,
+            [
+                new Runtime::RimCoop.Net.PlaceholderMarkerWireEntry(
+                    Runtime::RimCoop.Net.PlaceholderMarkerOp.Upsert,
+                    6601, 11UL, 44, 52, 0, 3, 2, (byte)ThingCategory.Building,
+                    Runtime::RimCoop.Net.PlaceholderMarkerReason.MissingPackage,
+                    "ModTurret_Heavy", "重型炮塔", "author.heavyturret")
+            ]);
+        int appliedMove = Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ApplyWireBatch(moveBatch);
+        Assert(appliedMove == 1 && Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ActiveCount == 1 &&
+               Runtime::RimCoop.UI.MirrorPlaceholderRenderer.HasActiveMarker(9, 6601, out var mMoved) &&
+               mMoved.PosX == 44 && mMoved.PosZ == 52 && mMoved.Rot4 == 0,
+            "91d ApplyWireBatch updates position/rotation in O(1) while keeping ActiveCount == 1");
+
+        // 91e. Despawn / container entry records tombstone and prevents stale wire packet resurrection
+        bool despawned = Runtime::RimCoop.UI.MirrorPlaceholderRenderer.RecordDespawn(9, 6601, explicitRevision: 15UL);
+        Assert(despawned && Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ActiveCount == 0 &&
+               Runtime::RimCoop.UI.MirrorPlaceholderRenderer.HasTombstone(9, 6601) &&
+               Runtime::RimCoop.UI.MirrorPlaceholderRenderer.IsTombstonedAtOrAbove(9, 6601, 15UL),
+            "91e RecordDespawn clears active marker and records deletion tombstone at rev=15");
+
+        int staleResurrect = Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ApplyWireBatch(moveBatch); // rev=11 <= 15
+        Assert(staleResurrect == 0 && Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ActiveCount == 0,
+            "91f Stale Upsert (rev=11 <= tombstone 15) cannot resurrect removed object");
+
+        // 91g. Same-ID new spawn allowed on fresh spawn, and immediately evicted upon live Thing spawn (zero dual display)
+        bool freshSpawn = Runtime::RimCoop.UI.MirrorPlaceholderRenderer.UpsertDirectMarker(
+            9, 6601, 60, 70, 0, 2, 2, (byte)ThingCategory.Building,
+            Runtime::RimCoop.Mirror.DefDegradationReason.CatalogPending,
+            "ModTurret_Heavy", "重型炮塔", "author.heavyturret",
+            explicitRevision: 16UL, allowReplaceTombstoneOnFreshSpawn: true);
+        Assert(freshSpawn && Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ActiveCount == 1,
+            "91g Fresh spawn with higher revision replaces tombstone cleanly");
+
+        bool evicted = Runtime::RimCoop.UI.MirrorPlaceholderRenderer.RemoveOnLiveSpawn(9, 6601);
+        Assert(evicted && Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ActiveCount == 0 &&
+               !Runtime::RimCoop.UI.MirrorPlaceholderRenderer.HasTombstone(9, 6601),
+            "91h RemoveOnLiveSpawn enforces single-representation invariant (ActiveCount == 0 when live entity spawns)");
+
+        // 91i. Map removal & session ClearAll leave zero residual markers
+        Runtime::RimCoop.UI.MirrorPlaceholderRenderer.UpsertDirectMarker(
+            101, 7701, 12, 12, 0, 1, 1, (byte)ThingCategory.Item,
+            Runtime::RimCoop.Mirror.DefDegradationReason.MissingPackage, "ModItemA", "A", "pkg");
+        Runtime::RimCoop.UI.MirrorPlaceholderRenderer.UpsertDirectMarker(
+            202, 7702, 15, 15, 0, 1, 1, (byte)ThingCategory.Item,
+            Runtime::RimCoop.Mirror.DefDegradationReason.MissingPackage, "ModItemB", "B", "pkg");
+        Runtime::RimCoop.UI.MirrorPlaceholderRenderer.RemoveMap(101);
+        Assert(!Runtime::RimCoop.UI.MirrorPlaceholderRenderer.HasActiveMarker(101, 7701, out _) &&
+               Runtime::RimCoop.UI.MirrorPlaceholderRenderer.HasActiveMarker(202, 7702, out _),
+            "91i RemoveMap prunes only the unloaded map's markers and tombstones");
+        Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ClearAll();
+        Assert(Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ActiveCount == 0,
+            "91j ClearAll leaves 0 residual visual markers");
+
+        // 91k. Real saveCompressible identity collision is strictly detected and NOT masked by compatible mode
+        var wallDef = new ThingDef
+        {
+            defName = "SyncCheck_CompressibleWall",
+            thingClass = typeof(ThingWithComps),
+            category = ThingCategory.Building,
+            saveCompressible = true
+        };
+        var wallThing = (ThingWithComps)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(ThingWithComps));
+        wallThing.def = wallDef;
+        wallThing.thingIDNumber = 9055;
+
+        var hasMatchMethod = typeof(Runtime::RimCoop.Sync.ClientSyncApplier).GetMethod(
+            "HasMatchingIdentity",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
+        bool exactMatch = (bool)hasMatchMethod.Invoke(null, [wallThing, "<thing><def>SyncCheck_CompressibleWall</def><id>SyncCheck_CompressibleWall9055</id></thing>"])!;
+        bool collidedDef = (bool)hasMatchMethod.Invoke(null, [wallThing, "<thing><def>OtherModWall</def><id>OtherModWall9055</id></thing>"])!;
+        Assert(exactMatch && !collidedDef,
+            "91k saveCompressible identity collision returns false even in asymmetric compatibility session");
+    }
+    finally
+    {
+        Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ClearAll();
+        Runtime::RimCoop.Mirror.MirrorCompatibilityRegistry.ClearClientState();
+    }
 }
 
 Console.WriteLine($"ALL {passed} M3 SYNC CHECKS PASSED.");

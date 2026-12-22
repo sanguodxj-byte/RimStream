@@ -1,16 +1,16 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
 using Verse;
 
 // Single-threaded synthetic session. Entry and cleanup touch shared game statics.
 internal static class OfflineSession
 {
     internal const BindingFlags All = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
-    internal static readonly Type Session = typeof(RimStreamSession);
+    internal static readonly Type Session = typeof(RimCoopSession);
     internal static readonly Type Bootstrap = typeof(MirrorWorldBootstrap);
     internal static readonly ModManifest Mods = new("1.7", [new ModEntry("review", "review", new string('a', 64))]);
 
@@ -61,7 +61,7 @@ internal static class OfflineSession
             var peer = new AuthenticatedPeer(1, Guid.NewGuid(), "review", 0, Guid.NewGuid());
             Read<Dictionary<int, AuthenticatedPeer>>(typeof(HostHandshakeCoordinator), "_authenticated", host)[1] = peer;
             peers[1] = FakePeer(queue, codec);
-            Set(Session, "Role", RimStreamRole.Host);
+            Set(Session, "Role", RimCoopRole.Host);
             Set(Session, "HostServer", server);
             Set(Session, "_hostHandshake", host);
             Set(Bootstrap, "_hostWorld", Current.Game);
@@ -70,7 +70,7 @@ internal static class OfflineSession
         finally
         {
             Set(Session, "HostServer", null);
-            RimStreamSession.StopAll();
+            RimCoopSession.StopAll();
             Current.Game = game;
             Current.ProgramState = state;
         }

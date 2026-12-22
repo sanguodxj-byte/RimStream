@@ -1,8 +1,8 @@
-using RimStream.Gameplay;
-using RimStream.Net;
+using RimCoop.Gameplay;
+using RimCoop.Net;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Main-thread host router that binds each authorized mirror client peer to its own

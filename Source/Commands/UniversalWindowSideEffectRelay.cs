@@ -1,15 +1,19 @@
 using System.Globalization;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using LudeonTK;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
+using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Intercepts world-mutating side effects (IncidentWorker, DropPodUtility, GenSpawn, TradeUtility)
@@ -55,8 +59,28 @@ public static class UniversalWindowSideEffectRelay
         bool ForbidLeavings,
         IReadOnlyList<string> ThingXmls);
 
+    internal const byte WindowSpawnModeDropPod = 0;
+    internal const byte WindowSpawnModeDirectNew = 1;
+    internal const byte WindowSpawnModeExistingEntity = 2;
+
     private readonly record struct PendingWindowDirectSpawn(
         Thing NewThing,
+        IntVec3 Loc,
+        Map Map,
+        Rot4 Rot,
+        WipeMode WipeMode,
+        bool ForbidLeavings);
+
+    internal readonly record struct ExistingEntityOrigin(
+        ThingOwner? OriginOwner,
+        int MapId,
+        int HolderRootId,
+        string HolderPath,
+        string DefName);
+
+    private readonly record struct PendingExistingEntitySpawn(
+        Thing ExistingThing,
+        ExistingEntityOrigin Origin,
         IntVec3 Loc,
         Map Map,
         Rot4 Rot,
@@ -68,16 +92,30 @@ public static class UniversalWindowSideEffectRelay
 
     private static readonly FieldInfo? ThingMapIndexOrStateField =
         typeof(Thing).GetField("mapIndexOrState", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? DebugToolsCurToolField =
+        typeof(DebugTools).GetField(nameof(DebugTools.curTool), BindingFlags.Static | BindingFlags.Public);
     private static readonly List<PendingWindowDirectSpawn> PendingWindowDirectSpawns = new();
+    private static readonly List<PendingExistingEntitySpawn> PendingExistingEntitySpawns = new();
+    private static readonly Dictionary<Thing, ExistingEntityOrigin> RemovedFromContainerThisFrame = new(ReferenceEqualityComparer.Instance);
+    private static readonly ConditionalWeakTable<Thing, object> ClientFreshlyAllocatedThings = new();
+    private static readonly ConditionalWeakTable<Window, Window> ChildModWindowOwner = new();
+    private static readonly Dictionary<Type, bool> UnsafeMirrorEditorWindowCache = new();
+    private static readonly object EditorCacheLock = new();
+    private static readonly object FreshAllocSentinel = new();
     private static bool _patched;
     private static Window? _activeModWindow;
     private static bool _capturedActionThisGuiFrame;
     private static int _inDropPodCaptureDepth;
+    private static bool _restoringContainerOnClient;
 
     public static void EnsurePatched(Harmony harmony)
     {
         if (_patched && IsStillPatched()) return;
         _patched = true;
+
+        WindowLifecycleHub.EnsurePatched(harmony);
+        WindowLifecycleHub.RegisterAddPrefix("UniversalWindowSideEffectRelay.UnsafeEditorGuard", WindowStack_Add_UnsafeMirrorEditorGuard_Prefix);
+        WindowLifecycleHub.RegisterAddPostfix("UniversalWindowSideEffectRelay.TrackChildPrompt", WindowStack_Add_TrackChildPrompt_Postfix);
 
         var innerGui = AccessTools.DeclaredMethod(typeof(Window), "InnerWindowOnGUI", new[] { typeof(int) });
         if (innerGui != null && !IsMethodPatchedByThis(innerGui))
@@ -111,6 +149,21 @@ public static class UniversalWindowSideEffectRelay
                 prefix: new HarmonyMethod(typeof(UniversalWindowSideEffectRelay), nameof(DropPodUtility_DropThingsNear_Prefix)));
         }
 
+        var dropThingGroups = AccessTools.DeclaredMethod(
+            typeof(DropPodUtility),
+            nameof(DropPodUtility.DropThingGroupsNear),
+            new[]
+            {
+                typeof(IntVec3), typeof(Map), typeof(List<List<Thing>>), typeof(int),
+                typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(Faction)
+            });
+        if (dropThingGroups != null && !IsMethodPatchedByThis(dropThingGroups))
+        {
+            harmony.Patch(
+                dropThingGroups,
+                prefix: new HarmonyMethod(typeof(UniversalWindowSideEffectRelay), nameof(DropPodUtility_DropThingGroupsNear_Prefix)));
+        }
+
         var genSpawn = AccessTools.DeclaredMethod(
             typeof(GenSpawn),
             nameof(GenSpawn.Spawn),
@@ -136,6 +189,22 @@ public static class UniversalWindowSideEffectRelay
                 launchThings,
                 prefix: new HarmonyMethod(typeof(UniversalWindowSideEffectRelay), nameof(TradeUtility_LaunchThingsOfType_Prefix)));
         }
+
+        var thingOwnerNotifyRemoved = AccessTools.DeclaredMethod(typeof(ThingOwner), "NotifyRemoved", new[] { typeof(Thing) });
+        if (thingOwnerNotifyRemoved != null && !IsMethodPatchedByThis(thingOwnerNotifyRemoved, checkPostfixes: true))
+        {
+            harmony.Patch(
+                thingOwnerNotifyRemoved,
+                postfix: new HarmonyMethod(typeof(UniversalWindowSideEffectRelay), nameof(ThingOwner_NotifyRemoved_Postfix)));
+        }
+
+        var giveIdTo = AccessTools.DeclaredMethod(typeof(ThingIDMaker), nameof(ThingIDMaker.GiveIDTo), new[] { typeof(Thing) });
+        if (giveIdTo != null && !IsMethodPatchedByThis(giveIdTo, checkPostfixes: true))
+        {
+            harmony.Patch(
+                giveIdTo,
+                postfix: new HarmonyMethod(typeof(UniversalWindowSideEffectRelay), nameof(ThingIDMaker_GiveIDTo_Postfix)));
+        }
     }
 
     private static bool IsStillPatched()
@@ -144,24 +213,41 @@ public static class UniversalWindowSideEffectRelay
         return innerGui != null && IsMethodPatchedByThis(innerGui);
     }
 
-    private static bool IsMethodPatchedByThis(MethodBase method)
+    private static bool IsMethodPatchedByThis(MethodBase method, bool checkPostfixes = false)
     {
         var info = Harmony.GetPatchInfo(method);
         if (info == null) return false;
-        for (int i = 0; i < info.Prefixes.Count; i++)
+        var list = checkPostfixes ? info.Postfixes : info.Prefixes;
+        for (int i = 0; i < list.Count; i++)
         {
-            if (info.Prefixes[i].PatchMethod.DeclaringType == typeof(UniversalWindowSideEffectRelay))
+            if (list[i].PatchMethod.DeclaringType == typeof(UniversalWindowSideEffectRelay))
                 return true;
         }
         return false;
     }
 
-    internal static void ResetForTest()
+    internal static void ResetSessionTracking()
     {
         CleanupAndClearPendingWindowDirectSpawns();
+        RemovedFromContainerThisFrame.Clear();
+        PendingExistingEntitySpawns.Clear();
+        ClientFreshlyAllocatedThings.Clear();
         _activeModWindow = null;
         _capturedActionThisGuiFrame = false;
         _inDropPodCaptureDepth = 0;
+        _restoringContainerOnClient = false;
+    }
+
+    internal static void ResetForTest()
+    {
+        CleanupAndClearPendingWindowDirectSpawns();
+        PendingExistingEntitySpawns.Clear();
+        RemovedFromContainerThisFrame.Clear();
+        ClientFreshlyAllocatedThings.Clear();
+        _activeModWindow = null;
+        _capturedActionThisGuiFrame = false;
+        _inDropPodCaptureDepth = 0;
+        _restoringContainerOnClient = false;
         _patched = false;
     }
 
@@ -249,7 +335,7 @@ public static class UniversalWindowSideEffectRelay
     internal static bool TryEncodeWindowSpawnBatchPayload(in WindowSpawnBatchPayload p, out string encoded)
     {
         encoded = string.Empty;
-        if (p.Mode > 1 || p.RotByte > 3 || p.WipeModeByte > (byte)WipeMode.VanishOrMoveAside)
+        if (p.Mode > WindowSpawnModeExistingEntity || p.RotByte > 3 || p.WipeModeByte > (byte)WipeMode.VanishOrMoveAside)
             return false;
         if (p.ThingXmls == null || p.ThingXmls.Count == 0 || p.ThingXmls.Count > MaxDropPodThingsPerBatch)
             return false;
@@ -303,7 +389,7 @@ public static class UniversalWindowSideEffectRelay
         if (parts.Length != 10 || !string.Equals(parts[0], "WSB1", StringComparison.Ordinal))
             return false;
 
-        if (!byte.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte mode) || mode > 1 ||
+        if (!byte.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte mode) || mode > WindowSpawnModeExistingEntity ||
             !int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int cellX) ||
             !int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out int cellZ) ||
             !byte.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte rotByte) || rotByte > 3 ||
@@ -408,18 +494,75 @@ public static class UniversalWindowSideEffectRelay
                 if (map == null) return false;
                 if (!TryDecodeWindowSpawnBatchPayload(act.XmlPayload, out var batch)) return false;
 
+                var cell = new IntVec3(batch.CellX, 0, batch.CellZ);
+                if (batch.Mode == WindowSpawnModeExistingEntity)
+                {
+                    if (!cell.IsValid || !cell.InBounds(map)) return false;
+                    var rot = new Rot4(batch.RotByte);
+                    var wipeMode = (WipeMode)batch.WipeModeByte;
+                    bool handledAny = false;
+                    for (int i = 0; i < batch.ThingXmls.Count; i++)
+                    {
+                        if (!TryDecodeExistingEntitySpawnDescriptor(
+                                batch.ThingXmls[i],
+                                out int existingId,
+                                out int holderRootId,
+                                out string holderPath,
+                                out string expectedDefName))
+                        {
+                            continue;
+                        }
+                        if (TryUncontainAndSpawnExistingHostEntity(
+                                map, existingId, holderRootId, holderPath, expectedDefName,
+                                cell, rot, wipeMode, batch.ForbidLeavings))
+                        {
+                            handledAny = true;
+                        }
+                    }
+                    return handledAny;
+                }
+
                 var things = new List<Thing>(batch.ThingXmls.Count);
+                var existingPawnsToUncontain = new List<Pawn>();
+                bool handledExistingDuplicate = false;
                 for (int i = 0; i < batch.ThingXmls.Count; i++)
                 {
                     if (!ThingScribeSerializer.TryDeserializeThing(batch.ThingXmls[i], map, out var thing) || thing == null)
                         continue;
+
+                    // Defense-in-depth (M1): Never clone an existing Host-registered Pawn via ReassignFreshHostThingIds.
+                    if (TryFindExistingHostPawnDuplicate(map, thing, out var existingHostPawn) && existingHostPawn != null)
+                    {
+                        DiscardDetachedDuplicateSilently(thing);
+                        handledExistingDuplicate = true;
+                        if (!existingHostPawn.Spawned && !existingHostPawn.Destroyed)
+                        {
+                            existingPawnsToUncontain.Add(existingHostPawn);
+                        }
+                        Log.WarningOnce(
+                            $"[RimCoop.Commands] Prevented duplicate Pawn spawn for existing Host Pawn #{existingHostPawn.thingIDNumber}.",
+                            unchecked(7841301 ^ existingHostPawn.thingIDNumber));
+                        continue;
+                    }
+
                     ReassignFreshHostThingIds(thing);
                     things.Add(thing);
                 }
-                if (things.Count == 0) return false;
 
-                var cell = new IntVec3(batch.CellX, 0, batch.CellZ);
-                if (batch.Mode == 0)
+                if (existingPawnsToUncontain.Count > 0 && cell.IsValid && cell.InBounds(map))
+                {
+                    var rot = new Rot4(batch.RotByte);
+                    var wipeMode = (WipeMode)batch.WipeModeByte;
+                    for (int i = 0; i < existingPawnsToUncontain.Count; i++)
+                    {
+                        TrySpawnExistingHostThingDirectly(
+                            map, existingPawnsToUncontain[i], cell, rot, wipeMode, batch.ForbidLeavings);
+                    }
+                }
+
+                if (things.Count == 0) return handledExistingDuplicate;
+
+                if (batch.Mode == WindowSpawnModeDropPod)
                 {
                     if (!cell.IsValid || !cell.InBounds(map))
                         cell = DropCellFinder.TradeDropSpot(map);
@@ -554,6 +697,384 @@ public static class UniversalWindowSideEffectRelay
         }
     }
 
+    internal static string EncodeExistingEntitySpawnDescriptor(int thingId, int holderRootId, string? holderPath, string? defName) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"EID1|{thingId}|{holderRootId}|{holderPath ?? string.Empty}|{defName ?? string.Empty}");
+
+    internal static bool TryDecodeExistingEntitySpawnDescriptor(
+        string descriptor,
+        out int thingId,
+        out int holderRootId,
+        out string holderPath,
+        out string defName)
+    {
+        thingId = -1;
+        holderRootId = -1;
+        holderPath = string.Empty;
+        defName = string.Empty;
+        if (string.IsNullOrEmpty(descriptor)) return false;
+
+        string[] parts = descriptor.Split('|');
+        if (parts.Length != 5 || !string.Equals(parts[0], "EID1", StringComparison.Ordinal))
+            return false;
+        if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out thingId) || thingId < 0)
+            return false;
+        if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out holderRootId) || holderRootId < -1)
+            return false;
+
+        holderPath = parts[3];
+        if (holderPath.Length != 0 && holderPath.Length != 64)
+            return false;
+        defName = parts[4];
+        return true;
+    }
+
+    private static bool TryUncontainAndSpawnExistingHostEntity(
+        Map map,
+        int existingThingId,
+        int holderRootId,
+        string holderPath,
+        string expectedDefName,
+        IntVec3 cell,
+        Rot4 rot,
+        WipeMode wipeMode,
+        bool forbidLeavings)
+    {
+        Thing? liveThing = null;
+        if (!string.IsNullOrEmpty(holderPath))
+        {
+            liveThing = EntityLookup.FindHeldThing(map.uniqueID, existingThingId, holderRootId, holderPath);
+        }
+        liveThing ??= EntityLookup.FindAnyHeldThingOnMap(map, existingThingId, expectedDefName);
+        liveThing ??= EntityLookup.FindThingOrWorldPawn(map.uniqueID, existingThingId);
+        if (liveThing == null || liveThing.Destroyed)
+            return false;
+        if (!string.IsNullOrEmpty(expectedDefName) &&
+            !string.Equals(liveThing.def?.defName, expectedDefName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return TrySpawnExistingHostThingDirectly(map, liveThing, cell, rot, wipeMode, forbidLeavings);
+    }
+
+    private static bool TrySpawnExistingHostThingDirectly(
+        Map map,
+        Thing liveThing,
+        IntVec3 cell,
+        Rot4 rot,
+        WipeMode wipeMode,
+        bool forbidLeavings)
+    {
+        if (liveThing == null || liveThing.Destroyed || map == null || !cell.IsValid || !cell.InBounds(map))
+            return false;
+        if (liveThing.Spawned)
+            return true;
+
+        Thing? carrier = null;
+        if (liveThing.holdingOwner != null)
+        {
+            carrier = FindSpawnedCarrier(liveThing.holdingOwner.Owner);
+            liveThing.holdingOwner.Remove(liveThing);
+        }
+
+        if (liveThing is Pawn pawn && Current.Game?.World?.worldPawns is { } worldPawns && worldPawns.Contains(pawn))
+        {
+            worldPawns.RemovePawn(pawn);
+        }
+
+        GenSpawn.Spawn(liveThing, cell, map, rot, wipeMode, respawningAfterLoad: false, forbidLeavings: forbidLeavings);
+        if (carrier != null && carrier.Spawned && carrier.Map != null)
+        {
+            MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(carrier, carrier.Map);
+        }
+        return true;
+    }
+
+    private static Thing? FindSpawnedCarrier(IThingHolder? holder)
+    {
+        for (int depth = 0; holder != null && depth < 64; depth++, holder = holder.ParentHolder)
+        {
+            Thing? carrier = holder as Thing ?? (holder as ThingComp)?.parent;
+            if (carrier != null && carrier.Spawned)
+                return carrier;
+        }
+        return null;
+    }
+
+    internal static bool TryFindExistingHostPawnDuplicate(Map map, Thing? incoming, out Pawn? existingHostPawn)
+    {
+        existingHostPawn = null;
+        if (incoming is not Pawn incomingPawn || incomingPawn.thingIDNumber < 0)
+            return false;
+
+        Pawn? candidate = EntityLookup.FindPawnEverywhere(map.uniqueID, incomingPawn.thingIDNumber)
+            ?? EntityLookup.FindAnyHeldThingOnMap(map, incomingPawn.thingIDNumber, incomingPawn.def?.defName) as Pawn;
+        if (candidate == null || ReferenceEquals(candidate, incomingPawn))
+            return false;
+        if (!IsSamePawnIdentity(candidate, incomingPawn))
+            return false;
+
+        existingHostPawn = candidate;
+        return true;
+    }
+
+    internal static bool IsSamePawnIdentity(Pawn existing, Pawn incoming)
+    {
+        if (existing.thingIDNumber != incoming.thingIDNumber || existing.thingIDNumber < 0)
+            return false;
+        if (existing.def != null && incoming.def != null && existing.def != incoming.def)
+            return false;
+        if (existing.kindDef != null && incoming.kindDef != null && existing.kindDef != incoming.kindDef)
+            return false;
+        if (existing.gender != Gender.None && incoming.gender != Gender.None && existing.gender != incoming.gender)
+            return false;
+        if (existing.Name != null && incoming.Name != null &&
+            !string.Equals(existing.Name.ToStringFull, incoming.Name.ToStringFull, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (existing.ageTracker != null && incoming.ageTracker != null &&
+            existing.ageTracker.BirthAbsTicks != incoming.ageTracker.BirthAbsTicks)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private static void DiscardDetachedDuplicateSilently(Thing? thing)
+    {
+        if (thing == null) return;
+        // Mark the detached deserialized clone as discarded without firing Pawn.Destroy/relations/faction hooks
+        // that could interfere with the live Host Pawn sharing the same thingIDNumber.
+        ThingMapIndexOrStateField?.SetValue(thing, (sbyte)-2);
+    }
+
+    internal static bool IsClientFreshlyAllocated(Thing? thing) =>
+        thing != null && ClientFreshlyAllocatedThings.TryGetValue(thing, out _);
+
+    internal static void MarkClientFreshlyAllocatedForTest(Thing thing)
+    {
+        if (thing != null)
+            ClientFreshlyAllocatedThings.AddOrUpdate(thing, FreshAllocSentinel);
+    }
+
+    internal static void NotifyContainerRemovalForTest(ThingOwner owner, Thing item) =>
+        ThingOwner_NotifyRemoved_Postfix(owner, item);
+
+    internal static bool TryClassifyExistingHostEntityForSpawn(Thing? thing, Map? map, out ExistingEntityOrigin origin)
+    {
+        origin = default;
+        if (thing == null || thing.thingIDNumber < 0 || IsClientFreshlyAllocated(thing))
+            return false;
+
+        if (RemovedFromContainerThisFrame.TryGetValue(thing, out var removedOrigin))
+        {
+            origin = removedOrigin;
+            return true;
+        }
+
+        if (thing.holdingOwner != null &&
+            EntityLookup.TryDescribeHeldThing(thing, out var heldMap, out int heldRootId, out string heldPath))
+        {
+            origin = new ExistingEntityOrigin(thing.holdingOwner, heldMap.uniqueID, heldRootId, heldPath, thing.def?.defName ?? string.Empty);
+            return true;
+        }
+
+        if (thing is Pawn wp && Current.Game?.World?.worldPawns?.Contains(wp) == true)
+        {
+            origin = new ExistingEntityOrigin(null, map?.uniqueID ?? -1, -1, string.Empty, thing.def?.defName ?? string.Empty);
+            return true;
+        }
+
+        if (map != null)
+        {
+            var foundOnMap = EntityLookup.FindThingOrWorldPawn(map.uniqueID, thing.thingIDNumber);
+            if (foundOnMap != null && ReferenceEquals(foundOnMap, thing))
+            {
+                origin = new ExistingEntityOrigin(null, map.uniqueID, -1, string.Empty, thing.def?.defName ?? string.Empty);
+                return true;
+            }
+            var foundHeld = EntityLookup.FindAnyHeldThingOnMap(map, thing.thingIDNumber, thing.def?.defName);
+            if (foundHeld != null && ReferenceEquals(foundHeld, thing))
+            {
+                EntityLookup.TryDescribeHeldThing(thing, out var hm, out int hr, out string hp);
+                origin = new ExistingEntityOrigin(thing.holdingOwner, hm?.uniqueID ?? map.uniqueID, hr, hp, thing.def?.defName ?? string.Empty);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void ThingIDMaker_GiveIDTo_Postfix(Thing? __0)
+    {
+        if (__0 == null || __0.thingIDNumber < 0) return;
+        if ((!MirrorWorldBootstrap.IsCurrentGameMirror && UniversalConfigDialogRelay.TestEmitOverride == null) ||
+            MirrorSyncRuntime.IsApplyingRemote ||
+            MirrorWorldBootstrap.IsMirrorWorldLoading)
+        {
+            return;
+        }
+        ClientFreshlyAllocatedThings.AddOrUpdate(__0, FreshAllocSentinel);
+    }
+
+    private static void ThingOwner_NotifyRemoved_Postfix(ThingOwner? __instance, Thing? __0)
+    {
+        if (_restoringContainerOnClient || _activeModWindow == null || __instance == null || __0 == null)
+            return;
+        if ((!MirrorWorldBootstrap.IsCurrentGameMirror && UniversalConfigDialogRelay.TestEmitOverride == null) ||
+            MirrorSyncRuntime.IsApplyingRemote)
+        {
+            return;
+        }
+        if (__0.thingIDNumber < 0 || IsClientFreshlyAllocated(__0))
+            return;
+
+        if (EntityLookup.TryDescribeHolderOrigin(__0, __instance.Owner, out var originMap, out int rootId, out string path))
+        {
+            RemovedFromContainerThisFrame[__0] = new ExistingEntityOrigin(
+                __instance,
+                originMap.uniqueID,
+                rootId,
+                path,
+                __0.def?.defName ?? string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// M1 generic client safety guard: identifies non-core Mod windows whose methods directly
+    /// mutate static DefDatabase tables, assign LudeonTK.DebugTools.curTool, or invoke
+    /// GameDataSaveLoader.SaveGame — blocking them cleanly on Mirror Clients without hardcoding any mod name.
+    /// </summary>
+    internal static bool IsUnsafeMirrorEditorWindowType(Type? winType)
+    {
+        if (winType == null || winType.Assembly == typeof(UniversalWindowSideEffectRelay).Assembly)
+            return false;
+        if (typeof(Page_SelectStorytellerInGame).IsAssignableFrom(winType))
+            return true;
+        // #545-U1: Block mutating vanilla LudeonTK debug windows on Mirror Clients while preserving read-only Log/Inspector.
+        if (typeof(LudeonTK.Dialog_Debug).IsAssignableFrom(winType) ||
+            typeof(LudeonTK.Dialog_DevPalette).IsAssignableFrom(winType) ||
+            typeof(LudeonTK.Dialog_DebugOptionListLister).IsAssignableFrom(winType) ||
+            typeof(LudeonTK.EditWindow_TweakValues).IsAssignableFrom(winType))
+        {
+            return true;
+        }
+        if (!ThingScribeSerializer.IsNonCoreModType(winType))
+            return false;
+
+        lock (EditorCacheLock)
+        {
+            if (UnsafeMirrorEditorWindowCache.TryGetValue(winType, out bool cached))
+                return cached;
+        }
+
+        bool unsafeEditor = ClassifyUnsafeMirrorEditorWindowType(winType);
+        lock (EditorCacheLock)
+        {
+            UnsafeMirrorEditorWindowCache[winType] = unsafeEditor;
+        }
+        return unsafeEditor;
+    }
+
+    private static bool ClassifyUnsafeMirrorEditorWindowType(Type winType)
+    {
+        const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var visited = new HashSet<MethodBase>();
+        var queue = new Queue<(MethodBase Method, int Depth)>();
+
+        for (Type? cur = winType; cur != null && cur != typeof(Window) && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (!ThingScribeSerializer.IsNonCoreModType(cur)) break;
+            var methods = cur.GetMethods(Flags);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                var m = methods[i];
+                if (!m.IsAbstract && m.GetMethodBody() != null && visited.Add(m))
+                    queue.Enqueue((m, 0));
+            }
+        }
+
+        int inspected = 0;
+        while (queue.Count > 0 && inspected < 4096)
+        {
+            var (method, depth) = queue.Dequeue();
+            inspected++;
+
+            List<CodeInstruction> instructions;
+            try { instructions = PatchProcessor.GetCurrentInstructions(method); }
+            catch { continue; }
+
+            for (int i = 0; i < instructions.Count; i++)
+            {
+                var ins = instructions[i];
+                if (ins.opcode == OpCodes.Stsfld && ins.operand is FieldInfo fi && fi == DebugToolsCurToolField)
+                    return true;
+
+                if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Ldftn) &&
+                    ins.operand is MethodBase callee)
+                {
+                    var decl = callee.DeclaringType;
+                    if (decl == typeof(GameDataSaveLoader) && callee.Name == nameof(GameDataSaveLoader.SaveGame))
+                        return true;
+                    if (decl != null && decl.IsGenericType && decl.GetGenericTypeDefinition() == typeof(DefDatabase<>) &&
+                        (callee.Name == "Add" || callee.Name == "Remove" || callee.Name == "Clear"))
+                    {
+                        var defArg = decl.GetGenericArguments()[0];
+                        bool allowedDynamicDef =
+                            (ThingScribeSerializer.IsNonCoreModType(defArg) && defArg.Assembly == winType.Assembly) ||
+                            defArg == typeof(TimeAssignmentDef);
+                        if (!allowedDynamicDef)
+                            return true;
+                    }
+
+                    if (depth < 7 &&
+                        callee is MethodInfo helper &&
+                        helper.DeclaringType != null &&
+                        helper.DeclaringType.Assembly == winType.Assembly &&
+                        !helper.IsAbstract)
+                    {
+                        MethodBody? body;
+                        try { body = helper.GetMethodBody(); }
+                        catch { body = null; }
+                        if (body == null) continue;
+                        if (helper.IsSpecialName &&
+                            helper.Name.StartsWith("get_", StringComparison.Ordinal) &&
+                            (body.GetILAsByteArray()?.Length ?? 0) <= 16)
+                        {
+                            continue;
+                        }
+                        if (visited.Add(helper))
+                            queue.Enqueue((helper, depth + 1));
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool WindowStack_Add_UnsafeMirrorEditorGuard_Prefix(Window win)
+    {
+        if (win == null || MirrorSyncRuntime.IsApplyingRemote)
+            return true;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorWorldBootstrap.IsMirrorWorldReady)
+            return true;
+        if (!IsUnsafeMirrorEditorWindowType(win.GetType()))
+            return true;
+
+        if (win is Page_SelectStorytellerInGame && LanguageDatabase.activeLanguage != null)
+        {
+            MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                Messages.Message("RimCoop_HostOnlyStorytellerMsg".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+        }
+        Log.WarningOnce(
+            $"[RimCoop.Mirror] Blocked host-only editor/Def-mutating window '{win.GetType().FullName}' on Mirror Client.",
+            unchecked(7841309 ^ (win.GetType().FullName?.GetHashCode() ?? 0)));
+        return false;
+    }
+
     internal static void SimulateModWindowGuiFrameForTest(Window modWindow, Action guiCallback)
     {
         var prev = (_activeModWindow, _capturedActionThisGuiFrame);
@@ -564,6 +1085,10 @@ public static class UniversalWindowSideEffectRelay
             guiCallback();
             if (_capturedActionThisGuiFrame && !MirrorSyncRuntime.IsApplyingRemote)
             {
+                // M1: Restore unloaded existing entities back into their client containers BEFORE
+                // flushing tracked window diffs so ThingCompScribe never emits an empty-container
+                // wipe ahead of Mode 2 ExistingEntitySpawn or corrupts the client baseline.
+                RestorePendingExistingEntityOrigins();
                 UniversalConfigDialogRelay.FlushTrackedWindowDiffs(_activeModWindow, advanceBaseline: true);
                 FlushPendingWindowDirectSpawns();
             }
@@ -572,9 +1097,13 @@ public static class UniversalWindowSideEffectRelay
         {
             _activeModWindow = prev.Item1;
             _capturedActionThisGuiFrame = prev.Item2;
-            if (_activeModWindow == null && PendingWindowDirectSpawns.Count > 0)
+            if (_activeModWindow == null)
             {
-                CleanupAndClearPendingWindowDirectSpawns();
+                if (PendingWindowDirectSpawns.Count > 0)
+                    CleanupAndClearPendingWindowDirectSpawns();
+                if (PendingExistingEntitySpawns.Count > 0)
+                    RestoreAndClearPendingExistingEntitySpawns();
+                RemovedFromContainerThisFrame.Clear();
             }
         }
     }
@@ -592,51 +1121,136 @@ public static class UniversalWindowSideEffectRelay
         return GenSpawn_Spawn_Prefix(newThing, loc, map, rot, wipeMode, respawningAfterLoad: false, forbidLeavings, ref result);
     }
 
+    internal static bool InvokeDropThingGroupsPrefixForTest(
+        IntVec3 dropCenter,
+        Map map,
+        List<List<Thing>> thingsGroups,
+        int openDelay = 110,
+        bool instaDrop = false,
+        bool leaveSlag = false,
+        bool canRoofPunch = true,
+        bool forbid = true,
+        bool allowFogged = true,
+        bool canTransfer = false,
+        Faction? faction = null) =>
+        DropPodUtility_DropThingGroupsNear_Prefix(
+            dropCenter, map, thingsGroups, openDelay, instaDrop, leaveSlag, canRoofPunch, forbid, allowFogged, canTransfer, faction);
+
     internal static bool InvokeLaunchThingsPrefixForTest(ThingDef resDef, int debt, Map map, TradeShip? trader = null) =>
         TradeUtility_LaunchThingsOfType_Prefix(resDef, debt, map, trader);
 
-    private static void Window_InnerWindowOnGUI_Prefix(
-        Window __instance,
-        out (Window? PrevWin, bool PrevCaptured) __state)
+    internal static Window? ActiveModWindowForTest => _activeModWindow;
+
+    internal static void TrackChildPromptForTest(Window child, Window ownerModWindow)
     {
-        __state = (_activeModWindow, _capturedActionThisGuiFrame);
-        if (__instance != null &&
+        ChildModWindowOwner.Remove(child);
+        ChildModWindowOwner.Add(child, ownerModWindow);
+    }
+
+    internal static bool TryGetChildModWindowOwner(Window? child, out Window? owner)
+    {
+        if (child != null && ChildModWindowOwner.TryGetValue(child, out var found))
+        {
+            owner = found;
+            return true;
+        }
+        owner = null;
+        return false;
+    }
+
+    private static void WindowStack_Add_TrackChildPrompt_Postfix(Window win)
+    {
+        if (_activeModWindow != null && win != null &&
             MirrorWorldBootstrap.IsCurrentGameMirror &&
             !MirrorSyncRuntime.IsApplyingRemote &&
-            ThingScribeSerializer.IsNonCoreModType(__instance.GetType()))
+            (win is Dialog_MessageBox || win is FloatMenu))
         {
-            _activeModWindow = __instance;
-            _capturedActionThisGuiFrame = false;
+            ChildModWindowOwner.Remove(win);
+            ChildModWindowOwner.Add(win, _activeModWindow);
+            if (win is Dialog_MessageBox confirmation)
+                HostInteractionBus.BindConfirmation(_activeModWindow, confirmation);
         }
-        else
+    }
+
+    private static void Window_InnerWindowOnGUI_Prefix(
+        Window __instance,
+        out (Window? PrevWin, Window? ExpectedActive, bool PrevCaptured, Window? LiveFlushTarget, bool ShouldLiveFlush) __state)
+    {
+        Window? prevWin = _activeModWindow;
+        bool prevCaptured = _capturedActionThisGuiFrame;
+        Window? expectedActive = null;
+        Window? liveFlushTarget = null;
+        bool shouldLiveFlush = false;
+
+        if (__instance != null && !MirrorSyncRuntime.IsApplyingRemote)
         {
-            _activeModWindow = null;
-            _capturedActionThisGuiFrame = false;
+            var instType = __instance.GetType();
+            Window? modOwner = ThingScribeSerializer.IsNonCoreModType(instType) && instType.Assembly != typeof(UniversalWindowSideEffectRelay).Assembly
+                ? __instance
+                : (ChildModWindowOwner.TryGetValue(__instance, out var parentModWin) ? parentModWin : null);
+
+            if (modOwner != null)
+            {
+                bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+                if (isClient)
+                {
+                    expectedActive = modOwner;
+                    if (ReferenceEquals(__instance, modOwner)) HostInteractionBus.BeforeWindowInput(modOwner);
+                }
+
+                if ((isClient || ColonyStateSync.CanBroadcastFromHost) &&
+                    UniversalConfigDialogRelay.IsWindowTracked(modOwner))
+                {
+                    UniversalConfigDialogRelay.EnsureTrackedBoundPawnCurrent(modOwner, isClient);
+                    liveFlushTarget = modOwner;
+                    var evType = Event.current?.type;
+                    shouldLiveFlush = evType is EventType.MouseUp or EventType.Used or EventType.KeyUp;
+                }
+            }
         }
+
+        _activeModWindow = expectedActive;
+        _capturedActionThisGuiFrame = false;
+        __state = (prevWin, expectedActive, prevCaptured, liveFlushTarget, shouldLiveFlush);
     }
 
     private static void Window_InnerWindowOnGUI_Finalizer(
         Window __instance,
-        (Window? PrevWin, bool PrevCaptured) __state)
+        (Window? PrevWin, Window? ExpectedActive, bool PrevCaptured, Window? LiveFlushTarget, bool ShouldLiveFlush) __state)
     {
         try
         {
             if (_activeModWindow != null &&
-                ReferenceEquals(_activeModWindow, __instance) &&
+                __state.ExpectedActive != null &&
+                ReferenceEquals(_activeModWindow, __state.ExpectedActive) &&
                 _capturedActionThisGuiFrame &&
                 !MirrorSyncRuntime.IsApplyingRemote)
             {
+                // M1: Restore unloaded existing entities back into their client containers BEFORE
+                // flushing tracked window diffs so ThingCompScribe never emits an empty-container
+                // wipe ahead of Mode 2 ExistingEntitySpawn or corrupts the client baseline.
+                RestorePendingExistingEntityOrigins();
                 UniversalConfigDialogRelay.FlushTrackedWindowDiffs(_activeModWindow, advanceBaseline: true);
                 FlushPendingWindowDirectSpawns();
+            }
+            else if (__state.LiveFlushTarget != null &&
+                     !MirrorSyncRuntime.IsApplyingRemote &&
+                     (__state.ShouldLiveFlush || Event.current?.type is EventType.MouseUp or EventType.Used or EventType.KeyUp))
+            {
+                UniversalConfigDialogRelay.FlushTrackedWindowDiffs(__state.LiveFlushTarget, advanceBaseline: true);
             }
         }
         finally
         {
             _activeModWindow = __state.PrevWin;
             _capturedActionThisGuiFrame = __state.PrevCaptured;
-            if (_activeModWindow == null && PendingWindowDirectSpawns.Count > 0)
+            if (_activeModWindow == null)
             {
-                CleanupAndClearPendingWindowDirectSpawns();
+                if (PendingWindowDirectSpawns.Count > 0)
+                    CleanupAndClearPendingWindowDirectSpawns();
+                if (PendingExistingEntitySpawns.Count > 0)
+                    RestoreAndClearPendingExistingEntitySpawns();
+                RemovedFromContainerThisFrame.Clear();
             }
         }
     }
@@ -736,86 +1350,140 @@ public static class UniversalWindowSideEffectRelay
         bool allowFogged,
         Faction? faction)
     {
+        var thingList = new List<Thing>();
+        if (things != null)
+        {
+            foreach (var t in things)
+            {
+                if (t != null) thingList.Add(t);
+            }
+        }
+        return HandleClientDropPodThings(
+            dropCenter, map, thingList, openDelay, canInstaDropDuringInit,
+            leaveSlag, canRoofPunch, forbid, allowFogged, faction, "DropThingsNear");
+    }
+
+    private static bool DropPodUtility_DropThingGroupsNear_Prefix(
+        IntVec3 dropCenter,
+        Map map,
+        List<List<Thing>> thingsGroups,
+        int openDelay,
+        bool instaDrop,
+        bool leaveSlag,
+        bool canRoofPunch,
+        bool forbid,
+        bool allowFogged,
+        bool canTransfer,
+        Faction? faction)
+    {
+        _ = canTransfer;
+        var thingList = new List<Thing>();
+        if (thingsGroups != null)
+        {
+            for (int g = 0; g < thingsGroups.Count; g++)
+            {
+                var group = thingsGroups[g];
+                if (group == null) continue;
+                for (int i = 0; i < group.Count; i++)
+                {
+                    if (group[i] != null) thingList.Add(group[i]);
+                }
+            }
+        }
+        return HandleClientDropPodThings(
+            dropCenter, map, thingList, openDelay, instaDrop,
+            leaveSlag, canRoofPunch, forbid, allowFogged, faction, "DropThingGroupsNear");
+    }
+
+    private static bool HandleClientDropPodThings(
+        IntVec3 dropCenter,
+        Map? map,
+        List<Thing> thingList,
+        int openDelay,
+        bool canInstaDropDuringInit,
+        bool leaveSlag,
+        bool canRoofPunch,
+        bool forbid,
+        bool allowFogged,
+        Faction? faction,
+        string sourceLabel)
+    {
+        bool isMirrorOrTest = MirrorWorldBootstrap.IsCurrentGameMirror || UniversalConfigDialogRelay.TestEmitOverride != null;
         if (ShouldSuppressMirrorModUpdateSideEffect(
-                MirrorWorldBootstrap.IsCurrentGameMirror,
+                isMirrorOrTest,
                 MirrorSyncRuntime.IsApplyingRemote,
                 MirrorClientPatches.IsRunningMirrorModComponentUpdate))
         {
-            if (things != null)
-            {
-                var toClean = new List<Thing>();
-                foreach (var t in things)
-                {
-                    if (t != null) toClean.Add(t);
-                }
-                CleanupUnspawnedClientThings(toClean);
-            }
+            CleanupUnspawnedClientThingsSafe(thingList, map);
             return false;
         }
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror ||
+        if (!isMirrorOrTest ||
             MirrorSyncRuntime.IsApplyingRemote ||
             _activeModWindow == null ||
             _inDropPodCaptureDepth > 0)
         {
             return true;
         }
-        if (map == null || things == null)
-            return true;
-
-        var thingList = new List<Thing>();
-        foreach (var t in things)
-        {
-            if (t != null) thingList.Add(t);
-        }
-        if (thingList.Count == 0)
+        if (map == null || thingList.Count == 0)
             return true;
 
         _inDropPodCaptureDepth++;
         try
         {
-            UniversalConfigDialogRelay.FlushTrackedWindowDiffs(_activeModWindow, advanceBaseline: true);
-            _capturedActionThisGuiFrame = true;
-
             if (thingList.Count > MaxDropPodThingsPerBatch)
             {
-                Log.Warning($"[RimStream.Commands] DropThingsNear batch exceeded {MaxDropPodThingsPerBatch} items ({thingList.Count}); suppressing client spawn.");
-                CleanupUnspawnedClientThings(thingList);
+                Log.Warning($"[RimCoop.Commands] {sourceLabel} batch exceeded {MaxDropPodThingsPerBatch} items ({thingList.Count}); suppressing client spawn.");
+                CleanupUnspawnedClientThingsSafe(thingList, map);
                 return false;
             }
 
-            var xmls = new List<string>(thingList.Count);
-            int totalBytes = 0;
+            var newThings = new List<Thing>(thingList.Count);
+            var existingDescriptors = new List<string>();
+            var existingToRestore = new List<(Thing Thing, ExistingEntityOrigin Origin)>();
             for (int i = 0; i < thingList.Count; i++)
             {
-                if (!ThingScribeSerializer.TrySerializeThing(thingList[i], out string xml)) continue;
-                totalBytes += Encoding.UTF8.GetByteCount(xml);
-                if (totalBytes > MaxDropPodBatchXmlBytes)
+                var t = thingList[i];
+                if (TryClassifyExistingHostEntityForSpawn(t, map, out var existingOrigin))
                 {
-                    Log.Warning($"[RimStream.Commands] DropThingsNear batch XML exceeded {MaxDropPodBatchXmlBytes} bytes; suppressing client spawn.");
-                    CleanupUnspawnedClientThings(thingList);
-                    return false;
+                    existingDescriptors.Add(EncodeExistingEntitySpawnDescriptor(
+                        t.thingIDNumber,
+                        existingOrigin.HolderRootId,
+                        existingOrigin.HolderPath,
+                        existingOrigin.DefName));
+                    existingToRestore.Add((t, existingOrigin));
                 }
-                xmls.Add(xml);
+                else
+                {
+                    newThings.Add(t);
+                }
             }
 
-            if (xmls.Count > 0)
+            // M1: Restore existing entities into their client containers BEFORE flushing tracked
+            // window diffs so ThingCompScribe never emits an empty-container wipe ahead of Mode 2.
+            for (int i = 0; i < existingToRestore.Count; i++)
+                TryRestoreClientContainerOrigin(existingToRestore[i].Thing, existingToRestore[i].Origin);
+
+            UniversalConfigDialogRelay.FlushTrackedWindowDiffs(_activeModWindow, advanceBaseline: true);
+            _capturedActionThisGuiFrame = true;
+
+            if (existingDescriptors.Count > 0)
             {
-                var batch = new WindowSpawnBatchPayload(
-                    0,
+                var existingBatch = new WindowSpawnBatchPayload(
+                    WindowSpawnModeExistingEntity,
                     dropCenter.x,
                     dropCenter.z,
                     0,
-                    openDelay,
-                    canInstaDropDuringInit,
-                    leaveSlag,
-                    canRoofPunch,
-                    forbid,
-                    allowFogged,
-                    faction?.loadID ?? -1,
                     0,
                     false,
-                    xmls);
-                if (TryEncodeWindowSpawnBatchPayload(batch, out string encoded))
+                    false,
+                    false,
+                    false,
+                    false,
+                    -1,
+                    (byte)WipeMode.Vanish,
+                    false,
+                    existingDescriptors);
+                if (TryEncodeWindowSpawnBatchPayload(existingBatch, out string existingEncoded))
                 {
                     ColonyStateSync.EmitStateAction(
                         isClient: true,
@@ -823,16 +1491,65 @@ public static class UniversalWindowSideEffectRelay
                         ColonyStateActionKind.ModGlobalComponentScribe,
                         0,
                         7,
-                        "DropThingsNear",
-                        encoded);
-                }
-                else
-                {
-                    Log.Warning("[RimStream.Commands] DropThingsNear failed bounded batch encoding; suppressing client spawn.");
+                        sourceLabel,
+                        existingEncoded);
                 }
             }
 
-            CleanupUnspawnedClientThings(thingList);
+            if (newThings.Count > 0)
+            {
+                var xmls = new List<string>(newThings.Count);
+                int totalBytes = 0;
+                for (int i = 0; i < newThings.Count; i++)
+                {
+                    if (!ThingScribeSerializer.TrySerializeThing(newThings[i], out string xml)) continue;
+                    totalBytes += Encoding.UTF8.GetByteCount(xml);
+                    if (totalBytes > MaxDropPodBatchXmlBytes)
+                    {
+                        Log.Warning($"[RimCoop.Commands] {sourceLabel} batch XML exceeded {MaxDropPodBatchXmlBytes} bytes; suppressing client spawn.");
+                        CleanupUnspawnedClientThings(newThings);
+                        return false;
+                    }
+                    xmls.Add(xml);
+                }
+
+                if (xmls.Count > 0)
+                {
+                    var batch = new WindowSpawnBatchPayload(
+                        WindowSpawnModeDropPod,
+                        dropCenter.x,
+                        dropCenter.z,
+                        0,
+                        openDelay,
+                        canInstaDropDuringInit,
+                        leaveSlag,
+                        canRoofPunch,
+                        forbid,
+                        allowFogged,
+                        faction?.loadID ?? -1,
+                        0,
+                        false,
+                        xmls);
+                    if (TryEncodeWindowSpawnBatchPayload(batch, out string encoded))
+                    {
+                        ColonyStateSync.EmitStateAction(
+                            isClient: true,
+                            map.uniqueID,
+                            ColonyStateActionKind.ModGlobalComponentScribe,
+                            0,
+                            7,
+                            sourceLabel,
+                            encoded);
+                    }
+                    else
+                    {
+                        Log.Warning($"[RimCoop.Commands] {sourceLabel} failed bounded batch encoding; suppressing client spawn.");
+                    }
+                }
+
+                CleanupUnspawnedClientThings(newThings);
+            }
+
             return false;
         }
         finally
@@ -866,7 +1583,8 @@ public static class UniversalWindowSideEffectRelay
             {
                 return true;
             }
-            CleanupUnspawnedClientThing(newThing);
+            if (!TryClassifyExistingHostEntityForSpawn(newThing, map, out _))
+                CleanupUnspawnedClientThing(newThing);
             __result = newThing;
             return false;
         }
@@ -878,6 +1596,24 @@ public static class UniversalWindowSideEffectRelay
             newThing.def == null || newThing.def.category == ThingCategory.Mote)
         {
             return true;
+        }
+
+        // M1 (ARCH-U20b): Existing registered Host entity (e.g. passenger ejected from a container/vehicle
+        // or WorldPawn) must never be serialized & cloned via ReassignFreshHostThingIds or destroyed on Client.
+        if (TryClassifyExistingHostEntityForSpawn(newThing, map, out var existingOrigin))
+        {
+            if (PendingExistingEntitySpawns.Count < MaxDropPodThingsPerBatch)
+            {
+                PendingExistingEntitySpawns.Add(new PendingExistingEntitySpawn(
+                    newThing, existingOrigin, loc, map, rot, wipeMode, forbidLeavings));
+            }
+            else
+            {
+                TryRestoreClientContainerOrigin(newThing, existingOrigin);
+            }
+            _capturedActionThisGuiFrame = true;
+            __result = newThing;
+            return false;
         }
 
         if (PendingWindowDirectSpawns.Count < MaxDropPodThingsPerBatch)
@@ -926,12 +1662,53 @@ public static class UniversalWindowSideEffectRelay
 
     private static void FlushPendingWindowDirectSpawns()
     {
-        if (PendingWindowDirectSpawns.Count == 0)
+        if (PendingWindowDirectSpawns.Count == 0 && PendingExistingEntitySpawns.Count == 0)
             return;
 
         _inDropPodCaptureDepth++;
         try
         {
+            for (int i = 0; i < PendingExistingEntitySpawns.Count; i++)
+            {
+                var p = PendingExistingEntitySpawns[i];
+                if (p.ExistingThing == null || p.ExistingThing.Destroyed || p.Map == null || p.ExistingThing.def == null)
+                    continue;
+
+                string descriptor = EncodeExistingEntitySpawnDescriptor(
+                    p.ExistingThing.thingIDNumber,
+                    p.Origin.HolderRootId,
+                    p.Origin.HolderPath,
+                    p.ExistingThing.def.defName ?? p.Origin.DefName);
+                var batch = new WindowSpawnBatchPayload(
+                    WindowSpawnModeExistingEntity,
+                    p.Loc.x,
+                    p.Loc.z,
+                    p.Rot.AsByte,
+                    0,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    -1,
+                    (byte)p.WipeMode,
+                    p.ForbidLeavings,
+                    new[] { descriptor });
+                if (TryEncodeWindowSpawnBatchPayload(batch, out string encoded))
+                {
+                    ColonyStateSync.EmitStateAction(
+                        isClient: true,
+                        p.Map.uniqueID,
+                        ColonyStateActionKind.ModGlobalComponentScribe,
+                        p.ExistingThing.thingIDNumber,
+                        7,
+                        p.ExistingThing.def.defName ?? "ExistingSpawn",
+                        encoded);
+                }
+
+                TryRestoreClientContainerOrigin(p.ExistingThing, p.Origin);
+            }
+
             for (int i = 0; i < PendingWindowDirectSpawns.Count; i++)
             {
                 var p = PendingWindowDirectSpawns[i];
@@ -942,7 +1719,7 @@ public static class UniversalWindowSideEffectRelay
                     Encoding.UTF8.GetByteCount(xml) <= MaxDropPodBatchXmlBytes)
                 {
                     var batch = new WindowSpawnBatchPayload(
-                        1,
+                        WindowSpawnModeDirectNew,
                         p.Loc.x,
                         p.Loc.z,
                         p.Rot.AsByte,
@@ -974,8 +1751,51 @@ public static class UniversalWindowSideEffectRelay
         }
         finally
         {
+            PendingExistingEntitySpawns.Clear();
             PendingWindowDirectSpawns.Clear();
             _inDropPodCaptureDepth--;
+        }
+    }
+
+    private static void TryRestoreClientContainerOrigin(Thing? thing, in ExistingEntityOrigin origin)
+    {
+        if (thing == null || origin.OriginOwner == null || thing.Spawned || thing.Destroyed || thing.holdingOwner != null)
+            return;
+        _restoringContainerOnClient = true;
+        try
+        {
+            origin.OriginOwner.TryAdd(thing, canMergeWithExistingStacks: false);
+        }
+        catch
+        {
+            // Best-effort container restoration until Host authoritative delta arrives.
+        }
+        finally
+        {
+            _restoringContainerOnClient = false;
+        }
+    }
+
+    private static void RestorePendingExistingEntityOrigins()
+    {
+        for (int i = 0; i < PendingExistingEntitySpawns.Count; i++)
+            TryRestoreClientContainerOrigin(PendingExistingEntitySpawns[i].ExistingThing, PendingExistingEntitySpawns[i].Origin);
+    }
+
+    private static void RestoreAndClearPendingExistingEntitySpawns()
+    {
+        RestorePendingExistingEntityOrigins();
+        PendingExistingEntitySpawns.Clear();
+    }
+
+    private static void CleanupUnspawnedClientThingsSafe(List<Thing> things, Map? map)
+    {
+        for (int i = 0; i < things.Count; i++)
+        {
+            if (!TryClassifyExistingHostEntityForSpawn(things[i], map, out var origin))
+                CleanupUnspawnedClientThing(things[i]);
+            else
+                TryRestoreClientContainerOrigin(things[i], origin);
         }
     }
 

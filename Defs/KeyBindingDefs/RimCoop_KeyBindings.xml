@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Defs>
+  <KeyBindingCategoryDef>
+    <defName>RimCoop_Controls</defName>
+    <label>RimCoop</label>
+    <description>Multiplayer controls for RimCoop.</description>
+  </KeyBindingCategoryDef>
+
+  <KeyBindingDef>
+    <defName>RimCoop_PlayerList</defName>
+    <category>RimCoop_Controls</category>
+    <label>show player list</label>
+    <defaultKeyCodeA>Backslash</defaultKeyCodeA>
+  </KeyBindingDef>
+
+  <KeyBindingDef>
+    <defName>RimCoop_ToggleChat</defName>
+    <category>RimCoop_Controls</category>
+    <label>open multiplayer chat</label>
+    <defaultKeyCodeA>Equals</defaultKeyCodeA>
+  </KeyBindingDef>
+
+  <KeyBindingDef>
+    <defName>RimCoop_MapPing</defName>
+    <category>RimCoop_Controls</category>
+    <label>ping map location (hold for ping compass)</label>
+    <defaultKeyCodeA>Minus</defaultKeyCodeA>
+  </KeyBindingDef>
+</Defs>

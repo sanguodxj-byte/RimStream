@@ -25,7 +25,7 @@ static void Assert(bool condition, string message)
     if (!condition) throw new InvalidOperationException("Assertion failed: " + message);
 }
 
-RunTest("UiBridgeTools_Contract_All34ToolsValid", () =>
+RunTest("UiBridgeTools_Contract_All52ToolsValid", () =>
 {
     var methods = typeof(RimUiTools).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly);
     var seenNames = new HashSet<string>(StringComparer.Ordinal);
@@ -50,8 +50,85 @@ RunTest("UiBridgeTools_Contract_All34ToolsValid", () =>
             $"Tool {attr.Name} must accept CancellationToken");
     }
 
-    Assert(toolCount == 34 && seenNames.Contains("rimui/discover_capabilities"), $"Expected 34 rimui/* tools, discovered {toolCount}");
+    Assert(toolCount == 52 &&
+           seenNames.Contains("rimui/discover_capabilities") &&
+           seenNames.Contains("rimui/get_chat") &&
+           seenNames.Contains("rimui/send_chat") &&
+           seenNames.Contains("rimui/virtual_cursor_move") &&
+           seenNames.Contains("rimui/virtual_cursor_click") &&
+           seenNames.Contains("rimui/virtual_cursor_drag") &&
+           seenNames.Contains("rimui/clear_virtual_cursor") &&
+           seenNames.Contains("rimui/send_map_ping") &&
+           seenNames.Contains("rimui/smooth_pan_camera") &&
+           seenNames.Contains("rimui/scan_map_region") &&
+           seenNames.Contains("rimui/find_clear_room_site") &&
+           seenNames.Contains("rimui/find_valid_placement") &&
+           seenNames.Contains("rimui/place_blueprint_checked") &&
+           seenNames.Contains("rimui/start_scenario_game") &&
+           seenNames.Contains("rimui/isekai_allocate_stats") &&
+           seenNames.Contains("rimui/mana_tree_and_learn") &&
+           seenNames.Contains("rimui/hotel_manage_and_inspect") &&
+           seenNames.Contains("rimui/find_hostile_or_wild_target") &&
+           seenNames.Contains("rimui/ep2_world_prep_and_encounter"),
+        $"Expected 52 rimui/* tools including chat, live presence and map planner suites, discovered {toolCount}");
     Console.WriteLine($"  Discovered {toolCount} rimui/* tools: {string.Join(", ", seenNames.OrderBy(s => s))}");
+});
+
+RunTest("MapPlanner_ResolveColonistPortraitLabel_UsesNickNotFirstName", () =>
+{
+    var p1 = (Verse.Pawn)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Verse.Pawn));
+    p1.Name = new Verse.NameTriple("艾米利亚", "Forsythia", "Forsyth");
+    string label1 = RimUiTools.ResolveColonistPortraitLabel(p1);
+    Assert(label1 == "Forsythia", $"Expected portrait nick 'Forsythia', got '{label1}' (must NOT use First name '艾米利亚')");
+
+    var p2 = (Verse.Pawn)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Verse.Pawn));
+    p2.Name = new Verse.NameTriple("卢卡斯", "二十一点", "韦克菲尔德");
+    string label2 = RimUiTools.ResolveColonistPortraitLabel(p2);
+    Assert(label2 == "二十一点", $"Expected portrait nick '二十一点', got '{label2}'");
+
+    var p3 = (Verse.Pawn)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Verse.Pawn));
+    p3.Name = new Verse.NameSingle("查兹");
+    string label3 = RimUiTools.ResolveColonistPortraitLabel(p3);
+    Assert(label3 == "查兹", $"Expected single portrait label '查兹', got '{label3}'");
+});
+
+RunTest("MapPlanner_ComputeRoomLayout_And_FootprintConflictGuards", () =>
+{
+    var layout = RimUiTools.ComputeRoomLayout(100, 100, 9, 7);
+    Assert(layout.Interior.minX == 101 && layout.Interior.maxX == 107 &&
+           layout.Interior.minZ == 101 && layout.Interior.maxZ == 105 &&
+           layout.Interior.Width == 7 && layout.Interior.Height == 5,
+        $"Expected 7x5 interior (101..107, 101..105), got {layout.Interior}");
+    Assert(layout.DoorCell == new Verse.IntVec3(104, 0, 100), $"Unexpected door cell {layout.DoorCell}");
+    Assert(layout.DoorInsideCell == new Verse.IntVec3(104, 0, 101), $"Unexpected doorInside {layout.DoorInsideCell}");
+    Assert(layout.DoorOutsideCell == new Verse.IntVec3(104, 0, 99), $"Unexpected doorOutside {layout.DoorOutsideCell}");
+
+    // Ensure wall segments cover every perimeter cell except the door, with zero overlaps
+    var seenWall = new HashSet<(int, int)>();
+    foreach (var seg in layout.WallSegments)
+    {
+        for (int dx = 0; dx < seg.Width; dx++)
+        for (int dz = 0; dz < seg.Height; dz++)
+        {
+            int wx = seg.X + dx, wz = seg.Z + dz;
+            Assert(!(wx == layout.DoorCell.x && wz == layout.DoorCell.z), "Wall segment must not overlap door cell");
+            Assert(seenWall.Add((wx, wz)), $"Duplicate wall cell ({wx},{wz})");
+        }
+    }
+    Assert(seenWall.Count == 2 * (9 + 7) - 4 - 1, $"Expected 27 unique wall cells for 9x7 room minus door, got {seenWall.Count}");
+
+    // Verify footprint conflict guard rejects wall overlap, existing bench overlap, and doorway clearance block
+    var blocked = new HashSet<(int, int)>(seenWall) { (104, 100), (105, 102), (106, 102), (107, 102) };
+    var doorClear = new HashSet<(int, int)> { (104, 101) };
+    // Overlaps existing bench at (105..107, 102)
+    Assert(RimUiTools.HasFootprintConflict(Verse.CellRect.FromLimits(105, 101, 107, 102), null, blocked, doorClear, layout.Interior),
+        "Must reject blueprint overlapping existing building");
+    // Overlaps doorway clearance tile (104, 101)
+    Assert(RimUiTools.HasFootprintConflict(Verse.CellRect.FromLimits(103, 101, 104, 102), null, blocked, doorClear, layout.Interior),
+        "Must reject furniture blocking doorway clearance cell");
+    // Clean spot inside room left half (101..103, 104..105) with interaction cell (102, 103)
+    Assert(!RimUiTools.HasFootprintConflict(Verse.CellRect.FromLimits(101, 104, 103, 105), new[] { new Verse.IntVec3(102, 0, 103) }, blocked, doorClear, layout.Interior),
+        "Clean interior footprint with open interaction cell must pass");
 });
 
 RunTest("UiBridgeTools_Reflection_AllRimWorld17BindingsPresent", () =>
@@ -204,6 +281,30 @@ RunTest("WorldRoutePlanner_AcceptReopensDetachedFormCaravanDialogOnce", () =>
     bool duplicate = RimUiTools.ReopenFormCaravanDialogAfterRouteChoice(ws, formDlg, _ => addCalls++);
     Assert(!duplicate && addCalls == 1,
         "ReopenFormCaravanDialogAfterRouteChoice must not re-add an already open Dialog_FormCaravan");
+});
+
+RunTest("EngineLogMonitor_AggregatesRepeatingWarningsAndErrors", () =>
+{
+    EngineLogMonitor.Reset();
+    for (int i = 0; i < 25; i++)
+        EngineLogMonitor.Record("Warning", "null texture passed to GUI.DrawTexture", "at Sandy_Detailed_RPG_GearTab.FillTab()");
+    EngineLogMonitor.Record("Error", "Sample engine error", "at Test.Run()");
+
+    var snap = EngineLogMonitor.Snapshot();
+    Assert(snap.Count == 2, $"Expected 2 unique engine log entries, got {snap.Count}");
+    var warn = snap.First(e => e.Type == "Warning");
+    var err = snap.First(e => e.Type == "Error");
+    Assert(warn.Repeats == 25 && warn.Text.Contains("GUI.DrawTexture"),
+        $"Expected 25 warning repeats, got {warn.Repeats}");
+    Assert(err.Repeats == 1 && err.Text == "Sample engine error",
+        $"Expected 1 error repeat, got {err.Repeats}");
+    EngineLogMonitor.Reset();
+});
+
+RunTest("LivePresence_PulseAutoCoopCursorMap_SafeNoOpWhenNotInSession", () =>
+{
+    Assert(!RimUiTools.PulseAutoCoopCursorMap(0, 10.5f, 20.5f, "TestAction", isRightClick: false),
+        "Auto coop cursor pulse must safely return false when not in an active multiplayer session");
 });
 
 Console.WriteLine($"UiBridgeToolsChecks summary: {passed} passed, {failed} failed.");

@@ -1,4 +1,4 @@
-using RimStream.Gameplay;
+using RimCoop.Gameplay;
 
 internal static class Checks
 {
@@ -56,6 +56,7 @@ internal static class Checks
         Expect(builds == 1 && retry.Disposition == ReceiptDisposition.Replayed && retry.Effect == first.Effect,
             "retry returns the original blueprint ID without placing another wall");
         await SessionChecks.Run(Expect);
+        MultiColonyAutonomyChecks.Run(Expect);
         Console.WriteLine($"{passed} checks passed");
     }
 }

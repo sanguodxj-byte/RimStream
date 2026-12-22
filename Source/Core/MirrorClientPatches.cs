@@ -1,14 +1,16 @@
+using System.Diagnostics;
 using HarmonyLib;
-using RimStream.Commands;
-using RimStream.Mirror;
-using RimStream.Sync;
-using RimStream.UI;
+using LudeonTK;
+using RimCoop.Commands;
+using RimCoop.Mirror;
+using RimCoop.Sync;
+using RimCoop.UI;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 using Verse.AI;
 
-namespace RimStream.Core;
+namespace RimCoop.Core;
 
 /// <summary>
 /// Applies Harmony patches that lock down local simulation side effects ONLY on a genuinely loaded
@@ -18,10 +20,22 @@ namespace RimStream.Core;
 public static class MirrorClientPatches
 {
     internal const int MaxConsecutiveMirrorUpdateFaults = 3;
+    private const double SlowMirrorComponentThresholdMs = 4.0;
+    private const long SlowMirrorComponentLogThrottleMs = 5000;
 
     private static readonly Dictionary<Type, int> MirrorUpdateFaultCounts = new();
     private static readonly HashSet<Type> FaultedMirrorUpdateTypes = new();
+    private static readonly Dictionary<Type, int> MirrorOnGuiFaultCounts = new();
+    private static readonly HashSet<Type> FaultedMirrorOnGuiTypes = new();
+    private static readonly Dictionary<Type, long> LastSlowMirrorUpdateLogTicks = new();
+    private static readonly Dictionary<Type, long> LastSlowMirrorOnGuiLogTicks = new();
     private static int _mirrorModComponentUpdateDepth;
+    private static int _suppressMirrorSignalDepth;
+    [ThreadStatic]
+    private static bool _finalizeInitSuppressedSignals;
+    private static System.Reflection.FieldInfo? _giddyUpIsMountedField;
+    private static System.Reflection.MethodInfo? _giddyUpGetExtendedPawnDataMethod;
+    private static System.Reflection.PropertyInfo? _giddyUpMountProperty;
 
     /// <summary>
     /// True while a non-core Mod's GameComponent/MapComponent/WorldComponent Update() is executing
@@ -29,6 +43,14 @@ public static class MirrorClientPatches
     /// world mutations without forwarding duplicates to the authoritative Host.
     /// </summary>
     public static bool IsRunningMirrorModComponentUpdate => _mirrorModComponentUpdateDepth > 0;
+
+    internal static void BeginSuppressMirrorSignals() => _suppressMirrorSignalDepth++;
+
+    internal static void EndSuppressMirrorSignals()
+    {
+        if (_suppressMirrorSignalDepth > 0)
+            _suppressMirrorSignalDepth--;
+    }
 
     public static void ApplyAll(Harmony harmony)
     {
@@ -60,6 +82,32 @@ public static class MirrorClientPatches
                 prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockOnMirrorUnlessRemote_Prefix)) { priority = Priority.First });
         }
 
+        // Mirror Clients receive authoritative BattleLog entries via WorldReferenceBatch / snapshots;
+        // block unilateral local BattleLog.Add calls (e.g. client melee animation mods) so Client's stale
+        // UniqueIDsManager.nextBattleID never allocates a duplicate Battle_<id> that collides with Host.
+        var battleLogAdd = AccessTools.DeclaredMethod(typeof(BattleLog), nameof(BattleLog.Add), new[] { typeof(LogEntry) });
+        if (battleLogAdd != null)
+        {
+            harmony.Patch(
+                battleLogAdd,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockOnMirrorUnlessRemote_Prefix)) { priority = Priority.First });
+        }
+
+        // Suppress third-party mod terrain-change hooks (e.g. FishTraps.HarmonyPatches.TerrainChangePatch)
+        // from dispatching local SignalManager.SendSignal into uninitialized mirror Lords during grid apply.
+        var sendSignal = AccessTools.DeclaredMethod(typeof(SignalManager), nameof(SignalManager.SendSignal), new[] { typeof(Signal) });
+        if (sendSignal != null)
+        {
+            harmony.Patch(
+                sendSignal,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(SuppressMirrorSignals_Prefix)) { priority = Priority.First });
+        }
+
+        // LoadedGame and BackCompatibility can independently populate missing factions.
+        // Both overloads converge here, before any IDs, leaders or settlements are allocated.
+        PatchFactionGeneration(harmony);
+        MirrorDesignatorGuard.Install(harmony);
+
         // 4. Selectively run non-core Mod GameComponent/MapComponent/WorldComponent Update()
         // on ready Mirror Clients (PLAY-06) so Mod HUDs, hotkeys, and visual overlays remain active
         // while keeping vanilla core simulation updates blocked and isolating faulted Mod components.
@@ -69,6 +117,15 @@ public static class MirrorClientPatches
             nameof(MapComponentUtility_MapComponentUpdate_Prefix));
         PatchPrefix(harmony, typeof(WorldComponentUtility), nameof(WorldComponentUtility.WorldComponentUpdate),
             nameof(WorldComponentUtility_WorldComponentUpdate_Prefix));
+
+        // 4b. M5: Wrap GameComponentOnGUI / MapComponentOnGUI / WorldComponentOnGUI with the same
+        // 3-fault consecutive circuit breaker on Mirror Clients so no third-party OnGUI can crash or spam Client.
+        PatchPrefix(harmony, typeof(GameComponentUtility), nameof(GameComponentUtility.GameComponentOnGUI),
+            nameof(GameComponentUtility_GameComponentOnGUI_Prefix));
+        PatchPrefix(harmony, typeof(MapComponentUtility), nameof(MapComponentUtility.MapComponentOnGUI),
+            nameof(MapComponentUtility_MapComponentOnGUI_Prefix));
+        PatchPrefix(harmony, typeof(WorldComponentUtility), nameof(WorldComponentUtility.WorldComponentOnGUI),
+            nameof(WorldComponentUtility_WorldComponentOnGUI_Prefix));
 
         // 5. Redirect GenFilePaths.FilePathForSavedGame for isolated mirror snapshot temp loading
         var filePathForSavedGame = AccessTools.Method(typeof(GenFilePaths), nameof(GenFilePaths.FilePathForSavedGame), new[] { typeof(string) });
@@ -83,9 +140,23 @@ public static class MirrorClientPatches
         PatchPrefix(harmony, typeof(PermadeathModeUtility), nameof(PermadeathModeUtility.CheckUpdatePermadeathModeUniqueNameOnGameLoad),
             nameof(BlockDuringMirrorLoad_Prefix));
 
-        // Also cover the vanilla permadeath Save and Quit path and manual save menu.
+        // Also cover the vanilla permadeath Save and Quit path, manual save menu, and direct SaveGame() calls (M1).
         harmony.Patch(AccessTools.PropertyGetter(typeof(GameDataSaveLoader), nameof(GameDataSaveLoader.SavingIsTemporarilyDisabled)),
             prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(SavingDisabled_Prefix)));
+        var saveGame = AccessTools.DeclaredMethod(typeof(GameDataSaveLoader), nameof(GameDataSaveLoader.SaveGame), new[] { typeof(string) });
+        if (saveGame != null)
+        {
+            harmony.Patch(saveGame,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockSaveGameOnMirror_Prefix)) { priority = Priority.First });
+        }
+
+        // M1: Clear world-mutating LudeonTK.DebugTools.curTool on Mirror Clients (leaving read-only curMeasureTool intact).
+        var debugToolsOnGui = AccessTools.DeclaredMethod(typeof(DebugTools), nameof(DebugTools.DebugToolsOnGUI), Type.EmptyTypes);
+        if (debugToolsOnGui != null)
+        {
+            harmony.Patch(debugToolsOnGui,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(DebugTools_DebugToolsOnGUI_Prefix)) { priority = Priority.First });
+        }
 
         // 7. Bind mirror identity to the loaded Game, prune degraded nulls, and clean up temp file in 1 unified Game.FinalizeInit patch
         var finalizeInit = AccessTools.Method(typeof(Game), nameof(Game.FinalizeInit));
@@ -116,9 +187,16 @@ public static class MirrorClientPatches
                 postfix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(Root_OnGUI_Postfix)));
         }
 
-        // 9. PLAY-09: Suppress local gameplay side effects while driving non-core Mod visual
-        // render-node ThingComp.CompTick() on Mirror Clients (damage, destruction, filth, jobs).
+        var windowStackOnGui = AccessTools.DeclaredMethod(typeof(WindowStack), nameof(WindowStack.WindowStackOnGUI));
+        if (windowStackOnGui != null)
+        {
+            harmony.Patch(
+                windowStackOnGui,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(WindowStack_WindowStackOnGUI_Prefix)));
+        }
+        // 9. Keep mirror visual callbacks isolated from damage, destruction, filth and jobs.
         ApplyVisualCompTickSideEffectGuards(harmony);
+        ApplyGiddyUpMirrorNullMountGuard(harmony);
 
         // 10. Wire M2 mirror bootstrap, tolerant asymmetric Scribe guards, M3 sync, & M4 UI/command bridge
         MirrorWorldBootstrap.Initialize();
@@ -139,9 +217,18 @@ public static class MirrorClientPatches
 
     internal static bool ShouldRunMirrorComponentUpdate(Type? compType)
     {
-        if (compType == null) return false;
-        if (FaultedMirrorUpdateTypes.Contains(compType)) return false;
-        return ThingScribeSerializer.IsNonCoreModType(compType);
+        if (compType == null || !ThingScribeSerializer.IsNonCoreModType(compType)) return false;
+        if (!(UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true))
+            return !FaultedMirrorUpdateTypes.Contains(compType);
+        var decision = FeatureFaultRegistry.Shared.Evaluate(ComponentFaultKey(compType, "ComponentUpdate"),
+            Environment.TickCount64, FeatureFaultOperation.ReadOnlyOrLocal, out _);
+        if (decision == FeatureIsolationAction.Paused) return false;
+        if (decision == FeatureIsolationAction.ProbeAllowed)
+        {
+            FaultedMirrorUpdateTypes.Remove(compType);
+            MirrorUpdateFaultCounts.Remove(compType);
+        }
+        return !FaultedMirrorUpdateTypes.Contains(compType) || decision == FeatureIsolationAction.ProbeAllowed;
     }
 
     internal static bool IsMirrorComponentUpdateFaulted(Type compType)
@@ -177,15 +264,38 @@ public static class MirrorClientPatches
         {
             harmony.Patch(
                 destroy,
-                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockSideEffectDuringVisualCompTick_Prefix)) { priority = Priority.First });
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockDestroyDuringMirrorVisualOrModUpdate_Prefix)) { priority = Priority.First });
         }
 
-        var kill = AccessTools.Method(typeof(Thing), nameof(Thing.Kill), new[] { typeof(DamageInfo?), typeof(Hediff) });
+        var kill = AccessTools.DeclaredMethod(typeof(Thing), nameof(Thing.Kill), new[] { typeof(DamageInfo?), typeof(Hediff) });
         if (kill != null)
         {
             harmony.Patch(
                 kill,
-                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockSideEffectDuringVisualCompTick_Prefix)) { priority = Priority.First });
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockKillOnMirror_Prefix)) { priority = Priority.First });
+        }
+
+        // Pawn overrides Thing.Kill without delegating to Thing.Kill before running 20+ mod prefixes and spawning a corpse;
+        // patch Pawn.Kill directly at Priority.First so Mirror Clients never execute local deaths or phantom corpses.
+        var pawnKill = AccessTools.DeclaredMethod(typeof(Pawn), nameof(Pawn.Kill), new[] { typeof(DamageInfo?), typeof(Hediff) });
+        if (pawnKill != null)
+        {
+            harmony.Patch(
+                pawnKill,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockKillOnMirror_Prefix)) { priority = Priority.First });
+        }
+
+        // Block local Hediff/downed mutations during Mirror Client visual/mod component ticks
+        // (e.g., animation event workers adding shock/downed hediffs that call MakeDowned -> ClearMind -> VerifyReservations).
+        var addHediff = AccessTools.DeclaredMethod(
+            typeof(Pawn_HealthTracker),
+            nameof(Pawn_HealthTracker.AddHediff),
+            new[] { typeof(Hediff), typeof(BodyPartRecord), typeof(DamageInfo?), typeof(DamageWorker.DamageResult) });
+        if (addHediff != null)
+        {
+            harmony.Patch(
+                addHediff,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockDestroyDuringMirrorVisualOrModUpdate_Prefix)) { priority = Priority.First });
         }
 
         // Single private core FilthMaker.TryMakeFilth sink (all 5 public overloads route here: 5 -> 1 patch)
@@ -239,14 +349,50 @@ public static class MirrorClientPatches
             MirrorSyncRuntime.IsApplyingRemote);
     }
 
-    private static bool BlockSideEffectDuringVisualCompTick_Prefix()
+    internal static bool ShouldBlockMirrorDamageOrKill(
+        bool isRunningVisualCompTick,
+        bool isRunningModComponentUpdate,
+        bool isMirrorLoading,
+        bool isCurrentGameMirror,
+        bool isApplyingRemote)
     {
-        return !ClientAnimationDriver.IsRunningMirrorVisualCompTick;
+        return (isRunningVisualCompTick || isRunningModComponentUpdate || isMirrorLoading || isCurrentGameMirror) && !isApplyingRemote;
+    }
+
+    internal static bool ShouldBlockMirrorDestroy(
+        bool isRunningVisualCompTick,
+        bool isRunningModComponentUpdate,
+        bool isApplyingRemote)
+    {
+        return (isRunningVisualCompTick || isRunningModComponentUpdate) && !isApplyingRemote;
+    }
+
+    private static bool BlockDestroyDuringMirrorVisualOrModUpdate_Prefix()
+    {
+        return !ShouldBlockMirrorDestroy(
+            ClientAnimationDriver.IsRunningMirrorVisualCompTick,
+            IsRunningMirrorModComponentUpdate,
+            MirrorSyncRuntime.IsApplyingRemote);
+    }
+
+    private static bool BlockKillOnMirror_Prefix()
+    {
+        return !ShouldBlockMirrorDamageOrKill(
+            ClientAnimationDriver.IsRunningMirrorVisualCompTick,
+            IsRunningMirrorModComponentUpdate,
+            MirrorWorldBootstrap.IsMirrorWorldLoading,
+            MirrorWorldBootstrap.IsCurrentGameMirror,
+            MirrorSyncRuntime.IsApplyingRemote);
     }
 
     private static bool BlockTakeDamageDuringVisualCompTick_Prefix(ref DamageWorker.DamageResult __result)
     {
-        if (!ClientAnimationDriver.IsRunningMirrorVisualCompTick)
+        if (!ShouldBlockMirrorDamageOrKill(
+                ClientAnimationDriver.IsRunningMirrorVisualCompTick,
+                IsRunningMirrorModComponentUpdate,
+                MirrorWorldBootstrap.IsMirrorWorldLoading,
+                MirrorWorldBootstrap.IsCurrentGameMirror,
+                MirrorSyncRuntime.IsApplyingRemote))
             return true;
 
         __result = new DamageWorker.DamageResult();
@@ -256,7 +402,12 @@ public static class MirrorClientPatches
     private static bool BlockFilthWithOutDuringVisualCompTick_Prefix(ref bool __result, out Filth? outFilth)
     {
         outFilth = null;
-        if (!ClientAnimationDriver.IsRunningMirrorVisualCompTick)
+        if (!ShouldBlockMirrorDamageOrKill(
+                ClientAnimationDriver.IsRunningMirrorVisualCompTick,
+                IsRunningMirrorModComponentUpdate,
+                MirrorWorldBootstrap.IsMirrorWorldLoading,
+                MirrorWorldBootstrap.IsCurrentGameMirror,
+                MirrorSyncRuntime.IsApplyingRemote))
             return true;
 
         __result = false;
@@ -271,6 +422,39 @@ public static class MirrorClientPatches
         return (isMirrorLoading || isCurrentGameMirror) && !isApplyingRemote;
     }
 
+    internal static bool ShouldBlockMirrorLeaderGeneration(bool isMirrorLoading, bool isCurrentGameMirror)
+    {
+        return isMirrorLoading || isCurrentGameMirror;
+    }
+
+    internal static void PatchFactionGeneration(Harmony harmony)
+    {
+        var generate = AccessTools.DeclaredMethod(typeof(FactionGenerator),
+            nameof(FactionGenerator.CreateFactionAndAddToManager), new[] { typeof(PlanetLayer), typeof(FactionDef) });
+        if (generate != null)
+            harmony.Patch(generate, prefix: new HarmonyMethod(typeof(MirrorClientPatches),
+                nameof(BlockOnMirrorUnlessRemote_Prefix)) { priority = Priority.First });
+
+        var generateLeader = AccessTools.DeclaredMethod(typeof(Faction),
+            nameof(Faction.TryGenerateNewLeader), Type.EmptyTypes);
+        if (generateLeader != null)
+            harmony.Patch(generateLeader, prefix: new HarmonyMethod(typeof(MirrorClientPatches),
+                nameof(BlockFactionLeaderGenerationOnMirror_Prefix)) { priority = Priority.First });
+    }
+
+    private static bool BlockFactionLeaderGenerationOnMirror_Prefix(ref bool __result)
+    {
+        if (!ShouldBlockMirrorLeaderGeneration(
+                MirrorWorldBootstrap.IsMirrorWorldLoading,
+                MirrorWorldBootstrap.IsCurrentGameMirror))
+        {
+            return true;
+        }
+
+        __result = false;
+        return false;
+    }
+
     private static bool BlockOnMirrorUnlessRemote_Prefix()
     {
         return !ShouldBlockMirrorMutationUnlessRemote(
@@ -281,8 +465,138 @@ public static class MirrorClientPatches
 
     internal static void ResetMirrorModUpdateFaults()
     {
+        if (RimCoopSession.IsHost)
+        {
+            FeatureFaultRegistry.Shared.Reset();
+        }
+        else if (MirrorWorldBootstrap.IsMirrorWorldLoading)
+        {
+            Commands.Task3Session.SuspendClientForResume();
+            FeatureFaultRegistry.Shared.Reset();
+            UI.FeatureFaultOverlay.Clear();
+        }
+        else
+        {
+            Commands.Task3Session.ResetClient();
+        }
         MirrorUpdateFaultCounts.Clear();
         FaultedMirrorUpdateTypes.Clear();
+        MirrorOnGuiFaultCounts.Clear();
+        FaultedMirrorOnGuiTypes.Clear();
+        LastSlowMirrorUpdateLogTicks.Clear();
+        LastSlowMirrorOnGuiLogTicks.Clear();
+    }
+
+    private static void LogIfSlowMirrorComponent(Type compType, string phase, long startTs, Dictionary<Type, long> lastLogTicks)
+    {
+        double elapsedMs = (Stopwatch.GetTimestamp() - startTs) * 1000.0 / Stopwatch.Frequency;
+        if (elapsedMs <= SlowMirrorComponentThresholdMs)
+            return;
+
+        long nowMs = Environment.TickCount64;
+        if (!lastLogTicks.TryGetValue(compType, out long lastMs) || nowMs - lastMs >= SlowMirrorComponentLogThrottleMs)
+        {
+            lastLogTicks[compType] = nowMs;
+            Log.Message($"[RimCoop.Perf] Slow Mirror {phase} comp={compType.FullName} elapsed={elapsedMs:F2}ms");
+        }
+    }
+
+    internal static Action<Type, string>? TestModeComponentFaultHook;
+
+    internal static bool ShouldRunMirrorComponentOnGui(Type? compType)
+    {
+        if (compType == null) return false;
+        if (!(UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true))
+            return !FaultedMirrorOnGuiTypes.Contains(compType);
+        var decision = FeatureFaultRegistry.Shared.Evaluate(ComponentFaultKey(compType, "ComponentOnGUI"),
+            Environment.TickCount64, FeatureFaultOperation.ReadOnlyOrLocal, out _);
+        if (decision == FeatureIsolationAction.Paused) return false;
+        if (decision == FeatureIsolationAction.ProbeAllowed)
+        {
+            FaultedMirrorOnGuiTypes.Remove(compType);
+            MirrorOnGuiFaultCounts.Remove(compType);
+        }
+        return !FaultedMirrorOnGuiTypes.Contains(compType);
+    }
+
+    internal static bool IsMirrorComponentOnGuiFaulted(Type compType)
+    {
+        return FaultedMirrorOnGuiTypes.Contains(compType);
+    }
+
+    internal static bool RunMirrorComponentOnGuiSafely(Type compType, Action onGuiAction)
+    {
+        return RunMirrorComponentOnGuiSafely(compType, onGuiAction, static a => a());
+    }
+
+    internal static bool RunMirrorComponentOnGuiSafely<TTarget>(
+        Type compType,
+        TTarget target,
+        Action<TTarget> staticInvoker)
+    {
+        if (!MirrorUpdatePolicy.ShouldExecute(compType, ComponentEntryKind.OnGui) || !ShouldRunMirrorComponentOnGui(compType))
+            return false;
+
+        var faultKey = ComponentFaultKey(compType, "ComponentOnGUI");
+        bool wasProbe = FeatureFaultRegistry.Shared.IsProbeInFlight(faultKey);
+        long startTs = Stopwatch.GetTimestamp();
+        try
+        {
+            TestModeComponentFaultHook?.Invoke(compType, "ComponentOnGUI");
+            staticInvoker(target);
+            bool hadLocalFaults = MirrorOnGuiFaultCounts.Remove(compType);
+            if (wasProbe || hadLocalFaults)
+                FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, true, Environment.TickCount64);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            long nowMs = Environment.TickCount64;
+            if (wasProbe)
+            {
+                FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, false, nowMs, ex.GetType().Name + ": " + ex.Message);
+                MirrorOnGuiFaultCounts[compType] = MaxConsecutiveMirrorUpdateFaults;
+                FaultedMirrorOnGuiTypes.Add(compType);
+            }
+            else
+            {
+                FeatureFaultRegistry.Shared.ReportFailure(faultKey, ex.GetType().Name + ": " + ex.Message, nowMs, FeatureFaultOperation.ReadOnlyOrLocal);
+                MirrorOnGuiFaultCounts.TryGetValue(compType, out int count);
+                count++;
+                MirrorOnGuiFaultCounts[compType] = count;
+                if (count >= MaxConsecutiveMirrorUpdateFaults)
+                {
+                    FaultedMirrorOnGuiTypes.Add(compType);
+                    Log.Warning($"[RimCoop.Mirror] Disabled Mirror Client component OnGUI for '{compType.FullName}' after {count} consecutive faults: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            LogIfSlowMirrorComponent(compType, "OnGUI", startTs, LastSlowMirrorOnGuiLogTicks);
+        }
+    }
+
+    private static FeatureFaultKey ComponentFaultKey(Type compType, string capability) => new(
+        RimCoopSession.HostEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        RimCoopSession.IsHost ? FeatureFaultRole.Host : FeatureFaultRole.Client,
+        compType.Assembly.GetName().Name ?? "unknown", compType.FullName ?? compType.Name, capability, "mirror-ui");
+
+    private static bool EvaluateComponentProbe(Type compType, string capability) =>
+        FeatureFaultRegistry.Shared.Evaluate(ComponentFaultKey(compType, capability), Environment.TickCount64,
+            FeatureFaultOperation.ReadOnlyOrLocal, out _) == FeatureIsolationAction.ProbeAllowed;
+
+    private static void ReportComponentProbeSuccess(Type compType, string capability) =>
+        FeatureFaultRegistry.Shared.ReportProbeResult(ComponentFaultKey(compType, capability), true, Environment.TickCount64);
+
+    private static void ReportComponentFailure(Type compType, string capability, Exception ex)
+    {
+        var key = ComponentFaultKey(compType, capability);
+        long nowMs = Environment.TickCount64;
+        FeatureFaultRegistry.Shared.ReportFailure(key, ex.GetType().Name + ": " + ex.Message, nowMs, FeatureFaultOperation.ReadOnlyOrLocal);
+        if (FaultedMirrorUpdateTypes.Contains(compType) || FaultedMirrorOnGuiTypes.Contains(compType))
+            FeatureFaultRegistry.Shared.ReportProbeResult(key, false, nowMs, ex.GetType().Name);
     }
 
     internal static bool RunMirrorModComponentUpdateSafely(Type compType, Action updateAction)
@@ -295,30 +609,48 @@ public static class MirrorClientPatches
         TTarget target,
         Action<TTarget> staticInvoker)
     {
-        if (!ShouldRunMirrorComponentUpdate(compType))
+        if (!MirrorUpdatePolicy.ShouldExecute(compType, ComponentEntryKind.Update) || !ShouldRunMirrorComponentUpdate(compType))
             return false;
 
+        var faultKey = ComponentFaultKey(compType, "ComponentUpdate");
+        bool wasProbe = FeatureFaultRegistry.Shared.IsProbeInFlight(faultKey);
         _mirrorModComponentUpdateDepth++;
+        long startTs = Stopwatch.GetTimestamp();
         try
         {
+            TestModeComponentFaultHook?.Invoke(compType, "ComponentUpdate");
             staticInvoker(target);
-            MirrorUpdateFaultCounts.Remove(compType);
+            bool hadLocalFaults = MirrorUpdateFaultCounts.Remove(compType);
+            if (wasProbe || hadLocalFaults)
+                FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, true, Environment.TickCount64);
             return true;
         }
         catch (Exception ex)
         {
-            MirrorUpdateFaultCounts.TryGetValue(compType, out int count);
-            count++;
-            MirrorUpdateFaultCounts[compType] = count;
-            if (count >= MaxConsecutiveMirrorUpdateFaults)
+            long nowMs = Environment.TickCount64;
+            if (wasProbe)
             {
+                FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, false, nowMs, ex.GetType().Name + ": " + ex.Message);
+                MirrorUpdateFaultCounts[compType] = MaxConsecutiveMirrorUpdateFaults;
                 FaultedMirrorUpdateTypes.Add(compType);
-                Log.Warning($"[RimStream.Mirror] Disabled Mirror Client component update for '{compType.FullName}' after {count} consecutive faults: {ex.GetType().Name}: {ex.Message}");
+            }
+            else
+            {
+                FeatureFaultRegistry.Shared.ReportFailure(faultKey, ex.GetType().Name + ": " + ex.Message, nowMs, FeatureFaultOperation.ReadOnlyOrLocal);
+                MirrorUpdateFaultCounts.TryGetValue(compType, out int count);
+                count++;
+                MirrorUpdateFaultCounts[compType] = count;
+                if (count >= MaxConsecutiveMirrorUpdateFaults)
+                {
+                    FaultedMirrorUpdateTypes.Add(compType);
+                    Log.Warning($"[RimCoop.Mirror] Disabled Mirror Client component update for '{compType.FullName}' after {count} consecutive faults: {ex.GetType().Name}: {ex.Message}");
+                }
             }
             return false;
         }
         finally
         {
+            LogIfSlowMirrorComponent(compType, "Update", startTs, LastSlowMirrorUpdateLogTicks);
             _mirrorModComponentUpdateDepth--;
         }
     }
@@ -338,8 +670,7 @@ public static class MirrorClientPatches
                 var comp = components[i];
                 if (comp == null) continue;
                 var compType = comp.GetType();
-                if (!ShouldRunMirrorComponentUpdate(compType)) continue;
-                RunMirrorModComponentUpdateSafely(compType, comp, static c => c.GameComponentUpdate());
+                RunMirrorModComponentUpdateSafely(compType, comp, static c => MapDrawRelay.GameUpdate(c));
             }
         }
         return false;
@@ -360,8 +691,7 @@ public static class MirrorClientPatches
                 var comp = components[i];
                 if (comp == null) continue;
                 var compType = comp.GetType();
-                if (!ShouldRunMirrorComponentUpdate(compType)) continue;
-                RunMirrorModComponentUpdateSafely(compType, comp, static c => c.MapComponentUpdate());
+                RunMirrorModComponentUpdateSafely(compType, comp, static c => MapDrawRelay.Update(c));
             }
         }
         return false;
@@ -382,11 +712,126 @@ public static class MirrorClientPatches
                 var comp = components[i];
                 if (comp == null) continue;
                 var compType = comp.GetType();
-                if (!ShouldRunMirrorComponentUpdate(compType)) continue;
                 RunMirrorModComponentUpdateSafely(compType, comp, static c => c.WorldComponentUpdate());
             }
         }
         return false;
+    }
+
+    private static bool GameComponentUtility_GameComponentOnGUI_Prefix()
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady)
+            return false;
+
+        var components = Current.Game?.components;
+        if (components != null)
+        {
+            for (int i = 0; i < components.Count; i++)
+            {
+                var comp = components[i];
+                if (comp == null) continue;
+                RunMirrorComponentOnGuiSafely(comp.GetType(), comp, static c => c.GameComponentOnGUI());
+            }
+        }
+        return false;
+    }
+
+    private static bool MapComponentUtility_MapComponentOnGUI_Prefix(Map map)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady || map == null)
+            return false;
+
+        var components = map.components;
+        if (components != null)
+        {
+            for (int i = 0; i < components.Count; i++)
+            {
+                var comp = components[i];
+                if (comp == null) continue;
+                RunMirrorComponentOnGuiSafely(comp.GetType(), comp, static c => c.MapComponentOnGUI());
+            }
+        }
+        return false;
+    }
+
+    private static bool WorldComponentUtility_WorldComponentOnGUI_Prefix(World? world)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady)
+            return false;
+
+        var components = (world ?? Find.World)?.components;
+        if (components != null)
+        {
+            for (int i = 0; i < components.Count; i++)
+            {
+                var comp = components[i];
+                if (comp == null) continue;
+                RunMirrorComponentOnGuiSafely(comp.GetType(), comp, static c => c.WorldComponentOnGUI());
+            }
+        }
+        return false;
+    }
+
+    internal static bool ShouldBlockSaveGameOnMirror(bool isMirrorLoading, bool isCurrentGameMirror) =>
+        isMirrorLoading || isCurrentGameMirror;
+
+    private static bool BlockSaveGameOnMirror_Prefix()
+    {
+        if (!ShouldBlockSaveGameOnMirror(MirrorWorldBootstrap.IsMirrorWorldLoading, MirrorWorldBootstrap.IsCurrentGameMirror))
+            return true;
+
+        if (UnityData.IsInMainThread && PlayDataLoader.Loaded && UI.RimCoopMod.Settings.ShowAlertBanners)
+        {
+            Verse.Messages.Message("RimCoop_ClientSaveBlockedMsg".Translate(), RimWorld.MessageTypeDefOf.RejectInput, historical: false);
+        }
+        Log.WarningOnce("[RimCoop.Mirror] Blocked client-side GameDataSaveLoader.SaveGame while connected to a Mirror session.", 7841311);
+        return false;
+    }
+
+    internal static bool TryClearMirrorDebugTool(bool isCurrentGameMirror, bool isApplyingRemote)
+    {
+        if (!isCurrentGameMirror || isApplyingRemote || DebugTools.curTool == null)
+            return false;
+        DebugTools.curTool = null;
+        return true;
+    }
+
+    internal static bool TryClearMirrorGodMode(bool isCurrentGameMirror, bool isApplyingRemote)
+    {
+        if (!isCurrentGameMirror || isApplyingRemote || !DebugSettings.godMode)
+            return false;
+        DebugSettings.godMode = false;
+        return true;
+    }
+
+    internal static bool TryClearMirrorDevPalette(bool isCurrentGameMirror, bool isApplyingRemote)
+    {
+        if (!isCurrentGameMirror || isApplyingRemote || !DebugSettings.devPalette)
+            return false;
+        DebugSettings.devPalette = false;
+        return true;
+    }
+
+    private static void DebugTools_DebugToolsOnGUI_Prefix()
+    {
+        if (TryClearMirrorDebugTool(MirrorWorldBootstrap.IsCurrentGameMirror, MirrorSyncRuntime.IsApplyingRemote))
+        {
+            Log.WarningOnce("[RimCoop.Mirror] Cleared host-only DebugTools.curTool on Mirror Client.", 7841312);
+        }
+        if (TryClearMirrorGodMode(MirrorWorldBootstrap.IsCurrentGameMirror, MirrorSyncRuntime.IsApplyingRemote))
+        {
+            Log.WarningOnce("[RimCoop.Mirror] Disabled host-only DebugSettings.godMode on Mirror Client.", 7841313);
+        }
+        if (TryClearMirrorDevPalette(MirrorWorldBootstrap.IsCurrentGameMirror, MirrorSyncRuntime.IsApplyingRemote))
+        {
+            Log.WarningOnce("[RimCoop.Mirror] Disabled host-only DebugSettings.devPalette on Mirror Client.", 7841314);
+        }
     }
 
     private static bool BlockOnActiveMirrorGame_Prefix()
@@ -418,29 +863,50 @@ public static class MirrorClientPatches
 
     private static void Game_FinalizeInit_Prefix(Game __instance)
     {
+        _finalizeInitSuppressedSignals = false;
+        if (MirrorWorldBootstrap.NotifyMirrorLoadStartingFinalizeInit(__instance))
+        {
+            BeginSuppressMirrorSignals();
+            _finalizeInitSuppressedSignals = true;
+        }
         TolerantMirrorScribePatches.OnBeforeGameFinalizeInit(__instance);
     }
 
     private static void Game_FinalizeInit_Postfix(Game __instance)
     {
+        if (_finalizeInitSuppressedSignals)
+        {
+            _finalizeInitSuppressedSignals = false;
+            EndSuppressMirrorSignals();
+        }
         ResetMirrorModUpdateFaults();
+        UniversalWindowSideEffectRelay.ResetSessionTracking();
+        UniversalGizmoInteractionObserver.ResetSessionTracking();
+        UniversalConfigDialogRelay.ResetSessionTracking();
+        UniversalFilterRelay.ResetSessionTracking();
+        GlobalAndDlcDialogSync.ResetSessionTracking();
         ClientAnimationDriver.Reset();
         ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
+        MirrorWorldBootstrap.ResetGravshipCutsceneState();
         if (MirrorWorldBootstrap.IsMirrorWorldLoading)
         {
             MirrorWorldBootstrap.NotifyMirrorLoadFinished(__instance);
         }
         else if (!MirrorWorldBootstrap.IsCurrentGameMirror)
         {
-            // A normal single-player load finished: ensure no stale mirror binding remains.
+            // A normal single-player load finished: clear stale mirror binding and tear down any lingering client session.
             MirrorWorldBootstrap.ClearMirrorGameBinding();
+            if (RimCoopSession.IsMirrorClient)
+                RimCoopSession.StopAll();
         }
+        MirrorUpdatePolicy.BindLoadedMirrorGame(__instance);
     }
 
     private static void Root_Update_Prefix()
     {
-        RimStreamMod.TryAutoStartFromCommandLine();
-        RimStreamSession.TickNetwork();
+        RimCoopMod.TryAutoStartFromCommandLine();
+        RimCoopSession.TickNetwork();
+        Agent.RimCoopAgentServer.PumpOnMainThread();
         RitualAndLaunchSync.ClampMirrorShipCountdown(MirrorWorldBootstrap.IsCurrentGameMirror, Screen_Credits.creditsShowing);
         ClientAnimationDriver.UpdateOnMainThread(UnityEngine.Time.unscaledDeltaTime);
         MirrorWorldBootstrap.Tick();
@@ -451,15 +917,100 @@ public static class MirrorClientPatches
         if (__instance == null || __instance.uiRoot == null || LongEventHandler.ShouldWaitForEvent)
             return;
         TolerantMirrorScribePatches.NormalizeFactionRandomKeys();
+        if (MirrorWorldBootstrap.IsCurrentGameMirror && Current.ProgramState == ProgramState.Playing)
+        {
+            if (TryClearMirrorGodMode(true, MirrorSyncRuntime.IsApplyingRemote))
+            {
+                Log.WarningOnce("[RimCoop.Mirror] Disabled host-only DebugSettings.godMode on Mirror Client.", 7841313);
+            }
+            var maps = Current.Game?.Maps;
+            if (maps != null)
+            {
+                for (int m = 0; m < maps.Count; m++)
+                {
+                    RimCoop.Sync.ClientSyncApplier.ReconcileMapTooltipGiverList(maps[m]);
+                    var pawns = maps[m]?.mapPawns?.AllPawnsSpawned;
+                    if (pawns == null) continue;
+                    for (int i = 0; i < pawns.Count; i++)
+                    {
+                        RimCoop.Sync.WorkReservationSync.EnsurePassiveCurDriver(pawns[i]);
+                    }
+                }
+            }
+        }
         Verse.UI.ApplyUIScale();
-        RimStreamTabOverlay.ConsumeTabKeyIfActive();
+        UI.RimCoopTabOverlay.ConsumeTabKeyIfActive();
+        UI.RimCoopChatOverlay.HandleHotkeyInPrefix();
+        UI.RimCoopPingOverlay.HandleInputInPrefix();
+    }
+
+    private static void WindowStack_WindowStackOnGUI_Prefix(WindowStack __instance)
+    {
+        if (LongEventHandler.ShouldWaitForEvent)
+            return;
+        UI.RimCoopStatusHud.RegisterImmediateWindows(__instance);
     }
 
     private static void Root_OnGUI_Postfix(Root __instance)
     {
         if (__instance == null || __instance.uiRoot == null || LongEventHandler.ShouldWaitForEvent)
             return;
-        RimStreamOverlay.OnGUI();
-        RimStreamTabOverlay.OnGUI();
+        UI.RimCoopOverlay.OnGUI();
+        UI.RimCoopStatusHud.OnGUI();
+        UI.RimCoopTabOverlay.OnGUI();
+        UI.RimCoopChatOverlay.OnGUI();
+        UI.RimCoopPingOverlay.DrawCompassOverlayOnGUI();
+        RimCoop.Sync.CoopPresenceManager.DrawVirtualCursorOverlayOnGUI();
+        UniversalIntentPatches.FlushPendingDirectDesignations();
+    }
+    private static bool SuppressMirrorSignals_Prefix() =>
+        !MirrorWorldBootstrap.IsMirrorWorldLoading &&
+        !(_suppressMirrorSignalDepth > 0 && MirrorWorldBootstrap.IsCurrentGameMirror);
+
+    private static void ApplyGiddyUpMirrorNullMountGuard(Harmony harmony)
+    {
+        var statPartType = AccessTools.TypeByName("GiddyUp.StatPart_Riding");
+        var storageType = AccessTools.TypeByName("GiddyUp.ExtendedDataStorage");
+        var storageUtilityType = AccessTools.TypeByName("GiddyUp.StorageUtility");
+        var extendedPawnDataType = AccessTools.TypeByName("GiddyUp.ExtendedPawnData");
+        if (statPartType == null || storageType == null || storageUtilityType == null || extendedPawnDataType == null)
+            return;
+
+        var transformValue = AccessTools.DeclaredMethod(statPartType, "TransformValue", new[] { typeof(StatRequest), typeof(float).MakeByRefType() });
+        var isMountedField = AccessTools.Field(storageType, "isMounted");
+        var getExtendedPawnData = AccessTools.Method(storageUtilityType, "GetExtendedPawnData", new[] { typeof(Pawn) });
+        var mountProperty = AccessTools.Property(extendedPawnDataType, "Mount");
+        if (transformValue == null || isMountedField == null || getExtendedPawnData == null || mountProperty == null)
+            return;
+
+        _giddyUpIsMountedField = isMountedField;
+        _giddyUpGetExtendedPawnDataMethod = getExtendedPawnData;
+        _giddyUpMountProperty = mountProperty;
+
+        harmony.Patch(
+            transformValue,
+            prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(GiddyUp_StatPart_Riding_TransformValue_Prefix)) { priority = Priority.First });
+    }
+
+    private static bool GiddyUp_StatPart_Riding_TransformValue_Prefix(StatRequest req)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+
+        if (req.Thing is not Pawn pawn)
+            return true;
+
+        if (_giddyUpIsMountedField?.GetValue(null) is not HashSet<int> isMounted || !isMounted.Contains(pawn.thingIDNumber))
+            return true;
+
+        object? pawnData = _giddyUpGetExtendedPawnDataMethod?.Invoke(null, new object[] { pawn });
+        object? mount = pawnData != null ? _giddyUpMountProperty?.GetValue(pawnData) : null;
+        if (mount != null)
+            return true;
+
+        Log.WarningOnce(
+            $"[RimCoop.Mirror] Skipped GiddyUp.StatPart_Riding.TransformValue for pawn '{pawn.LabelShortCap}' ({pawn.thingIDNumber}) because ExtendedDataStorage.isMounted contained its ID while Mount was null.",
+            7841399);
+        return false;
     }
 }

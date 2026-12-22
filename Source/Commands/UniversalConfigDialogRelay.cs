@@ -2,15 +2,16 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
+using GlobalCompSnap = RimCoop.Commands.ExposableDiffSession.GlobalCompSnap;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Unified <see cref="WindowStack.TryRemove"/> &amp; <see cref="WindowStack.Add"/> dispatch hub,
@@ -19,14 +20,6 @@ namespace RimStream.Commands;
 /// </summary>
 public static class UniversalConfigDialogRelay
 {
-    private sealed class GlobalCompSnap(int scope, int mapId, string typeFullName, string shortName, string beforeXml)
-    {
-        public int Scope { get; } = scope;
-        public int MapId { get; } = mapId;
-        public string TypeFullName { get; } = typeFullName;
-        public string ShortName { get; } = shortName;
-        public string BeforeXml { get; set; } = beforeXml;
-    }
     private sealed class FactionSnap(
         int loadId,
         string name,
@@ -99,10 +92,16 @@ public static class UniversalConfigDialogRelay
         public List<FactionSnap> Factions { get; } = factions;
     }
 
-    internal const int MaxDropPodThingsPerBatch = UniversalWindowSideEffectRelay.MaxDropPodThingsPerBatch;
-    internal const int MaxDropPodBatchXmlBytes = UniversalWindowSideEffectRelay.MaxDropPodBatchXmlBytes;
     internal const int MaxFactionRelationsPerPayload = 256;
 
+    private sealed class InfoCardGuiltSnapshot(Pawn pawn, bool awaitingExecution)
+    {
+        public Pawn Pawn { get; } = pawn;
+        public bool AwaitingExecution { get; set; } = awaitingExecution;
+    }
+
+    private static readonly FieldInfo? InfoCardThingField =
+        typeof(Dialog_InfoCard).GetField("thing", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? SettlementCachedMatField =
         typeof(Settlement).GetField("cachedMat", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? FactionRelationsField =
@@ -117,6 +116,7 @@ public static class UniversalConfigDialogRelay
     private static readonly ConditionalWeakTable<Window, ThingWindowSnapshot> ThingWindowSnapshots = new();
     private static readonly ConditionalWeakTable<Window, WorldObjectWindowSnapshot> WorldObjectWindowSnapshots = new();
     private static readonly ConditionalWeakTable<Window, GlobalPanelWindowSnapshot> GlobalPanelWindowSnapshots = new();
+    private static readonly ConditionalWeakTable<Window, InfoCardGuiltSnapshot> InfoCardGuiltSnapshots = new();
     private static readonly List<System.WeakReference<Window>> ActiveTrackedWindows = new();
     private static bool _patched;
     internal static Action<bool, int, ColonyStateActionKind, int, int, string, string>? TestEmitOverride;
@@ -141,30 +141,314 @@ public static class UniversalConfigDialogRelay
         CloseHandlers.Add(handler);
     }
 
+    private sealed record SpectatorExposableSnap(int MapId, IExposable Target, string BeforeXml);
+    private sealed record ExposableOpenHashSnap(ulong BeforeHash, string DefName, ColonyStateActionKind Kind, int MapId);
+
+    private static readonly List<Func<Window, (int MapId, IExposable? Target, ColonyStateActionKind Kind, string DefName)?>> ExposableResolvers = new();
+    private static readonly ConditionalWeakTable<Window, SpectatorExposableSnap> SpectatorExposableSnapshots = new();
+    private static readonly ConditionalWeakTable<Window, ExposableOpenHashSnap> ExposableOpenHashes = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> TransferableListFieldCache = new();
+
+    private static bool HasTransferableOneWayListField(Type winType) =>
+        TransferableListFieldCache.GetOrAdd(winType, static t =>
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (Type? cur = t; cur != null && cur != typeof(Window) && cur != typeof(object); cur = cur.BaseType)
+            {
+                var fields = cur.GetFields(Flags);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    var ft = fields[i].FieldType;
+                    if (typeof(IList<TransferableOneWay>).IsAssignableFrom(ft) ||
+                        typeof(IList<Transferable>).IsAssignableFrom(ft))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        });
+
+    internal static bool TryCaptureSpectatorExposableSnapshot(Window? window)
+    {
+        if (window == null) return false;
+        if (window is Dialog_BillConfig billDlg)
+        {
+            var bill = ColonyStateSync.DialogBillConfigBillField?.GetValue(billDlg) as Bill;
+            var stack = bill?.billStack;
+            if (stack != null && ThingScribeSerializer.TrySerializeExposable(stack, out string billXml))
+            {
+                int billMapId = (stack.billGiver as Thing)?.MapHeld?.uniqueID ?? -1;
+                SpectatorExposableSnapshots.Remove(window);
+                SpectatorExposableSnapshots.Add(window, new SpectatorExposableSnap(billMapId, stack, billXml));
+                return true;
+            }
+            return false;
+        }
+        if (GlobalAndDlcDialogSync.TryCaptureSpectatorSnapshot(window))
+            return true;
+
+        for (int i = 0; i < ExposableResolvers.Count; i++)
+        {
+            var resolved = ExposableResolvers[i](window);
+            if (!resolved.HasValue || resolved.Value.Target == null) continue;
+            if (ThingScribeSerializer.TrySerializeExposable(resolved.Value.Target, out string xml))
+            {
+                SpectatorExposableSnapshots.Remove(window);
+                SpectatorExposableSnapshots.Add(window, new SpectatorExposableSnap(resolved.Value.MapId, resolved.Value.Target, xml));
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    internal static bool TryRestoreSpectatorExposableSnapshot(Window? window)
+    {
+        if (window == null)
+            return false;
+        if (GlobalAndDlcDialogSync.TryRestoreSpectatorSnapshot(window))
+            return true;
+        if (!SpectatorExposableSnapshots.TryGetValue(window, out var snap))
+            return false;
+        SpectatorExposableSnapshots.Remove(window);
+        if (!ThingScribeSerializer.TrySerializeExposable(snap.Target, out string afterXml) ||
+            string.Equals(afterXml, snap.BeforeXml, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        Map? map = snap.MapId >= 0 ? EntityLookup.FindMap(snap.MapId) : null;
+        bool restored = false;
+        MirrorSyncRuntime.RunAsRemoteApply(() =>
+        {
+            if (snap.Target is IdeoManager)
+            {
+                restored = ClientSyncApplier.TryRefreshIdeoManagerInPlace(snap.BeforeXml, map, isHost: false);
+            }
+            else
+            {
+                restored = ThingScribeSerializer.TryRefreshExposableInPlace(snap.Target, snap.BeforeXml, map);
+                if (restored)
+                {
+                    if (snap.Target is AreaManager areaMgr && map != null)
+                    {
+                        var areas = areaMgr.AllAreas;
+                        if (areas != null)
+                        {
+                            for (int i = 0; i < areas.Count; i++)
+                                (ClientSyncApplier.AreaDrawerField?.GetValue(areas[i]) as CellBoolDrawer)?.SetDirty();
+                        }
+                        ClientSyncApplier.ReconcilePawnAreaReferences(map);
+                    }
+                    else if (snap.Target is OutfitDatabase)
+                        ClientSyncApplier.ReconcilePawnPolicyReferences("apparel");
+                    else if (snap.Target is FoodRestrictionDatabase)
+                        ClientSyncApplier.ReconcilePawnPolicyReferences("food");
+                    else if (snap.Target is DrugPolicyDatabase)
+                        ClientSyncApplier.ReconcilePawnPolicyReferences("drug");
+                    else if (snap.Target is ReadingPolicyDatabase)
+                        ClientSyncApplier.ReconcilePawnPolicyReferences("reading");
+                }
+            }
+        });
+        return restored;
+    }
+
+    private static bool IsOpenGenericSubclass(Type? type, Type openGeneric)
+    {
+        for (Type? cur = type; cur != null && cur != typeof(Window) && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == openGeneric)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsMutableIdeoStyleItemsDialog(Dialog_EditIdeoStyleItems styleDlg) =>
+        ClientSyncApplier.DialogEditIdeoStyleItemsEditModeField?.GetValue(styleDlg) is IdeoEditMode mode &&
+        mode != IdeoEditMode.None;
+
+    internal static bool IsSpectatorDemotionClosingWindow(Window? window)
+    {
+        if (window == null) return false;
+        if (window is Dialog_Trade
+            or Dialog_FormCaravan
+            or Dialog_SplitCaravan
+            or Dialog_LoadTransporters
+            or Dialog_EnterPortal
+            or Dialog_BillConfig
+            or Dialog_MedicalDefaults
+            or Dialog_RewardPrefsConfig
+            or Dialog_RechargeSettings
+            or Dialog_ReformIdeo
+            or Dialog_EditPrecept
+            or Dialog_EditIdeoDescription
+            or Dialog_ChooseIdeoSymbols
+            or Dialog_ChooseMemes
+            or Dialog_EditDeity
+            or Dialog_CreateXenotype
+            or Dialog_StylingStation
+            or Dialog_CreateXenogerm
+            or Dialog_ChangeDryadCaste
+            or Dialog_GlowerColorPicker
+            or Dialog_AssignBuildingOwner
+            or Dialog_AssignCaravanDrugPolicies
+            or Dialog_SelectXenogerm
+            or Dialog_GiveName
+            or Dialog_NamePawn
+            or Dialog_ManageAreas)
+        {
+            return true;
+        }
+
+        if (window is Dialog_EditIdeoStyleItems styleDlg && IsMutableIdeoStyleItemsDialog(styleDlg))
+            return true;
+
+        var wt = window.GetType();
+        if (IsOpenGenericSubclass(wt, typeof(Dialog_Rename<>)) ||
+            IsOpenGenericSubclass(wt, typeof(Dialog_ManagePolicies<>)))
+        {
+            return true;
+        }
+
+        return ColonyStateSync.IsTradeSessionWindow(window)
+            || SpectatorExposableSnapshots.TryGetValue(window, out _)
+            || GlobalAndDlcDialogSync.HasSpectatorSnapshot(window);
+    }
+
+    internal static int HandleLocalDemotedToSpectator(IList<Window>? windowsOverride = null)
+    {
+        try { Find.Targeter?.StopTargeting(); } catch (Exception faultEx1) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch1", faultEx1); }
+        try { Find.WorldTargeter?.StopTargeting(); } catch (Exception faultEx2) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch2", faultEx2); }
+        try { Find.DesignatorManager?.Deselect(); } catch (Exception faultEx3) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch3", faultEx3); }
+        try { if (Find.WorldRoutePlanner is { Active: true } rp) rp.Stop(); } catch (Exception faultEx4) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch4", faultEx4); }
+        try { if (TradeSession.Active) TradeSession.Close(); } catch (Exception faultEx5) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch5", faultEx5); }
+        try { ColonyStateSync.ResetTradeSession(); } catch (Exception faultEx6) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch6", faultEx6); }
+
+        var ws = Find.WindowStack;
+        var liveWindows = windowsOverride ?? ws?.Windows;
+        if (liveWindows == null || liveWindows.Count == 0)
+            return 0;
+
+        var toClose = new List<Window>();
+        for (int i = 0; i < liveWindows.Count; i++)
+        {
+            var w = liveWindows[i];
+            if (IsSpectatorDemotionClosingWindow(w))
+                toClose.Add(w);
+        }
+
+        int closed = 0;
+        for (int i = 0; i < toClose.Count; i++)
+        {
+            var w = toClose[i];
+            GlobalAndDlcDialogSync.TryRestoreSpectatorSnapshot(w);
+            TryRestoreSpectatorExposableSnapshot(w);
+            if (windowsOverride != null)
+            {
+                if (windowsOverride.Remove(w))
+                    closed++;
+            }
+            else if (ws != null && ws.IsOpen(w))
+            {
+                try
+                {
+                    if (ws.TryRemove(w, doCloseSound: false))
+                        closed++;
+                }
+                catch (Exception faultEx7) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch7", faultEx7); }
+            }
+        }
+        return closed;
+    }
+
+    internal static void CaptureExposableOpenBaseline(Window? window)
+    {
+        if (window == null) return;
+        for (int i = 0; i < ExposableResolvers.Count; i++)
+        {
+            var resolved = ExposableResolvers[i](window);
+            if (!resolved.HasValue || resolved.Value.Target == null) continue;
+            if (ThingScribeSerializer.TrySerializeExposable(resolved.Value.Target, out string xml))
+            {
+                string keyDef = resolved.Value.DefName ?? string.Empty;
+                ulong hash = ComputeConfigHash(resolved.Value.Kind, resolved.Value.MapId, keyDef, xml);
+                ExposableOpenHashes.Remove(window);
+                ExposableOpenHashes.Add(window, new ExposableOpenHashSnap(hash, keyDef, resolved.Value.Kind, resolved.Value.MapId));
+                return;
+            }
+            return;
+        }
+    }
+
     public static void RegisterExposable<TWindow>(
         string key,
         Func<TWindow, (int MapId, IExposable? Target, ColonyStateActionKind Kind, string DefName)> resolver)
         where TWindow : Window
     {
         ArgumentNullException.ThrowIfNull(resolver);
+        if (!CloseHandlersByKey.ContainsKey(key))
+        {
+            ExposableResolvers.Add(window => window is TWindow typed ? resolver(typed) : null);
+        }
         RegisterCloseHandler(key, (window, isClient) =>
         {
             if (window is not TWindow typed) return false;
             var (mapId, target, kind, defName) = resolver(typed);
             if (target == null) return true;
+            if (isClient && Sync.CoopPresenceManager.IsLocalSpectator)
+            {
+                TryRestoreSpectatorExposableSnapshot(window);
+                return true;
+            }
             if (!ThingScribeSerializer.TrySerializeExposable(target, out string xml)) return true;
 
-            ulong hash = SyncPerfTuning.ComputeFnv1a64($"{mapId}|{(int)kind}|{defName}|{xml}");
-            var cacheKey = (kind, mapId, defName ?? string.Empty);
-            if (LastConfigHash.TryGetValue(cacheKey, out ulong prev) && prev == hash) return true;
-            LastConfigHash[cacheKey] = hash;
+            string keyDef = defName ?? string.Empty;
+            ulong hash = ComputeConfigHash(kind, mapId, keyDef, xml);
+            var cacheKey = (kind, mapId, keyDef);
+            bool hasOpenBaseline = ExposableOpenHashes.TryGetValue(window, out var openSnap) &&
+                                   openSnap.Kind == kind &&
+                                   openSnap.MapId == mapId &&
+                                   string.Equals(openSnap.DefName, keyDef, StringComparison.Ordinal);
+            if (hasOpenBaseline)
+            {
+                if (openSnap!.BeforeHash == hash)
+                {
+                    ExposableOpenHashes.Remove(window);
+                    return true;
+                }
+            }
+            else if (LastConfigHash.TryGetValue(cacheKey, out ulong prev) && prev == hash)
+            {
+                return true;
+            }
 
-            EmitStateAction(isClient, mapId, kind, 0, 0, defName ?? string.Empty, xml);
+            if (!EmitStateAction(isClient, mapId, kind, 0, 0, keyDef, xml))
+                return false;
+
+            if (hasOpenBaseline)
+                ExposableOpenHashes.Remove(window);
+            LastConfigHash[cacheKey] = hash;
             return true;
         });
     }
 
-    public static void EmitStateAction(
+    internal static ulong ComputeConfigHash(ColonyStateActionKind kind, int mapId, string? defName, string xml) =>
+        SyncPerfTuning.ComputeFnv1a64($"{mapId}|{(int)kind}|{defName ?? string.Empty}|{xml}");
+
+    internal static void RecordAppliedConfigHash(ColonyStateActionKind kind, int mapId, string? defName, string xml)
+    {
+        if (string.IsNullOrEmpty(xml)) return;
+        string keyDef = defName ?? string.Empty;
+        LastConfigHash[(kind, mapId, keyDef)] = ComputeConfigHash(kind, mapId, keyDef, xml);
+    }
+
+    internal static void ResetSessionTracking()
+    {
+        LastConfigHash.Clear();
+    }
+
+    public static bool EmitStateAction(
         bool isClient,
         int mapId,
         ColonyStateActionKind kind,
@@ -220,7 +504,7 @@ public static class UniversalConfigDialogRelay
 
         byte[] raw;
         try { raw = Convert.FromBase64String(payload); }
-        catch { return false; }
+        catch (Exception faultEx8) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch8", faultEx8); return false; }
 
         try
         {
@@ -243,8 +527,9 @@ public static class UniversalConfigDialogRelay
             hairColor = new Color(cr, cg, cb, ca);
             return ms.Position == ms.Length;
         }
-        catch
+        catch (Exception faultEx10)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch10", faultEx10);
             return false;
         }
     }
@@ -282,17 +567,26 @@ public static class UniversalConfigDialogRelay
     internal static WorldObject? TryExtractUniqueBoundWorldObject(Window? window)
     {
         if (window == null) return null;
-        var fields = GetWorldObjectFields(window.GetType());
-        WorldObject? found = null;
+        var winType = window.GetType();
+        if (HasTransferableOneWayListField(winType)) return null;
+        var fields = GetWorldObjectFields(winType);
+        WorldObject? anyFound = null;
+        WorldObject? nonCoreFound = null;
+        bool hasCoreWorldObject = false;
         for (int i = 0; i < fields.Length; i++)
         {
             object? val = fields[i].GetValue(window);
             WorldObject? wo = val as WorldObject ?? (val as WorldObjectComp)?.parent;
-            if (wo == null || !ThingScribeSerializer.IsNonCoreModType(wo.GetType())) continue;
-            if (found == null) found = wo;
-            else if (!ReferenceEquals(found, wo)) return null;
+            if (wo == null) continue;
+            if (anyFound == null) anyFound = wo;
+            else if (!ReferenceEquals(anyFound, wo)) return null;
+            if (ThingScribeSerializer.IsNonCoreModType(wo.GetType()))
+                nonCoreFound = wo;
+            else
+                hasCoreWorldObject = true;
         }
-        return found;
+        if (hasCoreWorldObject) return null;
+        return nonCoreFound;
     }
 
     internal static bool TryApplyAction(in ColonyStateActionPayload act, bool isHost, int sourcePeerId = 0)
@@ -317,6 +611,11 @@ public static class UniversalConfigDialogRelay
         var map = ColonyStateSync.FindMap(act.MapId);
         if (map == null) return false;
         if (ColonyStateSync.FindThingOnMap(map, act.TargetId) is not Pawn pawn) return false;
+        if (isHost && sourcePeerId > 0 && !MirrorInteractionGuard.CanPeerMutateEntityOnHost(sourcePeerId, pawn))
+        {
+            MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
+            return false;
+        }
 
         if (nameKind == 1 && !string.IsNullOrEmpty(firstOrSingle))
         {
@@ -340,46 +639,6 @@ public static class UniversalConfigDialogRelay
         pawn.Drawer?.renderer?.SetAllGraphicsDirty();
         return true;
     }
-
-    // ==================== ARCH-U20a / ARCH-U20b Codecs ====================
-
-    internal enum IncidentTargetKind : byte
-    {
-        Map = 0,
-        World = 1,
-        WorldObject = 2
-    }
-
-    internal readonly record struct IncidentParmsPayload(
-        IncidentTargetKind TargetKind,
-        int TargetId,
-        float Points,
-        int FactionLoadId,
-        bool Forced,
-        IntVec3 SpawnCenter,
-        string CustomLetterLabel,
-        string CustomLetterText,
-        bool BypassStorytellerSettings,
-        bool SendLetter,
-        bool Silent,
-        byte SpawnRotation,
-        int PodOpenDelay);
-
-    internal readonly record struct WindowSpawnBatchPayload(
-        byte Mode,
-        int CellX,
-        int CellZ,
-        byte RotByte,
-        int OpenDelay,
-        bool CanInstaDrop,
-        bool LeaveSlag,
-        bool CanRoofPunch,
-        bool Forbid,
-        bool AllowFogged,
-        int FactionLoadId,
-        byte WipeModeByte,
-        bool ForbidLeavings,
-        IReadOnlyList<string> ThingXmls);
 
     internal readonly record struct FactionRelationEntry(
         int OtherFactionLoadId,
@@ -459,7 +718,7 @@ public static class UniversalConfigDialogRelay
 
         byte[] raw;
         try { raw = Convert.FromBase64String(payload); }
-        catch { return false; }
+        catch (Exception faultEx9) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch9", faultEx9); return false; }
 
         try
         {
@@ -522,96 +781,12 @@ public static class UniversalConfigDialogRelay
                 rels);
             return true;
         }
-        catch
+        catch (Exception faultEx11)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "UniversalConfigDialogRelay.Catch11", faultEx11);
             return false;
         }
     }
-
-    internal static string EncodeIncidentParmsPayload(in IncidentParmsPayload p) =>
-        UniversalWindowSideEffectRelay.EncodeIncidentParmsPayload(new UniversalWindowSideEffectRelay.IncidentParmsPayload(
-            (UniversalWindowSideEffectRelay.IncidentTargetKind)(byte)p.TargetKind,
-            p.TargetId,
-            p.Points,
-            p.FactionLoadId,
-            p.Forced,
-            p.SpawnCenter,
-            p.CustomLetterLabel,
-            p.CustomLetterText,
-            p.BypassStorytellerSettings,
-            p.SendLetter,
-            p.Silent,
-            p.SpawnRotation,
-            p.PodOpenDelay));
-
-    internal static bool TryDecodeIncidentParmsPayload(string payload, out IncidentParmsPayload decoded)
-    {
-        if (!UniversalWindowSideEffectRelay.TryDecodeIncidentParmsPayload(payload, out var inner))
-        {
-            decoded = default;
-            return false;
-        }
-        decoded = new IncidentParmsPayload(
-            (IncidentTargetKind)(byte)inner.TargetKind,
-            inner.TargetId,
-            inner.Points,
-            inner.FactionLoadId,
-            inner.Forced,
-            inner.SpawnCenter,
-            inner.CustomLetterLabel,
-            inner.CustomLetterText,
-            inner.BypassStorytellerSettings,
-            inner.SendLetter,
-            inner.Silent,
-            inner.SpawnRotation,
-            inner.PodOpenDelay);
-        return true;
-    }
-
-    internal static bool TryEncodeWindowSpawnBatchPayload(in WindowSpawnBatchPayload p, out string encoded) =>
-        UniversalWindowSideEffectRelay.TryEncodeWindowSpawnBatchPayload(new UniversalWindowSideEffectRelay.WindowSpawnBatchPayload(
-            p.Mode,
-            p.CellX,
-            p.CellZ,
-            p.RotByte,
-            p.OpenDelay,
-            p.CanInstaDrop,
-            p.LeaveSlag,
-            p.CanRoofPunch,
-            p.Forbid,
-            p.AllowFogged,
-            p.FactionLoadId,
-            p.WipeModeByte,
-            p.ForbidLeavings,
-            p.ThingXmls), out encoded);
-
-    internal static bool TryDecodeWindowSpawnBatchPayload(string payload, out WindowSpawnBatchPayload decoded)
-    {
-        if (!UniversalWindowSideEffectRelay.TryDecodeWindowSpawnBatchPayload(payload, out var inner))
-        {
-            decoded = default;
-            return false;
-        }
-        decoded = new WindowSpawnBatchPayload(
-            inner.Mode,
-            inner.CellX,
-            inner.CellZ,
-            inner.RotByte,
-            inner.OpenDelay,
-            inner.CanInstaDrop,
-            inner.LeaveSlag,
-            inner.CanRoofPunch,
-            inner.Forbid,
-            inner.AllowFogged,
-            inner.FactionLoadId,
-            inner.WipeModeByte,
-            inner.ForbidLeavings,
-            inner.ThingXmls);
-        return true;
-    }
-
-    internal static void ReassignFreshHostThingIds(Thing? thing, Func<int>? idAllocator = null) =>
-        UniversalWindowSideEffectRelay.ReassignFreshHostThingIds(thing, idAllocator);
 
     private static bool TryApplyGlobalComponentScribe(in ColonyStateActionPayload act, bool isHost, int sourcePeerId)
     {
@@ -622,7 +797,7 @@ public static class UniversalConfigDialogRelay
             case 4:
             {
                 if (Current.Game?.playSettings == null) return false;
-                Current.Game.playSettings.useWorkPriorities = act.TargetId != 0;
+                ColonyStateSync.ApplyUseWorkPriorities(Current.Game.playSettings, act.TargetId != 0);
                 return true;
             }
             case 5:
@@ -651,23 +826,43 @@ public static class UniversalConfigDialogRelay
 
         if (!GenericITabCompSync.TryDecodeThingCompXmlPayload(act.XmlPayload, out string typeFullName, out string diffXml))
             return false;
+        if (act.IntParam != 3 && !LocalUiScribeFilter.StripLocalUiFieldsFromDiff(diffXml, out diffXml))
+            return true;
 
         Map? mapCtx = act.IntParam == 2 ? ColonyStateSync.FindMap(act.MapId) : null;
-        IExposable? targetExposable = act.IntParam switch
+        IExposable? targetExposable;
+        if (act.IntParam == 3)
         {
-            0 => ComponentIdentity.Resolve(Current.Game?.components, typeFullName),
-            1 => ComponentIdentity.Resolve(Current.Game?.World?.components, typeFullName),
-            2 => ComponentIdentity.Resolve(mapCtx?.components, typeFullName),
-            3 => EntityLookup.FindUniqueWorldObject(act.TargetId),
-            _ => null
-        };
-        if (targetExposable == null || targetExposable.GetType().FullName != typeFullName ||
-            !ThingScribeSerializer.IsNonCoreModType(targetExposable.GetType()) ||
-            targetExposable is MapComponent mc && mc.map != mapCtx ||
-            targetExposable is WorldComponent wc && wc.world != Current.Game?.World) return false;
+            var worldObject = EntityLookup.FindUniqueWorldObject(act.TargetId);
+            if (worldObject == null || worldObject.GetType().FullName != typeFullName ||
+                !ThingScribeSerializer.IsNonCoreModType(worldObject.GetType())) return false;
+            targetExposable = worldObject;
+        }
+        else
+        {
+            targetExposable = ComponentIdentity.ResolveModComponent(act.IntParam, mapCtx, typeFullName);
+            if (targetExposable == null) return false;
+        }
+        if (!isHost && act.IntParam != 3 &&
+            OpenComponentSnapshots(act.IntParam, act.MapId, typeFullName, targetExposable) is { } snapshots)
+        {
+            if (!GenericITabCompSync.TryMergeEdit(act, false, sourcePeerId, typeFullName, snapshots[^1].BeforeXml,
+                    diffXml, out var authoritative)) return false;
+            return RebaseComponentWindows(snapshots, authoritative, mapCtx);
+        }
         if (!ThingScribeSerializer.TrySerializeExposable(targetExposable, out string liveXml)) return false;
+        if (isHost && sourcePeerId > 0 &&
+            (DynamicDefinitionLifecycle.IsManaged(targetExposable) ||
+             !MirrorPartialStateGuard.ValidateHostGlobalComponentWrite(sourcePeerId, targetExposable, liveXml, diffXml)))
+        {
+            GenericITabCompSync.SendUnicastCompOrHediffCorrection(act, sourcePeerId, typeFullName, liveXml);
+            return false;
+        }
         if (!GenericITabCompSync.TryMergeEdit(act, isHost, sourcePeerId, typeFullName, liveXml, diffXml, out string mergedXml)) return false;
-        bool applied = ThingScribeSerializer.TryRefreshExposableInPlace(targetExposable, mergedXml, mapCtx);
+        if (string.Equals(liveXml, mergedXml, StringComparison.Ordinal)) return true;
+        bool applied = act.IntParam == 3
+            ? ThingScribeSerializer.TryRefreshExposableInPlace(targetExposable, mergedXml, mapCtx)
+            : ClientSyncApplier.TryRefreshModComponentPreservingGizmos(targetExposable, mergedXml, mapCtx);
         if (applied && isHost)
         {
             MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(
@@ -692,6 +887,8 @@ public static class UniversalConfigDialogRelay
     {
         CloseHandlersByKey.Clear();
         CloseHandlers.Clear();
+        ExposableResolvers.Clear();
+        ExposableOpenHashes.Clear();
         LastConfigHash.Clear();
         TestEmitOverride = null;
         ActiveTrackedWindows.Clear();
@@ -788,13 +985,33 @@ public static class UniversalConfigDialogRelay
         if (!isReadyMirrorClient && !ColonyStateSync.CanBroadcastFromHost) return;
         var winType = __0.GetType();
         if (winType.Assembly == typeof(UniversalConfigDialogRelay).Assembly) return;
+        if (isReadyMirrorClient)
+        {
+            TryCaptureSpectatorExposableSnapshot(__0);
+        }
+        CaptureExposableOpenBaseline(__0);
+        if (__0 is Dialog_NamePawn)
+        {
+            RenameAndAnimalSync.CaptureNamePawnSnapshot(__0);
+        }
+        if (__0 is Dialog_InfoCard infoCard)
+        {
+            TrySnapshotInfoCardGuilt(infoCard);
+            return;
+        }
+        if (__0 is Dialog_BillConfig)
+        {
+            SnapshotGlobalPanel(__0);
+            return;
+        }
         if (!ThingScribeSerializer.IsNonCoreModType(winType)) return;
         if (typeof(ImmediateWindow).IsAssignableFrom(winType) ||
             typeof(FloatMenu).IsAssignableFrom(winType) ||
             typeof(Dialog_NodeTree).IsAssignableFrom(winType) ||
             typeof(Dialog_MessageBox).IsAssignableFrom(winType) ||
             typeof(Dialog_Slider).IsAssignableFrom(winType) ||
-            UniversalTransferableRelay.IsRegisteredCargoWindow(winType))
+            UniversalTransferableRelay.IsRegisteredCargoWindow(winType) ||
+            (isReadyMirrorClient && UniversalWindowSideEffectRelay.IsUnsafeMirrorEditorWindowType(winType)))
             return;
 
         // ARCH-U17: Non-core MainTabWindow -> snapshot stateful global/world/map components + Research + PlaySettings
@@ -807,54 +1024,114 @@ public static class UniversalConfigDialogRelay
         if (__0.layer != WindowLayer.Dialog) return;
         if (!IsEligibleBoundPawnWindow(winType)) return;
         if (ColonyStateSync.FindChoiceLetterField(__0) != null) return;
+        SnapshotEntityAndGlobalDialog(__0);
+    }
+
+    internal static void TrackDialogOpenForTest(Window window) => SnapshotEntityAndGlobalDialog(window);
+
+    internal static void TrackInfoCardOpenForTest(Dialog_InfoCard infoCard) => TrySnapshotInfoCardGuilt(infoCard);
+
+    private static void TrySnapshotInfoCardGuilt(Dialog_InfoCard infoCard)
+    {
+        if (InfoCardThingField?.GetValue(infoCard) is Pawn { guilt: not null } pawn)
+        {
+            InfoCardGuiltSnapshots.Remove(infoCard);
+            InfoCardGuiltSnapshots.Add(infoCard, new InfoCardGuiltSnapshot(pawn, pawn.guilt.awaitingExecution));
+        }
+    }
+
+    private static void FlushInfoCardGuiltDiff(Window window, bool isClient, bool advanceBaseline)
+    {
+        if (!InfoCardGuiltSnapshots.TryGetValue(window, out var icSnap)) return;
+        if (icSnap.Pawn.guilt == null || icSnap.Pawn.guilt.awaitingExecution == icSnap.AwaitingExecution) return;
+        int mapId = icSnap.Pawn.MapHeld?.uniqueID ?? -1;
+        bool sent = EmitStateAction(
+            isClient,
+            mapId,
+            ColonyStateActionKind.PawnMedicalCareUpdate,
+            icSnap.Pawn.thingIDNumber,
+            icSnap.Pawn.guilt.awaitingExecution ? 1 : 0,
+            "awaitingExecution",
+            string.Empty);
+        if (sent && advanceBaseline)
+            icSnap.AwaitingExecution = icSnap.Pawn.guilt.awaitingExecution;
+    }
+
+    private static PawnWindowSnapshot CapturePawnWindowSnapshot(Window window, Pawn pawn)
+    {
+        var comps = ExposableDiffSession.CaptureThingComps(pawn, nonCoreOnly: true);
+        var hediffs = ExposableDiffSession.CapturePawnHediffs(pawn, nonCoreOnly: true);
+        var snap = new PawnWindowSnapshot(
+            pawn.Map.uniqueID,
+            pawn.thingIDNumber,
+            EncodePawnAppearanceFromPawn(pawn),
+            comps,
+            hediffs);
+        PawnWindowSnapshots.Remove(window);
+        PawnWindowSnapshots.Add(window, snap);
+        return snap;
+    }
+
+    internal static void EnsureTrackedBoundPawnCurrent(Window? window, bool isClient)
+    {
+        if (window == null || MirrorSyncRuntime.IsApplyingRemote) return;
+        if (!PawnWindowSnapshots.TryGetValue(window, out var snap)) return;
+
+        var currentPawn = TryExtractUniqueBoundPawn(window);
+        if (currentPawn == null || !currentPawn.Spawned || currentPawn.Map == null)
+            return;
+
+        if (currentPawn.Map.uniqueID == snap.MapId && currentPawn.thingIDNumber == snap.PawnId)
+            return;
+
+        FlushPawnWindowDiff(snap, isClient, advanceBaseline: false);
+        CapturePawnWindowSnapshot(window, currentPawn);
+    }
+
+    private static void SnapshotEntityAndGlobalDialog(Window window)
+    {
         // 1. ARCH-U8 + ARCH-U15: Unique bound Pawn (appearance + non-core ThingComps + non-core Hediffs)
-        var pawn = TryExtractUniqueBoundPawn(__0);
+        var pawn = TryExtractUniqueBoundPawn(window);
         if (pawn != null && pawn.Spawned && pawn.Map != null)
         {
-            var comps = ExposableDiffSession.CaptureThingComps(pawn, nonCoreOnly: true);
-            var hediffs = ExposableDiffSession.CapturePawnHediffs(pawn, nonCoreOnly: true);
-
-            PawnWindowSnapshots.Remove(__0);
-            PawnWindowSnapshots.Add(__0, new PawnWindowSnapshot(
-                pawn.Map.uniqueID,
-                pawn.thingIDNumber,
-                EncodePawnAppearanceFromPawn(pawn),
-                comps,
-                hediffs));
-            TrackActiveWindow(__0);
-            return;
+            CapturePawnWindowSnapshot(window, pawn);
+            TrackActiveWindow(window);
         }
-
-        // 2. ARCH-U15: Unique bound non-Pawn ThingWithComps / ThingComp -> snapshot ThingComps
-        var thing = TryExtractUniqueBoundThingWithComps(__0);
-        if (thing != null && thing.Spawned && thing.Map != null && thing.AllComps != null && thing.AllComps.Count > 0)
+        else
         {
-            var comps = ExposableDiffSession.CaptureThingComps(thing, nonCoreOnly: false);
-            if (comps.Count > 0)
+            // 2. ARCH-U15: Unique bound non-Pawn ThingWithComps / ThingComp -> snapshot ThingComps
+            var thing = TryExtractUniqueBoundThingWithComps(window);
+            if (thing != null && thing.Spawned && thing.Map != null && thing.AllComps != null && thing.AllComps.Count > 0)
             {
-                ThingWindowSnapshots.Remove(__0);
-                ThingWindowSnapshots.Add(__0, new ThingWindowSnapshot(thing.Map.uniqueID, thing.thingIDNumber, comps));
-                TrackActiveWindow(__0);
-                return;
+                var comps = ExposableDiffSession.CaptureThingComps(thing, nonCoreOnly: false);
+                if (comps.Count > 0)
+                {
+                    ThingWindowSnapshots.Remove(window);
+                    ThingWindowSnapshots.Add(window, new ThingWindowSnapshot(thing.Map.uniqueID, thing.thingIDNumber, comps));
+                    TrackActiveWindow(window);
+                }
+            }
+            else
+            {
+                // 3. ARCH-U15: Unique bound non-core WorldObject -> snapshot Exposable XML
+                var wo = TryExtractUniqueBoundWorldObject(window);
+                if (wo != null && ThingScribeSerializer.TrySerializeExposable(wo, out string woXml))
+                {
+                    WorldObjectWindowSnapshots.Remove(window);
+                    WorldObjectWindowSnapshots.Add(window, new WorldObjectWindowSnapshot(
+                        wo.ID,
+                        wo.GetType().FullName ?? wo.GetType().Name,
+                        wo.GetType().Name,
+                        woXml));
+                    TrackActiveWindow(window);
+                }
             }
         }
 
-        // 3. ARCH-U15: Unique bound non-core WorldObject -> snapshot Exposable XML
-        var wo = TryExtractUniqueBoundWorldObject(__0);
-        if (wo != null && ThingScribeSerializer.TrySerializeExposable(wo, out string woXml))
-        {
-            WorldObjectWindowSnapshots.Remove(__0);
-            WorldObjectWindowSnapshots.Add(__0, new WorldObjectWindowSnapshot(
-                wo.ID,
-                wo.GetType().FullName ?? wo.GetType().Name,
-                wo.GetType().Name,
-                woXml));
-            TrackActiveWindow(__0);
-            return;
-        }
-
-        // 4. ARCH-U17: Fallback for non-core global Window (no unique bound entity) -> snapshot global components
-        SnapshotGlobalPanel(__0);
+        // 4. M2 + ARCH-U17: Always also snapshot stateful global/world/map components alongside entity snapshots
+        // so hybrid Pawn+Global dialogs (e.g. spellforge/progression UIs mutating both a Pawn's ThingComp and a
+        // global GameComponent) emit both non-overlapping diffs cleanly without dropping global mutations.
+        SnapshotGlobalPanel(window);
     }
 
     private static void WindowStack_TryRemove_Postfix(Window window, bool __result)
@@ -883,7 +1160,16 @@ public static class UniversalConfigDialogRelay
         ThingWindowSnapshots.Remove(window);
         WorldObjectWindowSnapshots.Remove(window);
         GlobalPanelWindowSnapshots.Remove(window);
+        InfoCardGuiltSnapshots.Remove(window);
     }
+
+    internal static bool IsWindowTracked(Window? window) =>
+        window != null &&
+        (PawnWindowSnapshots.TryGetValue(window, out _) ||
+         ThingWindowSnapshots.TryGetValue(window, out _) ||
+         WorldObjectWindowSnapshots.TryGetValue(window, out _) ||
+         GlobalPanelWindowSnapshots.TryGetValue(window, out _) ||
+         InfoCardGuiltSnapshots.TryGetValue(window, out _));
 
     internal static void FlushTrackedWindowDiffs(Window? window, bool advanceBaseline)
     {
@@ -899,30 +1185,48 @@ public static class UniversalConfigDialogRelay
         FlushTrackedWindowDiffs(window, isClient, advanceBaseline);
     }
 
+    internal static void FlushAllActiveTrackedWindowDiffs(bool advanceBaseline = true)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || ActiveTrackedWindows.Count == 0)
+            return;
+
+        for (int i = ActiveTrackedWindows.Count - 1; i >= 0; i--)
+        {
+            if (!ActiveTrackedWindows[i].TryGetTarget(out var win) || win == null || !IsWindowTracked(win))
+            {
+                ActiveTrackedWindows.RemoveAt(i);
+                continue;
+            }
+            FlushTrackedWindowDiffs(win, advanceBaseline);
+        }
+    }
+
     private static void FlushTrackedWindowDiffs(Window window, bool isClient, bool advanceBaseline)
     {
-        if (PawnWindowSnapshots.TryGetValue(window, out var snap))
-        {
-            FlushPawnWindowDiff(snap, isClient, advanceBaseline);
+        if (isClient && Sync.CoopPresenceManager.IsLocalSpectator)
             return;
-        }
-
-        if (ThingWindowSnapshots.TryGetValue(window, out var tSnap))
-        {
-            FlushThingWindowDiff(tSnap, isClient, advanceBaseline);
-            return;
-        }
-
-        if (WorldObjectWindowSnapshots.TryGetValue(window, out var woSnap))
-        {
-            FlushWorldObjectWindowDiff(woSnap, isClient, advanceBaseline);
-            return;
-        }
-
+        EnsureTrackedBoundPawnCurrent(window, isClient);
+        // Flush global/world/map components (e.g. dynamic Def registries such as GameComponent_Spellforge)
+        // BEFORE Pawn/Thing/WorldObject snapshots so LookMode.Def references resolve on Host.
         if (GlobalPanelWindowSnapshots.TryGetValue(window, out var gSnap))
         {
             FlushGlobalPanelDiff(gSnap, isClient, advanceBaseline);
         }
+
+        if (PawnWindowSnapshots.TryGetValue(window, out var snap))
+        {
+            FlushPawnWindowDiff(snap, isClient, advanceBaseline);
+        }
+        else if (ThingWindowSnapshots.TryGetValue(window, out var tSnap))
+        {
+            FlushThingWindowDiff(tSnap, isClient, advanceBaseline);
+        }
+        else if (WorldObjectWindowSnapshots.TryGetValue(window, out var woSnap))
+        {
+            FlushWorldObjectWindowDiff(woSnap, isClient, advanceBaseline);
+        }
+
+        FlushInfoCardGuiltDiff(window, isClient, advanceBaseline);
     }
 
     internal static void SimulateModWindowGuiFrameForTest(Window modWindow, Action guiCallback) =>
@@ -950,9 +1254,7 @@ public static class UniversalConfigDialogRelay
         string afterAppearance = EncodePawnAppearanceFromPawn(pawn);
         if (!string.Equals(snap.AppearancePayload, afterAppearance, StringComparison.Ordinal))
         {
-            if (isClient)
-                MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(pawn.thingIDNumber, 350);
-            EmitStateAction(
+            bool sent = EmitStateAction(
                 isClient,
                 snap.MapId,
                 ColonyStateActionKind.PawnAppearanceWindowSync,
@@ -960,8 +1262,13 @@ public static class UniversalConfigDialogRelay
                 0,
                 pawn.def?.defName ?? string.Empty,
                 afterAppearance);
-            if (advanceBaseline)
-                snap.AppearancePayload = afterAppearance;
+            if (sent)
+            {
+                if (isClient)
+                    MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(pawn.thingIDNumber, 350);
+                if (advanceBaseline)
+                    snap.AppearancePayload = afterAppearance;
+            }
         }
 
         ExposableDiffSession.FlushThingCompsDiff(snap.MapId, pawn, snap.Comps, isClient, advanceBaseline, nonCoreOnlyOnPawn: true);
@@ -988,7 +1295,7 @@ public static class UniversalConfigDialogRelay
         string encoded = GenericITabCompSync.EncodeThingCompXmlPayload(snap.TypeFullName, diffXml);
         if (encoded.Length > ColonyStateProtocol.MaxXmlBytes / 2) return;
 
-        EmitStateAction(
+        bool sent = EmitStateAction(
             isClient,
             -1,
             ColonyStateActionKind.ModGlobalComponentScribe,
@@ -996,49 +1303,15 @@ public static class UniversalConfigDialogRelay
             3, // WorldObject scope
             snap.ShortName,
             encoded);
-        if (advanceBaseline)
+        if (sent && advanceBaseline)
             snap.BeforeXml = afterXml;
     }
 
     private static void SnapshotGlobalPanel(Window window)
     {
-        var comps = new List<GlobalCompSnap>();
-        var gameComps = Current.Game?.components;
-        if (gameComps != null)
-        {
-            for (int i = 0; i < gameComps.Count; i++)
-            {
-                var c = gameComps[i];
-                if (c == null || !HostSyncPublisher.IsStatefulModComponentType(c.GetType(), typeof(GameComponent))) continue;
-                if (!ThingScribeSerializer.TrySerializeExposable(c, out string xml)) continue;
-                comps.Add(new GlobalCompSnap(0, -1, c.GetType().FullName ?? c.GetType().Name, c.GetType().Name, xml));
-            }
-        }
-
-        var worldComps = Current.Game?.World?.components;
-        if (worldComps != null)
-        {
-            for (int i = 0; i < worldComps.Count; i++)
-            {
-                var c = worldComps[i];
-                if (c == null || !HostSyncPublisher.IsStatefulModComponentType(c.GetType(), typeof(WorldComponent))) continue;
-                if (!ThingScribeSerializer.TrySerializeExposable(c, out string xml)) continue;
-                comps.Add(new GlobalCompSnap(1, -1, c.GetType().FullName ?? c.GetType().Name, c.GetType().Name, xml));
-            }
-        }
-
-        int curMapId = Find.CurrentMap?.uniqueID ?? -1;
-        var mapComps = Find.CurrentMap?.components;
-        if (mapComps != null && curMapId >= 0)
-        {
-            for (int i = 0; i < mapComps.Count; i++)
-            {
-                var c = mapComps[i];
-                if (c == null || !HostSyncPublisher.IsStatefulModComponentType(c.GetType(), typeof(MapComponent))) continue;
-                if (!ThingScribeSerializer.TrySerializeExposable(c, out string xml)) continue;
-                comps.Add(new GlobalCompSnap(2, curMapId, c.GetType().FullName ?? c.GetType().Name, c.GetType().Name, xml));
-            }
-        }
+        var curMap = Current.Game?.CurrentMap;
+        int curMapId = curMap?.uniqueID ?? -1;
+        var comps = ExposableDiffSession.CaptureGlobalComps(curMap);
 
         var factions = new List<FactionSnap>();
         var allFactions = Current.Game?.World?.factionManager?.AllFactionsListForReading;
@@ -1075,52 +1348,30 @@ public static class UniversalConfigDialogRelay
         string afterResearch = Current.Game?.researchManager?.GetProject()?.defName ?? string.Empty;
         if (!string.Equals(snap.ResearchDefName, afterResearch, StringComparison.Ordinal))
         {
-            EmitStateAction(isClient, -1, ColonyStateActionKind.ResearchProject, -1, 0, afterResearch);
-            if (advanceBaseline)
+            if (EmitStateAction(isClient, -1, ColonyStateActionKind.ResearchProject, -1, 0, afterResearch) && advanceBaseline)
                 snap.ResearchDefName = afterResearch;
         }
 
         var playSettings = Current.Game?.playSettings;
         if (playSettings != null && playSettings.useWorkPriorities != snap.UseWorkPriorities)
         {
-            EmitStateAction(
+            bool sentPlay = EmitStateAction(
                 isClient,
                 -1,
-                ColonyStateActionKind.ModGlobalComponentScribe,
-                playSettings.useWorkPriorities ? 1 : 0,
-                4, // PlaySettings.useWorkPriorities scope
-                "useWorkPriorities");
-            if (advanceBaseline)
+                ColonyStateActionKind.PlaySettingsToggleSync,
+                0,
+                ColonyStateSync.PackPlaySettingsFlags(playSettings),
+                string.Empty);
+            if (sentPlay && advanceBaseline)
                 snap.UseWorkPriorities = playSettings.useWorkPriorities;
         }
 
         for (int i = 0; i < snap.Components.Count; i++)
         {
             var cSnap = snap.Components[i];
-            IExposable? live = null;
-            if (cSnap.Scope == 0 && Current.Game?.components != null)
-            {
-                live = Current.Game.components.FirstOrDefault(c => c != null && string.Equals(c.GetType().FullName ?? c.GetType().Name, cSnap.TypeFullName, StringComparison.Ordinal));
-            }
-            else if (cSnap.Scope == 1 && Current.Game?.World?.components != null)
-            {
-                live = Current.Game.World.components.FirstOrDefault(c => c != null && string.Equals(c.GetType().FullName ?? c.GetType().Name, cSnap.TypeFullName, StringComparison.Ordinal));
-            }
-            else if (cSnap.Scope == 2)
-            {
-                var map = ColonyStateSync.FindMap(cSnap.MapId);
-                live = map?.components?.FirstOrDefault(c => c != null && string.Equals(c.GetType().FullName ?? c.GetType().Name, cSnap.TypeFullName, StringComparison.Ordinal));
-            }
+            if (!cSnap.TryBuildEdit(out string afterXml, out string encoded)) continue;
 
-            if (live == null) continue;
-            if (!ThingScribeSerializer.TrySerializeExposable(live, out string afterXml)) continue;
-            if (string.Equals(cSnap.BeforeXml, afterXml, StringComparison.Ordinal)) continue;
-            if (!ThingScribeSerializer.TryBuildExposableTopLevelDiff(cSnap.BeforeXml, afterXml, out string diffXml)) continue;
-
-            string encoded = GenericITabCompSync.EncodeThingCompXmlPayload(cSnap.TypeFullName, diffXml);
-            if (encoded.Length > ColonyStateProtocol.MaxXmlBytes / 2) continue;
-
-            EmitStateAction(
+            bool sentComp = EmitStateAction(
                 isClient,
                 cSnap.MapId,
                 ColonyStateActionKind.ModGlobalComponentScribe,
@@ -1128,7 +1379,7 @@ public static class UniversalConfigDialogRelay
                 cSnap.Scope,
                 cSnap.ShortName,
                 encoded);
-            if (advanceBaseline)
+            if (sentComp && advanceBaseline)
                 cSnap.BeforeXml = afterXml;
         }
 
@@ -1178,7 +1429,7 @@ public static class UniversalConfigDialogRelay
                         curSnap.LeaderLast,
                         changedRels);
                     string payload = EncodeFactionMetaPayload(metaPayload);
-                    EmitStateAction(
+                    bool sentFaction = EmitStateAction(
                         isClient,
                         -1,
                         ColonyStateActionKind.ModGlobalComponentScribe,
@@ -1186,6 +1437,8 @@ public static class UniversalConfigDialogRelay
                         5, // FactionMeta scope
                         "FactionMeta",
                         payload);
+                    if (!sentFaction)
+                        continue;
 
                     // Synchronize symmetric relation baseline on counterpart FactionSnap so changing
                     // relation(A,B) emits one Scope=5 packet instead of echoing from B as well.
@@ -1311,18 +1564,10 @@ public static class UniversalConfigDialogRelay
 
     public static bool HasActiveWindowSnapshots => ActiveTrackedWindows.Count > 0;
 
-    public static bool RefreshRemoteGlobalComponentWithWindowRebase(
-        int scope,
-        int mapId,
-        string typeFullName,
-        IExposable comp,
-        string remoteXml,
-        Map? targetMap)
+    // Newest first. The oldest baseline predates edits a nested panel may already show.
+    internal static List<GlobalCompSnap>? OpenComponentSnapshots(int scope, int mapId, string key, IExposable instance)
     {
-        if (ActiveTrackedWindows.Count == 0)
-            return ThingScribeSerializer.TryRefreshExposableInPlace(comp, remoteXml, targetMap);
-
-        GlobalCompSnap? matchedSnap = null;
+        List<GlobalCompSnap>? snapshots = null;
         for (int i = ActiveTrackedWindows.Count - 1; i >= 0; i--)
         {
             if (!ActiveTrackedWindows[i].TryGetTarget(out var win))
@@ -1334,28 +1579,58 @@ public static class UniversalConfigDialogRelay
             for (int j = 0; j < gSnap.Components.Count; j++)
             {
                 var cs = gSnap.Components[j];
-                if (cs.Scope == scope && (scope != 2 || cs.MapId == mapId) &&
-                    string.Equals(cs.TypeFullName, typeFullName, StringComparison.Ordinal))
+                if (ReferenceEquals(cs.Instance, instance) && cs.Scope == scope && (scope != 2 || cs.MapId == mapId) &&
+                    string.Equals(cs.Key, key, StringComparison.Ordinal))
                 {
-                    matchedSnap = cs;
+                    (snapshots ??= new()).Add(cs);
                     break;
                 }
             }
-            if (matchedSnap != null) break;
         }
-
-        if (matchedSnap == null)
-            return ThingScribeSerializer.TryRefreshExposableInPlace(comp, remoteXml, targetMap);
-
-        string newBaseline = matchedSnap.BeforeXml;
-        bool ok = RebaseLiveExposableAgainstOpenBaseline(comp, remoteXml, targetMap, ref newBaseline);
-        matchedSnap.BeforeXml = newBaseline;
-        return ok;
+        return snapshots;
     }
 
-    public static void RebaseOpenPawnSnapshotsAfterRemoteInspect(int mapId, Pawn pawn)
+    public static bool RefreshRemoteGlobalComponentWithWindowRebase(
+        int scope,
+        int mapId,
+        string typeFullName,
+        IExposable comp,
+        string remoteXml,
+        Map? targetMap)
     {
-        if (ActiveTrackedWindows.Count == 0 || pawn == null) return;
+        if (OpenComponentSnapshots(scope, mapId, typeFullName, comp) is { } snapshots)
+            return RebaseComponentWindows(snapshots, remoteXml, targetMap);
+        if (!DynamicDefinitionLifecycle.TryBefore(comp, out var finishDefinitions)) return false;
+        if (!ThingScribeSerializer.TryRefreshExposableInPlace(comp, remoteXml, targetMap)) return false;
+        return finishDefinitions?.Invoke() ?? true;
+    }
+
+    internal static bool RebaseComponentWindows(List<GlobalCompSnap> snapshots, string remoteXml, Map? targetMap)
+    {
+        string newBaseline = snapshots[^1].BeforeXml;
+        var component = snapshots[^1].Instance;
+        if (!DynamicDefinitionLifecycle.Rebase(component, () =>
+            RebaseLiveExposableAgainstOpenBaseline(component, remoteXml, targetMap, ref newBaseline))) return false;
+        foreach (var snapshot in snapshots) snapshot.BeforeXml = newBaseline;
+        return true;
+    }
+
+    public static bool RefreshRemotePawnCustomCompWithWindowRebase(
+        int mapId,
+        Pawn pawn,
+        int compIndex,
+        string compTypeFullName,
+        string remoteXml,
+        Map? targetMap)
+    {
+        if (pawn == null || string.IsNullOrWhiteSpace(compTypeFullName) || string.IsNullOrWhiteSpace(remoteXml))
+            return false;
+
+        var comp = ComponentIdentity.Resolve(pawn, compTypeFullName, compIndex);
+        if (comp == null || !ThingScribeSerializer.IsNonCoreModType(comp.GetType()))
+            return false;
+
+        List<ExposableDiffSession.ModCompSnap>? matches = null;
         for (int i = ActiveTrackedWindows.Count - 1; i >= 0; i--)
         {
             if (!ActiveTrackedWindows[i].TryGetTarget(out var win))
@@ -1365,42 +1640,319 @@ public static class UniversalConfigDialogRelay
             }
             if (!PawnWindowSnapshots.TryGetValue(win, out var snap) ||
                 snap.MapId != mapId || snap.PawnId != pawn.thingIDNumber)
-            {
                 continue;
-            }
 
-            var allComps = pawn.AllComps;
-            if (allComps != null)
+            for (int c = 0; c < snap.Comps.Count; c++)
             {
-                for (int c = 0; c < snap.Comps.Count; c++)
+                var cs = snap.Comps[c];
+                if (string.Equals(cs.TypeFullName, compTypeFullName, StringComparison.Ordinal) ||
+                    ReferenceEquals(cs.Resolve(pawn), comp))
                 {
-                    var cs = snap.Comps[c];
-                    if (cs.CompIndex >= 0 && cs.CompIndex < allComps.Count && allComps[cs.CompIndex] is { } liveComp &&
-                        ThingScribeSerializer.TrySerializeThingComp(liveComp, out string liveCompXml))
-                    {
-                        cs.BeforeXml = liveCompXml;
-                    }
+                    (matches ??= new()).Add(cs);
+                    break;
                 }
             }
+        }
 
-            var allHediffs = pawn.health?.hediffSet?.hediffs;
-            if (allHediffs != null)
+        if (matches == null || matches.Count == 0)
+            return ThingScribeSerializer.TryRefreshPawnCustomCompInPlace(pawn, compIndex, compTypeFullName, remoteXml, targetMap);
+
+        string newBaseline = matches[^1].BeforeXml;
+        if (!RebaseLiveExposableAgainstOpenBaseline(new ThingScribeSerializer.ThingCompExposableProxy(comp), remoteXml, targetMap, ref newBaseline))
+            return false;
+
+        for (int i = 0; i < matches.Count; i++)
+            matches[i].BeforeXml = newBaseline;
+        return true;
+    }
+
+    public static bool RefreshRemotePawnHediffSetWithWindowRebase(
+        int mapId,
+        Pawn pawn,
+        string remoteHediffSetXml,
+        Map? targetMap)
+    {
+        if (pawn?.health?.hediffSet == null || string.IsNullOrEmpty(remoteHediffSetXml))
+            return false;
+
+        List<PawnWindowSnapshot>? openSnaps = null;
+        for (int i = ActiveTrackedWindows.Count - 1; i >= 0; i--)
+        {
+            if (!ActiveTrackedWindows[i].TryGetTarget(out var win))
             {
+                ActiveTrackedWindows.RemoveAt(i);
+                continue;
+            }
+            if (PawnWindowSnapshots.TryGetValue(win, out var snap) &&
+                snap.MapId == mapId && snap.PawnId == pawn.thingIDNumber && snap.Hediffs.Count > 0)
+            {
+                (openSnaps ??= new()).Add(snap);
+            }
+        }
+
+        if (openSnaps == null || openSnaps.Count == 0)
+            return ThingScribeSerializer.TryRefreshExposableInPlace(pawn.health.hediffSet, remoteHediffSetXml, targetMap);
+
+        // Capture unsent local diffs per tracked Hediff loadID BEFORE overwriting hediffSet with Host XML.
+        var localDiffsByLoadId = new Dictionary<int, (string TypeFullName, string LocalDiff)>();
+        var preHediffs = pawn.health.hediffSet.hediffs;
+        if (preHediffs != null)
+        {
+            for (int s = openSnaps.Count - 1; s >= 0; s--)
+            {
+                var snap = openSnaps[s];
                 for (int h = 0; h < snap.Hediffs.Count; h++)
                 {
                     var hs = snap.Hediffs[h];
-                    for (int k = 0; k < allHediffs.Count; k++)
+                    if (localDiffsByLoadId.ContainsKey(hs.LoadId)) continue;
+                    for (int k = 0; k < preHediffs.Count; k++)
                     {
-                        if (allHediffs[k] is { } liveH && liveH.loadID == hs.LoadId &&
-                            ThingScribeSerializer.TrySerializeExposable(liveH, out string liveHediffXml))
+                        var liveH = preHediffs[k];
+                        if (liveH != null && liveH.loadID == hs.LoadId &&
+                            string.Equals(liveH.GetType().FullName ?? liveH.GetType().Name, hs.TypeFullName, StringComparison.Ordinal) &&
+                            ThingScribeSerializer.TrySerializeExposable(liveH, out string preXml) &&
+                            !string.Equals(preXml, hs.BeforeXml, StringComparison.Ordinal) &&
+                            ThingScribeSerializer.TryBuildExposableTopLevelDiff(hs.BeforeXml, preXml, out string localDiff))
                         {
-                            hs.BeforeXml = liveHediffXml;
+                            localDiffsByLoadId[hs.LoadId] = (hs.TypeFullName, localDiff);
                             break;
                         }
                     }
                 }
             }
         }
+
+        if (!ThingScribeSerializer.TryRefreshExposableInPlace(pawn.health.hediffSet, remoteHediffSetXml, targetMap))
+            return false;
+
+        var postHediffs = pawn.health.hediffSet.hediffs;
+        if (postHediffs != null)
+        {
+            var rebasedHostXmlByLoadId = new Dictionary<int, string>();
+            for (int k = 0; k < postHediffs.Count; k++)
+            {
+                var liveH = postHediffs[k];
+                if (liveH == null) continue;
+                bool tracked = false;
+                for (int s = 0; s < openSnaps.Count && !tracked; s++)
+                {
+                    var hsList = openSnaps[s].Hediffs;
+                    for (int h = 0; h < hsList.Count; h++)
+                    {
+                        if (hsList[h].LoadId == liveH.loadID) { tracked = true; break; }
+                    }
+                }
+                if (!tracked) continue;
+                if (!ThingScribeSerializer.TrySerializeExposable(liveH, out string remoteHXml)) continue;
+                rebasedHostXmlByLoadId[liveH.loadID] = remoteHXml;
+
+                if (localDiffsByLoadId.TryGetValue(liveH.loadID, out var pending) &&
+                    string.Equals(liveH.GetType().FullName ?? liveH.GetType().Name, pending.TypeFullName, StringComparison.Ordinal) &&
+                    ThingScribeSerializer.TryMergeExposableTopLevelDiff(remoteHXml, pending.LocalDiff, out string mergedXml) &&
+                    !string.Equals(mergedXml, remoteHXml, StringComparison.Ordinal))
+                {
+                    ThingScribeSerializer.TryRefreshExposableInPlace(liveH, mergedXml, targetMap);
+                }
+            }
+
+            for (int s = 0; s < openSnaps.Count; s++)
+            {
+                var hsList = openSnaps[s].Hediffs;
+                for (int h = 0; h < hsList.Count; h++)
+                {
+                    if (rebasedHostXmlByLoadId.TryGetValue(hsList[h].LoadId, out string? hostXml) && hostXml != null)
+                        hsList[h].BeforeXml = hostXml;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Refreshes non-core Hediff baselines on open tracked pawn dialogs after a remote mutation
+    /// so open dialogs do not echo the applied change back as a local edit.
+    /// </summary>
+    public static void SyncOpenPawnHediffBaselines(Pawn? pawn)
+    {
+        if (pawn?.health?.hediffSet == null || ActiveTrackedWindows.Count == 0)
+            return;
+
+        int pawnId = pawn.thingIDNumber;
+        int mapId = pawn.MapHeld?.uniqueID ?? -1;
+        List<ExposableDiffSession.ModHediffSnap>? fresh = null;
+
+        for (int i = ActiveTrackedWindows.Count - 1; i >= 0; i--)
+        {
+            if (!ActiveTrackedWindows[i].TryGetTarget(out var win))
+            {
+                ActiveTrackedWindows.RemoveAt(i);
+                continue;
+            }
+            if (!PawnWindowSnapshots.TryGetValue(win, out var snap))
+                continue;
+            if (snap.PawnId != pawnId || (mapId >= 0 && snap.MapId != mapId))
+            {
+                if (!ReferenceEquals(TryExtractUniqueBoundPawn(win), pawn) || !pawn.Spawned || pawn.Map == null)
+                    continue;
+                CapturePawnWindowSnapshot(win, pawn);
+                continue;
+            }
+
+            fresh ??= ExposableDiffSession.CapturePawnHediffs(pawn, nonCoreOnly: true);
+            snap.Hediffs.Clear();
+            for (int j = 0; j < fresh.Count; j++)
+            {
+                var item = fresh[j];
+                snap.Hediffs.Add(new ExposableDiffSession.ModHediffSnap(
+                    item.LoadId, item.TypeFullName, item.DefName, item.BeforeXml));
+            }
+        }
+    }
+
+    public static bool RefreshRemoteThingWithWindowRebase(
+        Map map,
+        Thing existing,
+        string remoteThingXml)
+    {
+        if (existing is not ThingWithComps twc || ActiveTrackedWindows.Count == 0)
+            return ThingScribeSerializer.TryRefreshThingInPlace(existing, remoteThingXml, map);
+
+        List<ThingWindowSnapshot>? openSnaps = null;
+        for (int i = ActiveTrackedWindows.Count - 1; i >= 0; i--)
+        {
+            if (!ActiveTrackedWindows[i].TryGetTarget(out var win))
+            {
+                ActiveTrackedWindows.RemoveAt(i);
+                continue;
+            }
+            if (ThingWindowSnapshots.TryGetValue(win, out var snap) &&
+                snap.MapId == map.uniqueID && snap.ThingId == twc.thingIDNumber && snap.Comps.Count > 0)
+            {
+                (openSnaps ??= new()).Add(snap);
+            }
+        }
+
+        if (openSnaps == null || openSnaps.Count == 0)
+            return ThingScribeSerializer.TryRefreshThingInPlace(existing, remoteThingXml, map);
+
+        var localDiffsByKey = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int s = openSnaps.Count - 1; s >= 0; s--)
+        {
+            var comps = openSnaps[s].Comps;
+            for (int c = 0; c < comps.Count; c++)
+            {
+                var cs = comps[c];
+                if (localDiffsByKey.ContainsKey(cs.TypeFullName)) continue;
+                if (cs.Resolve(twc) is { } liveComp &&
+                    ThingScribeSerializer.TrySerializeThingComp(liveComp, out string preXml) &&
+                    !string.Equals(preXml, cs.BeforeXml, StringComparison.Ordinal) &&
+                    ThingScribeSerializer.TryBuildExposableTopLevelDiff(cs.BeforeXml, preXml, out string localDiff))
+                {
+                    localDiffsByKey[cs.TypeFullName] = localDiff;
+                }
+            }
+        }
+
+        if (!ThingScribeSerializer.TryRefreshThingInPlace(existing, remoteThingXml, map))
+            return false;
+
+        var hostXmlByKey = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int s = 0; s < openSnaps.Count; s++)
+        {
+            var comps = openSnaps[s].Comps;
+            for (int c = 0; c < comps.Count; c++)
+            {
+                var cs = comps[c];
+                if (!hostXmlByKey.TryGetValue(cs.TypeFullName, out string? hostXml))
+                {
+                    if (cs.Resolve(twc) is { } liveComp &&
+                        ThingScribeSerializer.TrySerializeThingComp(liveComp, out string remoteCompXml))
+                    {
+                        hostXml = remoteCompXml;
+                        hostXmlByKey[cs.TypeFullName] = remoteCompXml;
+                        if (localDiffsByKey.TryGetValue(cs.TypeFullName, out string? localDiff) &&
+                            ThingScribeSerializer.TryMergeExposableTopLevelDiff(remoteCompXml, localDiff, out string mergedXml) &&
+                            !string.Equals(mergedXml, remoteCompXml, StringComparison.Ordinal))
+                        {
+                            ThingScribeSerializer.TryRefreshExposableInPlace(
+                                new ThingScribeSerializer.ThingCompExposableProxy(liveComp), mergedXml, map);
+                        }
+                    }
+                }
+                if (hostXml != null)
+                    cs.BeforeXml = hostXml;
+            }
+        }
+        return true;
+    }
+
+    public static bool RefreshRemoteWorldObjectsWithWindowRebase(
+        WorldObjectsHolder holder,
+        string remoteWorldObjectsXml,
+        Map? targetMap)
+    {
+        if (ActiveTrackedWindows.Count == 0)
+            return ThingScribeSerializer.TryRefreshWorldObjectsInPlace(holder, remoteWorldObjectsXml, targetMap);
+
+        List<WorldObjectWindowSnapshot>? openSnaps = null;
+        for (int i = ActiveTrackedWindows.Count - 1; i >= 0; i--)
+        {
+            if (!ActiveTrackedWindows[i].TryGetTarget(out var win))
+            {
+                ActiveTrackedWindows.RemoveAt(i);
+                continue;
+            }
+            if (WorldObjectWindowSnapshots.TryGetValue(win, out var snap))
+                (openSnaps ??= new()).Add(snap);
+        }
+
+        if (openSnaps == null || openSnaps.Count == 0)
+            return ThingScribeSerializer.TryRefreshWorldObjectsInPlace(holder, remoteWorldObjectsXml, targetMap);
+
+        var localDiffsById = new Dictionary<int, (string TypeFullName, string LocalDiff)>();
+        for (int s = openSnaps.Count - 1; s >= 0; s--)
+        {
+            var snap = openSnaps[s];
+            if (localDiffsById.ContainsKey(snap.WorldObjectId)) continue;
+            var wo = EntityLookup.FindUniqueWorldObject(snap.WorldObjectId);
+            if (wo != null && !wo.Destroyed &&
+                string.Equals(wo.GetType().FullName ?? wo.GetType().Name, snap.TypeFullName, StringComparison.Ordinal) &&
+                ThingScribeSerializer.TrySerializeExposable(wo, out string preXml) &&
+                !string.Equals(preXml, snap.BeforeXml, StringComparison.Ordinal) &&
+                ThingScribeSerializer.TryBuildExposableTopLevelDiff(snap.BeforeXml, preXml, out string localDiff))
+            {
+                localDiffsById[snap.WorldObjectId] = (snap.TypeFullName, localDiff);
+            }
+        }
+
+        if (!ThingScribeSerializer.TryRefreshWorldObjectsInPlace(holder, remoteWorldObjectsXml, targetMap))
+            return false;
+
+        var hostXmlById = new Dictionary<int, string>();
+        for (int s = 0; s < openSnaps.Count; s++)
+        {
+            var snap = openSnaps[s];
+            if (!hostXmlById.TryGetValue(snap.WorldObjectId, out string? hostXml))
+            {
+                var wo = EntityLookup.FindUniqueWorldObject(snap.WorldObjectId);
+                if (wo != null && !wo.Destroyed &&
+                    string.Equals(wo.GetType().FullName ?? wo.GetType().Name, snap.TypeFullName, StringComparison.Ordinal) &&
+                    ThingScribeSerializer.TrySerializeExposable(wo, out string remoteWoXml))
+                {
+                    hostXml = remoteWoXml;
+                    hostXmlById[snap.WorldObjectId] = remoteWoXml;
+                    if (localDiffsById.TryGetValue(snap.WorldObjectId, out var pending) &&
+                        ThingScribeSerializer.TryMergeExposableTopLevelDiff(remoteWoXml, pending.LocalDiff, out string mergedXml) &&
+                        !string.Equals(mergedXml, remoteWoXml, StringComparison.Ordinal))
+                    {
+                        ThingScribeSerializer.TryRefreshExposableInPlace(wo, mergedXml, targetMap);
+                    }
+                }
+            }
+            if (hostXml != null)
+                snap.BeforeXml = hostXml;
+        }
+        return true;
     }
 
     internal static bool RebaseLiveExposableAgainstOpenBaseline(

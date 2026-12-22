@@ -1,4 +1,4 @@
-using RimStream.Net;
+using RimCoop.Net;
 using System.Security.Cryptography;
 using System.Text;
 

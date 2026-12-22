@@ -1,15 +1,16 @@
+using System.Globalization;
 using System.Reflection;
 using System.Text;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 using Verse.AI;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Unified Harmony interception &amp; Host/Client execution for:
@@ -23,6 +24,12 @@ public static class ColonyDialogAndCaravanSync
 {
     private static readonly FieldInfo? AutoSlaughter_MapField =
         typeof(Dialog_AutoSlaughter).GetField("map", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? ManageAreas_MapField =
+        typeof(Dialog_ManageAreas).GetField("map", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? AreaColorPicker_AreaField =
+        typeof(Dialog_AllowedAreaColorPicker).GetField("area", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? AreaDrawer_Field =
+        typeof(Area).GetField("drawer", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly PropertyInfo? ITab_SelPawnForGearProp =
         typeof(ITab_Pawn_Gear).GetProperty("SelPawnForGear", BindingFlags.Instance | BindingFlags.NonPublic);
 
@@ -47,7 +54,17 @@ public static class ColonyDialogAndCaravanSync
         typeof(Dialog_SplitCaravan).GetField("caravan", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? SplitCaravan_TransferablesField =
         typeof(Dialog_SplitCaravan).GetField("transferables", BindingFlags.Instance | BindingFlags.NonPublic);
+    internal static readonly MethodInfo? SplitCaravan_CheckForErrorsMethod =
+        typeof(Dialog_SplitCaravan).GetMethod("CheckForErrors", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(List<Pawn>) }, null);
 
+    private static readonly FieldInfo? CaravanGear_DraggedItemField =
+        typeof(WITab_Caravan_Gear).GetField("draggedItem", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CaravanGear_DroppedDraggedItemField =
+        typeof(WITab_Caravan_Gear).GetField("droppedDraggedItem", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? Slider_ConfirmActionField =
+        typeof(Dialog_Slider).GetField("confirmAction", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    [ThreadStatic] private static bool _inHostCaravanMutationPrompt;
     private static bool _patched;
 
     public static void ApplyAll(Harmony harmony)
@@ -101,6 +118,21 @@ public static class ColonyDialogAndCaravanSync
             _ => (-1, Current.Game?.drugPolicyDatabase, ColonyStateActionKind.PolicyDatabaseScribe, "drug"));
         UniversalConfigDialogRelay.RegisterExposable<Dialog_ManageReadingPolicies>("PolicyReading",
             _ => (-1, Current.Game?.readingPolicyDatabase, ColonyStateActionKind.PolicyDatabaseScribe, "reading"));
+        UniversalConfigDialogRelay.RegisterExposable<Dialog_ManageAreas>("ManageAreas", dlg =>
+        {
+            var map = ManageAreas_MapField?.GetValue(dlg) as Map ?? Current.Game?.CurrentMap;
+            return (map?.uniqueID ?? -1, map?.areaManager, ColonyStateActionKind.AreaManagerScribe, string.Empty);
+        });
+        UniversalConfigDialogRelay.RegisterExposable<Dialog_AllowedAreaColorPicker>("AreaColorPicker", dlg =>
+        {
+            var area = AreaColorPicker_AreaField?.GetValue(dlg) as Area;
+            var map = area?.Map ?? Current.Game?.CurrentMap;
+            return (map?.uniqueID ?? -1, map?.areaManager, ColonyStateActionKind.AreaManagerScribe, string.Empty);
+        });
+        UniversalConfigDialogRelay.RegisterExposable<Dialog_ReformIdeo>("ReformIdeo",
+            _ => (-1, Find.IdeoManager, ColonyStateActionKind.IdeoManagerScribe, string.Empty));
+        UniversalConfigDialogRelay.RegisterExposable<Dialog_StyleSelection>("StyleSelection",
+            _ => (-1, Find.IdeoManager, ColonyStateActionKind.IdeoManagerScribe, string.Empty));
 
         // ---- Item 26: Caravan Form / Reform / Split ----
         var formSend = AccessTools.DeclaredMethod(typeof(Dialog_FormCaravan), "TryFormAndSendCaravan");
@@ -125,6 +157,65 @@ public static class ColonyDialogAndCaravanSync
         var splitCaravan = AccessTools.DeclaredMethod(typeof(Dialog_SplitCaravan), "TrySplitCaravan");
         if (splitCaravan != null)
             harmony.Patch(splitCaravan, prefix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(Dialog_SplitCaravan_Prefix)));
+
+        // ---- Item 26b: Caravan Gear Tab Drag-Equip/Unequip & Caravan Item Abandonment ----
+        var caravanGearMoveInv = AccessTools.DeclaredMethod(typeof(WITab_Caravan_Gear), "MoveDraggedItemToInventory");
+        if (caravanGearMoveInv != null)
+        {
+            harmony.Patch(
+                caravanGearMoveInv,
+                prefix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanGear_MoveDraggedItemToInventory_Prefix)),
+                postfix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanGear_Mutated_HostPostfix)));
+        }
+
+        var caravanGearTryEquip = AccessTools.DeclaredMethod(typeof(WITab_Caravan_Gear), "TryEquipDraggedItem", new[] { typeof(Pawn) });
+        if (caravanGearTryEquip != null)
+        {
+            harmony.Patch(
+                caravanGearTryEquip,
+                prefix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanGear_TryEquipDraggedItem_Prefix)),
+                postfix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanGear_Mutated_HostPostfix)),
+                finalizer: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(HostCaravanPrompt_Finalizer)));
+        }
+
+        var abandonThing = AccessTools.DeclaredMethod(typeof(CaravanAbandonOrBanishUtility), nameof(CaravanAbandonOrBanishUtility.TryAbandonOrBanishViaInterface), new[] { typeof(Thing), typeof(Caravan) });
+        if (abandonThing != null)
+        {
+            harmony.Patch(
+                abandonThing,
+                prefix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanAbandon_Thing_Prefix)),
+                finalizer: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(HostCaravanPrompt_Finalizer)));
+        }
+
+        var abandonTransferable = AccessTools.DeclaredMethod(typeof(CaravanAbandonOrBanishUtility), nameof(CaravanAbandonOrBanishUtility.TryAbandonOrBanishViaInterface), new[] { typeof(TransferableImmutable), typeof(Caravan) });
+        if (abandonTransferable != null)
+        {
+            harmony.Patch(
+                abandonTransferable,
+                prefix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanAbandon_Transferable_Prefix)),
+                finalizer: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(HostCaravanPrompt_Finalizer)));
+        }
+
+        var abandonSpecificThing = AccessTools.DeclaredMethod(typeof(CaravanAbandonOrBanishUtility), nameof(CaravanAbandonOrBanishUtility.TryAbandonSpecificCountViaInterface), new[] { typeof(Thing), typeof(Caravan) });
+        if (abandonSpecificThing != null)
+        {
+            harmony.Patch(
+                abandonSpecificThing,
+                prefix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanAbandonSpecific_Thing_Prefix)),
+                finalizer: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(HostCaravanPrompt_Finalizer)));
+        }
+
+        var abandonSpecificTransferable = AccessTools.DeclaredMethod(typeof(CaravanAbandonOrBanishUtility), nameof(CaravanAbandonOrBanishUtility.TryAbandonSpecificCountViaInterface), new[] { typeof(TransferableImmutable), typeof(Caravan) });
+        if (abandonSpecificTransferable != null)
+        {
+            harmony.Patch(
+                abandonSpecificTransferable,
+                prefix: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(CaravanAbandonSpecific_Transferable_Prefix)),
+                finalizer: new HarmonyMethod(typeof(ColonyDialogAndCaravanSync), nameof(HostCaravanPrompt_Finalizer)));
+        }
+
+        WindowLifecycleHub.EnsurePatched(harmony);
+        WindowLifecycleHub.RegisterAddPostfix("ColonyDialogAndCaravanSync.HostCaravanPrompt", WindowStack_Add_HostCaravanPrompt_Postfix);
     }
 
     internal static bool TryApplyAction(in ColonyStateActionPayload act, bool isHost)
@@ -138,7 +229,11 @@ public static class ColonyDialogAndCaravanSync
             {
                 var map = ColonyStateSync.FindMap(act.MapId);
                 if (map?.autoSlaughterManager == null || string.IsNullOrEmpty(act.XmlPayload)) return false;
-                return ThingScribeSerializer.TryRefreshExposableInPlace(map.autoSlaughterManager, act.XmlPayload, map);
+                if (!ThingScribeSerializer.TryRefreshExposableInPlace(map.autoSlaughterManager, act.XmlPayload, map))
+                    return false;
+                map.autoSlaughterManager.Notify_ConfigChanged();
+                UniversalConfigDialogRelay.RecordAppliedConfigHash(act.Kind, act.MapId, act.DefName, act.XmlPayload);
+                return true;
             }
 
             case ColonyStateActionKind.PolicyDatabaseScribe:
@@ -152,7 +247,33 @@ public static class ColonyDialogAndCaravanSync
                     _ => null
                 };
                 if (db == null || string.IsNullOrEmpty(act.XmlPayload)) return false;
-                return ThingScribeSerializer.TryRefreshExposableInPlace(db, act.XmlPayload, null);
+                if (!ThingScribeSerializer.TryRefreshExposableInPlace(db, act.XmlPayload, null))
+                    return false;
+                ClientSyncApplier.ReconcilePawnPolicyReferences(act.DefName);
+                UniversalConfigDialogRelay.RecordAppliedConfigHash(act.Kind, act.MapId, act.DefName, act.XmlPayload);
+                return true;
+            }
+
+            case ColonyStateActionKind.AreaManagerScribe:
+            {
+                var map = ColonyStateSync.FindMap(act.MapId);
+                if (map?.areaManager == null || string.IsNullOrEmpty(act.XmlPayload)) return false;
+                if (!ThingScribeSerializer.TryRefreshExposableInPlace(map.areaManager, act.XmlPayload, map))
+                    return false;
+                var areas = map.areaManager.AllAreas;
+                if (areas != null)
+                {
+                    for (int i = 0; i < areas.Count; i++)
+                        (AreaDrawer_Field?.GetValue(areas[i]) as CellBoolDrawer)?.SetDirty();
+                }
+                ClientSyncApplier.ReconcilePawnAreaReferences(map);
+                UniversalConfigDialogRelay.RecordAppliedConfigHash(act.Kind, act.MapId, act.DefName, act.XmlPayload);
+                if (isHost)
+                {
+                    MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(map, MapSubstateKind.Areas);
+                    MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                }
+                return true;
             }
 
             case ColonyStateActionKind.FormCaravan:
@@ -200,10 +321,20 @@ public static class ColonyDialogAndCaravanSync
         return false;
     }
 
+    internal static bool CanApplyGearActionForPawn(Pawn? pawn)
+    {
+        if (pawn == null) return false;
+        return pawn.Faction == Faction.OfPlayer ||
+               pawn.IsColonistPlayerControlled ||
+               pawn.IsColonyMechPlayerControlled ||
+               pawn.IsPrisonerOfColony;
+    }
+
     private static bool ApplyGearActionOnHost(in ColonyStateActionPayload act)
     {
         var pawn = ColonyStateSync.FindPawn(act.MapId, act.TargetId);
         if (pawn?.Map == null) return false;
+        if (!CanApplyGearActionForPawn(pawn)) return false;
 
         Thing? found = FindThingInPawnPossession(pawn, act.IntParam);
         if (found == null) return false;
@@ -211,19 +342,35 @@ public static class ColonyDialogAndCaravanSync
         if (act.DefName == "drop")
         {
             if (found is Apparel ap && pawn.apparel != null && pawn.apparel.WornApparel.Contains(ap))
+            {
+                if (!ColonyStateSync.CanPlayerOrderPawn(pawn)) return false;
                 pawn.jobs?.TryTakeOrderedJob(JobMaker.MakeJob(JobDefOf.RemoveApparel, ap), JobTag.Misc);
+            }
             else if (found is ThingWithComps eq && pawn.equipment != null && pawn.equipment.AllEquipmentListForReading.Contains(eq))
-                pawn.equipment.TryDropEquipment(eq, out _, pawn.PositionHeld);
+            {
+                if (!ColonyStateSync.CanPlayerOrderPawn(pawn)) return false;
+                pawn.jobs?.TryTakeOrderedJob(JobMaker.MakeJob(JobDefOf.DropEquipment, eq), JobTag.Misc);
+            }
             else if (pawn.inventory?.innerContainer != null && pawn.inventory.innerContainer.Contains(found))
+            {
+                if (found.def?.destroyOnDrop == true) return false;
                 pawn.inventory.innerContainer.TryDrop(found, pawn.PositionHeld, pawn.MapHeld, ThingPlaceMode.Near, out _);
+            }
+            else
+            {
+                return false;
+            }
             MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(pawn, pawn.Map);
+            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
             return true;
         }
 
         if (act.DefName == "ingest")
         {
+            if (!ColonyStateSync.CanPlayerOrderPawn(pawn)) return false;
             FoodUtility.IngestFromInventoryNow(pawn, found);
             MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(pawn, pawn.Map);
+            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
             return true;
         }
 
@@ -384,7 +531,7 @@ public static class ColonyDialogAndCaravanSync
         sb.Append(UniversalTransferableRelay.PackTilePair(startTile, destTile)).Append('|');
         UniversalTransferableRelay.AppendSelectedTransferables(sb, transferables);
 
-        ColonyStateSync.SendClientStateAction(
+        bool sent = !CoopPresenceManager.IsLocalSpectator && ColonyStateSync.SendClientStateAction(
             map.uniqueID,
             ColonyStateActionKind.FormCaravan,
             0,
@@ -392,7 +539,15 @@ public static class ColonyDialogAndCaravanSync
             extraMeta,
             sb.ToString());
 
-        dlg?.Close();
+        if (sent)
+        {
+            dlg?.Close();
+        }
+        else if (!CoopPresenceManager.IsLocalSpectator && LanguageDatabase.activeLanguage != null)
+        {
+            MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+        }
     }
 
     private static bool InterceptFormCaravan(Dialog_FormCaravan dlg, int mode, ref bool result)
@@ -430,13 +585,24 @@ public static class ColonyDialogAndCaravanSync
         sb.Append(UniversalTransferableRelay.PackTilePair(startTile, destTile)).Append('|');
         UniversalTransferableRelay.AppendSelectedTransferables(sb, transferables);
 
-        ColonyStateSync.SendClientStateAction(
+        bool sent = !CoopPresenceManager.IsLocalSpectator && ColonyStateSync.SendClientStateAction(
             map.uniqueID,
             ColonyStateActionKind.FormCaravan,
             0,
             mode,
             extraMeta,
             sb.ToString());
+
+        if (!sent)
+        {
+            if (!CoopPresenceManager.IsLocalSpectator && LanguageDatabase.activeLanguage != null)
+            {
+                MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                    Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+            }
+            result = false;
+            return false;
+        }
 
         dlg.Close();
         result = true;
@@ -518,7 +684,7 @@ public static class ColonyDialogAndCaravanSync
             {
                 if (ShouldTransferCaravanItemsImmediately(act.IntParam))
                 {
-                    TransferSelectedItemsToPawns(pawns, transferables);
+                    TransferSelectedItemsToPawns(pawns, transferables, map, isReform: act.IntParam == 1);
                 }
 
                 if (ShouldCheckRemoveMapAfterCaravanExit(act.IntParam))
@@ -544,6 +710,7 @@ public static class ColonyDialogAndCaravanSync
             }
 
             MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
             return true;
         }
 
@@ -600,30 +767,106 @@ public static class ColonyDialogAndCaravanSync
             : pawnFallback;
     }
 
-    internal static void TransferSelectedItemsToPawns(List<Pawn> pawns, List<TransferableOneWay> transferables)
+    internal static void TransferSelectedItemsToPawns(
+        List<Pawn> pawns,
+        List<TransferableOneWay> transferables,
+        Map? map = null,
+        bool isReform = false)
     {
-        if (pawns.Count == 0 || transferables.Count == 0) return;
+        if (pawns.Count == 0) return;
+
+        if (isReform)
+        {
+            // Match Dialog_FormCaravan.RemoveCarriedItemFromTransferablesOrDrop: drop unselected or excess
+            // items carried by pawns/pack animals on the encounter map so reformed caravans aren't overloaded.
+            for (int pIdx = 0; pIdx < pawns.Count; pIdx++)
+            {
+                var pawn = pawns[pIdx];
+                var inner = pawn?.inventory?.innerContainer;
+                if (pawn == null || inner == null || !Dialog_FormCaravan.CanListInventorySeparately(pawn)) continue;
+                for (int j = inner.Count - 1; j >= 0; j--)
+                {
+                    var carried = inner[j];
+                    if (carried == null) continue;
+                    TransferableOneWay? match = null;
+                    for (int t = 0; t < transferables.Count; t++)
+                    {
+                        var tr = transferables[t];
+                        if (tr != null && tr.things.Contains(carried))
+                        {
+                            match = tr;
+                            break;
+                        }
+                    }
+                    int keepCount = match != null ? Math.Min(carried.stackCount, Math.Max(0, match.CountToTransfer)) : 0;
+                    if (match != null && keepCount > 0)
+                    {
+                        match.AdjustBy(-keepCount);
+                        match.things.Remove(carried);
+                    }
+                    int dropCount = carried.stackCount - keepCount;
+                    if (dropCount > 0 && pawn.MapHeld != null)
+                    {
+                        inner.TryDrop(carried, pawn.PositionHeld, pawn.MapHeld, ThingPlaceMode.Near, dropCount, out _);
+                    }
+                }
+            }
+        }
+
+        if (transferables.Count == 0) return;
+        bool autoStripCorpses = isReform;
+
         for (int i = 0; i < transferables.Count; i++)
         {
             var tr = transferables[i];
-            if (tr == null || tr.CountToTransfer <= 0 || !tr.HasAnyThing || tr.AnyThing is Pawn)
+            if (tr == null || tr.CountToTransfer <= 0 || !tr.HasAnyThing || tr.AnyThing is Pawn || tr.AnyThing is Corpse)
                 continue;
-            TransferableUtility.TransferNoSplit(
+            TransferableUtility.Transfer(
                 tr.things,
                 tr.CountToTransfer,
-                (thing, toTake) =>
+                (splitPiece, _) =>
                 {
-                    if (thing.ParentHolder is Pawn_InventoryTracker existingInv &&
+                    if (splitPiece.ParentHolder is Pawn_InventoryTracker existingInv &&
                         existingInv.pawn != null &&
                         pawns.Contains(existingInv.pawn))
                     {
                         return;
                     }
-                    var owner = CaravanInventoryUtility.FindPawnToMoveInventoryTo(thing, pawns, null);
-                    if (owner?.inventory?.innerContainer != null)
-                        owner.inventory.innerContainer.TryAddOrTransfer(thing, toTake);
+                    if (splitPiece.Faction != null && splitPiece.Faction != Faction.OfPlayer)
+                        splitPiece.SetFactionDirect(Faction.OfPlayer);
+                    Thing item = splitPiece.TryMakeMinified();
+                    var owner = CaravanInventoryUtility.FindPawnToMoveInventoryTo(item, pawns, null);
+                    if (owner?.inventory != null)
+                        owner.inventory.TryAddAndUnforbid(item);
                     else
-                        thing.Destroy();
+                        item.Destroy();
+                });
+        }
+
+        for (int i = 0; i < transferables.Count; i++)
+        {
+            var tr = transferables[i];
+            if (tr == null || tr.CountToTransfer <= 0 || !tr.HasAnyThing || tr.AnyThing is not Corpse)
+                continue;
+            TransferableUtility.TransferNoSplit(
+                tr.things,
+                tr.CountToTransfer,
+                (originalThing, toTake) =>
+                {
+                    if (originalThing.ParentHolder is Pawn_InventoryTracker existingInv &&
+                        existingInv.pawn != null &&
+                        pawns.Contains(existingInv.pawn))
+                    {
+                        return;
+                    }
+                    if (autoStripCorpses && originalThing is Corpse { Spawned: true } corpse)
+                        corpse.Strip();
+                    Thing item = originalThing.SplitOff(toTake);
+                    var owner = CaravanInventoryUtility.FindPawnToMoveInventoryTo(item, pawns, null);
+                    if (owner?.inventory != null)
+                        owner.inventory.TryAddAndUnforbid(item);
+                    else
+                        item.Destroy();
                 });
         }
     }
@@ -635,13 +878,31 @@ public static class ColonyDialogAndCaravanSync
         var transferables = SplitCaravan_TransferablesField?.GetValue(__instance) as List<TransferableOneWay>;
         if (caravan == null || transferables == null) { __result = false; return false; }
 
-        ColonyStateSync.SendClientStateAction(
+        var pawnsFromTransferables = TransferableUtility.GetPawnsFromTransferables(transferables);
+        if (SplitCaravan_CheckForErrorsMethod?.Invoke(__instance, new object[] { pawnsFromTransferables }) is bool valid && !valid)
+        {
+            __result = false;
+            return false;
+        }
+
+        bool sent = !CoopPresenceManager.IsLocalSpectator && ColonyStateSync.SendClientStateAction(
             -1,
             ColonyStateActionKind.SplitCaravan,
             caravan.ID,
             0,
             string.Empty,
             UniversalTransferableRelay.PackTransferables(transferables));
+
+        if (!sent)
+        {
+            if (!CoopPresenceManager.IsLocalSpectator && LanguageDatabase.activeLanguage != null)
+            {
+                MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                    Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+            }
+            __result = false;
+            return false;
+        }
 
         __instance.Close();
         __result = true;
@@ -678,6 +939,12 @@ public static class ColonyDialogAndCaravanSync
         if (splitPawns.Count == 0 || splitPawns.Count >= caravan.PawnsListForReading.Count)
             return false;
 
+        bool splitHasOwner = splitPawns.Any(p => CaravanUtility.IsOwner(p, Faction.OfPlayer) && !p.Downed);
+        bool remainingHasOwner = caravan.PawnsListForReading.Any(p =>
+            !splitPawns.Contains(p) && CaravanUtility.IsOwner(p, Faction.OfPlayer) && !p.Downed);
+        if (!splitHasOwner || !remainingHasOwner)
+            return false;
+
         for (int i = 0; i < splitPawns.Count; i++)
             CaravanInventoryUtility.MoveAllInventoryToSomeoneElse(splitPawns[i], caravan.PawnsListForReading, splitPawns);
         for (int i = 0; i < splitPawns.Count; i++)
@@ -704,6 +971,442 @@ public static class ColonyDialogAndCaravanSync
         }
 
         MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
         return true;
+    }
+
+    // ==================== Caravan Gear Tab & Item Abandonment Sync ====================
+
+    private static Pawn? GetCurrentWearerOf(Apparel apparel)
+    {
+        return apparel.ParentHolder is Pawn_ApparelTracker tracker ? tracker.pawn : null;
+    }
+
+    private static bool CaravanGear_MoveDraggedItemToInventory_Prefix(WITab_Caravan_Gear __instance)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+
+        var dragged = CaravanGear_DraggedItemField?.GetValue(__instance) as Thing;
+        CaravanGear_DroppedDraggedItemField?.SetValue(__instance, false);
+        CaravanGear_DraggedItemField?.SetValue(__instance, null);
+
+        var caravan = Find.WorldSelector?.SingleSelectedObject as Caravan;
+        if (dragged == null || caravan == null) return false;
+
+        if (dragged is Apparel apparel && GetCurrentWearerOf(apparel) is { } wearer && wearer.apparel.IsLocked(apparel))
+        {
+            Messages.Message("MessageCantUnequipLockedApparel".Translate(), wearer, MessageTypeDefOf.RejectInput, historical: false);
+            return false;
+        }
+
+        ExecuteCaravanGearActionOnHost(caravan, -1, dragged.thingIDNumber);
+        return false;
+    }
+
+    private static bool CaravanGear_TryEquipDraggedItem_Prefix(WITab_Caravan_Gear __instance, Pawn? p)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote)
+            return true;
+
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            if (ColonyStateSync.CanBroadcastFromHost)
+                _inHostCaravanMutationPrompt = true;
+            return true;
+        }
+
+        var dragged = CaravanGear_DraggedItemField?.GetValue(__instance) as Thing;
+        CaravanGear_DroppedDraggedItemField?.SetValue(__instance, false);
+        CaravanGear_DraggedItemField?.SetValue(__instance, null);
+
+        var caravan = Find.WorldSelector?.SingleSelectedObject as Caravan;
+        if (dragged == null || p == null || caravan == null) return false;
+
+        if (!EquipmentUtility.CanEquip(dragged, p, out var cantReason))
+        {
+            Messages.Message("MessageCantEquipCustom".Translate(cantReason.CapitalizeFirst()), p, MessageTypeDefOf.RejectInput, historical: false);
+            return false;
+        }
+        if (dragged.def.IsWeapon)
+        {
+            if (p.guest?.IsPrisoner == true)
+            {
+                Messages.Message("MessageCantEquipCustom".Translate("MessagePrisonerCannotEquipWeapon".Translate(p.Named("PAWN"))), p, MessageTypeDefOf.RejectInput, historical: false);
+                return false;
+            }
+            if (p.WorkTagIsDisabled(WorkTags.Violent))
+            {
+                Messages.Message("MessageCantEquipIncapableOfViolence".Translate(p.LabelShort, p), p, MessageTypeDefOf.RejectInput, historical: false);
+                return false;
+            }
+            if (p.WorkTagIsDisabled(WorkTags.Shooting) && dragged.def.IsRangedWeapon)
+            {
+                Messages.Message("MessageCantEquipIncapableOfShooting".Translate(p.LabelShort, p), p, MessageTypeDefOf.RejectInput, historical: false);
+                return false;
+            }
+            if (p.health?.capacities != null && !p.health.capacities.CapableOf(PawnCapacityDefOf.Manipulation))
+            {
+                Messages.Message("MessageCantEquipIncapableOfManipulation".Translate(), p, MessageTypeDefOf.RejectInput, historical: false);
+                return false;
+            }
+        }
+
+        if (dragged is Apparel apparel && p.apparel != null)
+        {
+            if (!ApparelUtility.HasPartsToWear(p, apparel.def))
+            {
+                Messages.Message("MessageCantWearApparelMissingBodyParts".Translate(p.LabelShort, p), p, MessageTypeDefOf.RejectInput, historical: false);
+                return false;
+            }
+            if (GetCurrentWearerOf(apparel) is { } wearer && wearer.apparel.IsLocked(apparel))
+            {
+                Messages.Message("MessageCantUnequipLockedApparel".Translate(), p, MessageTypeDefOf.RejectInput, historical: false);
+                return false;
+            }
+            if (p.apparel.WouldReplaceLockedApparel(apparel))
+            {
+                Messages.Message("MessageWouldReplaceLockedApparel".Translate(p.LabelShort, p), p, MessageTypeDefOf.RejectInput, historical: false);
+                return false;
+            }
+            ExecuteCaravanGearActionOnHost(caravan, p.thingIDNumber, apparel.thingIDNumber);
+            return false;
+        }
+
+        if (dragged is ThingWithComps && p.equipment != null)
+        {
+            string personaConfirmText = EquipmentUtility.GetPersonaWeaponConfirmationText(dragged, p);
+            if (!personaConfirmText.NullOrEmpty())
+            {
+                int targetId = p.thingIDNumber;
+                int itemId = dragged.thingIDNumber;
+                Action confirm = () => ExecuteCaravanGearActionOnHost(caravan, targetId, itemId);
+                Find.WindowStack?.Add(new Dialog_MessageBox(
+                    personaConfirmText, "Yes".Translate(), confirm, "No".Translate(), acceptAction: confirm));
+                return false;
+            }
+            ExecuteCaravanGearActionOnHost(caravan, p.thingIDNumber, dragged.thingIDNumber);
+            return false;
+        }
+
+        return false;
+    }
+
+    private static void CaravanGear_Mutated_HostPostfix()
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || !ColonyStateSync.CanBroadcastFromHost) return;
+        MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+    }
+
+    private static bool CaravanAbandon_Thing_Prefix(Thing? t, Caravan? caravan)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || t == null || caravan == null || t is Pawn)
+            return true;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            if (ColonyStateSync.CanBroadcastFromHost)
+                _inHostCaravanMutationPrompt = true;
+            return true;
+        }
+
+        int itemId = t.thingIDNumber;
+        Action confirm = () => ExecuteCaravanAbandonItemsOnHost(caravan, itemId.ToString(CultureInfo.InvariantCulture), -1);
+        var box = Dialog_MessageBox.CreateConfirmation("ConfirmAbandonItemDialog".Translate(t.Label), confirm, destructive: true);
+        Find.WindowStack?.Add(box);
+        return false;
+    }
+
+    private static bool CaravanAbandon_Transferable_Prefix(TransferableImmutable? t, Caravan? caravan)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || t == null || caravan == null || t.AnyThing is Pawn)
+            return true;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            if (ColonyStateSync.CanBroadcastFromHost)
+                _inHostCaravanMutationPrompt = true;
+            return true;
+        }
+
+        string csvIds = SerializeThingIds(t.things);
+        if (string.IsNullOrEmpty(csvIds)) return false;
+        Action confirm = () => ExecuteCaravanAbandonItemsOnHost(caravan, csvIds, -1);
+        var box = Dialog_MessageBox.CreateConfirmation("ConfirmAbandonItemDialog".Translate(t.LabelWithTotalStackCount), confirm, destructive: true);
+        Find.WindowStack?.Add(box);
+        return false;
+    }
+
+    private static bool CaravanAbandonSpecific_Thing_Prefix(Thing? t, Caravan? caravan)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || t == null || caravan == null || t is Pawn)
+            return true;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            if (ColonyStateSync.CanBroadcastFromHost)
+                _inHostCaravanMutationPrompt = true;
+            return true;
+        }
+
+        int itemId = t.thingIDNumber;
+        Find.WindowStack?.Add(new Dialog_Slider(
+            "AbandonSliderText".Translate(t.LabelNoCount),
+            1,
+            t.stackCount,
+            x => ExecuteCaravanAbandonItemsOnHost(caravan, itemId.ToString(CultureInfo.InvariantCulture), x)));
+        return false;
+    }
+
+    private static bool CaravanAbandonSpecific_Transferable_Prefix(TransferableImmutable? t, Caravan? caravan)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || t == null || caravan == null || t.AnyThing is Pawn)
+            return true;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            if (ColonyStateSync.CanBroadcastFromHost)
+                _inHostCaravanMutationPrompt = true;
+            return true;
+        }
+
+        string csvIds = SerializeThingIds(t.things);
+        if (string.IsNullOrEmpty(csvIds)) return false;
+        Find.WindowStack?.Add(new Dialog_Slider(
+            "AbandonSliderText".Translate(t.Label),
+            1,
+            t.TotalStackCount,
+            x => ExecuteCaravanAbandonItemsOnHost(caravan, csvIds, x)));
+        return false;
+    }
+
+    private static void HostCaravanPrompt_Finalizer()
+    {
+        _inHostCaravanMutationPrompt = false;
+    }
+
+    private static void WindowStack_Add_HostCaravanPrompt_Postfix(Window __0)
+    {
+        if (!_inHostCaravanMutationPrompt || __0 == null || MirrorSyncRuntime.IsApplyingRemote || !ColonyStateSync.CanBroadcastFromHost)
+            return;
+
+        if (__0 is Dialog_Slider slider && Slider_ConfirmActionField?.GetValue(slider) is Action<int> origSlider)
+        {
+            Slider_ConfirmActionField.SetValue(slider, new Action<int>(val =>
+            {
+                origSlider(val);
+                MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+            }));
+        }
+        else if (__0 is Dialog_MessageBox box && (box.buttonAAction != null || box.acceptAction != null))
+        {
+            var origA = box.buttonAAction;
+            var origAccept = box.acceptAction;
+            Action? wrappedA = origA == null ? null : () =>
+            {
+                origA();
+                MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+            };
+            if (wrappedA != null)
+                box.buttonAAction = wrappedA;
+            if (origAccept != null)
+            {
+                box.acceptAction = ReferenceEquals(origAccept, origA) && wrappedA != null
+                    ? wrappedA
+                    : () =>
+                    {
+                        origAccept();
+                        MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+                        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                    };
+            }
+        }
+    }
+
+    private static string SerializeThingIds(List<Thing>? things)
+    {
+        if (things == null || things.Count == 0) return string.Empty;
+        var sb = new StringBuilder();
+        for (int i = 0; i < things.Count; i++)
+        {
+            var item = things[i];
+            if (item == null || item is Pawn) continue;
+            if (sb.Length > 0) sb.Append(',');
+            sb.Append(item.thingIDNumber.ToString(CultureInfo.InvariantCulture));
+        }
+        return sb.ToString();
+    }
+
+    private static Thing? FindThingInCaravan(Caravan caravan, int thingId)
+    {
+        var pawns = caravan.PawnsListForReading;
+        if (pawns == null) return null;
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            var p = pawns[i];
+            if (p == null) continue;
+            var inv = p.inventory?.innerContainer;
+            if (inv != null)
+            {
+                for (int j = 0; j < inv.Count; j++)
+                    if (inv[j]?.thingIDNumber == thingId) return inv[j];
+            }
+            var worn = p.apparel?.WornApparel;
+            if (worn != null)
+            {
+                for (int j = 0; j < worn.Count; j++)
+                    if (worn[j]?.thingIDNumber == thingId) return worn[j];
+            }
+            var eq = p.equipment?.AllEquipmentListForReading;
+            if (eq != null)
+            {
+                for (int j = 0; j < eq.Count; j++)
+                    if (eq[j]?.thingIDNumber == thingId) return eq[j];
+            }
+        }
+        return null;
+    }
+
+    [RimCoopSync(RelayMode.HostOnly)]
+    public static void ExecuteCaravanGearActionOnHost(Caravan? caravan, int targetPawnId, int itemThingId)
+    {
+        if (caravan == null || caravan.Destroyed || itemThingId < 0) return;
+        var pawns = caravan.PawnsListForReading;
+        if (pawns == null || pawns.Count == 0) return;
+
+        var item = FindThingInCaravan(caravan, itemThingId);
+        if (item == null || item is Pawn) return;
+
+        if (targetPawnId < 0)
+        {
+            // MoveDraggedItemToInventory
+            if (item is Apparel wornApp && GetCurrentWearerOf(wornApp) is { } wearer && wearer.apparel.IsLocked(wornApp))
+                return;
+            var destPawn = CaravanInventoryUtility.FindPawnToMoveInventoryTo(item, pawns, null);
+            if (destPawn != null && item.holdingOwner != null)
+                item.holdingOwner.TryTransferToContainer(item, destPawn.inventory.innerContainer, 1);
+            caravan.RecacheInventory();
+        }
+        else
+        {
+            Pawn? target = null;
+            for (int i = 0; i < pawns.Count; i++)
+            {
+                if (pawns[i]?.thingIDNumber == targetPawnId) { target = pawns[i]; break; }
+            }
+            if (target == null) return;
+            if (!EquipmentUtility.CanEquip(item, target, out _)) return;
+            if (item.def.IsWeapon)
+            {
+                if (target.guest?.IsPrisoner == true) return;
+                if (target.WorkTagIsDisabled(WorkTags.Violent)) return;
+                if (target.WorkTagIsDisabled(WorkTags.Shooting) && item.def.IsRangedWeapon) return;
+                if (target.health?.capacities != null && !target.health.capacities.CapableOf(PawnCapacityDefOf.Manipulation)) return;
+            }
+
+            if (item is Apparel apparel && target.apparel != null)
+            {
+                if (!ApparelUtility.HasPartsToWear(target, apparel.def)) return;
+                if (GetCurrentWearerOf(apparel) is { } wearer && wearer.apparel.IsLocked(apparel)) return;
+                if (target.apparel.WouldReplaceLockedApparel(apparel)) return;
+
+                var existing = new List<Apparel>(target.apparel.WornApparel);
+                for (int i = 0; i < existing.Count; i++)
+                {
+                    if (!ApparelUtility.CanWearTogether(apparel.def, existing[i].def, target.RaceProps.body))
+                    {
+                        target.apparel.Remove(existing[i]);
+                        var receiver = CaravanInventoryUtility.FindPawnToMoveInventoryTo(existing[i], pawns, null);
+                        if (receiver != null)
+                            receiver.inventory.innerContainer.TryAdd(existing[i]);
+                        else
+                            existing[i].Destroy();
+                    }
+                }
+                var split = (Apparel)apparel.SplitOff(1);
+                target.apparel.Wear(split, dropReplacedApparel: false);
+                target.outfits?.forcedHandler?.SetForced(split, forced: true);
+            }
+            else if (item is ThingWithComps twc && target.equipment != null)
+            {
+                var existing = new List<ThingWithComps>(target.equipment.AllEquipmentListForReading);
+                for (int i = 0; i < existing.Count; i++)
+                {
+                    target.equipment.Remove(existing[i]);
+                    var receiver = CaravanInventoryUtility.FindPawnToMoveInventoryTo(existing[i], pawns, null);
+                    if (receiver != null)
+                        receiver.inventory.innerContainer.TryAdd(existing[i]);
+                    else
+                        existing[i].Destroy();
+                }
+                target.equipment.AddEquipment((ThingWithComps)twc.SplitOff(1));
+            }
+            else
+            {
+                return;
+            }
+            caravan.RecacheInventory();
+        }
+
+        MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+    }
+
+    [RimCoopSync(RelayMode.HostOnly)]
+    public static void ExecuteCaravanAbandonItemsOnHost(Caravan? caravan, string? csvThingIds, int count)
+    {
+        if (caravan == null || caravan.Destroyed || string.IsNullOrEmpty(csvThingIds)) return;
+
+        var items = new List<Thing>();
+        foreach (var part in csvThingIds.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out int thingId))
+                continue;
+            var found = FindThingInCaravan(caravan, thingId);
+            if (found != null && found is not Pawn)
+                items.Add(found);
+        }
+        if (items.Count == 0) return;
+
+        PlanetTile tile = caravan.GetTileCurrentlyOver();
+        if (count < 0)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                var owner = CaravanInventoryUtility.GetOwnerOf(caravan, item);
+                if (owner == null) continue;
+                item.Notify_AbandonedAtTile(tile);
+                owner.inventory.innerContainer.Remove(item);
+                item.Destroy();
+            }
+        }
+        else
+        {
+            int remaining = count;
+            for (int i = 0; i < items.Count && remaining > 0; i++)
+            {
+                var item = items[i];
+                var owner = CaravanInventoryUtility.GetOwnerOf(caravan, item);
+                if (owner == null) continue;
+                if (remaining >= item.stackCount)
+                {
+                    remaining -= item.stackCount;
+                    item.Notify_AbandonedAtTile(tile);
+                    owner.inventory.innerContainer.Remove(item);
+                    item.Destroy();
+                }
+                else
+                {
+                    var split = item.SplitOff(remaining);
+                    remaining = 0;
+                    split.Notify_AbandonedAtTile(tile);
+                    split.Destroy();
+                }
+            }
+        }
+
+        caravan.RecacheInventory();
+        MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
     }
 }

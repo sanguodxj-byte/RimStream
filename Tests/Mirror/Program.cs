@@ -3,8 +3,8 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
-using RimStream.Mirror;
-using RimStream.Net;
+using RimCoop.Mirror;
+using RimCoop.Net;
 
 int passed = 0;
 int failed = 0;
@@ -627,6 +627,297 @@ RunTest("DefCatalogV2_ClassAncestry_And_ExtendedGridTags_Remap", () =>
            BinaryPrimitives.ReadUInt16LittleEndian(outRiverBytes) == 222 &&
            BinaryPrimitives.ReadUInt16LittleEndian(outMutBytes) == 0,
         "defGrid / tileRoadDef / tileRiverDef / tileMutatorDefs shortHashes must remap accurately");
+});
+
+// 12. T4-08 A1: Sanitizer emits traceable pre-removal diagnostics, marker seeds, container privacy, and Pending/ReadOnly/VisualPlaceholder modes
+RunTest("T4_08A_SanitizerDiagnostics_MissingClass_MissingRecipe_And_PreRemovalMarkerSeeds", () =>
+{
+    string xml = @"<savegame><game><maps><li>
+      <uniqueID>7</uniqueID>
+      <things>
+        <li Class=""Building_WorkTable"">
+          <def>ElectricStove</def>
+          <id>Thing_ElectricStove101</id>
+          <pos>(12, 0, 18)</pos>
+          <billStack><bills>
+            <li Class=""Bill_Production""><recipe>CookMealSimple</recipe></li>
+            <li Class=""Bill_Production""><recipe>MissingMod_RoyalStew</recipe></li>
+            <li Class=""Bill_Production""><recipe>CookMealFine</recipe></li>
+          </bills></billStack>
+        </li>
+        <li Class=""Building_WorkTable"">
+          <def>ElectricStove</def>
+          <id>Thing_ElectricStove102</id>
+          <pos>(15, 0, 18)</pos>
+          <billStack><bills>
+            <li Class=""Bill_Production""><recipe>CookMealSimple</recipe></li>
+          </bills></billStack>
+        </li>
+        <li Class=""MissingMod.Building_ArcaneReactor"">
+          <def>MissingMod_ArcaneReactor</def>
+          <id>Thing_MissingMod_ArcaneReactor205</id>
+          <pos>(30, 0, 44)</pos>
+          <rot>1</rot>
+        </li>
+        <thing Class=""MissingMod.UninstantiablePylon"">
+          <def>OmittedPylonDef</def>
+          <id>Thing_OmittedPylonDef309</id>
+          <pos>(52, 0, 61)</pos>
+          <rot>2</rot>
+        </thing>
+        <li Class=""Pawn"">
+          <def>Human</def>
+          <id>Thing_Human410</id>
+          <pos>(20, 0, 20)</pos>
+          <inventory><innerContainer><innerList>
+            <li Class=""MissingMod.HiddenRelicItem"">
+              <def>OmittedRelicDef</def>
+              <id>Thing_OmittedRelicDef999</id>
+              <pos>(20, 0, 20)</pos>
+            </li>
+          </innerList></innerContainer></inventory>
+        </li>
+      </things>
+    </li></maps></game></savegame>";
+
+    MirrorXmlSanitizerContext BuildCtx(bool catalogPending) => new()
+    {
+        IsCatalogPending = catalogPending,
+        IsOmittedDefName = d => d is "OmittedPylonDef" or "OmittedRelicDef",
+        TypeExists = t => t is "Building_WorkTable" or "Verse.Building" or "Bill_Production" or "Pawn",
+        ResolveMissingClass = (cls, _, _) =>
+            cls == "MissingMod.Building_ArcaneReactor" ? "Verse.Building" : null,
+        DefExistsForContainer = (container, d) =>
+            !(container == "bills" && d == "MissingMod_RoyalStew"),
+        ResolveDegradationReason = (kind, id) => (kind, id) switch
+        {
+            ("RecipeDef", "MissingMod_RoyalStew") => DefDegradationReason.MissingPackage,
+            ("Type", "MissingMod.Building_ArcaneReactor") => DefDegradationReason.MissingPackage,
+            ("Type", "MissingMod.UninstantiablePylon") => DefDegradationReason.UnsafeInstantiation,
+            _ => DefDegradationReason.MissingPackage
+        },
+        ResolveKnownEntityMeta = defName => defName == "OmittedPylonDef"
+            ? new KnownEntityVisualMeta(2, 3, 3, "奥术方尖碑", "ArcaneExpansion", DefDegradationReason.UnsafeInstantiation)
+            : null
+    };
+
+    string outXml = MirrorXmlSanitizer.SanitizeXmlStringWithReport(xml, BuildCtx(catalogPending: false), out var report);
+    var doc = new XmlDocument();
+    doc.LoadXml(outXml);
+
+    // Unsafe XML nodes must still be removed cleanly while safe siblings survive.
+    Assert(doc.SelectNodes("//things/thing")!.Count == 0, "Uninstantiable <thing> node must be removed");
+    Assert(doc.SelectNodes("//things/li[id='Thing_ElectricStove101']/billStack/bills/li")!.Count == 2,
+        "Stove 101 must retain vanilla bills A and C while pruning missing recipe B");
+    Assert(doc.SelectSingleNode("//things/li[id='Thing_MissingMod_ArcaneReactor205']")!.Attributes!["Class"]!.Value == "Verse.Building",
+        "Reactor 205 with safe ancestor class must downgrade to Verse.Building");
+    Assert(doc.SelectNodes("//inventory//innerList/li")!.Count == 0,
+        "Uninstantiable item inside pawn inventory container must be pruned");
+
+    // Pre-removal structured diagnostics distinguish ReadOnlyEntity, VisualPlaceholder, and partial Bills domain.
+    Assert(report.Records.Any(r =>
+            r.MapId == 7 &&
+            r.HolderKind == SanitizeHolderKind.Thing &&
+            r.HolderId == 101 &&
+            r.AffectedDomain == MirrorDataDomain.Bills &&
+            r.MissingIdentity == "RecipeDef:MissingMod_RoyalStew" &&
+            r.Reason == DefDegradationReason.MissingPackage),
+        "Missing recipe B on Stove 101 must emit traceable Bills domain diagnostic");
+
+    Assert(report.Records.Any(r =>
+            r.MapId == 7 &&
+            r.HolderId == 205 &&
+            r.AffectedDomain == MirrorDataDomain.EntityCore &&
+            r.ResultingDisplayMode == MirrorDisplayMode.ReadOnlyEntity),
+        "Safe ancestor-downgraded entity 205 must record ReadOnlyEntity mode");
+
+    Assert(report.Records.Any(r =>
+            r.MapId == 7 &&
+            r.HolderId == 309 &&
+            r.AffectedDomain == MirrorDataDomain.EntityCore &&
+            r.ResultingDisplayMode == MirrorDisplayMode.VisualPlaceholder),
+        "Removed uninstantiable surface entity 309 must record VisualPlaceholder mode");
+
+    Assert(report.Records.Any(r =>
+            r.MapId == 7 &&
+            r.HolderKind == SanitizeHolderKind.Pawn &&
+            r.HolderId == 410 &&
+            r.AffectedDomain == MirrorDataDomain.EquipmentAndInventory),
+        "Pruned item inside Pawn 410 inventory must attribute EquipmentAndInventory domain to Pawn 410");
+
+    // Ground marker seeds must include surface entity 309 with exact footprint/rotation/package, and NEVER leak container item 999.
+    Assert(report.RemovedMarkers.Count == 1, $"Expected exactly 1 ground marker seed (actual={report.RemovedMarkers.Count})");
+    var seed = report.RemovedMarkers[0];
+    Assert(seed.MapId == 7 && seed.ThingId == 309 && seed.HasPosition && seed.PosX == 52 && seed.PosZ == 61 &&
+           seed.Rot4 == 2 && seed.SizeX == 2 && seed.SizeZ == 3 &&
+           seed.Label == "奥术方尖碑" && seed.SourcePackageName == "ArcaneExpansion" &&
+           seed.Reason == DefDegradationReason.UnsafeInstantiation,
+        "Removed surface entity marker seed metadata mismatch");
+
+    // Pending catalog mode must classify as PendingCatalog instead of permanent missing.
+    MirrorXmlSanitizer.SanitizeXmlStringWithReport(xml, BuildCtx(catalogPending: true), out var pendingReport);
+    Assert(pendingReport.RemovedMarkers.Count == 1 &&
+           pendingReport.RemovedMarkers[0].Reason == DefDegradationReason.CatalogPending &&
+           pendingReport.Records.Any(r => r.HolderId == 309 && r.ResultingDisplayMode == MirrorDisplayMode.PendingCatalog),
+        "Catalog-pending sanitization must record PendingCatalog rather than permanent missing");
+});
+
+// 13. T4-08 A2: DefCatalog v3 roundtrip, same-ID version mismatch, truncation locking, staged batch scope guard & PlaceholderMarker wire bounds
+RunTest("T4_08A_DefCatalogV3_SameNameVersionMismatch_Truncation_And_OrderOnlyIsolation", () =>
+{
+    MirrorCompatibilityRegistry.ResetAll();
+
+    // Order-only difference on Host must not lock objects.
+    MirrorCompatibilityRegistry.RegisterHostPeerCompatibility(
+        peerId: 1,
+        hostEpoch: 8801L,
+        isExactMatch: false,
+        orderOnlyDiff: true,
+        missingPackages: Array.Empty<(string, string)>(),
+        versionMismatchPackages: Array.Empty<(string, string)>());
+    Assert(!MirrorCompatibilityRegistry.IsHostPeerAsymmetric(1) &&
+           MirrorCompatibilityRegistry.ClassifyHostDefForPeer(1, "sanguo.modfoo", "ThingDef", "ModFoo_Bench") == DefDegradationReason.None,
+        "Load-order-only difference must not lock objects");
+
+    // Asymmetric peer with 1 missing mod and 1 version-mismatched mod.
+    MirrorCompatibilityRegistry.RegisterHostPeerCompatibility(
+        peerId: 2,
+        hostEpoch: 8801L,
+        isExactMatch: false,
+        orderOnlyDiff: false,
+        missingPackages: new[] { ("sanguo.missing", "Missing Stew Mod") },
+        versionMismatchPackages: new[] { ("sanguo.verdiff", "Versioned Bench Mod") });
+    Assert(MirrorCompatibilityRegistry.ClassifyHostPackageForPeer(2, "sanguo.missing") == DefDegradationReason.MissingPackage &&
+           MirrorCompatibilityRegistry.ClassifyHostPackageForPeer(2, "sanguo.verdiff") == DefDegradationReason.VersionMismatch,
+        "Host per-peer registry must distinguish MissingPackage from VersionMismatch");
+
+    var v3Catalog = new DefCatalogPayload(
+        HostEpoch: 8801L,
+        IsFullSnapshotCatalog: true,
+        MissingModNames: new[] { "Missing Stew Mod" },
+        Entries: new[]
+        {
+            new SurrogateDefEntry(
+                SurrogateDefKind.Thing,
+                "VerDiff_Bench",
+                4411,
+                "异版锻造台",
+                Category: 3,
+                SizeX: 3,
+                SizeZ: 1,
+                Passability: 2,
+                AltitudeLayer: 10,
+                FillPercent: 0.5f,
+                StackLimit: 1,
+                MaxHitPoints: 250,
+                ColorRgba: 0xAABBCCFFu,
+                Flags: (ushort)(SurrogateThingFlags.Selectable | SurrogateThingFlags.IsBuilding),
+                RelatedDefName: string.Empty,
+                SourcePackageId: "sanguo.verdiff",
+                SourcePackageName: "Versioned Bench Mod",
+                Reason: DefDegradationReason.VersionMismatch,
+                DefTypeName: "ThingDef")
+        },
+        OmittedDefNames: new[] { "MissingMod_RoyalStew", "VerDiff_SpecialRecipe" },
+        GridHashTable: Array.Empty<GridHashMapping>(),
+        HostClassAncestry: new[]
+        {
+            new ClassAncestryEntry("VerDiff.CompForge", new[] { "Verse.ThingComp" }, "sanguo.verdiff", DefDegradationReason.VersionMismatch)
+        },
+        OmittedRecords: new[]
+        {
+            new OmittedDefRecord("sanguo.missing", "Missing Stew Mod", "RecipeDef", "MissingMod_RoyalStew", "皇室炖菜", DefDegradationReason.MissingPackage),
+            new OmittedDefRecord("sanguo.verdiff", "Versioned Bench Mod", "RecipeDef", "VerDiff_SpecialRecipe", "异版合金配方", DefDegradationReason.VersionMismatch)
+        },
+        AffectedDefExtensions: new[]
+        {
+            new AffectedDefExtensionRecord("ThingDef", "TableMachining", MirrorDataDomain.Bills, "sanguo.missing", "Missing Stew Mod", "RecipeDef:MissingMod_Machining", DefDegradationReason.MissingPackage),
+            new AffectedDefExtensionRecord("ThingDef", "ElectricSmithy", MirrorDataDomain.CustomComps, "sanguo.verdiff", "Versioned Bench Mod", "Comp:VerDiff.CompForge", DefDegradationReason.VersionMismatch)
+        },
+        Truncation: CatalogTruncationFlags.OmittedTruncated,
+        VersionMismatchModNames: new[] { "Versioned Bench Mod" });
+
+    byte[] wire = DefCatalogCodec.Encode(v3Catalog);
+    Assert(DefCatalogCodec.TryDecode(wire, out var decoded) && decoded != null, "DefCatalog v3 must decode");
+    Assert(decoded!.Truncation == CatalogTruncationFlags.OmittedTruncated &&
+           decoded.VersionMismatchModNames is { Count: 1 } &&
+           decoded.Entries[0].Reason == DefDegradationReason.VersionMismatch &&
+           decoded.Entries[0].SourcePackageId == "sanguo.verdiff" &&
+           decoded.OmittedRecords is { Count: 2 } &&
+           decoded.AffectedDefExtensions is { Count: 2 },
+        "DefCatalog v3 extended fields must roundtrip intact");
+
+    // Client waiting state before catalog arrives: temporary CatalogPending, cleared once catalog applies.
+    MirrorCompatibilityRegistry.BeginClientSession(8801L, isAsymmetricManifest: true);
+    Assert(MirrorCompatibilityRegistry.IsClientWaitingForInitialCatalog &&
+           MirrorCompatibilityRegistry.EvaluateClientHolderDomain(7, SanitizeHolderKind.Thing, 101, "ElectricStove", MirrorDataDomain.Bills).Reason == DefDegradationReason.CatalogPending,
+        "Before catalog arrives, asymmetric client must report CatalogPending");
+
+    // Simulate VerDiff_Bench already existing locally on Client (same DefName, different mod version -> no surrogate Def registered).
+    MirrorCompatibilityRegistry.ApplyClientCatalog(decoded, localDefAlreadyExists: (_, defName) => defName == "VerDiff_Bench");
+    Assert(!MirrorCompatibilityRegistry.IsClientWaitingForInitialCatalog, "Waiting flag must clear after catalog applies");
+    Assert(MirrorCompatibilityRegistry.TryGetClientDefDegradation("ThingDef", "VerDiff_Bench", out var verDiffInfo) &&
+           !verDiffInfo.IsSynthesizedSurrogate &&
+           verDiffInfo.Reason == DefDegradationReason.VersionMismatch &&
+           MirrorCompatibilityRegistry.GetClientEntityDisplayMode(7, 500, "VerDiff_Bench") == MirrorDisplayMode.ReadOnlyEntity,
+        "Same-named local Def from version-mismatched package must still be flagged VersionMismatch ReadOnlyEntity");
+
+    // Staged snapshot report: reject stale SnapshotId/Epoch, commit matching SnapshotId.
+    Guid snapOld = Guid.NewGuid();
+    Guid snapActive = Guid.NewGuid();
+    var stoveReport = new SanitizeReport(
+        default,
+        new[]
+        {
+            new SanitizeDiagnosticRecord(
+                SanitizeHolderKind.Thing, 7, 101, "ElectricStove", "Building_WorkTable",
+                "billStack/bills/li[1]", MirrorDataDomain.Bills, "RecipeDef:MissingMod_RoyalStew",
+                DefDegradationReason.MissingPackage, SanitizeActionKind.ListItemPruned, MirrorDisplayMode.ReadOnlyEntity)
+        },
+        Array.Empty<RemovedEntityMarkerSeed>());
+    MirrorCompatibilityRegistry.StageClientSnapshotReport(8801L, snapActive, stoveReport);
+    Assert(!MirrorCompatibilityRegistry.TryCommitStagedSnapshotReport(8801L, snapOld, out _), "Stale SnapshotId commit must be rejected");
+    Assert(MirrorCompatibilityRegistry.TryCommitStagedSnapshotReport(8801L, snapActive, out _), "Matching SnapshotId commit must succeed");
+
+    // Stove 101 (pruned recipe) -> Bills ReadOnly; Stove 102 (only vanilla recipes) -> Bills Editable;
+    // Stove 103 (has same-named VerDiff_SpecialRecipe) -> Bills ReadOnly; TableMachining (catalog truncated + mod recipe extension) -> Bills ReadOnly.
+    var s101 = MirrorCompatibilityRegistry.EvaluateClientHolderDomain(7, SanitizeHolderKind.Thing, 101, "ElectricStove", MirrorDataDomain.Bills);
+    var s102 = MirrorCompatibilityRegistry.EvaluateClientHolderDomain(7, SanitizeHolderKind.Thing, 102, "ElectricStove", MirrorDataDomain.Bills, new[] { "CookMealSimple" });
+    var s103 = MirrorCompatibilityRegistry.EvaluateClientHolderDomain(7, SanitizeHolderKind.Thing, 103, "ElectricStove", MirrorDataDomain.Bills, new[] { "VerDiff_SpecialRecipe" });
+    var machiningTrunc = MirrorCompatibilityRegistry.EvaluateClientHolderDomain(7, SanitizeHolderKind.Thing, 104, "TableMachining", MirrorDataDomain.Bills);
+    var smithyComps = MirrorCompatibilityRegistry.EvaluateClientHolderDomain(7, SanitizeHolderKind.Thing, 105, "ElectricSmithy", MirrorDataDomain.CustomComps);
+    var smithyBills = MirrorCompatibilityRegistry.EvaluateClientHolderDomain(7, SanitizeHolderKind.Thing, 105, "ElectricSmithy", MirrorDataDomain.Bills);
+
+    Assert(s101.IsReadOnly && s101.PrunedItemCount == 1 && s101.Reason == DefDegradationReason.MissingPackage, "Stove 101 bills must be read-only");
+    Assert(!s102.IsReadOnly, "Unaffected Stove 102 must remain editable");
+    Assert(s103.IsReadOnly && s103.Reason == DefDegradationReason.VersionMismatch, "Stove 103 with version-mismatched recipe must be read-only");
+    Assert(machiningTrunc.IsReadOnly, "Truncated catalog with mod recipe extension on TableMachining must lock unprovable Bills domain");
+    Assert(smithyComps.IsReadOnly && !smithyBills.IsReadOnly, "ElectricSmithy missing CustomComps extension must lock CustomComps without locking unaffected Bills");
+
+    // PlaceholderMarkerCodec wire bounds validation.
+    var markerBatch = new RimCoop.Net.PlaceholderMarkerBatchPayload(
+        8801L,
+        7,
+        1,
+        new[]
+        {
+            new RimCoop.Net.PlaceholderMarkerWireEntry(
+                RimCoop.Net.PlaceholderMarkerOp.Upsert, 309, 2UL, 52, 61, 2, 2, 3, 3,
+                RimCoop.Net.PlaceholderMarkerReason.UnsafeInstantiation, "OmittedPylonDef", "奥术方尖碑", "ArcaneExpansion"),
+            new RimCoop.Net.PlaceholderMarkerWireEntry(
+                RimCoop.Net.PlaceholderMarkerOp.Remove, 310, 3UL, 0, 0, 0, 1, 1, 0,
+                RimCoop.Net.PlaceholderMarkerReason.None, string.Empty, string.Empty, string.Empty)
+        });
+    byte[] markerWire = RimCoop.Net.PlaceholderMarkerCodec.Encode(markerBatch);
+    Assert(RimCoop.Net.PlaceholderMarkerCodec.TryDecode(markerWire, out var markerDec) &&
+           markerDec != null && markerDec.Entries.Count == 2 && markerDec.Entries[0].SizeZ == 3 &&
+           markerDec.Entries[1].Op == RimCoop.Net.PlaceholderMarkerOp.Remove,
+        "PlaceholderMarkerCodec roundtrip failed");
+    byte[] badMarkerVer = markerWire.ToArray();
+    badMarkerVer[0] = 2;
+    Assert(!RimCoop.Net.PlaceholderMarkerCodec.TryDecode(badMarkerVer, out _), "PlaceholderMarkerCodec must reject wrong wire version");
+
+    MirrorCompatibilityRegistry.ResetAll();
 });
 
 Console.WriteLine($"MirrorChecks: {passed}/{passed + failed} passed.");

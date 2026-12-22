@@ -6,7 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading.Channels;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 public sealed record IncomingPacket(int PeerId, PacketType Type, byte[] Payload, int WireBytes);
 
@@ -20,6 +20,8 @@ public sealed class NetStats
     private long _totalWireSent;
     private long _totalRawRecv;
     private long _totalWireRecv;
+    private long _sendFaults;
+    private long _recvFaults;
     private long _lastTickMs = Environment.TickCount64;
 
     public double SendKBps { get; private set; }
@@ -30,6 +32,11 @@ public sealed class NetStats
     public long TotalWireBytesSent => Interlocked.Read(ref _totalWireSent);
     public long TotalRawBytesRecv => Interlocked.Read(ref _totalRawRecv);
     public long TotalWireBytesRecv => Interlocked.Read(ref _totalWireRecv);
+    public long SendFaults => Interlocked.Read(ref _sendFaults);
+    public long RecvFaults => Interlocked.Read(ref _recvFaults);
+
+    public void RecordSendFault() => Interlocked.Increment(ref _sendFaults);
+    public void RecordRecvFault() => Interlocked.Increment(ref _recvFaults);
 
     public void RecordSent(int rawBytes, int wireBytes)
     {
@@ -76,8 +83,11 @@ public sealed class StreamPeer : IDisposable
     private readonly NetworkStream _stream;
     private readonly BlockingCollection<byte[]> _sendQueue = new(boundedCapacity: 256);
     private readonly object _sendGate = new();
+    private long _queuedWireBytes;
+    internal bool CanStreamSnapshot => CanEnqueue(dropIfFull: true) &&
+        Interlocked.Read(ref _queuedWireBytes) < 2 * 1024 * 1024;
     private readonly CancellationTokenSource _cts = new();
-    private readonly Action<IncomingPacket> _onPacket;
+    private readonly Func<IncomingPacket, CancellationToken, ValueTask> _onPacket;
     private readonly Action<int> _onDisconnected;
     private readonly NetStats _stats;
     private readonly StatefulFrameCodec _codec = new();
@@ -91,6 +101,10 @@ public sealed class StreamPeer : IDisposable
         Action<IncomingPacket> onPacket,
         Action<int> onDisconnected,
         NetStats stats)
+        : this(peerId, client, (packet, _) => { onPacket(packet); return ValueTask.CompletedTask; }, onDisconnected, stats) { }
+
+    internal StreamPeer(int peerId, TcpClient client,
+        Func<IncomingPacket, CancellationToken, ValueTask> onPacket, Action<int> onDisconnected, NetStats stats)
     {
         PeerId = peerId;
         _client = client;
@@ -131,12 +145,23 @@ public sealed class StreamPeer : IDisposable
                 // Encode and enqueue inside a single _sendGate critical section so stateful
                 // chained-LZ4 dictionary advancement strictly matches FIFO TCP send order.
                 byte[] wire = _codec.Encode(type, rawPayload, out int wireBytes);
-                if (!_sendQueue.TryAdd(wire)) return false;
+                Interlocked.Add(ref _queuedWireBytes, wireBytes);
+                if (!_sendQueue.TryAdd(wire))
+                {
+                    Interlocked.Add(ref _queuedWireBytes, -wireBytes);
+                    return false;
+                }
                 _stats.RecordSent(rawPayload.Length, wireBytes);
                 return true;
             }
             catch (ObjectDisposedException) { return false; }
             catch (InvalidOperationException) { return false; }
+            catch (Exception ex)
+            {
+                _stats.RecordSendFault();
+                Trace.TraceWarning("[RimCoop.Net] Peer {0} encode/enqueue fault on {1}: {2}", PeerId, type, ex.Message);
+                return false;
+            }
         }
     }
 
@@ -147,11 +172,15 @@ public sealed class StreamPeer : IDisposable
             foreach (var frame in _sendQueue.GetConsumingEnumerable(_cts.Token))
             {
                 await _stream.WriteAsync(frame, _cts.Token).ConfigureAwait(false);
+                Interlocked.Add(ref _queuedWireBytes, -frame.Length);
             }
         }
-        catch
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
         {
-            // Connection closed
+            _stats.RecordSendFault();
+            Trace.TraceWarning("[RimCoop.Net] Peer {0} SendLoop terminated on fault: {1}: {2}", PeerId, ex.GetType().Name, ex.Message);
         }
         finally
         {
@@ -197,12 +226,15 @@ public sealed class StreamPeer : IDisposable
                 }
                 int wireBytes = FrameCodec.HeaderSize + bodyLen;
                 _stats.RecordRecv(payload.Length, wireBytes);
-                _onPacket(new IncomingPacket(PeerId, type, payload, wireBytes));
+                await _onPacket(new IncomingPacket(PeerId, type, payload, wireBytes), _cts.Token).ConfigureAwait(false);
             }
         }
-        catch
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
         {
-            // Connection closed or invalid packet
+            _stats.RecordRecvFault();
+            Trace.TraceWarning("[RimCoop.Net] Peer {0} RecvLoop terminated on fault: {1}: {2}", PeerId, ex.GetType().Name, ex.Message);
         }
         finally
         {
@@ -238,12 +270,107 @@ public sealed class StreamPeer : IDisposable
     }
 }
 
+// The transport already decoded this connection's ordered LZ4 stream. Apply
+// backpressure to its reader instead of dropping a command or a partial batch.
+internal sealed class HostPacketInbox
+{
+    internal const int PeerLimit = 1024, TotalLimit = 4096;
+    internal const int PeerBytes = FrameCodec.MaxRawPayloadBytes, TotalBytes = 2 * PeerBytes;
+    private sealed class Lane
+    {
+        internal readonly Queue<IncomingPacket> Packets = new();
+        internal int Bytes;
+        internal LinkedListNode<Lane>? Node;
+    }
+
+    private readonly Dictionary<int, Lane> lanes = new();
+    private readonly LinkedList<Lane> ready = new();
+    private TaskCompletionSource? space;
+    private int count, bytes;
+    private long waits;
+
+    internal (int Count, int Bytes, long Waits) Stats
+    {
+        get { lock (lanes) return (count, bytes, waits); }
+    }
+
+    internal async ValueTask EnqueueAsync(IncomingPacket packet, CancellationToken cancellation)
+    {
+        int size = packet.Payload.Length;
+        if (size > PeerBytes) throw new InvalidDataException("Host packet exceeds inbox limit");
+        while (true)
+        {
+            Task wait;
+            lock (lanes)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (!lanes.TryGetValue(packet.PeerId, out var lane))
+                    lanes[packet.PeerId] = lane = new Lane();
+                if (count < TotalLimit && lane.Packets.Count < PeerLimit &&
+                    size <= TotalBytes - bytes && size <= PeerBytes - lane.Bytes)
+                {
+                    if (lane.Packets.Count == 0)
+                    {
+                        lane.Node ??= new LinkedListNode<Lane>(lane);
+                        ready.AddLast(lane.Node);
+                    }
+                    lane.Packets.Enqueue(packet);
+                    lane.Bytes += size;
+                    bytes += size;
+                    count++;
+                    return;
+                }
+                waits++;
+                space ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                wait = space.Task;
+            }
+            await wait.WaitAsync(cancellation).ConfigureAwait(false);
+        }
+    }
+
+    internal bool TryDequeue(out IncomingPacket? packet)
+    {
+        lock (lanes)
+        {
+            if (ready.First is not { } head) { packet = null; return false; }
+            ready.RemoveFirst();
+            var lane = head.Value;
+            packet = lane.Packets.Dequeue();
+            if (lane.Packets.Count != 0) ready.AddLast(head);
+            lane.Bytes -= packet.Payload.Length;
+            bytes -= packet.Payload.Length;
+            count--;
+            SignalSpace();
+            return true;
+        }
+    }
+
+    internal void Retire(int id)
+    {
+        lock (lanes)
+        {
+            if (!lanes.Remove(id, out var lane)) return;
+            if (lane.Node?.List != null) ready.Remove(lane.Node);
+            count -= lane.Packets.Count;
+            bytes -= lane.Bytes;
+            SignalSpace();
+        }
+    }
+
+    private void SignalSpace()
+    {
+        space?.TrySetResult();
+        space = null;
+    }
+}
+
 public sealed class StreamHostServer : IDisposable
 {
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<int, StreamPeer> _peers = new();
-    private readonly ConcurrentQueue<IncomingPacket> _inbox = new();
+    private readonly HostPacketInbox _inbox = new();
+    public (int Count, int Bytes, long Waits) InboxStats => _inbox.Stats;
     private readonly object _lifecycle = new();
     private readonly record struct PeerNotice(int Id, bool Joined);
     public const int PeerNoticeCapacity = 64;
@@ -297,6 +424,9 @@ public sealed class StreamHostServer : IDisposable
         return _peers.TryGetValue(peerId, out var peer) && peer.TryEnqueue(type, payload, dropIfFull);
     }
 
+    internal bool CanStreamSnapshot(int peerId) =>
+        _peers.TryGetValue(peerId, out var peer) && peer.CanStreamSnapshot;
+
     public bool DisconnectPeer(int peerId, bool flushPending = false)
     {
         if (!_peers.TryGetValue(peerId, out var peer)) return false;
@@ -342,7 +472,7 @@ public sealed class StreamHostServer : IDisposable
                     StreamPeer peer;
                     try
                     {
-                        peer = new StreamPeer(id, client, pkt => _inbox.Enqueue(pkt), OnPeerClosed, Stats);
+                        peer = new StreamPeer(id, client, _inbox.EnqueueAsync, OnPeerClosed, Stats);
                     }
                     catch (SocketException) { client.Dispose(); continue; }
                     catch (InvalidOperationException) { client.Dispose(); continue; }
@@ -410,7 +540,7 @@ public sealed class StreamHostServer : IDisposable
         foreach (Action<T> handler in handlers.GetInvocationList())
         {
             try { handler(value); }
-            catch (Exception ex) { Trace.TraceWarning("[RimStream] Peer lifecycle subscriber failed: {0}", ex.Message); }
+            catch (Exception ex) { Trace.TraceWarning("[RimCoop] Peer lifecycle subscriber failed: {0}", ex.Message); }
         }
     }
 
@@ -419,6 +549,7 @@ public sealed class StreamHostServer : IDisposable
         lock (_lifecycle)
         {
             if (!_peers.TryRemove(peerId, out _)) return;
+            _inbox.Retire(peerId);
             RecordNotice(new PeerNotice(peerId, false));
             CompleteLifecycleIfDrained();
         }
@@ -535,7 +666,7 @@ public sealed class StreamClientConnection : IDisposable
             or PacketType.DefCatalogSync or PacketType.CommandAck;
 
     private static bool IsDroppableClientPacket(PacketType type) =>
-        type is PacketType.TickSync or PacketType.VisualEventBatch;
+        type is PacketType.TickSync or PacketType.VisualEventBatch or PacketType.MapVisualFrame;
 
     private void Receive(ConcurrentQueue<IncomingPacket> inbox, IncomingPacket packet)
     {

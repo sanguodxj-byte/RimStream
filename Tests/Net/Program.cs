@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
-using RimStream.Net;
+using RimCoop.Net;
 
 int passed = 0;
 void Assert(bool cond, string name)
@@ -28,7 +28,7 @@ ContentChecks.Run(Assert);
 
 // 1. FrameCodec LZ4 round-trip & 16 MiB cap enforcement
 {
-    byte[] small = "hello-rimstream-v2"u8.ToArray();
+    byte[] small = "hello-rimcoop-v2"u8.ToArray();
     byte[] wireSmall = FrameCodec.Encode(PacketType.Ping, small, out int smallLen);
     Assert(smallLen == wireSmall.Length && wireSmall[5] == 0, "01 FrameCodec keeps small payload uncompressed");
     byte[] decSmall = FrameCodec.DecodeBody(wireSmall[5], wireSmall.AsSpan(FrameCodec.HeaderSize));
@@ -53,13 +53,13 @@ string HashOf(char c) => new string(c, 64);
 var hostMods = new ModManifest("1.7.5028 rev893", [
     new ModEntry("ludeon.rimworld", "Core", HashOf('A')),
     new ModEntry("brrainz.harmony", "Harmony", HashOf('B')),
-    new ModEntry("sanguodxj.rimstream", "RimStream", HashOf('C'))
+    new ModEntry("sanguodxj.rimcoop", "RimCoop", HashOf('C'))
 ]);
 {
     var sameUpper = new ModManifest("1.7.5028 rev893", [
         new ModEntry("Ludeon.RimWorld", "Core", HashOf('a')),
         new ModEntry("Brrainz.Harmony", "Harmony", HashOf('b')),
-        new ModEntry("Sanguodxj.RimStream", "RimStream", HashOf('c'))
+        new ModEntry("Sanguodxj.RimCoop", "RimCoop", HashOf('c'))
     ]);
     Assert(ModManifest.Compare(hostMods, sameUpper, out var r0, out _) && r0 == RejectReason.None,
         "06 ModManifest.Compare accepts identical mod order ignoring PackageId/hash case");
@@ -79,13 +79,13 @@ var hostMods = new ModManifest("1.7.5028 rev893", [
     ]);
     Assert(ModManifest.EvaluateCompatibility(hostMods, missingMod, out var r2, out _, out var rep2) &&
            r2 == RejectReason.None && !rep2.IsExactMatch &&
-           rep2.MissingOnClient.Count == 1 && rep2.MissingOnClient[0].NormalizedPackageId == "sanguodxj.rimstream" &&
+           rep2.MissingOnClient.Count == 1 && rep2.MissingOnClient[0].NormalizedPackageId == "sanguodxj.rimcoop" &&
            rep2.ExtraOnClient.Count == 0 && rep2.OrderDiffers,
         "08 ModManifest.EvaluateCompatibility tolerates missing host mod and records MissingOnClient");
 
     var wrongOrder = new ModManifest("1.7.5028 rev893", [
         new ModEntry("ludeon.rimworld", "Core", HashOf('A')),
-        new ModEntry("sanguodxj.rimstream", "RimStream", HashOf('C')),
+        new ModEntry("sanguodxj.rimcoop", "RimCoop", HashOf('C')),
         new ModEntry("brrainz.harmony", "Harmony", HashOf('B'))
     ]);
     Assert(ModManifest.EvaluateCompatibility(hostMods, wrongOrder, out var r3, out _, out var rep3) &&
@@ -95,11 +95,11 @@ var hostMods = new ModManifest("1.7.5028 rev893", [
     var wrongContent = new ModManifest("1.7.5028 rev893", [
         new ModEntry("ludeon.rimworld", "Core", HashOf('A')),
         new ModEntry("brrainz.harmony", "Harmony", HashOf('B')),
-        new ModEntry("sanguodxj.rimstream", "RimStream", HashOf('F'))
+        new ModEntry("sanguodxj.rimcoop", "RimCoop", HashOf('F'))
     ]);
     Assert(ModManifest.EvaluateCompatibility(hostMods, wrongContent, out var r4, out _, out var rep4) &&
            r4 == RejectReason.None && !rep4.IsExactMatch &&
-           rep4.ContentMismatches.Count == 1 && rep4.ContentMismatches[0] == "sanguodxj.rimstream",
+           rep4.ContentMismatches.Count == 1 && rep4.ContentMismatches[0] == "sanguodxj.rimcoop",
         "09b ModManifest.EvaluateCompatibility tolerates mod content hash mismatch and records ContentMismatches");
 
     var hostWithDefs = hostMods.WithDefsHash(HashOf('1'));
@@ -415,7 +415,7 @@ var hostMods = new ModManifest("1.7.5028 rev893", [
         else
         {
             pktType = PacketType.PawnInspectSync;
-            string xml = $"<RimStreamExposable><pawn>Thing_Human{(i % 8) + 1}</pawn><hediffs><li><def>VPE_PsycastAbilities</def><loadID>{500 + (i % 8)}</loadID><severity>{1.0 + i * 0.01:F2}</severity></li></hediffs><comps><comp Class=\"VEF.Abilities.CompAbilities\"><cooldown>{400 - i}</cooldown><autoCast>True</autoCast></comp></comps></RimStreamExposable>";
+            string xml = $"<RimCoopExposable><pawn>Thing_Human{(i % 8) + 1}</pawn><hediffs><li><def>VPE_PsycastAbilities</def><loadID>{500 + (i % 8)}</loadID><severity>{1.0 + i * 0.01:F2}</severity></li></hediffs><comps><comp Class=\"VEF.Abilities.CompAbilities\"><cooldown>{400 - i}</cooldown><autoCast>True</autoCast></comp></comps></RimCoopExposable>";
             payload = System.Text.Encoding.UTF8.GetBytes(xml);
         }
 
@@ -615,5 +615,25 @@ var hostMods = new ModManifest("1.7.5028 rev893", [
            decodedEvent.Text == packed,
         "45e CoopEventKind.Roster encodes and decodes over CoopProtocol cleanly");
 }
+
+// 12. AuthenticatedPeer.TryUpdatePlayerName live rename validation
+{
+    var peer = new AuthenticatedPeer(1, Guid.NewGuid(), "Administrator", 1000L);
+    Assert(!peer.TryUpdatePlayerName(null) && !peer.TryUpdatePlayerName("   ") && peer.PlayerName == "Administrator",
+        "46a AuthenticatedPeer.TryUpdatePlayerName ignores empty/whitespace names");
+    Assert(!peer.TryUpdatePlayerName("Administrator") && peer.PlayerName == "Administrator",
+        "46b AuthenticatedPeer.TryUpdatePlayerName returns false when name is unchanged");
+    Assert(peer.TryUpdatePlayerName("  GPT  ") && peer.PlayerName == "GPT",
+        "46c AuthenticatedPeer.TryUpdatePlayerName trims and updates custom player name");
+    string oversized = new string('喵', 40);
+    Assert(peer.TryUpdatePlayerName(oversized) &&
+           System.Text.Encoding.UTF8.GetByteCount(peer.PlayerName) <= HandshakeCodec.MaxPlayerNameBytes &&
+           peer.PlayerName.Length > 0,
+        "46d AuthenticatedPeer.TryUpdatePlayerName enforces UTF-8 MaxPlayerNameBytes cap");
+}
+
+passed += ModSetupAlignmentChecks.RunAll();
+passed += SecureRoomAndRelayChecks.RunAll();
+passed += Task4PlaceholderMarkerChecks.RunAll();
 
 Console.WriteLine($"ALL {passed} M1 NET CHECKS PASSED.");

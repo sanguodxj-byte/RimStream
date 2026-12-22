@@ -1,7 +1,7 @@
-using RimStream.Gameplay;
-using RimStream.Net;
+using RimCoop.Gameplay;
+using RimCoop.Net;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public enum OutboxOrderState
 {

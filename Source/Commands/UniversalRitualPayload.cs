@@ -3,7 +3,7 @@ using RimWorld;
 using Verse;
 using Verse.AI.Group;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Unified target + role-assignment wire codec for the <see cref="Dialog_BeginLordJob"/>
@@ -12,7 +12,11 @@ namespace RimStream.Commands;
 /// </summary>
 public static class UniversalRitualPayload
 {
-    public static string PackRitual(TargetInfo target, int organizerId, RitualRoleAssignments assignments)
+    public static string PackRitual(
+        TargetInfo target,
+        int organizerId,
+        RitualRoleAssignments assignments,
+        int obligationId = -1)
     {
         var sb = new StringBuilder(256);
         int thingId = target.HasThing ? target.Thing.thingIDNumber : -1;
@@ -24,6 +28,10 @@ public static class UniversalRitualPayload
         AppendPawnIds(sb, assignments.SpectatorsForReading);
         sb.Append('|');
         sb.Append(assignments.RoleChangeSelection?.def?.defName ?? string.Empty);
+        sb.Append('|');
+        sb.Append(obligationId);
+        sb.Append('|');
+        AppendForcedRoleMap(sb, assignments.ForcedRolesForReading);
         return sb.ToString();
     }
 
@@ -34,13 +42,29 @@ public static class UniversalRitualPayload
         out int organizerId,
         out Dictionary<string, List<int>> rolePawnIds,
         out List<int> spectatorIds,
-        out string roleChangeDefName)
+        out string roleChangeDefName) =>
+        TryUnpackRitual(
+            packed, map, out target, out organizerId, out rolePawnIds, out spectatorIds,
+            out roleChangeDefName, out _, out _);
+
+    public static bool TryUnpackRitual(
+        string packed,
+        Map map,
+        out TargetInfo target,
+        out int organizerId,
+        out Dictionary<string, List<int>> rolePawnIds,
+        out List<int> spectatorIds,
+        out string roleChangeDefName,
+        out int obligationId,
+        out Dictionary<string, int> forcedRolePawnIds)
     {
         target = TargetInfo.Invalid;
         organizerId = -1;
         rolePawnIds = new Dictionary<string, List<int>>();
         spectatorIds = new List<int>();
         roleChangeDefName = string.Empty;
+        obligationId = -2; // Legacy payload without explicit obligation slot
+        forcedRolePawnIds = new Dictionary<string, int>(StringComparer.Ordinal);
         if (string.IsNullOrEmpty(packed)) return false;
 
         string[] parts = packed.Split('|');
@@ -54,6 +78,10 @@ public static class UniversalRitualPayload
         rolePawnIds = ParseRoleMap(parts[1]);
         spectatorIds = ParseIntList(parts[2]);
         roleChangeDefName = parts[3];
+        if (parts.Length >= 5 && int.TryParse(parts[4], out int parsedObligationId))
+            obligationId = parsedObligationId;
+        if (parts.Length >= 6)
+            forcedRolePawnIds = ParseSinglePawnRoleMap(parts[5]);
         return true;
     }
 
@@ -171,9 +199,38 @@ public static class UniversalRitualPayload
         return true;
     }
 
+    private static void AppendForcedRoleMap(StringBuilder sb, Dictionary<string, Pawn>? forcedRoles)
+    {
+        if (forcedRoles == null || forcedRoles.Count == 0) return;
+        bool first = true;
+        foreach (var kv in forcedRoles)
+        {
+            if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
+            if (!first) sb.Append(';');
+            first = false;
+            sb.Append(kv.Key).Append(':').Append(kv.Value.thingIDNumber);
+        }
+    }
+
+    private static Dictionary<string, int> ParseSinglePawnRoleMap(string segment)
+    {
+        var map = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(segment)) return map;
+        foreach (string entry in segment.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int colon = entry.IndexOf(':');
+            if (colon <= 0) continue;
+            string roleKey = entry.Substring(0, colon);
+            if (int.TryParse(entry.Substring(colon + 1), out int id))
+                map[roleKey] = id;
+        }
+        return map;
+    }
+
     private static void AppendRitualRoleMap(StringBuilder sb, RitualRoleAssignments assignments)
     {
         var roles = assignments.AllRolesForReading;
+        if (roles == null || roles.Count == 0) return;
         var entries = new List<KeyValuePair<string, IEnumerable<Pawn>>>(roles.Count);
         for (int i = 0; i < roles.Count; i++)
         {

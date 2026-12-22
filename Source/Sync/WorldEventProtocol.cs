@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 public enum WorldEventKind : byte
 {
@@ -11,7 +11,8 @@ public enum WorldEventKind : byte
     QuestAction = 4,
     DialogOpen = 5,
     DialogOptionInvoke = 6,
-    DialogClose = 7
+    DialogClose = 7,
+    PlayLogEntryAdded = 8
 }
 
 public enum QuestActionKind : byte
@@ -117,7 +118,7 @@ public static class WorldEventProtocol
         int o = 0;
         long epoch = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(o, 8)); o += 8;
         byte kindByte = payload[o++];
-        if (kindByte < (byte)WorldEventKind.LetterReceive || kindByte > (byte)WorldEventKind.DialogClose)
+        if (kindByte < (byte)WorldEventKind.LetterReceive || kindByte > (byte)WorldEventKind.PlayLogEntryAdded)
             return false;
 
         int primaryId = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(o, 4)); o += 4;

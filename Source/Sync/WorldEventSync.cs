@@ -1,14 +1,14 @@
 using System.Reflection;
 using HarmonyLib;
-using RimStream.Commands;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
+using RimCoop.Commands;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 /// <summary>
 /// Item 10: Synchronizes LetterStack, QuestManager, and Dialog_NodeTree / DiaNode modal dialogs
@@ -20,12 +20,16 @@ public static class WorldEventSync
         typeof(Dialog_NodeTree).GetField("curNode", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? DialogTitleField =
         typeof(Dialog_NodeTree).GetField("title", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? DialogNegotiationNegotiatorField =
+        typeof(Dialog_Negotiation).GetField("negotiator", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? DialogNegotiationCommTargetField =
+        typeof(Dialog_Negotiation).GetField("commTarget", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? DiaOptionTextField =
         typeof(DiaOption).GetField("text", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? DiaOptionActivateMethod =
         typeof(DiaOption).GetMethod("Activate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-    private static readonly FieldInfo? LetterTextField =
-        typeof(StandardLetter).GetField("text", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo? QuestsWindowSelectedField =
+        typeof(MainTabWindow_Quests).GetField("selected", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? GiveNameCurNameField =
         typeof(Dialog_GiveName).GetField("curName", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? GiveNameUseSecondField =
@@ -36,6 +40,12 @@ public static class WorldEventSync
         typeof(Dialog_GiveName).GetField("nameGenerator", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? GiveNameSecondGenField =
         typeof(Dialog_GiveName).GetField("secondNameGenerator", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? GiveNameSuggestingPawnField =
+        typeof(Dialog_GiveName).GetField("suggestingPawn", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? GiveNameMessageKeyField =
+        typeof(Dialog_GiveName).GetField("nameMessageKey", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? GiveNameSecondMessageKeyField =
+        typeof(Dialog_GiveName).GetField("secondNameMessageKey", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? GiveNameIsValidMethod =
         typeof(Dialog_GiveName).GetMethod("IsValidName", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? GiveNameIsValidSecondMethod =
@@ -61,6 +71,25 @@ public static class WorldEventSync
     private static readonly MethodInfo? NamePawnBuildNameMethod =
         typeof(Dialog_NamePawn).GetMethod("BuildName", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
+    private static readonly FieldInfo? LogEntryLogIdField =
+        typeof(LogEntry).GetField("logID", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PlayLogInteractionInitiatorField =
+        typeof(PlayLogEntry_Interaction).GetField("initiator", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PlayLogInteractionRecipientField =
+        typeof(PlayLogEntry_Interaction).GetField("recipient", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PlayLogInteractionWithManyRecipientsField =
+        typeof(PlayLogEntry_InteractionWithMany).GetField("recipients", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    private sealed record PlayLogHook(
+        string Key,
+        Func<LogEntry, string?>? BeforeHostPublish,
+        Action<LogEntry, string, int>? BeforeClientAdd,
+        Action<LogEntry, string, int>? AfterClientAdd);
+
+    private static readonly List<PlayLogHook> PlayLogHooks = new();
+    private const int MaxPlayLogEntryChars = 64 * 1024;
+    private const int MaxPlayLogCompanionChars = 32 * 1024;
+
     private static bool _patched;
     private static int _nextDialogId = 1;
     private static bool _questDirty;
@@ -77,6 +106,7 @@ public static class WorldEventSync
     private static readonly Dictionary<int, Window> HostDialogsById = new();
     private static readonly Dictionary<Window, int> HostDialogIds = new();
     private static readonly HashSet<int> ConsumedHostDialogIds = new();
+    private static readonly Dictionary<int, int> PeerScopedHostDialogOwners = new();
 
     // Client tracking (Dialog_NodeTree proxies + bound native forcePause Mod modals for PLAY-15)
     private static readonly Dictionary<int, Window> ClientDialogsById = new();
@@ -91,23 +121,44 @@ public static class WorldEventSync
         _patched = true;
 
         // PLAY-17: LetterStack_ReceiveLetter_Prefix blocks client-local rogue ReceiveLetter calls
-        // (such as Better GC running in SavedGameLoaderNow.LoadGameFromSaveFileNow Postfix) outside remote apply.
+        // (such as Better GC running in SavedGameLoaderNow.LoadGameFromSaveFileNow Postfix) outside remote apply,
+        // and suppresses vanilla Prefs.AutomaticPauseMode auto-pause during active multiplayer without modifying Prefs.
         TryPatch(harmony,
             AccessTools.Method(typeof(LetterStack), nameof(LetterStack.ReceiveLetter),
                 new[] { typeof(Letter), typeof(string), typeof(int), typeof(bool) }),
             prefix: nameof(LetterStack_ReceiveLetter_Prefix),
-            postfix: nameof(LetterStack_ReceiveLetter_Postfix));
+            postfix: nameof(LetterStack_ReceiveLetter_Postfix),
+            finalizer: nameof(LetterStack_ReceiveLetter_Finalizer));
+
+        TryPatch(harmony,
+            AccessTools.DeclaredMethod(typeof(TickManager), nameof(TickManager.Pause)),
+            prefix: nameof(TickManager_Pause_Prefix));
 
         TryPatch(harmony,
             AccessTools.Method(typeof(LetterStack), nameof(LetterStack.RemoveLetter), new[] { typeof(Letter) }),
             prefix: nameof(LetterStack_RemoveLetter_Prefix),
             postfix: nameof(LetterStack_RemoveLetter_Postfix));
 
+        TryPatch(harmony,
+            AccessTools.DeclaredMethod(typeof(LetterStack), nameof(LetterStack.LetterStackUpdate)),
+            prefix: nameof(LetterStack_LetterStackUpdate_Prefix));
+
         // QuestManager.Add & Quest.End patches removed in Universal Layer 2 (polled cleanly via ComputeQuestManagerSignature)
         TryPatch(harmony,
             AccessTools.Method(typeof(Quest), nameof(Quest.Accept), new[] { typeof(Pawn) }),
             prefix: nameof(Quest_Accept_Prefix),
             postfix: nameof(Quest_Mutated_Postfix));
+
+        TryPatch(harmony,
+            AccessTools.DeclaredMethod(typeof(MainTabWindow_Quests), "DoDismissButton",
+                new[] { typeof(UnityEngine.Rect), typeof(float).MakeByRefType() }),
+            prefix: nameof(QuestsWindow_DoDismissButton_Prefix),
+            postfix: nameof(QuestsWindow_DoDismissButton_Postfix));
+
+        TryPatch(harmony,
+            AccessTools.DeclaredMethod(typeof(PlayLog), nameof(PlayLog.Add), new[] { typeof(LogEntry) }),
+            prefix: nameof(PlayLog_Add_Prefix),
+            postfix: nameof(PlayLog_Add_Postfix));
 
         WindowLifecycleHub.EnsurePatched(harmony);
         WindowLifecycleHub.RegisterAddPostfix("WorldEventSync.DialogOpen", WindowStack_Add_Postfix);
@@ -125,12 +176,13 @@ public static class WorldEventSync
         HostDialogsById.Clear();
         HostDialogIds.Clear();
         ConsumedHostDialogIds.Clear();
+        PeerScopedHostDialogOwners.Clear();
         ClientDialogsById.Clear();
         ClientDialogIds.Clear();
         ClientModalTypeById.Clear();
         ClientLetterQuestIds.Clear();
         InvokedClientDialogIds.Clear();
-        RimStream.Commands.ColonyStateSync.ClearTrackedChoiceLetterWindows();
+        RimCoop.Commands.ColonyStateSync.ClearTrackedChoiceLetterWindows();
     }
 
     internal static ulong ComputeQuestManagerSignature(QuestManager? qm)
@@ -158,6 +210,7 @@ public static class WorldEventSync
             if (q.dismissed) flags |= 2u;
             if (q.hidden) flags |= 4u;
             if (q.initiallyAccepted) flags |= 8u;
+            if (q.hiddenInUI) flags |= 16u;
             Mix(ref h, flags);
         }
         return h;
@@ -197,6 +250,74 @@ public static class WorldEventSync
         PendingQuestLetters.Clear();
     }
 
+    internal static void MarkQuestDirty()
+    {
+        if (CanBroadcastFromHost)
+            _questDirty = true;
+    }
+
+    internal static void OnPeerDisconnected(int peerId)
+    {
+        if (peerId <= 0 || PeerScopedHostDialogOwners.Count == 0)
+            return;
+        List<int>? toRemove = null;
+        foreach (var kv in PeerScopedHostDialogOwners)
+        {
+            if (kv.Value == peerId)
+            {
+                toRemove ??= new List<int>();
+                toRemove.Add(kv.Key);
+            }
+        }
+        if (toRemove == null) return;
+        for (int i = 0; i < toRemove.Count; i++)
+            RemoveTrackedHostDialog(toRemove[i]);
+    }
+
+    internal static bool TryOpenPeerScopedDialogOnHost(Dialog_NodeTree? dialog, int peerId)
+    {
+        if (dialog == null || peerId <= 0)
+            return false;
+        if (!TryBuildDialogOpenMessage(dialog, out var msg))
+            return false;
+        PeerScopedHostDialogOwners[msg.PrimaryId] = peerId;
+        SendToPeer(peerId, msg);
+        return true;
+    }
+
+    internal static bool TryOpenPeerScopedChooseNewWanderersOnHost(Dialog_ChooseNewWanderers? dialog, int peerId)
+    {
+        if (dialog == null || peerId <= 0)
+            return false;
+        dialog.PreOpen();
+        if (!TryBuildForcePauseModalProxyMessage(dialog, out var msg))
+            return false;
+        PeerScopedHostDialogOwners[msg.PrimaryId] = peerId;
+        SendToPeer(peerId, msg);
+        return true;
+    }
+
+    internal static bool TryGetPeerScopedDialogOwnerForTest(int dialogId, out int ownerPeerId) =>
+        PeerScopedHostDialogOwners.TryGetValue(dialogId, out ownerPeerId);
+
+    private static void RemoveTrackedHostDialog(int dialogId)
+    {
+        PeerScopedHostDialogOwners.Remove(dialogId);
+        ConsumedHostDialogIds.Remove(dialogId);
+        if (HostDialogsById.Remove(dialogId, out var win) && win != null)
+            HostDialogIds.Remove(win);
+    }
+
+    private static void PublishHostDialogState(Dialog_NodeTree dialog, int dialogId)
+    {
+        if (!TryBuildDialogOpenMessage(dialog, out var msg))
+            return;
+        if (PeerScopedHostDialogOwners.TryGetValue(dialogId, out int ownerPeerId))
+            SendToPeer(ownerPeerId, msg);
+        else
+            Broadcast(msg);
+    }
+
     internal static bool TryHandleHostDialogNodeTreeAction(
         Dialog_NodeTree dialog,
         int dialogId,
@@ -214,7 +335,7 @@ public static class WorldEventSync
 
         var captureScope = RemotePromptBridge.EnterHostCapture(
             peerId,
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             mapId,
             Array.Empty<int>());
         try
@@ -228,7 +349,7 @@ public static class WorldEventSync
                 {
                     ConsumedHostDialogIds.Remove(dialogId);
                     dialog.GotoNode(next);
-                    BroadcastDialogState(dialog);
+                    PublishHostDialogState(dialog, dialogId);
                     return false;
                 }
             }
@@ -236,12 +357,23 @@ public static class WorldEventSync
             {
                 ConsumedHostDialogIds.Remove(dialogId);
                 dialog.GotoNode(option.link);
-                BroadcastDialogState(dialog);
+                PublishHostDialogState(dialog, dialogId);
                 return false;
             }
 
             if (option.resolveTree || (option.link == null && option.linkLateBind == null))
             {
+                if (PeerScopedHostDialogOwners.TryGetValue(dialogId, out int ownerPeerId))
+                {
+                    RemoveTrackedHostDialog(dialogId);
+                    SendToPeer(ownerPeerId, new WorldEventMessage(
+                        RimCoopSession.HostEpoch,
+                        WorldEventKind.DialogClose,
+                        dialogId,
+                        0, -1, 0, 0, false,
+                        string.Empty, string.Empty, string.Empty));
+                    return true;
+                }
                 if (Find.WindowStack != null)
                     dialog.Close(doCloseSound: false);
                 return true;
@@ -251,7 +383,7 @@ public static class WorldEventSync
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.WorldEvent] DialogOptionInvoke failed dialogId={dialogId} opt={optionIdx}: {ex.Message}");
+            Log.Warning($"[RimCoop.WorldEvent] DialogOptionInvoke failed dialogId={dialogId} opt={optionIdx}: {ex.Message}");
             return false;
         }
         finally
@@ -268,7 +400,7 @@ public static class WorldEventSync
         if (!UnityData.IsInMainThread || Current.ProgramState != ProgramState.Playing || Current.Game == null)
             return;
         if (!WorldEventProtocol.TryDecode(payload, out var msg)) return;
-        if (msg.HostEpoch != RimStreamSession.HostEpoch) return;
+        if (msg.HostEpoch != RimCoopSession.HostEpoch) return;
 
         switch (msg.Kind)
         {
@@ -299,13 +431,23 @@ public static class WorldEventSync
                 var actionKind = (QuestActionKind)msg.SecondaryId;
                 if (actionKind == QuestActionKind.Accept)
                 {
-                    Pawn? accepter = msg.MapId >= 0 ? FindPawnById(msg.MapId, msg.CellX) : null;
+                    Pawn? accepter = msg.CellX >= 0 ? FindPawnById(msg.MapId, msg.CellX) : null;
                     ResolvePendingQuestChoicesBeforeAccept(quest, msg.Title);
                     quest.Accept(accepter);
                 }
                 else if (actionKind == QuestActionKind.Dismiss)
                 {
-                    quest.dismissed = true;
+                    if (msg.CellX == 2)
+                    {
+                        quest.hiddenInUI = true;
+                    }
+                    else
+                    {
+                        bool targetDismissed = msg.CellX != 1;
+                        quest.dismissed = targetDismissed;
+                        foreach (var subquest in quest.GetSubquests())
+                            subquest.dismissed = targetDismissed;
+                    }
                 }
                 _questDirty = true;
                 _lastQuestPushMs = 0;
@@ -318,6 +460,8 @@ public static class WorldEventSync
             {
                 int dialogId = msg.PrimaryId;
                 int optionIdx = msg.SecondaryId;
+                if (PeerScopedHostDialogOwners.TryGetValue(dialogId, out int ownerPeerId) && ownerPeerId != peerId)
+                    return;
                 if (!ConsumedHostDialogIds.Add(dialogId))
                     return; // Duplicate submission guard
 
@@ -356,6 +500,14 @@ public static class WorldEventSync
                     return;
                 }
 
+                if (hostWin is Dialog_ChooseNewWanderers wanderersModal)
+                {
+                    if (!TryHandleHostDialogChooseNewWanderersAction(wanderersModal, dialogId, optionIdx))
+                        ConsumedHostDialogIds.Remove(dialogId);
+                    MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                    return;
+                }
+
                 if (hostWin is not Dialog_NodeTree dialog)
                 {
                     // PLAY-15: Non-Dialog_NodeTree forcePause Mod modal proxy dismissed by Client
@@ -373,6 +525,13 @@ public static class WorldEventSync
             {
                 // PLAY-15 & Endgame Victory Credits: Client dismissed a synced modal dialog or Screen_Credits
                 int dialogId = msg.PrimaryId;
+                if (PeerScopedHostDialogOwners.TryGetValue(dialogId, out int ownerPeerId))
+                {
+                    if (ownerPeerId != peerId)
+                        break;
+                    RemoveTrackedHostDialog(dialogId);
+                    break;
+                }
                 if (dialogId == VictoryCreditsDialogId)
                 {
                     CloseActiveVictoryCreditsLocally(resumeNormalSpeedOnPlay: true);
@@ -438,6 +597,35 @@ public static class WorldEventSync
             case WorldEventKind.DialogClose:
                 ApplyDialogCloseOnClient(msg.PrimaryId);
                 break;
+
+            case WorldEventKind.PlayLogEntryAdded:
+                ApplyPlayLogEntryAddedOnClient(msg);
+                break;
+        }
+    }
+
+    internal static void RegisterPlayLogHooks(
+        string key,
+        Func<LogEntry, string?>? beforeHostPublish = null,
+        Action<LogEntry, string, int>? beforeClientAdd = null,
+        Action<LogEntry, string, int>? afterClientAdd = null)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        for (int i = PlayLogHooks.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(PlayLogHooks[i].Key, key, StringComparison.Ordinal))
+                PlayLogHooks.RemoveAt(i);
+        }
+        PlayLogHooks.Add(new PlayLogHook(key, beforeHostPublish, beforeClientAdd, afterClientAdd));
+    }
+
+    internal static void UnregisterPlayLogHooks(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        for (int i = PlayLogHooks.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(PlayLogHooks[i].Key, key, StringComparison.Ordinal))
+                PlayLogHooks.RemoveAt(i);
         }
     }
 
@@ -469,7 +657,7 @@ public static class WorldEventSync
             {
                 if (!TryDeserializeScribedLetter(msg.Text, EntityLookup.FindMap(msg.MapId), out letter))
                 {
-                    Log.Warning($"[RimStream.WorldEvent] Failed to deserialize scribed letter id={msg.PrimaryId} def={def.defName}; falling back to plain letter.");
+                    Log.Warning($"[RimCoop.WorldEvent] Failed to deserialize scribed letter id={msg.PrimaryId} def={def.defName}; falling back to plain letter.");
                 }
             }
 
@@ -505,7 +693,7 @@ public static class WorldEventSync
         ClientLetterQuestIds.Remove(letterId);
         // PLAY-40: Close any locally-opened ChoiceLetter window on Client even if the letter entry
         // was already pruned by an earlier snapshot or action.
-        MirrorSyncRuntime.RunAsRemoteApply(() => RimStream.Commands.ColonyStateSync.CloseOpenChoiceLetterWindows(letterId));
+        MirrorSyncRuntime.RunAsRemoteApply(() => RimCoop.Commands.ColonyStateSync.CloseOpenChoiceLetterWindows(letterId));
 
         var stack = Find.LetterStack;
         var existing = stack?.LettersListForReading;
@@ -599,13 +787,40 @@ public static class WorldEventSync
             IExposable target = bundled ? new ThingScribeSerializer.QuestSnapshot(false) : Find.QuestManager;
             if (!ThingScribeSerializer.TryRefreshExposableInPlace(target, xml, Current.Game?.CurrentMap))
             {
-                RimStreamSession.ClientConnection?.Reconnect();
+                RimCoopSession.ClientConnection?.Reconnect();
                 return;
             }
             foreach (var old in oldQuests) Find.SignalManager.DeregisterReceiver(old);
             if (bundled) ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
-            RebindLettersToLiveQuests(letters, Find.QuestManager.QuestsListForReading, ClientLetterQuestIds);
+            var liveQuests = Find.QuestManager.QuestsListForReading;
+            RebindLettersToLiveQuests(letters, liveQuests, ClientLetterQuestIds);
+            RebindOpenQuestsWindowSelection(liveQuests);
         });
+    }
+
+    internal static bool RebindOpenQuestsWindowSelection(IList<Quest>? liveQuests)
+    {
+        if (QuestsWindowSelectedField == null) return false;
+        var qWin = Find.WindowStack?.WindowOfType<MainTabWindow_Quests>();
+        if (qWin == null) return false;
+        if (QuestsWindowSelectedField.GetValue(qWin) is not Quest oldSel)
+            return false;
+
+        Quest? replacement = null;
+        if (liveQuests != null)
+        {
+            for (int i = 0; i < liveQuests.Count; i++)
+            {
+                var q = liveQuests[i];
+                if (q != null && q.id == oldSel.id)
+                {
+                    replacement = q;
+                    break;
+                }
+            }
+        }
+        QuestsWindowSelectedField.SetValue(qWin, replacement);
+        return true;
     }
 
     private static void ApplyDialogOpenOnClient(WorldEventMessage msg)
@@ -636,27 +851,33 @@ public static class WorldEventSync
         }
 
         var node = new DiaNode((TaggedString)(msg.Text ?? string.Empty));
+        Dialog_NodeTree? createdDialog = null;
         if (msg.Options != null && msg.Options.Count > 0)
         {
             for (int i = 0; i < msg.Options.Count; i++)
             {
                 var optInfo = msg.Options[i];
                 int capturedIdx = optInfo.Index;
+                bool shouldClose = optInfo.ResolveTree;
                 var opt = new DiaOption(optInfo.Text)
                 {
                     disabled = optInfo.Disabled,
                     disabledReason = optInfo.DisabledReason,
-                    resolveTree = optInfo.ResolveTree,
+                    // Keep resolveTree=false so DiaOption.Activate doesn't close the dialog BEFORE action()
+                    // runs (which would emit DialogClose ahead of DialogOptionInvoke on Host).
+                    resolveTree = false,
                     action = () =>
                     {
                         if (!InvokedClientDialogIds.Add(dialogId)) return;
                         SendToHost(new WorldEventMessage(
-                            RimStreamSession.HostEpoch,
+                            RimCoopSession.HostEpoch,
                             WorldEventKind.DialogOptionInvoke,
                             dialogId,
                             capturedIdx,
                             -1, 0, 0, false,
                             string.Empty, string.Empty, string.Empty));
+                        if (shouldClose)
+                            createdDialog?.Close(doCloseSound: false);
                     }
                 };
                 node.options.Add(opt);
@@ -670,6 +891,7 @@ public static class WorldEventSync
         MirrorSyncRuntime.RunAsRemoteApply(() =>
         {
             var dialog = new Dialog_NodeTree(node, delayInteractivity: false, radioMode: false, title: string.IsNullOrEmpty(msg.Title) ? null : msg.Title);
+            createdDialog = dialog;
             ClientDialogsById[dialogId] = dialog;
             ClientDialogIds[dialog] = dialogId;
             Find.WindowStack?.Add(dialog);
@@ -726,25 +948,227 @@ public static class WorldEventSync
         return (isMirrorLoading || isCurrentGameMirror) && !isApplyingRemote;
     }
 
-    private static bool LetterStack_ReceiveLetter_Prefix()
+    private static bool PlayLog_Add_Prefix()
     {
+        if (Scribe.mode != LoadSaveMode.Inactive) return true;
         return !ShouldBlockClientLocalLetterReceive(
             MirrorWorldBootstrap.IsMirrorWorldLoading,
             MirrorWorldBootstrap.IsCurrentGameMirror,
             MirrorSyncRuntime.IsApplyingRemote);
     }
 
-    private static void LetterStack_ReceiveLetter_Postfix(Letter __0)
+    private static void PlayLog_Add_Postfix(LogEntry? __0)
     {
-        if (__0 == null || !CanBroadcastFromHost) return;
+        if (__0 == null || Scribe.mode != LoadSaveMode.Inactive || !CanBroadcastFromHost)
+            return;
+        if (!TryBuildPlayLogEntryMessage(__0, RimCoopSession.HostEpoch, Math.Max(1, GenTicks.TicksGame), out var msg))
+            return;
+        Broadcast(msg);
+    }
+
+    internal static bool TryBuildPlayLogEntryMessage(
+        LogEntry? entry,
+        long hostEpoch,
+        int spokenTick,
+        out WorldEventMessage msg)
+    {
+        msg = default;
+        if (entry == null || hostEpoch <= 0) return false;
+
+        string companionMeta = string.Empty;
+        for (int i = 0; i < PlayLogHooks.Count; i++)
+        {
+            var hook = PlayLogHooks[i].BeforeHostPublish;
+            if (hook == null) continue;
+            try
+            {
+                string? produced = hook(entry);
+                if (!string.IsNullOrEmpty(produced))
+                {
+                    companionMeta = produced.Length <= MaxPlayLogCompanionChars
+                        ? produced
+                        : produced.Substring(0, MaxPlayLogCompanionChars);
+                    break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"[RimCoop.WorldEvent] PlayLog publish hook '{PlayLogHooks[i].Key}' failed: {ex.Message}");
+            }
+        }
+
+        if (!ThingScribeSerializer.TrySerializeDeepExposable(entry, out string xml) ||
+            string.IsNullOrEmpty(xml) ||
+            xml.Length > MaxPlayLogEntryChars)
+        {
+            return false;
+        }
+
+        int logId = LogEntryLogIdField?.GetValue(entry) is int id ? id : 0;
+        int mapId = -1;
+        if (entry is PlayLogEntry_Interaction &&
+            PlayLogInteractionInitiatorField?.GetValue(entry) is Pawn initiator &&
+            initiator.MapHeld != null)
+        {
+            mapId = initiator.MapHeld.uniqueID;
+        }
+        else if (Find.CurrentMap != null)
+        {
+            mapId = Find.CurrentMap.uniqueID;
+        }
+
+        msg = new WorldEventMessage(
+            hostEpoch,
+            WorldEventKind.PlayLogEntryAdded,
+            PrimaryId: logId,
+            SecondaryId: Math.Max(1, spokenTick),
+            MapId: mapId,
+            CellX: 0,
+            CellZ: 0,
+            Flag: false,
+            DefName: entry.GetType().FullName ?? entry.GetType().Name,
+            Title: companionMeta,
+            Text: xml);
+        return true;
+    }
+
+    internal static bool ApplyPlayLogEntryAddedOnClient(in WorldEventMessage msg)
+    {
+        var playLog = Find.PlayLog;
+        if (playLog == null || string.IsNullOrEmpty(msg.Text) || msg.Text.Length > MaxPlayLogEntryChars)
+            return false;
+
+        if (msg.PrimaryId > 0 && playLog.AllEntries is { } existing)
+        {
+            for (int i = 0; i < existing.Count; i++)
+            {
+                if (existing[i] != null && LogEntryLogIdField?.GetValue(existing[i]) is int eid && eid == msg.PrimaryId)
+                    return false;
+            }
+        }
+
+        var targetMap = (msg.MapId >= 0 ? EntityLookup.FindMap(msg.MapId) : null) ?? Find.CurrentMap;
+        bool added = false;
+        var message = msg;
+        MirrorSyncRuntime.RunAsRemoteApply(() =>
+        {
+            if (!ThingScribeSerializer.TryDeserializeDeepExposable<LogEntry>(message.Text, targetMap, out var entry) ||
+                entry == null)
+            {
+                return;
+            }
+
+            if (entry is PlayLogEntry_Interaction)
+            {
+                if (PlayLogInteractionInitiatorField?.GetValue(entry) == null)
+                    return;
+                if (entry.GetType() == typeof(PlayLogEntry_Interaction) &&
+                    PlayLogInteractionRecipientField?.GetValue(entry) == null)
+                    return;
+            }
+
+            if (entry is PlayLogEntry_InteractionWithMany &&
+                PlayLogInteractionWithManyRecipientsField?.GetValue(entry) is not List<Pawn> { Count: > 0 })
+            {
+                return;
+            }
+
+            if (message.PrimaryId > 0 && LogEntryLogIdField != null)
+                LogEntryLogIdField.SetValue(entry, message.PrimaryId);
+
+            string companion = message.Title ?? string.Empty;
+            int spokenTick = Math.Max(1, message.SecondaryId);
+            for (int i = 0; i < PlayLogHooks.Count; i++)
+            {
+                var before = PlayLogHooks[i].BeforeClientAdd;
+                if (before == null) continue;
+                try { before(entry, companion, spokenTick); }
+                catch (Exception ex)
+                {
+                    Log.Warning($"[RimCoop.WorldEvent] PlayLog pre-add hook '{PlayLogHooks[i].Key}' failed: {ex.Message}");
+                }
+            }
+
+            playLog.Add(entry);
+            added = true;
+
+            for (int i = 0; i < PlayLogHooks.Count; i++)
+            {
+                var after = PlayLogHooks[i].AfterClientAdd;
+                if (after == null) continue;
+                try { after(entry, companion, spokenTick); }
+                catch (Exception ex)
+                {
+                    Log.Warning($"[RimCoop.WorldEvent] PlayLog post-add hook '{PlayLogHooks[i].Key}' failed: {ex.Message}");
+                }
+            }
+        });
+        return added;
+    }
+
+    [ThreadStatic]
+    private static int _suppressLetterAutoPauseDepth;
+
+    internal static bool ShouldSuppressLetterAutoPause(bool? activeMultiplayerOverride = null) =>
+        _suppressLetterAutoPauseDepth > 0 &&
+        (activeMultiplayerOverride ?? WindowLifecycleHub.IsActiveMultiplayerSession());
+
+    internal static void RunInsideLetterAutoPauseSuppressionForTest(Action action)
+    {
+        _suppressLetterAutoPauseDepth++;
+        try { action(); }
+        finally { _suppressLetterAutoPauseDepth--; }
+    }
+
+    internal static bool TickManager_Pause_Prefix() => !ShouldSuppressLetterAutoPause();
+
+    private static bool LetterStack_ReceiveLetter_Prefix(out bool __state)
+    {
+        __state = false;
+        if (ShouldBlockClientLocalLetterReceive(
+                MirrorWorldBootstrap.IsMirrorWorldLoading,
+                MirrorWorldBootstrap.IsCurrentGameMirror,
+                MirrorSyncRuntime.IsApplyingRemote))
+        {
+            return false;
+        }
+        if (WindowLifecycleHub.IsActiveMultiplayerSession())
+        {
+            _suppressLetterAutoPauseDepth++;
+            __state = true;
+        }
+        return true;
+    }
+
+    private static void LetterStack_ReceiveLetter_Finalizer(bool __state)
+    {
+        if (__state && _suppressLetterAutoPauseDepth > 0)
+            _suppressLetterAutoPauseDepth--;
+    }
+
+    private static void LetterStack_ReceiveLetter_Postfix(Letter __0, int __2)
+    {
+        if (__0 == null || __2 > 0 || !__0.CanShowInLetterStack || !CanBroadcastFromHost) return;
 
         // Wait for the generation tick to finish before capturing newly created quest dependencies.
         bool waitForQuest = __0 is ChoiceLetter { quest: not null } ||
             (Find.QuestManager != null && (!_hasPolledQuestSig || ComputeQuestManagerSignature(Find.QuestManager) != _lastPolledQuestSig));
 
-        string defName = __0.def?.defName ?? "NeutralEvent";
-        string label = __0.Label.ToString();
-        string text = BuildLetterPayloadText(__0);
+        var message = BuildLetterReceiveMessage(__0);
+        if (waitForQuest)
+        {
+            PendingQuestLetters.Add(message);
+            _questDirty = true;
+            _lastQuestPushMs = 0;
+        }
+        else Broadcast(message);
+    }
+
+    private static WorldEventMessage BuildLetterReceiveMessage(Letter letter)
+    {
+        string defName = letter.def?.defName ?? "NeutralEvent";
+        string label = letter.Label.ToString();
+        string text = BuildLetterPayloadText(letter);
 
         int mapId = -1;
         int targetThingId = -1;
@@ -752,9 +1176,9 @@ public static class WorldEventSync
         int cellZ = 0;
         bool hasCell = false;
 
-        if (__0.lookTargets != null && __0.lookTargets.IsValid())
+        if (letter.lookTargets != null && letter.lookTargets.IsValid())
         {
-            var primary = __0.lookTargets.TryGetPrimaryTarget();
+            var primary = letter.lookTargets.TryGetPrimaryTarget();
             if (primary.IsValid)
             {
                 if (primary.Thing != null && primary.Thing.Spawned && primary.Thing.Map != null)
@@ -775,10 +1199,10 @@ public static class WorldEventSync
             }
         }
 
-        var message = new WorldEventMessage(
-            RimStreamSession.HostEpoch,
+        return new WorldEventMessage(
+            RimCoopSession.HostEpoch,
             WorldEventKind.LetterReceive,
-            __0.ID,
+            letter.ID,
             targetThingId,
             mapId,
             cellX,
@@ -787,26 +1211,37 @@ public static class WorldEventSync
             defName,
             label,
             text);
-        if (waitForQuest)
-        {
-            PendingQuestLetters.Add(message);
-            _questDirty = true;
-            _lastQuestPushMs = 0;
-        }
-        else Broadcast(message);
     }
 
-    private static bool LetterStack_RemoveLetter_Prefix(Letter __0)
+    private static bool LetterStack_LetterStackUpdate_Prefix(LetterStack __instance, ref int ___mouseoverLetterIndex)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+        var letters = __instance?.LettersListForReading;
+        if (letters != null && ___mouseoverLetterIndex >= 0 && ___mouseoverLetterIndex < letters.Count)
+        {
+            try { letters[___mouseoverLetterIndex]?.lookTargets.TryHighlight(); } catch { }
+        }
+        ___mouseoverLetterIndex = -1;
+        return false;
+    }
+
+    internal static bool LetterStack_RemoveLetter_Prefix(Letter __0)
     {
         if (__0 == null || MirrorSyncRuntime.IsApplyingRemote) return true;
-        if (MirrorWorldBootstrap.IsCurrentGameMirror && MirrorWorldBootstrap.IsMirrorWorldReady && RimStreamSession.HostEpoch > 0)
+        if (MirrorWorldBootstrap.IsCurrentGameMirror)
         {
-            SendToHost(new WorldEventMessage(
-                RimStreamSession.HostEpoch,
-                WorldEventKind.LetterRemove,
-                __0.ID,
-                0, -1, 0, 0, false,
-                string.Empty, string.Empty, string.Empty));
+            if (__0 is ChoiceLetter_GrowthMoment)
+                return false;
+            if (MirrorWorldBootstrap.IsMirrorWorldReady && RimCoopSession.HostEpoch > 0)
+            {
+                SendToHost(new WorldEventMessage(
+                    RimCoopSession.HostEpoch,
+                    WorldEventKind.LetterRemove,
+                    __0.ID,
+                    0, -1, 0, 0, false,
+                    string.Empty, string.Empty, string.Empty));
+            }
         }
         return true;
     }
@@ -816,11 +1251,11 @@ public static class WorldEventSync
         if (__0 == null) return;
         // PLAY-40: Whenever a letter is removed on Host or Client (resolution, peer ChoiceLetterOption,
         // or expiration), auto-close any open ChoiceLetter dialog for __0.ID so forcePause never locks up.
-        RimStream.Commands.ColonyStateSync.CloseOpenChoiceLetterWindows(__0.ID);
+        RimCoop.Commands.ColonyStateSync.CloseOpenChoiceLetterWindows(__0.ID);
         if (!CanBroadcastFromHost) return;
         PendingQuestLetters.RemoveAll(m => m.PrimaryId == __0.ID);
         Broadcast(new WorldEventMessage(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             WorldEventKind.LetterRemove,
             __0.ID,
             0, -1, 0, 0, false,
@@ -889,7 +1324,7 @@ public static class WorldEventSync
         if (__instance == null) return false;
         string choiceSig = CaptureChosenQuestChoiceSignature(__instance);
         SendToHost(new WorldEventMessage(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             WorldEventKind.QuestAction,
             __instance.id,
             (int)QuestActionKind.Accept,
@@ -903,6 +1338,101 @@ public static class WorldEventSync
     private static void Quest_Mutated_Postfix()
     {
         if (CanBroadcastFromHost) _questDirty = true;
+    }
+
+    private readonly struct QuestDismissBeforeState(Quest? quest, bool dismissed, bool hiddenInUi)
+    {
+        public Quest? Quest { get; } = quest;
+        public bool Dismissed { get; } = dismissed;
+        public bool HiddenInUi { get; } = hiddenInUi;
+    }
+
+    private static void QuestsWindow_DoDismissButton_Prefix(MainTabWindow_Quests __instance, out QuestDismissBeforeState __state)
+    {
+        __state = default;
+        if (MirrorSyncRuntime.IsApplyingRemote || __instance == null) return;
+        if (QuestsWindowSelectedField?.GetValue(__instance) is Quest selected)
+            __state = new QuestDismissBeforeState(selected, selected.dismissed, selected.hiddenInUI);
+    }
+
+    private static void QuestsWindow_DoDismissButton_Postfix(QuestDismissBeforeState __state)
+    {
+        var quest = __state.Quest;
+        if (quest == null || MirrorSyncRuntime.IsApplyingRemote) return;
+        bool hiddenChanged = quest.hiddenInUI != __state.HiddenInUi;
+        bool dismissedChanged = quest.dismissed != __state.Dismissed;
+        if (!hiddenChanged && !dismissedChanged) return;
+
+        if (MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            if (CoopPresenceManager.IsLocalSpectator)
+            {
+                quest.dismissed = __state.Dismissed;
+                quest.hiddenInUI = __state.HiddenInUi;
+                return;
+            }
+            int mode = hiddenChanged && quest.hiddenInUI ? 2 : (quest.dismissed ? 0 : 1);
+            bool sent = SendToHost(new WorldEventMessage(
+                RimCoopSession.HostEpoch,
+                WorldEventKind.QuestAction,
+                quest.id,
+                (int)QuestActionKind.Dismiss,
+                -1,
+                mode,
+                0,
+                false,
+                string.Empty,
+                string.Empty,
+                string.Empty));
+            if (!sent)
+            {
+                quest.dismissed = __state.Dismissed;
+                quest.hiddenInUI = __state.HiddenInUi;
+                if (LanguageDatabase.activeLanguage != null)
+                {
+                    MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                        Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+                }
+            }
+        }
+        else if (CanBroadcastFromHost)
+        {
+            _questDirty = true;
+            _lastQuestPushMs = 0;
+            FlushTick(Environment.TickCount64);
+        }
+    }
+
+    internal static void DismissQuestSynced(Quest? quest, bool dismissed = true)
+    {
+        if (quest == null) return;
+        if (MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            SendToHost(new WorldEventMessage(
+                RimCoopSession.HostEpoch,
+                WorldEventKind.QuestAction,
+                quest.id,
+                (int)QuestActionKind.Dismiss,
+                -1,
+                dismissed ? 0 : 1,
+                0,
+                false,
+                string.Empty,
+                string.Empty,
+                string.Empty));
+            return;
+        }
+
+        quest.dismissed = dismissed;
+        foreach (var subquest in quest.GetSubquests())
+            subquest.dismissed = dismissed;
+        if (CanBroadcastFromHost)
+        {
+            _questDirty = true;
+            _lastQuestPushMs = 0;
+            FlushTick(Environment.TickCount64);
+            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+        }
     }
 
     internal static bool IsHostSystemMenuOpen(IList<Window>? windows = null)
@@ -919,7 +1449,7 @@ public static class WorldEventSync
         for (int i = 0; i < windows.Count; i++)
         {
             var w = windows[i];
-            if (w is Dialog_Options or Dialog_FileList or Dialog_ModSettings or Page)
+            if (w is MainTabWindow_Menu or Dialog_Options or Dialog_FileList or Dialog_ModSettings or Dialog_KeyBindings or Page)
                 return true;
         }
         return false;
@@ -1015,25 +1545,12 @@ public static class WorldEventSync
                typeof(ModSettings).IsAssignableFrom(t);
     }
 
-    internal static bool IsSyncableHostForcePauseModal(Window? win)
-    {
-        if (win == null) return false;
-        if (RimStream.Commands.ColonyStateSync.IsTradeSessionWindow(win))
-            return false;
-        if (win is Dialog_NodeTree or Dialog_GiveName or Dialog_GrowthMomentChoices or Dialog_NamePawn)
-            return true;
-        if (!win.forcePause) return false;
-        if (win is Dialog_MessageBox or Dialog_ChooseNewWanderers or Dialog_ConfigureIdeo or Dialog_ReformIdeo)
-            return !IsHostSystemMenuOpen();
-        if (win is MainTabWindow or Page or FloatMenu or ImmediateWindow or Dialog_Slider or Dialog_InfoCard or LudeonTK.EditWindow)
-            return false;
-        var winType = win.GetType();
-        if (winType.Assembly == typeof(WorldEventSync).Assembly)
-            return false;
-        if (IsLocalPlayerUiPickerOrConfigWindow(winType))
-            return false;
-        return ThingScribeSerializer.IsNonCoreModType(winType);
-    }
+    /// <summary>
+    /// State-only multiplayer dialog policy: Host event/letter/naming/confirmation/mod story dialogs
+    /// remain local to Host and are NEVER broadcast as <see cref="WorldEventKind.DialogOpen"/> popups
+    /// to other players. Resulting gameplay state syncs cleanly once confirmed.
+    /// </summary>
+    internal static bool IsSyncableHostForcePauseModal(Window? win) => false;
 
     internal static Window? FindUnboundClientModalOfType(IList<Window>? windows, string? fullTypeName)
     {
@@ -1100,34 +1617,13 @@ public static class WorldEventSync
             return;
         }
 
-        if (MirrorWorldBootstrap.IsCurrentGameMirror &&
-            !MirrorSyncRuntime.IsApplyingRemote &&
-            TryBindNativeClientModalToPendingProxy(__0, out var placeholderToClose) &&
-            placeholderToClose != null)
-        {
-            MirrorSyncRuntime.RunAsRemoteApply(() => placeholderToClose.Close(doCloseSound: false));
-            return;
-        }
-
-        if (!CanBroadcastFromHost || !IsSyncableHostForcePauseModal(__0)) return;
-        if (__0 is Dialog_NodeTree dialog)
-            BroadcastDialogState(dialog);
-        else
-            BroadcastForcePauseModalProxy(__0);
+        // State-only sync policy: Host event/story/naming/confirmation dialogs stay local to Host
+        // and never broadcast DialogOpen popups to Clients.
     }
 
-    /// <summary>
-    /// PLAY-46: Re-broadcasts the updated <see cref="DiaNode"/> state to all connected peers whenever
-    /// the Host locally clicks a multi-step <see cref="DiaOption"/> (where <c>resolveTree == false</c>
-    /// and <c>GotoNode</c> transitions the open <see cref="Dialog_NodeTree"/> in place).
-    /// </summary>
     internal static void NotifyHostDialogNodeChanged(Dialog_NodeTree? dialog)
     {
-        if (dialog == null || !CanBroadcastFromHost || !IsSyncableHostForcePauseModal(dialog))
-            return;
-        if (Find.WindowStack == null || !Find.WindowStack.IsOpen(dialog))
-            return;
-        BroadcastDialogState(dialog);
+        // State-only sync policy: Host Dialog_NodeTree transitions stay local to Host.
     }
 
     private static void WindowStack_TryRemove_Postfix(Window __0, bool __result)
@@ -1138,10 +1634,10 @@ public static class WorldEventSync
         {
             if (MirrorWorldBootstrap.IsCurrentGameMirror &&
                 MirrorWorldBootstrap.IsMirrorWorldReady &&
-                RimStreamSession.HostEpoch > 0)
+                RimCoopSession.HostEpoch > 0)
             {
                 SendToHost(new WorldEventMessage(
-                    RimStreamSession.HostEpoch,
+                    RimCoopSession.HostEpoch,
                     WorldEventKind.DialogClose,
                     VictoryCreditsDialogId,
                     0, -1, 0, 0, false,
@@ -1150,7 +1646,7 @@ public static class WorldEventSync
             else if (CanBroadcastFromHost)
             {
                 Broadcast(new WorldEventMessage(
-                    RimStreamSession.HostEpoch,
+                    RimCoopSession.HostEpoch,
                     WorldEventKind.DialogClose,
                     VictoryCreditsDialogId,
                     0, -1, 0, 0, false,
@@ -1169,15 +1665,21 @@ public static class WorldEventSync
                 !MirrorSyncRuntime.IsApplyingRemote &&
                 MirrorWorldBootstrap.IsCurrentGameMirror &&
                 MirrorWorldBootstrap.IsMirrorWorldReady &&
-                RimStreamSession.HostEpoch > 0)
+                RimCoopSession.HostEpoch > 0)
             {
                 SendToHost(new WorldEventMessage(
-                    RimStreamSession.HostEpoch,
+                    RimCoopSession.HostEpoch,
                     WorldEventKind.DialogClose,
                     clientDialogId,
                     0, -1, 0, 0, false,
                     string.Empty, string.Empty, string.Empty));
             }
+        }
+
+        if (CanBroadcastFromHost && __0 is Dialog_GiveName)
+        {
+            MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+            MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
         }
 
         if (HostDialogIds.TryGetValue(__0, out int dialogId))
@@ -1188,7 +1690,7 @@ public static class WorldEventSync
             if (CanBroadcastFromHost)
             {
                 Broadcast(new WorldEventMessage(
-                    RimStreamSession.HostEpoch,
+                    RimCoopSession.HostEpoch,
                     WorldEventKind.DialogClose,
                     dialogId,
                     0, -1, 0, 0, false,
@@ -1198,33 +1700,37 @@ public static class WorldEventSync
     }
 
     /// <summary>
-    /// PLAY-15: Sends any already-open Host modal <see cref="Dialog_NodeTree"/> or <c>forcePause</c> Mod
-    /// modal to a newly ready peer so late-joining Clients never see an unexplained frozen world.
+    /// State-only sync policy: late-joining Clients never receive Host's locally open event/story modals.
     /// </summary>
     internal static void SendActiveHostDialogsToPeer(int peerId)
     {
-        if (!RimStreamSession.IsHost || RimStreamSession.HostEpoch <= 0 || Current.ProgramState != ProgramState.Playing)
+    }
+
+    /// <summary>
+    /// Replays any unarchived Host letters (withheld from the Scribe snapshot by
+    /// <see cref="MirrorWorldBootstrap.TemporarilyWithholdUnarchivedLetters"/> so Scribe does not warn
+    /// on mod letters removed from <see cref="Archive"/>, e.g. Better GC) to a newly ready peer.
+    /// </summary>
+    internal static void SendUnarchivedHostLettersToPeer(int peerId)
+    {
+        if (!RimCoopSession.IsHost || RimCoopSession.HostEpoch <= 0 || Current.ProgramState != ProgramState.Playing)
             return;
 
-        var windows = Find.WindowStack?.Windows;
-        if (windows == null || windows.Count == 0)
+        var stackLetters = Find.LetterStack?.LettersListForReading;
+        var archivables = Find.Archive?.ArchivablesListForReading;
+        if (stackLetters == null || stackLetters.Count == 0 || archivables == null)
             return;
 
-        MirrorSyncRuntime.HostPublisher.FlushPendingLifecycleBeforeWorldEvent();
-
-        for (int i = 0; i < windows.Count; i++)
+        HashSet<IArchivable>? archivedSet = null;
+        for (int i = 0; i < stackLetters.Count; i++)
         {
-            var win = windows[i];
-            if (!IsSyncableHostForcePauseModal(win)) continue;
-            if (win is Dialog_NodeTree dlg)
-            {
-                if (TryBuildDialogOpenMessage(dlg, out var msg))
-                    RimStreamSession.TrySendToPeer(peerId, PacketType.WorldEventSync, WorldEventProtocol.Encode(msg), dropIfFull: false);
-            }
-            else if (TryBuildForcePauseModalProxyMessage(win, out var proxyMsg))
-            {
-                RimStreamSession.TrySendToPeer(peerId, PacketType.WorldEventSync, WorldEventProtocol.Encode(proxyMsg), dropIfFull: false);
-            }
+            var letter = stackLetters[i];
+            if (letter == null) continue;
+            archivedSet ??= new HashSet<IArchivable>(archivables);
+            if (archivedSet.Contains(letter)) continue;
+
+            var msg = BuildLetterReceiveMessage(letter);
+            RimCoopSession.TrySendToPeer(peerId, PacketType.WorldEventSync, WorldEventProtocol.Encode(msg), dropIfFull: false);
         }
     }
 
@@ -1232,10 +1738,17 @@ public static class WorldEventSync
 
     internal const string ScribedLetterPrefix = "SCRIBE:";
     internal const int MaxScribedLetterChars = 32768;
+    internal static readonly MethodInfo? GrowthMomentTrySetChoicesMethod =
+        AccessTools.Method(typeof(ChoiceLetter_GrowthMoment), "TrySetChoices");
 
     internal static string BuildLetterPayloadText(Letter letter)
     {
         if (letter == null) return string.Empty;
+        if (letter is ChoiceLetter_GrowthMoment { choiceMade: false } gm &&
+            (gm.passionChoices == null || gm.traitChoices == null))
+        {
+            GrowthMomentTrySetChoicesMethod?.Invoke(gm, null);
+        }
         if (ThingScribeSerializer.TrySerializeDeepExposable(letter, out string xml) &&
             !string.IsNullOrEmpty(xml) &&
             xml.Length <= MaxScribedLetterChars)
@@ -1282,6 +1795,14 @@ public static class WorldEventSync
 
         int dialogId = GetOrAssignHostDialogId(dialog);
         string title = DialogTitleField?.GetValue(dialog) as string ?? string.Empty;
+        if (string.IsNullOrEmpty(title) && dialog is Dialog_Negotiation negotiation)
+        {
+            string? commLabel = (DialogNegotiationCommTargetField?.GetValue(negotiation) as ICommunicable)?.GetCallLabel();
+            string? negLabel = (DialogNegotiationNegotiatorField?.GetValue(negotiation) as Pawn)?.LabelShortCap;
+            title = !string.IsNullOrEmpty(commLabel) && !string.IsNullOrEmpty(negLabel)
+                ? $"{commLabel} ({negLabel})"
+                : (commLabel ?? negLabel ?? string.Empty);
+        }
         string text = curNode.text.ToString();
         var options = new List<DialogOptionInfo>();
         if (curNode.options != null)
@@ -1296,7 +1817,7 @@ public static class WorldEventSync
         }
 
         msg = new WorldEventMessage(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             WorldEventKind.DialogOpen,
             dialogId,
             0, -1, 0, 0, false,
@@ -1322,9 +1843,7 @@ public static class WorldEventSync
             string cur1 = GiveNameCurNameField?.GetValue(giveName) as string ?? string.Empty;
             bool useSecond = GiveNameUseSecondField?.GetValue(giveName) is true;
             string cur2 = useSecond ? (GiveNameCurSecondNameSafe(giveName)) : string.Empty;
-            bodyText = useSecond
-                ? $"{title}\n• {cur1}\n• {cur2}"
-                : $"{title}\n• {cur1}";
+            BuildDialogGiveNameLocalizedText(giveName, useSecond, cur1, cur2, out title, out bodyText);
             string okLabel = LanguageDatabase.activeLanguage != null ? "OK".Translate().ToString() : "OK";
             string randLabel = LanguageDatabase.activeLanguage != null ? "Randomize".Translate().ToString() : "Randomize";
             options = new List<DialogOptionInfo>(2)
@@ -1332,6 +1851,11 @@ public static class WorldEventSync
                 new DialogOptionInfo(0, okLabel, false, string.Empty, true),
                 new DialogOptionInfo(1, randLabel, false, string.Empty, false)
             };
+        }
+        else if (win is Dialog_ChooseNewWanderers)
+        {
+            fullTypeName = string.Empty;
+            BuildDialogChooseNewWanderersProxy(out title, out bodyText, out options);
         }
         else if (win is Dialog_MessageBox msgBox)
         {
@@ -1372,7 +1896,7 @@ public static class WorldEventSync
         }
 
         msg = new WorldEventMessage(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             WorldEventKind.DialogOpen,
             dialogId,
             0, -1, 0, 0, false,
@@ -1385,6 +1909,153 @@ public static class WorldEventSync
 
     private static string GiveNameCurSecondNameSafe(Dialog_GiveName giveName) =>
         GiveNameCurSecondField?.GetValue(giveName) as string ?? string.Empty;
+
+    internal static void BuildDialogGiveNameLocalizedText(
+        Dialog_GiveName giveName,
+        bool useSecond,
+        string cur1,
+        string cur2,
+        out string title,
+        out string bodyText)
+    {
+        string fallbackTitle = LanguageDatabase.activeLanguage != null ? "Rename".Translate().ToString() : "Rename";
+        title = !string.IsNullOrWhiteSpace(giveName.optionalTitle) ? giveName.optionalTitle : fallbackTitle;
+        var pawn = GiveNameSuggestingPawnField?.GetValue(giveName) as Pawn;
+        string key1 = GiveNameMessageKeyField?.GetValue(giveName) as string ?? string.Empty;
+        string key2 = useSecond ? (GiveNameSecondMessageKeyField?.GetValue(giveName) as string ?? string.Empty) : string.Empty;
+
+        string prompt1 = ResolveGiveNameMessageKey(key1, pawn);
+        string prompt2 = useSecond ? ResolveGiveNameMessageKey(key2, pawn) : string.Empty;
+
+        var sb = new System.Text.StringBuilder(128);
+        sb.Append(!string.IsNullOrWhiteSpace(prompt1) ? prompt1 : title);
+        sb.Append("\n• ").Append(cur1);
+        if (useSecond)
+        {
+            if (!string.IsNullOrWhiteSpace(prompt2))
+                sb.Append('\n').Append(prompt2);
+            sb.Append("\n• ").Append(cur2);
+        }
+        bodyText = sb.ToString();
+    }
+
+    private static string ResolveGiveNameMessageKey(string key, Pawn? suggestingPawn)
+    {
+        if (string.IsNullOrWhiteSpace(key) || LanguageDatabase.activeLanguage == null)
+            return string.Empty;
+        try
+        {
+            return suggestingPawn != null
+                ? key.Translate(suggestingPawn.LabelShort, suggestingPawn).CapitalizeFirst().ToString()
+                : key.Translate().CapitalizeFirst().ToString();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    internal static void BuildDialogChooseNewWanderersProxy(
+        out string title,
+        out string bodyText,
+        out List<DialogOptionInfo> options)
+    {
+        title = LanguageDatabase.activeLanguage != null ? "ChooseNewWanderers".Translate().ToString() : "Choose new wanderers";
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append(title);
+        var pawns = Find.GameInitData?.startingAndOptionalPawns;
+        int count = pawns != null ? Math.Min(pawns.Count, Math.Max(1, Find.GameInitData?.startingPawnCount ?? pawns.Count)) : 0;
+        for (int i = 0; i < count; i++)
+        {
+            var p = pawns![i];
+            if (p == null) continue;
+            string name = p.Name?.ToStringFull ?? p.LabelShortCap;
+            string roleTitle = p.story?.TitleCap ?? string.Empty;
+            sb.Append("\n• ").Append(name);
+            if (!string.IsNullOrWhiteSpace(roleTitle))
+                sb.Append(" (").Append(roleTitle).Append(')');
+        }
+        bodyText = sb.ToString();
+        string confirmLabel = LanguageDatabase.activeLanguage != null ? "Confirm".Translate().ToString() : "Confirm";
+        string randLabel = LanguageDatabase.activeLanguage != null ? "Randomize".Translate().ToString() : "Randomize";
+        string cancelLabel = LanguageDatabase.activeLanguage != null ? "Cancel".Translate().ToString() : "Cancel";
+        options = new List<DialogOptionInfo>(3)
+        {
+            new DialogOptionInfo(0, confirmLabel, false, string.Empty, true),
+            new DialogOptionInfo(1, randLabel, false, string.Empty, false),
+            new DialogOptionInfo(2, cancelLabel, false, string.Empty, true)
+        };
+    }
+
+    internal static bool TryHandleHostDialogChooseNewWanderersAction(
+        Dialog_ChooseNewWanderers? dlg,
+        int dialogId,
+        int optionIdx)
+    {
+        if (dlg == null) return true;
+        if (optionIdx == 1)
+        {
+            dlg.PreOpen();
+            if (CanBroadcastFromHost && TryBuildForcePauseModalProxyMessage(dlg, out var refreshed))
+            {
+                if (PeerScopedHostDialogOwners.TryGetValue(dialogId, out int ownerPeerId))
+                    SendToPeer(ownerPeerId, refreshed);
+                else
+                    Broadcast(refreshed);
+            }
+            return false;
+        }
+        if (optionIdx == 2)
+        {
+            if (PeerScopedHostDialogOwners.TryGetValue(dialogId, out int cancelOwnerPeerId))
+            {
+                RemoveTrackedHostDialog(dialogId);
+                SendToPeer(cancelOwnerPeerId, new WorldEventMessage(
+                    RimCoopSession.HostEpoch,
+                    WorldEventKind.DialogClose,
+                    dialogId,
+                    0, -1, 0, 0, false,
+                    string.Empty, string.Empty, string.Empty));
+            }
+            dlg.Close(doCloseSound: false);
+            if (Current.Game != null)
+                Current.Game.InitData = null;
+            return true;
+        }
+        if (optionIdx == 0)
+        {
+            var parms = new IncidentParms
+            {
+                target = Find.AnyPlayerHomeMap,
+                forced = true
+            };
+            Find.Storyteller?.TryFire(new FiringIncident(IncidentDefOf.GameEndedWanderersJoin, null, parms));
+            var endedLetter = Find.LetterStack?.LettersListForReading?.Find(l => l != null && l.def == LetterDefOf.GameEnded);
+            if (endedLetter != null)
+                Find.LetterStack?.RemoveLetter(endedLetter);
+            if (Find.GameEnder != null)
+            {
+                Find.GameEnder.gameEnding = false;
+                if (Find.TickManager != null)
+                    Find.GameEnder.newWanderersCreatedTick = Find.TickManager.TicksGame;
+            }
+            if (PeerScopedHostDialogOwners.TryGetValue(dialogId, out int confirmOwnerPeerId))
+            {
+                RemoveTrackedHostDialog(dialogId);
+                SendToPeer(confirmOwnerPeerId, new WorldEventMessage(
+                    RimCoopSession.HostEpoch,
+                    WorldEventKind.DialogClose,
+                    dialogId,
+                    0, -1, 0, 0, false,
+                    string.Empty, string.Empty, string.Empty));
+            }
+            dlg.Close(doCloseSound: false);
+            if (Current.Game != null)
+                Current.Game.InitData = null;
+            return true;
+        }
+        return false;
+    }
 
     private static string ResolveTaggedStringSafe(TaggedString ts) =>
         (LanguageDatabase.activeLanguage != null ? ts.Resolve() : ts.RawText) ?? string.Empty;
@@ -1713,8 +2384,9 @@ public static class WorldEventSync
     {
         if (letter is StandardLetter sl)
         {
-            var val = LetterTextField?.GetValue(sl);
-            if (val != null) return val.ToString() ?? string.Empty;
+            string resolved = sl.Text.ToString();
+            if (!string.IsNullOrEmpty(resolved))
+                return resolved;
         }
         return letter.Label.ToString();
     }
@@ -1754,32 +2426,41 @@ public static class WorldEventSync
         EntityLookup.FindPawnEverywhere(mapId, thingId);
 
     private static bool CanBroadcastFromHost =>
-        RimStreamSession.IsHost &&
-        RimStreamSession.HostEpoch > 0 &&
-        RimStreamSession.AuthenticatedPeerCount > 0 &&
+        RimCoopSession.IsHost &&
+        RimCoopSession.HostEpoch > 0 &&
+        RimCoopSession.AuthenticatedPeerCount > 0 &&
         Current.ProgramState == ProgramState.Playing &&
-        !MirrorSyncRuntime.IsApplyingRemote;
+        !MirrorSyncRuntime.IsApplyingRemote &&
+        !LongEventHandler.AnyEventNowOrWaiting;
 
-    private static void SendToHost(in WorldEventMessage msg)
+    private static bool SendToHost(in WorldEventMessage msg)
     {
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimStreamSession.HostEpoch <= 0) return;
-        RimStreamSession.TrySendToHost(PacketType.WorldEventSync, WorldEventProtocol.Encode(msg));
+        if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch <= 0) return false;
+        return RimCoopSession.TrySendToHost(PacketType.WorldEventSync, WorldEventProtocol.Encode(msg));
+    }
+
+    private static void SendToPeer(int peerId, in WorldEventMessage msg)
+    {
+        if (peerId <= 0 || !MirrorWorldBootstrap.CanPublish(peerId)) return;
+        MirrorSyncRuntime.HostPublisher.FlushPendingLifecycleBeforeWorldEvent();
+        byte[] bytes = WorldEventProtocol.Encode(msg);
+        RimCoopSession.TrySendToPeer(peerId, PacketType.WorldEventSync, bytes, dropIfFull: false);
     }
 
     private static void Broadcast(in WorldEventMessage msg)
     {
-        var peers = RimStreamSession.GetAuthenticatedPeersSnapshot();
+        var peers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         if (peers.Count == 0) return;
         MirrorSyncRuntime.HostPublisher.FlushPendingLifecycleBeforeWorldEvent();
         byte[] bytes = WorldEventProtocol.Encode(msg);
         for (int i = 0; i < peers.Count; i++)
         {
             if (MirrorWorldBootstrap.CanPublish(peers[i].PeerId))
-                RimStreamSession.TrySendToPeer(peers[i].PeerId, PacketType.WorldEventSync, bytes, dropIfFull: false);
+                RimCoopSession.TrySendToPeer(peers[i].PeerId, PacketType.WorldEventSync, bytes, dropIfFull: false);
         }
     }
 
-    private static void TryPatch(Harmony harmony, MethodBase? target, string? prefix = null, string? postfix = null)
+    private static void TryPatch(Harmony harmony, MethodBase? target, string? prefix = null, string? postfix = null, string? finalizer = null)
     {
         if (target == null) return;
         try
@@ -1787,11 +2468,12 @@ public static class WorldEventSync
             harmony.Patch(
                 target,
                 prefix: prefix != null ? new HarmonyMethod(typeof(WorldEventSync), prefix) : null,
-                postfix: postfix != null ? new HarmonyMethod(typeof(WorldEventSync), postfix) : null);
+                postfix: postfix != null ? new HarmonyMethod(typeof(WorldEventSync), postfix) : null,
+                finalizer: finalizer != null ? new HarmonyMethod(typeof(WorldEventSync), finalizer) : null);
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.WorldEvent] Skipped patch {target.DeclaringType?.Name}.{target.Name}: {ex.Message}");
+            Log.Warning($"[RimCoop.WorldEvent] Skipped patch {target.DeclaringType?.Name}.{target.Name}: {ex.Message}");
         }
     }
 }

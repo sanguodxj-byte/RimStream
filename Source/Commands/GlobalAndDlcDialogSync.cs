@@ -1,16 +1,17 @@
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using UnityEngine;
 using Verse;
 using Verse.AI;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Unified Harmony interception & Host/Client execution for:
@@ -47,6 +48,73 @@ public static class GlobalAndDlcDialogSync
 
     private static ulong _lastMedicalDefaultsHash;
     private static bool _patched;
+    private sealed record SpectatorGlobalSnap(
+        string? MedicalDefaults,
+        (Faction Faction, bool Favor, bool Goodwill)[]? RewardPrefs,
+        MechanitorControlGroup? RechargeGroup,
+        FloatRange RechargeRange);
+    private static readonly ConditionalWeakTable<Window, SpectatorGlobalSnap> SpectatorGlobalSnapshots = new();
+
+    internal static bool HasSpectatorSnapshot(Window? window) =>
+        window != null && SpectatorGlobalSnapshots.TryGetValue(window, out _);
+
+    internal static bool TryCaptureSpectatorSnapshot(Window? window)
+    {
+        if (window == null) return false;
+        if (window is Dialog_MedicalDefaults && Find.PlaySettings != null)
+        {
+            SpectatorGlobalSnapshots.Remove(window);
+            SpectatorGlobalSnapshots.Add(window, new SpectatorGlobalSnap(FormatMedicalDefaults(Find.PlaySettings), null, null, default));
+            return true;
+        }
+        if (window is Dialog_RewardPrefsConfig && Find.FactionManager != null)
+        {
+            var list = new List<(Faction, bool, bool)>();
+            foreach (var f in Find.FactionManager.AllFactionsListForReading)
+            {
+                if (f != null && !f.IsPlayer)
+                    list.Add((f, f.allowRoyalFavorRewards, f.allowGoodwillRewards));
+            }
+            SpectatorGlobalSnapshots.Remove(window);
+            SpectatorGlobalSnapshots.Add(window, new SpectatorGlobalSnap(null, list.ToArray(), null, default));
+            return true;
+        }
+        if (window is Dialog_RechargeSettings rechargeDlg &&
+            Recharge_GroupField?.GetValue(rechargeDlg) is MechanitorControlGroup group)
+        {
+            SpectatorGlobalSnapshots.Remove(window);
+            SpectatorGlobalSnapshots.Add(window, new SpectatorGlobalSnap(null, null, group, group.mechRechargeThresholds));
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool TryRestoreSpectatorSnapshot(Window? window)
+    {
+        if (window == null || !SpectatorGlobalSnapshots.TryGetValue(window, out var snap))
+            return false;
+        SpectatorGlobalSnapshots.Remove(window);
+        if (snap.MedicalDefaults != null && Find.PlaySettings != null)
+        {
+            return ApplyMedicalDefaultsPayload(snap.MedicalDefaults);
+        }
+        if (snap.RewardPrefs != null)
+        {
+            for (int i = 0; i < snap.RewardPrefs.Length; i++)
+            {
+                var (f, favor, gw) = snap.RewardPrefs[i];
+                f.allowRoyalFavorRewards = favor;
+                f.allowGoodwillRewards = gw;
+            }
+            return true;
+        }
+        if (snap.RechargeGroup != null)
+        {
+            snap.RechargeGroup.mechRechargeThresholds = snap.RechargeRange;
+            return true;
+        }
+        return false;
+    }
 
     public static void ApplyAll(Harmony harmony)
     {
@@ -60,7 +128,12 @@ public static class GlobalAndDlcDialogSync
         // ---- Item 31: Biotech Gene Assembly ----
         var startAssembly = AccessTools.DeclaredMethod(typeof(Dialog_CreateXenogerm), "StartAssembly");
         if (startAssembly != null)
-            harmony.Patch(startAssembly, prefix: new HarmonyMethod(typeof(GlobalAndDlcDialogSync), nameof(CreateXenogerm_StartAssembly_Prefix)));
+        {
+            harmony.Patch(
+                startAssembly,
+                prefix: new HarmonyMethod(typeof(GlobalAndDlcDialogSync), nameof(CreateXenogerm_StartAssembly_Prefix)),
+                postfix: new HarmonyMethod(typeof(GlobalAndDlcDialogSync), nameof(CreateXenogerm_StartAssembly_Postfix)));
+        }
 
         // ---- Item 39: Biotech Baby Feeding (via UniversalActionRelay) ----
         UniversalActionRelay.Register(
@@ -91,9 +164,21 @@ public static class GlobalAndDlcDialogSync
                 postfix: new HarmonyMethod(typeof(GlobalAndDlcDialogSync), nameof(StyleTracker_SetupNextLook_Postfix)));
         }
 
-        // ---- Item 40: Ideology / Vanilla Lamp & Building Glow Color (via UniversalActionRelay) ----
         if (CompGlower_SetColorInternal != null)
-            UniversalActionRelay.Register(CompGlower_SetColorInternal, RelayMode.HostAndBroadcast);
+        {
+            UniversalActionRelay.Register(
+                CompGlower_SetColorInternal,
+                RelayMode.HostAndBroadcast,
+                afterHostExecute: static (target, _) =>
+                {
+                    if (!MirrorSyncRuntime.IsApplyingRemote &&
+                        target is CompGlower glower &&
+                        glower.parent is { Spawned: true, Map: not null } parent)
+                    {
+                        MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(parent, parent.Map);
+                    }
+                });
+        }
     }
 
     internal static bool TryApplyAction(in ColonyStateActionPayload act, bool isHost)
@@ -125,25 +210,37 @@ public static class GlobalAndDlcDialogSync
 
     // ==================== Dialog Close Hooks (Items 38 & 39) ====================
 
+    internal static void ResetSessionTracking()
+    {
+        _lastMedicalDefaultsHash = 0;
+    }
+
+    private static string FormatMedicalDefaults(PlaySettings ps) =>
+        string.Format(
+            CultureInfo.InvariantCulture,
+            "{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}|{10}",
+            (int)ps.defaultCareForColonist,
+            (int)ps.defaultCareForPrisoner,
+            (int)ps.defaultCareForSlave,
+            (int)ps.defaultCareForGhouls,
+            (int)ps.defaultCareForTamedAnimal,
+            (int)ps.defaultCareForFriendlyFaction,
+            (int)ps.defaultCareForNeutralFaction,
+            (int)ps.defaultCareForHostileFaction,
+            (int)ps.defaultCareForNoFaction,
+            (int)ps.defaultCareForWildlife,
+            (int)ps.defaultCareForEntities);
+
     private static bool HandleGlobalDlcDialogClose(Window window, bool isClient)
     {
         if (window is Dialog_MedicalDefaults && Find.PlaySettings != null)
         {
-            var ps = Find.PlaySettings;
-            string data = string.Format(
-                CultureInfo.InvariantCulture,
-                "{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}|{10}",
-                (int)ps.defaultCareForColonist,
-                (int)ps.defaultCareForPrisoner,
-                (int)ps.defaultCareForSlave,
-                (int)ps.defaultCareForGhouls,
-                (int)ps.defaultCareForTamedAnimal,
-                (int)ps.defaultCareForFriendlyFaction,
-                (int)ps.defaultCareForNeutralFaction,
-                (int)ps.defaultCareForHostileFaction,
-                (int)ps.defaultCareForNoFaction,
-                (int)ps.defaultCareForWildlife,
-                (int)ps.defaultCareForEntities);
+            if (isClient && Sync.CoopPresenceManager.IsLocalSpectator)
+            {
+                TryRestoreSpectatorSnapshot(window);
+                return true;
+            }
+            string data = FormatMedicalDefaults(Find.PlaySettings);
             ulong hash = SyncPerfTuning.ComputeFnv1a64(data);
             if (_lastMedicalDefaultsHash != hash)
             {
@@ -155,6 +252,11 @@ public static class GlobalAndDlcDialogSync
 
         if (window is Dialog_RewardPrefsConfig && Find.FactionManager != null)
         {
+            if (isClient && Sync.CoopPresenceManager.IsLocalSpectator)
+            {
+                TryRestoreSpectatorSnapshot(window);
+                return true;
+            }
             var sb = new StringBuilder();
             foreach (var f in Find.FactionManager.AllFactionsListForReading)
             {
@@ -172,6 +274,11 @@ public static class GlobalAndDlcDialogSync
             Recharge_GroupField?.GetValue(rechargeDlg) is MechanitorControlGroup group &&
             group.Tracker?.Pawn is Pawn mechPawn)
         {
+            if (isClient && Sync.CoopPresenceManager.IsLocalSpectator)
+            {
+                TryRestoreSpectatorSnapshot(window);
+                return true;
+            }
             string rangeStr = string.Format(
                 CultureInfo.InvariantCulture,
                 "{0:R}|{1:R}",
@@ -196,6 +303,11 @@ public static class GlobalAndDlcDialogSync
     private static bool CreateXenogerm_StartAssembly_Prefix(Dialog_CreateXenogerm __instance)
     {
         if (MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror) return true;
+        if (Sync.CoopPresenceManager.IsLocalSpectator)
+        {
+            __instance.Close(doCloseSound: false);
+            return false;
+        }
         var assembler = Xenogerm_AssemblerField?.GetValue(__instance) as Building_GeneAssembler;
         var selected = Xenogerm_SelectedField?.GetValue(__instance) as List<Genepack>;
         if (assembler?.Map == null || selected == null) return false;
@@ -213,15 +325,38 @@ public static class GlobalAndDlcDialogSync
             sb.Append(selected[i].thingIDNumber);
         }
 
-        ColonyStateSync.SendClientStateAction(
+        if (Sync.CoopPresenceManager.IsLocalSpectator)
+            return false;
+
+        bool sent = ColonyStateSync.SendClientStateAction(
             assembler.Map.uniqueID,
             ColonyStateActionKind.GeneAssemblyStart,
             assembler.thingIDNumber,
             arc,
             iconDef?.defName ?? string.Empty,
             sb.ToString());
-        __instance.Close(doCloseSound: false);
+        if (sent)
+            __instance.Close(doCloseSound: false);
+        else
+            NotifyClientSendFailed();
         return false;
+    }
+
+    private static void NotifyClientSendFailed()
+    {
+        if (Sync.CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null)
+            return;
+        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+    }
+
+    private static void CreateXenogerm_StartAssembly_Postfix(Dialog_CreateXenogerm __instance)
+    {
+        if (!ColonyStateSync.CanBroadcastFromHost) return;
+        var assembler = Xenogerm_AssemblerField?.GetValue(__instance) as Building_GeneAssembler;
+        if (assembler?.Map == null) return;
+        MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(assembler, assembler.Map);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
     }
 
     // ==================== Item 30: Ideology Dryad Caste & Styling ====================
@@ -229,18 +364,23 @@ public static class GlobalAndDlcDialogSync
     private static bool DryadCaste_StartChange_Prefix(Dialog_ChangeDryadCaste __instance)
     {
         if (MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror) return true;
+        if (Sync.CoopPresenceManager.IsLocalSpectator)
+            return false;
         var treeComp = Dryad_TreeCompField?.GetValue(__instance) as CompTreeConnection;
         var mode = Dryad_SelectedModeField?.GetValue(__instance) as GauranlenTreeModeDef;
         if (treeComp?.parent?.Map == null || mode == null) return false;
 
-        ColonyStateSync.SendClientStateAction(
+        bool sent = ColonyStateSync.SendClientStateAction(
             treeComp.parent.Map.uniqueID,
             ColonyStateActionKind.DryadCasteChange,
             treeComp.parent.thingIDNumber,
             0,
             mode.defName,
             string.Empty);
-        __instance.Close(doCloseSound: false);
+        if (sent)
+            __instance.Close(doCloseSound: false);
+        else
+            NotifyClientSendFailed();
         return false;
     }
 
@@ -252,7 +392,7 @@ public static class GlobalAndDlcDialogSync
         if (treeComp?.parent?.Map == null || mode == null) return;
 
         ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             treeComp.parent.Map.uniqueID,
             0,
             ColonyStateActionKind.DryadCasteChange,
@@ -287,7 +427,7 @@ public static class GlobalAndDlcDialogSync
 
         string payload = EncodeLookChange(__0, __1, __2, __3, __4);
         ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-            RimStreamSession.HostEpoch,
+            RimCoopSession.HostEpoch,
             pawn.MapHeld?.uniqueID ?? -1,
             0,
             ColonyStateActionKind.StylingLookChange,
@@ -299,11 +439,14 @@ public static class GlobalAndDlcDialogSync
 
     // ==================== Apply Handlers ====================
 
-    private static bool ApplyMedicalDefaults(in ColonyStateActionPayload act)
+    private static bool ApplyMedicalDefaults(in ColonyStateActionPayload act) =>
+        ApplyMedicalDefaultsPayload(act.XmlPayload);
+
+    private static bool ApplyMedicalDefaultsPayload(string? payload)
     {
         var ps = Find.PlaySettings;
-        if (ps == null || string.IsNullOrEmpty(act.XmlPayload)) return false;
-        var p = act.XmlPayload.Split('|');
+        if (ps == null || string.IsNullOrEmpty(payload)) return false;
+        var p = payload.Split('|');
         if (p.Length < 11) return false;
         if (!int.TryParse(p[0], out int v0) || !int.TryParse(p[1], out int v1) || !int.TryParse(p[2], out int v2) ||
             !int.TryParse(p[3], out int v3) || !int.TryParse(p[4], out int v4) || !int.TryParse(p[5], out int v5) ||
@@ -322,6 +465,7 @@ public static class GlobalAndDlcDialogSync
         ps.defaultCareForNoFaction = (MedicalCareCategory)v8;
         ps.defaultCareForWildlife = (MedicalCareCategory)v9;
         ps.defaultCareForEntities = (MedicalCareCategory)v10;
+        _lastMedicalDefaultsHash = SyncPerfTuning.ComputeFnv1a64(FormatMedicalDefaults(ps));
         return true;
     }
 
@@ -378,6 +522,8 @@ public static class GlobalAndDlcDialogSync
             : DefDatabase<XenotypeIconDef>.GetNamedSilentFail(act.DefName) ?? XenotypeIconDefOf.Basic;
 
         assembler.Start(selected, act.IntParam, xenotypeName, iconDef);
+        MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(assembler, map);
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
         return true;
     }
 
@@ -415,10 +561,11 @@ public static class GlobalAndDlcDialogSync
         return true;
     }
 
-    private static bool ApplyStylingLookChange(in ColonyStateActionPayload act, bool isHost)
+    internal static bool ApplyStylingLookChange(in ColonyStateActionPayload act, bool isHost)
     {
         var pawn = ColonyStateSync.FindPawn(act.MapId, act.TargetId);
-        if (pawn?.style == null || string.IsNullOrEmpty(act.XmlPayload)) return false;
+        if (pawn?.style == null || pawn.Dead || pawn.Downed || !pawn.Spawned || pawn.Drafted || pawn.Map == null || string.IsNullOrEmpty(act.XmlPayload))
+            return false;
         var p = act.XmlPayload.Split('|');
         if (p.Length < 5) return false;
 

@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Reflection;
 using System.Text;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Controls how a registered method in <see cref="UniversalActionRelay"/> is routed.
@@ -17,13 +17,13 @@ public enum RelayMode : byte
 }
 
 /// <summary>
-/// Declarative attribute for third-party mods or RimStream modules to opt a method into <see cref="UniversalActionRelay"/>.
+/// Declarative attribute for third-party mods or RimCoop modules to opt a method into <see cref="UniversalActionRelay"/>.
 /// </summary>
 [AttributeUsage(AttributeTargets.Method, Inherited = false, AllowMultiple = false)]
-public sealed class RimStreamSyncAttribute : Attribute
+public sealed class RimCoopSyncAttribute : Attribute
 {
     public RelayMode Mode { get; }
-    public RimStreamSyncAttribute(RelayMode mode = RelayMode.HostAndBroadcast) => Mode = mode;
+    public RimCoopSyncAttribute(RelayMode mode = RelayMode.HostAndBroadcast) => Mode = mode;
 }
 
 public enum RelayArgKind : byte
@@ -67,7 +67,8 @@ public enum RelayArgKind : byte
     Gene = 36,
     HediffComp = 37,
     AbilityComp = 38,
-    WorldObjectComp = 39
+    WorldObjectComp = 39,
+    ThingSubObject = 40
 }
 
 internal enum HeldTargetKind { Thing, Local, Global, Component }
@@ -160,6 +161,8 @@ public readonly record struct RelayArgValue(
         new(RelayArgKind.Policy, IntA: policyKind, IntB: policyId);
     public static RelayArgValue FromWorldObjectTracker(int worldObjId, string trackerTypeName) =>
         new(RelayArgKind.WorldObjectTracker, IntA: worldObjId, StrA: trackerTypeName);
+    public static RelayArgValue FromThingSubObject(int mapId, int ownerThingId, int listIndex, int heldRootId, string locator, string typeFullName) =>
+        new(RelayArgKind.ThingSubObject, IntA: mapId, IntB: ownerThingId, IntC: listIndex, IntD: heldRootId, StrA: locator, StrB: typeFullName);
 }
 
 public readonly record struct RelayCallEnvelope(
@@ -167,6 +170,16 @@ public readonly record struct RelayCallEnvelope(
     RelayMode Mode,
     RelayArgValue Target,
     RelayArgValue[] Args);
+
+public readonly record struct AsyncRpcRequestEnvelope(
+    int RequestId,
+    int MapId,
+    RelayCallEnvelope Call);
+
+public readonly record struct AsyncRpcResponseEnvelope(
+    int RequestId,
+    bool Success,
+    RelayArgValue Result);
 
 /// <summary>
 /// Bounded binary wire codec for <see cref="RelayCallEnvelope"/>.
@@ -264,6 +277,98 @@ public static class UniversalRelayCodec
         }
     }
 
+    public static byte[] EncodeAsyncRequest(in AsyncRpcRequestEnvelope req)
+    {
+        if (req.RequestId <= 0 || req.MapId < -1 || string.IsNullOrEmpty(req.Call.MethodKey) || req.Call.Args.Length > MaxArgs)
+            throw new ArgumentOutOfRangeException(nameof(req));
+
+        using var ms = new MemoryStream(128);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write(WireVersion);
+        w.Write(req.RequestId);
+        w.Write(req.MapId);
+        WriteBoundedString(w, req.Call.MethodKey);
+        w.Write((byte)req.Call.Mode);
+        WriteArg(w, req.Call.Target, 0);
+        w.Write((byte)req.Call.Args.Length);
+        for (int i = 0; i < req.Call.Args.Length; i++)
+            WriteArg(w, req.Call.Args[i], 0);
+        w.Flush();
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeAsyncRequest(ReadOnlySpan<byte> data, out AsyncRpcRequestEnvelope req)
+    {
+        req = default;
+        if (data.Length < 14 || data[0] != WireVersion) return false;
+        try
+        {
+            using var ms = new MemoryStream(data.ToArray(), writable: false);
+            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
+            if (r.ReadByte() != WireVersion) return false;
+            int requestId = r.ReadInt32();
+            int mapId = r.ReadInt32();
+            if (requestId <= 0 || mapId < -1) return false;
+            if (!TryReadBoundedString(r, out string methodKey) || string.IsNullOrEmpty(methodKey)) return false;
+            byte modeByte = r.ReadByte();
+            if (!Enum.IsDefined(typeof(RelayMode), modeByte)) return false;
+            if (!TryReadArg(r, 0, out var target)) return false;
+            byte argCount = r.ReadByte();
+            if (argCount > MaxArgs) return false;
+            var args = argCount == 0 ? Array.Empty<RelayArgValue>() : new RelayArgValue[argCount];
+            for (int i = 0; i < argCount; i++)
+            {
+                if (!TryReadArg(r, 0, out args[i])) return false;
+            }
+            if (ms.Position != ms.Length) return false;
+            req = new AsyncRpcRequestEnvelope(requestId, mapId, new RelayCallEnvelope(methodKey, (RelayMode)modeByte, target, args));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static byte[] EncodeAsyncResponse(in AsyncRpcResponseEnvelope resp)
+    {
+        if (resp.RequestId <= 0)
+            throw new ArgumentOutOfRangeException(nameof(resp));
+
+        using var ms = new MemoryStream(64);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write(WireVersion);
+        w.Write(resp.RequestId);
+        w.Write(resp.Success ? (byte)1 : (byte)0);
+        WriteArg(w, resp.Result, 0);
+        w.Flush();
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeAsyncResponse(ReadOnlySpan<byte> data, out AsyncRpcResponseEnvelope resp)
+    {
+        resp = default;
+        if (data.Length < 7 || data[0] != WireVersion) return false;
+        try
+        {
+            using var ms = new MemoryStream(data.ToArray(), writable: false);
+            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
+            if (r.ReadByte() != WireVersion) return false;
+            int requestId = r.ReadInt32();
+            if (requestId <= 0) return false;
+            byte successByte = r.ReadByte();
+            if (successByte > 1) return false;
+            if (!TryReadArg(r, 0, out var result)) return false;
+            if (ms.Position != ms.Length) return false;
+            resp = new AsyncRpcResponseEnvelope(requestId, successByte == 1, result);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void WriteArg(BinaryWriter w, in RelayArgValue v, int depth)
     {
         if (depth > MaxNestingDepth)
@@ -331,6 +436,7 @@ public static class UniversalRelayCodec
                 WriteBoundedString(w, v.StrB);
                 break;
             case RelayArgKind.HeldThing:
+            case RelayArgKind.ThingSubObject:
                 w.Write(v.IntA);
                 w.Write(v.IntB);
                 w.Write(v.IntC);
@@ -469,6 +575,18 @@ public static class UniversalRelayCodec
                     !TryReadBoundedString(r, out string component) ||
                     ((HeldTargetKind)shape == HeldTargetKind.Component) != (component.Length > 0)) return false;
                 v = new RelayArgValue(Kind: RelayArgKind.HeldThing, IntA: map, IntB: id, IntC: root, IntD: shape, StrA: path, StrB: component);
+                return true;
+            }
+            case RelayArgKind.ThingSubObject:
+            {
+                int map = r.ReadInt32(), ownerId = r.ReadInt32(), listIdx = r.ReadInt32(), heldRoot = r.ReadInt32();
+                if (map < -1 || ownerId < 0 || listIdx < -1 || heldRoot < -1 ||
+                    !TryReadBoundedString(r, out string locator) || string.IsNullOrWhiteSpace(locator) ||
+                    !TryReadBoundedString(r, out string typeName) || string.IsNullOrWhiteSpace(typeName))
+                {
+                    return false;
+                }
+                v = new RelayArgValue(Kind: RelayArgKind.ThingSubObject, IntA: map, IntB: ownerId, IntC: listIdx, IntD: heldRoot, StrA: locator, StrB: typeName);
                 return true;
             }
             case RelayArgKind.ThingComp:

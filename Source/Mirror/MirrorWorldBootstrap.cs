@@ -1,13 +1,14 @@
-using RimStream.Core;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Commands;
+using RimCoop.Core;
+using RimCoop.Net;
+using RimCoop.Sync;
 using RimWorld;
 using Verse;
 
-namespace RimStream.Mirror;
+namespace RimCoop.Mirror;
 
 /// <summary>
-/// Bridges M1 RimStreamSession with native RimWorld Scribe cold-snapshot export (host)
+/// Bridges M1 RimCoopSession with native RimWorld Scribe cold-snapshot export (host)
 /// and native Game load into ProgramState.Playing / UIRoot_Play (mirror client).
 /// Enforces two safety invariants:
 /// 1. Mod-list match (M1 handshake) is strictly separate from full-world snapshot disclosure approval.
@@ -16,22 +17,24 @@ namespace RimStream.Mirror;
 /// </summary>
 public static class MirrorWorldBootstrap
 {
-    private const string MirrorSaveTokenPrefix = "__rimstream_mirror_";
+    private const string MirrorSaveTokenPrefix = "__rimcoop_mirror_";
 
     private static readonly SnapshotSender Sender = new();
     private static readonly SnapshotReceiver Receiver = new();
     private static readonly HashSet<int> PendingDisclosurePeers = new();
     private static readonly HashSet<int> ApprovedWaitingPeers = new();
-    private readonly record struct SentSnapshot(Guid Id, long Revision, int Tick, byte[] Hash);
+    private readonly record struct SentSnapshot(Guid Id, long HostEpoch, long Revision, int Tick, byte[] Hash);
     private static readonly Dictionary<int, SentSnapshot> Snapshots = new();
+    private static readonly Dictionary<Guid, SentSnapshot> SnapshotsByResumeKey = new();
     private static long _worldRevision;
     private static readonly HashSet<int> SnapshotStartedPeers = new();
     private static readonly HashSet<int> ReadyPeers = new();
     private static readonly Queue<IncomingPacket> DeferredDeltas = new();
-    private const int MaxDeferredBytes = 32 * 1024 * 1024;
-    private const int MaxDeferredPackets = 4096;
+    private const int MaxDeferredBytes = 64 * 1024 * 1024;
+    private const int MaxDeferredPackets = 16384;
     private static int _deferredBytes;
     private static Game? _hostWorld;
+    private static bool _hostWorldChanging;
 
     private static bool _initialized;
     private static volatile bool _isLoadingMirror;
@@ -44,9 +47,30 @@ public static class MirrorWorldBootstrap
     internal static bool IsReplayingDeferredUpdates { get; private set; }
     private static string? _pendingSaveToken;
     private static string? _pendingTempFile;
+    private static CompletedSnapshot? _queuedSnapshotToLoad;
+    private static readonly object LoadTokenLock = new();
+    private static readonly Dictionary<string, string> ActiveLoadTokenPaths = new(StringComparer.Ordinal);
+    private static readonly List<string> DeferredTempFilesToDelete = new();
 
     private static readonly System.Reflection.FieldInfo? LetterStackLettersField =
         typeof(LetterStack).GetField("letters", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? SaverSaveStreamField =
+        typeof(ScribeSaver).GetField("saveStream", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? SaverWriterField =
+        typeof(ScribeSaver).GetField("writer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? GravshipCutsceneInProgressField =
+        typeof(WorldComponent_GravshipController).GetField("cutsceneInProgress",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? GravshipControllerIsTakeoffField =
+        typeof(WorldComponent_GravshipController).GetField("isTakeoff",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? GravshipControllerMapHasGravAnchorField =
+        typeof(WorldComponent_GravshipController).GetField("mapHasGravAnchor",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? GravshipControllerMapField =
+        typeof(WorldComponent_GravshipController).GetField("map",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static Map? _hostGravshipTakeoffAnchoredMap;
     private static System.WeakReference<Game>? _activeMirrorGame;
 
     /// <summary>
@@ -66,6 +90,7 @@ public static class MirrorWorldBootstrap
     public static float SnapshotProgress01 => Receiver.Progress01;
     public static int PendingHostTransfers => Sender.ActiveTransferCount;
     public static int ApprovedWaitingPeerCount => ApprovedWaitingPeers.Count;
+    internal static bool IsHostTrackingCurrentGame => _hostWorld != null && ReferenceEquals(_hostWorld, Current.Game);
 
     /// <summary>
     /// Identifies the loaded mirror even while its network session is disconnected or recovering.
@@ -82,8 +107,12 @@ public static class MirrorWorldBootstrap
         }
     }
 
-    public static bool IsMirrorWorldReady => IsCurrentGameMirror && RimStreamSession.IsClientAuthenticated &&
-        _readyGeneration != 0 && _readyGeneration == RimStreamSession.ClientConnection?.ActiveGeneration;
+    public static bool IsMirrorWorldReady => IsCurrentGameMirror && RimCoopSession.IsClientAuthenticated &&
+        _readyGeneration != 0 && _readyGeneration == RimCoopSession.ClientConnection?.ActiveGeneration;
+
+    internal static long CurrentWorldRevision => Interlocked.Read(ref _worldRevision);
+
+    internal static bool IsPeerReady(int peerId) => ReadyPeers.Contains(peerId);
 
     internal static bool CanPublish(int peerId) => SnapshotStartedPeers.Contains(peerId);
 
@@ -91,6 +120,20 @@ public static class MirrorWorldBootstrap
 
     internal static bool HasSnapshotSession(int peerId) =>
         Snapshots.ContainsKey(peerId) || ApprovedWaitingPeers.Contains(peerId);
+
+    internal static bool TryGetPredictionScope(int peerId, long hostEpoch, int mapId, out PredictionScope scope)
+    {
+        scope = default;
+        if (mapId < 0 || hostEpoch != RimCoopSession.HostEpoch || !ReadyPeers.Contains(peerId) ||
+            !Snapshots.TryGetValue(peerId, out var snapshot) ||
+            snapshot.HostEpoch != hostEpoch ||
+            snapshot.Revision != Interlocked.Read(ref _worldRevision))
+            return false;
+        scope = new(hostEpoch, snapshot.Id, mapId, snapshot.Tick);
+        return true;
+    }
+
+    internal static int[] GetPredictionReadyPeerIds() => ReadyPeers.ToArray();
 
     public static void Initialize()
     {
@@ -100,12 +143,14 @@ public static class MirrorWorldBootstrap
         Receiver.SnapshotCompleted += OnClientSnapshotCompleted;
         Receiver.SnapshotFailed += RetrySnapshot;
 
-        RimStreamSession.HostPeerAuthenticated += OnHostPeerAuthenticated;
-        RimStreamSession.HostPeerDisconnected += OnHostPeerDisconnected;
+        RimCoopSession.HostPeerAuthenticated += OnHostPeerAuthenticated;
+        RimCoopSession.HostPeerDisconnected += OnHostPeerDisconnected;
 
-        RimStreamSession.ClientAuthenticated += OnClientAuthenticated;
-        RimStreamSession.ClientDisconnected += OnClientDisconnected;
-        RimStreamSession.ClientPacketReceived += OnClientPacketReceived;
+        RimCoopSession.ClientAuthenticated += OnClientAuthenticated;
+        RimCoopSession.ClientDisconnected += OnClientDisconnected;
+        RimCoopSession.ClientPacketReceived += OnClientPacketReceived;
+
+        SweepStaleSnapshotTempFiles(Path.GetTempPath(), TimeSpan.FromMinutes(10));
     }
 
     /// <summary>
@@ -113,24 +158,117 @@ public static class MirrorWorldBootstrap
     /// </summary>
     public static void Tick()
     {
-        if (RimStreamSession.IsHost)
+        if (RimCoopSession.IsHost)
         {
             UpdateHostWorld();
+            TrackHostAnchoredGravshipTakeoff();
             if (_resyncPending)
             {
                 _resyncPending = false;
                 ExecuteResyncAllReadyPeers();
             }
+            var expiredResumeOffers = ShortDisconnectReplayService.Shared.CollectExpiredAwaitingOfferPeers(Environment.TickCount64);
+            if (expiredResumeOffers != null)
+            {
+                for (int i = 0; i < expiredResumeOffers.Count; i++)
+                    FallbackToFullSnapshotForPeer(expiredResumeOffers[i], "ResumeOfferTimeout");
+            }
             RetryApprovedSnapshots();
             PumpTransfers();
         }
-        else if (_loadedSnapshot is { } snapshot)
-            FinishClientCatchup(snapshot);
+        else
+        {
+            if (ShouldStopAbandonedMirrorClient(
+                    RimCoopSession.IsMirrorClient,
+                    _activeMirrorGame != null,
+                    IsCurrentGameMirror,
+                    _isLoadingMirror,
+                    LongEventHandler.AnyEventNowOrWaiting,
+                    Receiver.IsReceiving,
+                    _queuedSnapshotToLoad != null,
+                    Current.ProgramState))
+            {
+                ClearMirrorGameBinding();
+                RimCoopSession.StopAll();
+                return;
+            }
+            if (!RimCoopSession.IsMirrorClient &&
+                _activeMirrorGame != null &&
+                !_isLoadingMirror &&
+                !LongEventHandler.AnyEventNowOrWaiting &&
+                (Current.ProgramState != ProgramState.Playing || !IsCurrentGameMirror))
+            {
+                ClearMirrorGameBinding();
+            }
+            PumpClientMirrorLoadQueue();
+            if (_loadedSnapshot is { } snapshot)
+                FinishClientCatchup(snapshot);
+        }
+    }
+
+    internal static bool ShouldStopAbandonedMirrorClient(
+        bool isMirrorClient,
+        bool hasActiveMirrorBinding,
+        bool isCurrentGameMirror,
+        bool isMirrorWorldLoading,
+        bool anyLongEventNowOrWaiting,
+        bool isReceivingSnapshot,
+        bool hasQueuedSnapshot,
+        ProgramState programState)
+    {
+        if (!isMirrorClient || !hasActiveMirrorBinding)
+            return false;
+        if (isMirrorWorldLoading || anyLongEventNowOrWaiting || isReceivingSnapshot || hasQueuedSnapshot)
+            return false;
+        return programState != ProgramState.Playing || !isCurrentGameMirror;
+    }
+
+    private static bool IsGravshipCutsceneActive =>
+        PlayDataLoader.Loaded && ModsConfig.OdysseyActive && WorldComponent_GravshipController.CutsceneInProgress;
+
+    internal static void ResetGravshipCutsceneState()
+    {
+        if (!PlayDataLoader.Loaded || !ModsConfig.OdysseyActive)
+            return;
+        bool wasInCutscene = WorldComponent_GravshipController.CutsceneInProgress;
+        GravshipCutsceneInProgressField?.SetValue(null, false);
+        if (wasInCutscene)
+        {
+            if (Current.Game?.World != null && Find.GravshipController is { } gc)
+                gc.landingMap = null;
+            if (Current.Root?.uiRoot?.screenshotMode is { } sm)
+                sm.Active = false;
+        }
+    }
+
+    internal static bool ShouldDeferNativeMirrorLoad(bool anyLongEventActive, bool isLoadingMirror) =>
+        anyLongEventActive || isLoadingMirror;
+
+    internal static bool ShouldHoldClientCatchup(
+        bool isLoadingMirror,
+        bool anyLongEventActive,
+        bool isReceivingNewSnapshot,
+        bool hasQueuedSnapshot) =>
+        isLoadingMirror || anyLongEventActive || isReceivingNewSnapshot || hasQueuedSnapshot;
+
+    private static void PumpClientMirrorLoadQueue()
+    {
+        if (ShouldDeferNativeMirrorLoad(LongEventHandler.AnyEventNowOrWaiting, _isLoadingMirror))
+            return;
+
+        DrainDeferredTempFiles();
+
+        if (_queuedSnapshotToLoad is not { } queued)
+            return;
+        _queuedSnapshotToLoad = null;
+        if (!RimCoopSession.IsMirrorClient || queued.HostEpoch != RimCoopSession.HostEpoch)
+            return;
+        StartNativeMirrorLoad(queued);
     }
 
     private static void RetryApprovedSnapshots()
     {
-        if (ApprovedWaitingPeers.Count == 0 || Current.ProgramState != ProgramState.Playing || Current.Game?.CurrentMap == null)
+        if (ApprovedWaitingPeers.Count == 0 || !CanCaptureHostWorld)
             return;
         long now = Environment.TickCount64;
         if (now < _nextSnapshotRetryMs) return;
@@ -142,12 +280,16 @@ public static class MirrorWorldBootstrap
 
     private static void PumpTransfers()
     {
-        Sender.Pump(static (peerId, type, payload) =>
+        Sender.PumpPaced(static (peerId, type, payload) =>
         {
-            if (!RimStreamSession.TrySendToPeer(peerId, type, payload)) return false;
-            if (type == PacketType.WorldSnapshotBegin) SnapshotStartedPeers.Add(peerId);
+            if (!RimCoopSession.TrySendToPeer(peerId, type, payload)) return false;
+            if (type == PacketType.WorldSnapshotBegin)
+            {
+                SnapshotStartedPeers.Add(peerId);
+                MirrorSyncRuntime.HostPublisher.NotifySnapshotStarted();
+            }
             return true;
-        });
+        }, static peerId => RimCoopSession.HostServer?.CanStreamSnapshot(peerId) == true);
     }
 
     /// <summary>
@@ -156,8 +298,8 @@ public static class MirrorWorldBootstrap
     /// </summary>
     public static bool ApprovePeerSnapshotDisclosure(int peerId)
     {
-        if (!RimStreamSession.IsHost || !PendingDisclosurePeers.Contains(peerId)) return false;
-        var peer = RimStreamSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p => p.PeerId == peerId);
+        if (!RimCoopSession.IsHost || !PendingDisclosurePeers.Contains(peerId)) return false;
+        var peer = RimCoopSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p => p.PeerId == peerId);
         if (peer == null) return false;
         PendingDisclosurePeers.Remove(peerId);
         StartApprovedSnapshot(peer);
@@ -171,16 +313,16 @@ public static class MirrorWorldBootstrap
 
     public static int ApproveAllPendingPeers()
     {
-        if (!RimStreamSession.IsHost || PendingDisclosurePeers.Count == 0) return 0;
+        if (!RimCoopSession.IsHost || PendingDisclosurePeers.Count == 0) return 0;
         var pendingIds = PendingDisclosurePeers.ToArray();
-        var authPeers = RimStreamSession.GetAuthenticatedPeersSnapshot();
+        var authPeers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         var toQueue = new List<int>(pendingIds.Length);
         for (int i = 0; i < pendingIds.Length; i++)
         {
             var peer = authPeers.FirstOrDefault(p => p.PeerId == pendingIds[i]);
             if (peer == null) continue;
             PendingDisclosurePeers.Remove(peer.PeerId);
-            RimStreamSession.RememberApproval(peer);
+            RimCoopSession.RememberApproval(peer);
             toQueue.Add(peer.PeerId);
         }
         if (toQueue.Count == 0) return 0;
@@ -194,14 +336,14 @@ public static class MirrorWorldBootstrap
     /// </summary>
     public static void ResyncAllReadyPeers()
     {
-        if (!RimStreamSession.IsHost) return;
+        if (!RimCoopSession.IsHost) return;
         Interlocked.Increment(ref _worldRevision);
         _resyncPending = true;
     }
 
     private static void ExecuteResyncAllReadyPeers()
     {
-        if (!RimStreamSession.IsHost || LongEventHandler.AnyEventNowOrWaiting || Current.ProgramState != ProgramState.Playing)
+        if (!RimCoopSession.IsHost || LongEventHandler.AnyEventNowOrWaiting || Current.ProgramState != ProgramState.Playing)
         {
             _resyncPending = true;
             return;
@@ -222,22 +364,33 @@ public static class MirrorWorldBootstrap
     /// </summary>
     internal static bool TryResolvePendingSnapshotPath(string fileName, out string resolvedPath)
     {
-        if (_isLoadingMirror &&
-            !string.IsNullOrEmpty(_pendingSaveToken) &&
-            !string.IsNullOrEmpty(_pendingTempFile) &&
-            string.Equals(fileName, _pendingSaveToken, StringComparison.Ordinal))
+        string? mappedPath = null;
+        bool isCurrentPending = false;
+        lock (LoadTokenLock)
+        {
+            if (!string.IsNullOrEmpty(fileName) && ActiveLoadTokenPaths.TryGetValue(fileName, out mappedPath))
+            {
+                isCurrentPending = _isLoadingMirror && string.Equals(fileName, _pendingSaveToken, StringComparison.Ordinal);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(mappedPath))
         {
             _resolvedLoadToken = fileName;
-            resolvedPath = _pendingTempFile;
-            // A native load can also return early without throwing or running FinalizeInit.
-            LongEventHandler.ExecuteWhenFinished(() =>
+            resolvedPath = mappedPath;
+            if (isCurrentPending)
             {
-                if (_isLoadingMirror && _pendingSaveToken == fileName)
+                // A native load can also return early without throwing or running FinalizeInit.
+                LongEventHandler.ExecuteWhenFinished(() =>
                 {
-                    Log.Warning("[RimStream.Mirror] Native load ended before Game.FinalizeInit.");
-                    GenScene.GoToMainMenu();
-                }
-            });
+                    if (_isLoadingMirror && _pendingSaveToken == fileName)
+                    {
+                        Log.Warning("[RimCoop.Mirror] Native load ended before Game.FinalizeInit.");
+                        _isLoadingMirror = false;
+                        GenScene.GoToMainMenu();
+                    }
+                });
+            }
             return true;
         }
 
@@ -245,24 +398,32 @@ public static class MirrorWorldBootstrap
         return false;
     }
 
+    // InitNewGame enters Playing before StartedNewGame callbacks finish on the loading
+    // thread. Do not flush or start the shared Scribe writer during that interval.
+    private static bool CanCaptureHostWorld =>
+        UnityData.IsInMainThread && !LongEventHandler.AnyEventNowOrWaiting &&
+        Scribe.mode == LoadSaveMode.Inactive && Current.ProgramState == ProgramState.Playing &&
+        Current.Game?.CurrentMap != null &&
+        !IsGravshipCutsceneActive;
+
+    internal static bool CanCaptureHostWorldForCutsceneState(bool cutsceneInProgress) => !cutsceneInProgress;
+
     /// <summary>
-    /// Exports Current.Game using RimWorld's native ScribeSaver into an isolated temp file
-    /// (never touching the user's Saves directory) and returns its UTF-8 XML bytes.
+    /// Exports Current.Game using RimWorld's native ScribeSaver directly into an in-memory buffer
+    /// (zero temp disk I/O, immune to temp-drive exhaustion, never touching the user's Saves directory)
+    /// and returns its compact UTF-8 XML bytes.
     /// </summary>
     public static bool TryCaptureHostGameSnapshot(out byte[] snapshotBytes, out int hostTick)
     {
         snapshotBytes = Array.Empty<byte>();
         hostTick = 0;
 
-        if (!UnityData.IsInMainThread || Scribe.mode != LoadSaveMode.Inactive || LongEventHandler.AnyEventNowOrWaiting ||
-            Current.ProgramState != ProgramState.Playing ||
-            Current.Game == null ||
-            Current.Game.CurrentMap == null)
+        if (!CanCaptureHostWorld)
         {
             return false;
         }
 
-        string tempPath = Path.Combine(Path.GetTempPath(), $"rimstream_host_snap_{Guid.NewGuid():N}.rws");
+        string? fallbackTempPath = null;
         var stackLetters = Find.LetterStack != null
             ? LetterStackLettersField?.GetValue(Find.LetterStack) as IList<Letter>
             : null;
@@ -272,7 +433,13 @@ public static class MirrorWorldBootstrap
         try
         {
             hostTick = Find.TickManager?.TicksGame ?? 0;
-            Scribe.saver.InitSaving(tempPath, "savegame");
+            using var memoryStream = new MemoryStream(capacity: 4 * 1024 * 1024);
+            bool inMemory = TryInitInMemorySnapshotSaving(Scribe.saver, memoryStream, "savegame");
+            if (!inMemory)
+            {
+                fallbackTempPath = Path.Combine(Path.GetTempPath(), $"rimcoop_host_snap_{Guid.NewGuid():N}.rws");
+                Scribe.saver.InitSaving(fallbackTempPath, "savegame");
+            }
             try
             {
                 ScribeMetaHeaderUtility.WriteMetaHeader();
@@ -285,19 +452,92 @@ public static class MirrorWorldBootstrap
                 Scribe.saver.FinalizeSaving();
             }
 
-            snapshotBytes = File.ReadAllBytes(tempPath);
+            snapshotBytes = inMemory ? memoryStream.ToArray() : File.ReadAllBytes(fallbackTempPath!);
             return snapshotBytes.Length > 0 && snapshotBytes.Length <= SnapshotProtocol.MaxSnapshotBytes;
         }
         catch (Exception ex)
         {
-            Log.Error($"[RimStream.Mirror] Failed to capture host game snapshot: {ex}");
+            if (Scribe.mode == LoadSaveMode.Saving)
+                Scribe.saver.ForceStop();
+            Log.Error($"[RimCoop.Mirror] Failed to capture host game snapshot: {ex}");
             return false;
         }
         finally
         {
             RestoreWithheldLetters(stackLetters, withheldLetters);
-            TryDeleteFile(tempPath);
+            if (fallbackTempPath != null)
+                TryDeleteFile(fallbackTempPath);
         }
+    }
+
+    internal static bool TryInitInMemorySnapshotSaving(ScribeSaver? saver, MemoryStream stream, string documentElementName)
+    {
+        if (saver == null || stream == null || string.IsNullOrEmpty(documentElementName) ||
+            SaverSaveStreamField == null || SaverWriterField == null)
+        {
+            return false;
+        }
+        if (Scribe.mode != LoadSaveMode.Inactive)
+            return false;
+        if (saver.CurPath != null)
+            saver.ForceStop();
+
+        try
+        {
+            Scribe.mode = LoadSaveMode.Saving;
+            SaverSaveStreamField.SetValue(saver, stream);
+            var settings = new System.Xml.XmlWriterSettings
+            {
+                Indent = false,
+                NewLineHandling = System.Xml.NewLineHandling.None
+            };
+            var writer = System.Xml.XmlWriter.Create(stream, settings);
+            SaverWriterField.SetValue(saver, writer);
+            writer.WriteStartDocument();
+            saver.EnterNode(documentElementName);
+            return true;
+        }
+        catch
+        {
+            saver.ForceStop();
+            throw;
+        }
+    }
+
+    internal static int SweepStaleSnapshotTempFiles(string directory, TimeSpan minAge, DateTime? utcNow = null)
+    {
+        if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+            return 0;
+
+        DateTime cutoff = (utcNow ?? DateTime.UtcNow) - minAge;
+        int removed = 0;
+        string[] patterns = { "rimcoop_host_snap_*.rws", $"{MirrorSaveTokenPrefix}*.rws" };
+        foreach (string pattern in patterns)
+        {
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(directory, pattern, SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+            for (int i = 0; i < files.Length; i++)
+            {
+                string file = files[i];
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) <= cutoff)
+                    {
+                        File.Delete(file);
+                        removed++;
+                    }
+                }
+                catch (Exception) { }
+            }
+        }
+        return removed;
     }
 
     /// <summary>
@@ -361,20 +601,30 @@ public static class MirrorWorldBootstrap
 
     private static void OnHostPeerAuthenticated(AuthenticatedPeer peer)
     {
-        if (!RimStreamSession.IsHost || RimStreamSession.HostEpoch <= 0) return;
+        if (!RimCoopSession.IsHost || RimCoopSession.HostEpoch <= 0) return;
         UpdateHostWorld();
+        ShortDisconnectReplayService.Shared.NotifyHostPeerAuthenticated(peer.PeerId, peer.ResumeKey);
 
+        bool hasResumeApproval = RimCoopSession.HasResumeApproval(peer);
         bool disclosed = AllowAutomaticSnapshotDisclosure ||
-                         RimStreamSession.HasResumeApproval(peer) ||
+                         hasResumeApproval ||
                          (SnapshotDisclosureAuthorizer?.Invoke(peer) == true);
 
         string displayName = string.IsNullOrWhiteSpace(peer.PlayerName) ? $"#{peer.PeerId}" : peer.PlayerName;
         if (disclosed)
         {
+            long nowMs = Environment.TickCount64;
+            if (hasResumeApproval && ShortDisconnectReplayService.Shared.HasActiveResumeWindow(nowMs))
+            {
+                HostSyncPublisher.SyncHostReplayWorldBinding();
+                ShortDisconnectReplayService.Shared.RegisterAwaitingResumeOfferPeer(peer.PeerId, nowMs);
+                return;
+            }
+
             StartApprovedSnapshot(peer);
             if (UnityData.IsInMainThread && Current.ProgramState == ProgramState.Playing)
             {
-                Messages.Message("RimStream_HostPeerJoinedMsg".Translate(displayName), MessageTypeDefOf.PositiveEvent, historical: false);
+                Messages.Message("RimCoop_HostPeerJoinedMsg".Translate(displayName), MessageTypeDefOf.PositiveEvent, historical: false);
             }
             return;
         }
@@ -382,14 +632,15 @@ public static class MirrorWorldBootstrap
         PendingDisclosurePeers.Add(peer.PeerId);
         if (UnityData.IsInMainThread && Current.ProgramState == ProgramState.Playing)
         {
-            Messages.Message("RimStream_HostPeerWaitingMsg".Translate(displayName), MessageTypeDefOf.NeutralEvent, historical: false);
+            MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                Messages.Message("RimCoop_HostPeerWaitingMsg".Translate(displayName), MessageTypeDefOf.NeutralEvent, historical: false));
         }
-        Log.Message($"[RimStream.Mirror] Peer {peer.PeerId} passed mod-list handshake; awaiting explicit full-world snapshot disclosure approval.");
+        Log.Message($"[RimCoop.Mirror] Peer {peer.PeerId} passed mod-list handshake; awaiting explicit full-world snapshot disclosure approval.");
     }
 
     private static void StartApprovedSnapshot(AuthenticatedPeer peer)
     {
-        RimStreamSession.RememberApproval(peer);
+        RimCoopSession.RememberApproval(peer);
         if (!TryQueueSnapshotForPeer(peer.PeerId))
             ApprovedWaitingPeers.Add(peer.PeerId);
     }
@@ -397,48 +648,80 @@ public static class MirrorWorldBootstrap
     private static void QueueSharedSnapshotForPeers(IReadOnlyList<int> peerIds)
     {
         if (peerIds.Count == 0) return;
+        if (!CanCaptureHostWorld)
+        {
+            ApprovedWaitingPeers.UnionWith(peerIds);
+            return;
+        }
         MirrorSyncRuntime.HostPublisher.FlushBeforeSnapshot(Environment.TickCount64);
         long revision = Interlocked.Read(ref _worldRevision);
         if (!TryCaptureHostGameSnapshot(out byte[] bytes, out int hostTick))
         {
-            Log.Warning($"[RimStream.Mirror] Host is not in a live Playing map yet; cannot queue shared snapshot for {peerIds.Count} peer(s).");
+            Log.Warning($"[RimCoop.Mirror] Shared snapshot capture failed for {peerIds.Count} peer(s).");
             for (int i = 0; i < peerIds.Count; i++)
                 ApprovedWaitingPeers.Add(peerIds[i]);
             return;
         }
 
         byte[] sha256 = SnapshotProtocol.ComputeSha256(bytes);
-        var authPeers = RimStreamSession.GetAuthenticatedPeersSnapshot();
-        bool anyQueued = false;
+        var authPeers = RimCoopSession.GetAuthenticatedPeersSnapshot();
+        List<int>? queuedPeers = null;
         for (int i = 0; i < peerIds.Count; i++)
         {
             int peerId = peerIds[i];
             if (TryQueueCapturedSnapshotForPeer(peerId, authPeers, bytes, sha256, hostTick, revision))
-                anyQueued = true;
+                (queuedPeers ??= new List<int>(peerIds.Count)).Add(peerId);
             else
                 ApprovedWaitingPeers.Add(peerId);
         }
 
-        if (anyQueued)
+        if (queuedPeers != null && queuedPeers.Count > 0)
+        {
             PumpTransfers();
+            RequeuePeersMissingSnapshotBegin(queuedPeers);
+        }
+    }
+
+    internal static int RequeuePeersMissingSnapshotBegin(IReadOnlyList<int> queuedPeers)
+    {
+        int requeued = 0;
+        for (int i = 0; i < queuedPeers.Count; i++)
+        {
+            int peerId = queuedPeers[i];
+            if (!SnapshotStartedPeers.Contains(peerId))
+            {
+                Sender.CancelPeer(peerId);
+                Snapshots.Remove(peerId);
+                ApprovedWaitingPeers.Add(peerId);
+                requeued++;
+            }
+        }
+        return requeued;
     }
 
     private static bool TryQueueSnapshotForPeer(int peerId)
     {
+        if (!CanCaptureHostWorld) return false;
         MirrorSyncRuntime.HostPublisher.FlushBeforeSnapshot(Environment.TickCount64);
         long revision = Interlocked.Read(ref _worldRevision);
         if (!TryCaptureHostGameSnapshot(out byte[] bytes, out int hostTick))
         {
-            Log.Warning($"[RimStream.Mirror] Host is not in a live Playing map yet; cannot queue snapshot for peer {peerId}.");
+            Log.Warning($"[RimCoop.Mirror] Snapshot capture failed for peer {peerId}.");
             return false;
         }
 
         byte[] sha256 = SnapshotProtocol.ComputeSha256(bytes);
-        var authPeers = RimStreamSession.GetAuthenticatedPeersSnapshot();
+        var authPeers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         if (!TryQueueCapturedSnapshotForPeer(peerId, authPeers, bytes, sha256, hostTick, revision))
             return false;
 
         PumpTransfers();
+        if (!SnapshotStartedPeers.Contains(peerId))
+        {
+            Sender.CancelPeer(peerId);
+            Snapshots.Remove(peerId);
+            return false;
+        }
         return true;
     }
 
@@ -452,23 +735,30 @@ public static class MirrorWorldBootstrap
         var peer = authPeers.FirstOrDefault(p => p.PeerId == peerId);
         if (peer != null && !peer.Compatibility.IsExactMatch)
         {
-            var catalog = HostDefCatalogBuilder.BuildInitialCatalogForPeer(peer, RimStreamSession.HostEpoch);
-            byte[] encodedCatalog = DefCatalogCodec.Encode(catalog);
-            if (!RimStreamSession.TrySendToPeer(peerId, PacketType.DefCatalogSync, encodedCatalog))
+            var prepared = HostDefCatalogBuilder.PrepareInitialCatalogForPeer(peer, RimCoopSession.HostEpoch);
+            byte[] encodedCatalog = DefCatalogCodec.Encode(prepared.Payload);
+            if (!RimCoopSession.TrySendToPeer(peerId, PacketType.DefCatalogSync, encodedCatalog))
             {
-                Log.Warning($"[RimStream.Mirror] Failed to send DefCatalogSync to peer {peerId}.");
+                MirrorCompatibilityRegistry.RecordHostCatalogRetry(peerId);
+                Log.Warning($"[RimCoop.Mirror] Failed to send DefCatalogSync to peer {peerId} (baseline uncommitted for retry).");
                 return false;
             }
-            Log.Message($"[RimStream.Mirror] Sent DefCatalogSync ({encodedCatalog.Length:N0} B, missingMods={catalog.MissingModNames.Count}, entries={catalog.Entries.Count}) to peer {peerId}.");
+            HostDefCatalogBuilder.CommitPreparedCatalog(prepared);
+            Log.Message($"[RimCoop.Mirror] Sent DefCatalogSync ({encodedCatalog.Length:N0} B, missingMods={prepared.Payload.MissingModNames.Count}, entries={prepared.Payload.Entries.Count}) to peer {peerId}.");
         }
         else
         {
             HostDefCatalogBuilder.ClearPeer(peerId);
+            MirrorCompatibilityRegistry.ClearHostPeer(peerId);
         }
 
-        var id = Sender.QueueSnapshot(peerId, RimStreamSession.HostEpoch, hostTick, bytes, sha256);
-        Snapshots[peerId] = new SentSnapshot(id, revision, hostTick, sha256);
-        Log.Message($"[RimStream.Mirror] Queued world snapshot ({bytes.Length:N0} B, tick={hostTick}) for peer {peerId}.");
+        var id = Sender.QueueSnapshot(peerId, RimCoopSession.HostEpoch, hostTick, bytes, sha256);
+        var sentSnapshot = new SentSnapshot(id, RimCoopSession.HostEpoch, revision, hostTick, sha256);
+        Snapshots[peerId] = sentSnapshot;
+        var authPeer = authPeers.FirstOrDefault(p => p.PeerId == peerId);
+        if (authPeer != null && authPeer.ResumeKey != Guid.Empty)
+            SnapshotsByResumeKey[authPeer.ResumeKey] = sentSnapshot;
+        Log.Message($"[RimCoop.Mirror] Queued world snapshot ({bytes.Length:N0} B, tick={hostTick}) for peer {peerId}.");
         return true;
     }
 
@@ -476,6 +766,8 @@ public static class MirrorWorldBootstrap
     {
         Sender.CancelPeer(peerId);
         HostDefCatalogBuilder.ClearPeer(peerId);
+        MirrorCompatibilityRegistry.ClearHostPeer(peerId);
+        MirrorSyncRuntime.HostPublisher.ClearPeerCompatibilityQueue(peerId);
         PendingDisclosurePeers.Remove(peerId);
         ApprovedWaitingPeers.Remove(peerId);
         Snapshots.Remove(peerId);
@@ -486,7 +778,7 @@ public static class MirrorWorldBootstrap
     internal static void HandleSnapshotReady(int peerId, ReadOnlySpan<byte> payload)
     {
         if (Sender.HasPendingSnapshot(peerId) || !Snapshots.TryGetValue(peerId, out var sent)) return;
-        if (!SnapshotProtocol.TryDecodeEnd(payload, out var ready) || ready.HostEpoch != RimStreamSession.HostEpoch ||
+        if (!SnapshotProtocol.TryDecodeEnd(payload, out var ready) || ready.HostEpoch != RimCoopSession.HostEpoch ||
             ready.SnapshotId != sent.Id || ready.HostTick != sent.Tick || !ready.Sha256.AsSpan().SequenceEqual(sent.Hash)) return;
         if (sent.Revision != Interlocked.Read(ref _worldRevision))
         {
@@ -499,57 +791,290 @@ public static class MirrorWorldBootstrap
             return;
         }
         if (!ReadyPeers.Add(peerId)) return;
+        HostSyncPublisher.SyncHostReplayWorldBinding();
+        ShortDisconnectReplayService.Shared.NotifyHostPeerReady(peerId);
+        RimCoopSession.TrySendToPeer(peerId, PacketType.ReplayResumeSync, ShortDisconnectReplayService.Shared.EncodeHostWatermark());
         WorldEventSync.SendActiveHostDialogsToPeer(peerId);
+        WorldEventSync.SendUnarchivedHostLettersToPeer(peerId);
+    }
+
+    internal static void HandleReplayResumeOnHost(AuthenticatedPeer peer, ReadOnlySpan<byte> payload)
+    {
+        if (!RimCoopSession.IsHost || RimCoopSession.HostEpoch <= 0)
+            return;
+
+        long nowMs = Environment.TickCount64;
+        if (payload.Length > 0 &&
+            (ReplayResumeWireKind)payload[0] is ReplayResumeWireKind.ResumeOffer or ReplayResumeWireKind.ResumeVerifyReport)
+        {
+            MirrorSyncRuntime.HostPublisher.FlushForReplayResume(nowMs);
+        }
+
+        HostSyncPublisher.SyncHostReplayWorldBinding();
+        var maps = Current.Game?.Maps;
+        int mapCount = maps?.Count ?? 0;
+        Map? singleMap = mapCount == 1 ? maps![0] : null;
+        bool isApproved = AllowAutomaticSnapshotDisclosure ||
+                          RimCoopSession.HasResumeApproval(peer) ||
+                          (SnapshotDisclosureAuthorizer?.Invoke(peer) == true);
+        byte perms = (byte)PeerPermissionManager.Shared.GetPermissions(peer.PeerId);
+
+        ShortDisconnectReplayService.Shared.HandlePacketOnHost(
+            peer,
+            payload,
+            nowMs,
+            isApproved,
+            Commands.ColonyStateSync.HasActivePeerTrade(peer.PeerId),
+            mapCount,
+            singleMap,
+            perms,
+            static (pid, pt, bytes) => RimCoopSession.TrySendToPeer(pid, pt, bytes, dropIfFull: false),
+            PromoteResumedPeerReady,
+            static (pid, reason) => FallbackToFullSnapshotForPeer(pid, reason.ToString()),
+            (map, diffs) => MirrorSyncRuntime.HostPublisher.TrySendOnePassCatchupRepairs(peer.PeerId, map, diffs, nowMs));
+    }
+
+    internal static void PromoteResumedPeerReady(int peerId)
+    {
+        if (!RimCoopSession.IsHost) return;
+        var peer = RimCoopSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p => p.PeerId == peerId);
+        if (peer == null) return;
+
+        PendingDisclosurePeers.Remove(peerId);
+        ApprovedWaitingPeers.Remove(peerId);
+        RimCoopSession.RememberApproval(peer);
+        if (peer.ResumeKey != Guid.Empty &&
+            SnapshotsByResumeKey.TryGetValue(peer.ResumeKey, out var prevSent) &&
+            prevSent.HostEpoch == RimCoopSession.HostEpoch &&
+            prevSent.Revision == Interlocked.Read(ref _worldRevision))
+        {
+            Snapshots[peerId] = prevSent;
+        }
+        SnapshotStartedPeers.Add(peerId);
+        ReadyPeers.Add(peerId);
+        ShortDisconnectReplayService.Shared.NotifyHostPeerReady(peerId);
+        RimCoopSession.TrySendToPeer(peerId, PacketType.ReplayResumeSync, ShortDisconnectReplayService.Shared.EncodeHostWatermark());
+        MirrorSyncRuntime.HostPublisher.ForceImmediateTickAndPoseFlush(Environment.TickCount64);
+        WorldEventSync.SendActiveHostDialogsToPeer(peerId);
+        WorldEventSync.SendUnarchivedHostLettersToPeer(peerId);
+    }
+
+    internal static void FallbackToFullSnapshotForPeer(int peerId, string reason)
+    {
+        if (!RimCoopSession.IsHost) return;
+        var peer = RimCoopSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p => p.PeerId == peerId);
+        if (peer == null) return;
+
+        Log.Message($"[RimCoop.Mirror] Peer {peerId} falling back to full world snapshot ({reason}).");
+        ShortDisconnectReplayService.Shared.RemovePeer(peerId);
+        Sender.CancelPeer(peerId);
+        Snapshots.Remove(peerId);
+        SnapshotStartedPeers.Remove(peerId);
+        ReadyPeers.Remove(peerId);
+        StartApprovedSnapshot(peer);
+    }
+
+    public const int MaxSinglePeerAutoRecoveries = 3;
+
+    public static bool TryRequestSinglePeerSnapshotResync(int peerId, string reason)
+    {
+        if (!RimCoopSession.IsHost || peerId <= 0) return false;
+        int attempts = MirrorCompatibilityRegistry.RecordHostSinglePeerRecovery(peerId, reason);
+        if (attempts > MaxSinglePeerAutoRecoveries)
+        {
+            Log.Warning($"[RimCoop.ModCompat] Peer {peerId} exceeded single-peer recovery cap ({MaxSinglePeerAutoRecoveries}): {reason}. Isolating peer without whole-room reload.");
+            return false;
+        }
+        FallbackToFullSnapshotForPeer(peerId, $"single-peer-recovery#{attempts}:{reason}");
+        return true;
     }
 
     private static void UpdateHostWorld()
     {
         var world = Current.Game;
-        if (ReferenceEquals(_hostWorld, world)) return;
-        bool replacedWorld = _hostWorld != null;
-        _hostWorld = world;
-        if (!replacedWorld) return;
+        if (!_hostWorldChanging && ReferenceEquals(_hostWorld, world)) return;
 
-        ResetHostState();
-        RimStreamSession.RotateHostEpoch();
-        foreach (var peer in RimStreamSession.GetAuthenticatedPeersSnapshot())
-            RimStreamSession.HostServer?.DisconnectPeer(peer.PeerId);
+        // A save load passes through several transient Game instances. Drop peers once when the
+        // committed world goes away, then wait for the new world to settle before committing it.
+        bool stable = world != null && UnityData.IsInMainThread && Current.ProgramState == ProgramState.Playing &&
+                      !LongEventHandler.AnyEventNowOrWaiting;
+        if (_hostWorld == null && !_hostWorldChanging)
+        {
+            if (stable) _hostWorld = world;
+            return;
+        }
+
+        if (!_hostWorldChanging)
+        {
+            _hostWorldChanging = true;
+            ResetHostState();
+            Commands.CommandSessionBridge.ResetSession();
+            RimCoopSession.RotateHostEpoch();
+            foreach (var peer in RimCoopSession.GetAuthenticatedPeersSnapshot())
+                RimCoopSession.HostServer?.DisconnectPeer(peer.PeerId);
+        }
+
+        if (!stable) return;
+        _hostWorld = world;
+        _hostWorldChanging = false;
+    }
+
+    internal static bool ShouldResyncAnchoredGravshipTakeoff(
+        bool cutsceneInProgress,
+        bool hasTrackedAnchoredMap,
+        bool anchoredMapStillAlive,
+        bool resyncAlreadyPending,
+        int readyPeerCount) =>
+        !cutsceneInProgress && hasTrackedAnchoredMap && anchoredMapStillAlive && !resyncAlreadyPending && readyPeerCount > 0;
+
+    private static void TrackHostAnchoredGravshipTakeoff()
+    {
+        if (!PlayDataLoader.Loaded || !ModsConfig.OdysseyActive || Current.ProgramState != ProgramState.Playing)
+        {
+            _hostGravshipTakeoffAnchoredMap = null;
+            return;
+        }
+
+        bool inCutscene = WorldComponent_GravshipController.CutsceneInProgress;
+        if (inCutscene)
+        {
+            if (Current.Game?.World != null && Find.GravshipController is { } gc &&
+                GravshipControllerIsTakeoffField?.GetValue(gc) is true &&
+                GravshipControllerMapHasGravAnchorField?.GetValue(gc) is true &&
+                GravshipControllerMapField?.GetValue(gc) is Map takeoffMap)
+            {
+                _hostGravshipTakeoffAnchoredMap = takeoffMap;
+            }
+            return;
+        }
+
+        if (_hostGravshipTakeoffAnchoredMap is { } anchoredMap)
+        {
+            _hostGravshipTakeoffAnchoredMap = null;
+            bool mapStillAlive = !anchoredMap.Disposed && Current.Game?.Maps?.Contains(anchoredMap) == true;
+            if (ShouldResyncAnchoredGravshipTakeoff(false, true, mapStillAlive, _resyncPending, ReadyPeers.Count))
+            {
+                ResyncAllReadyPeers();
+            }
+        }
     }
 
     private static void ResetHostState()
     {
+        _hostGravshipTakeoffAnchoredMap = null;
         Sender.CancelAll();
         HostDefCatalogBuilder.ResetAll();
+        MirrorCompatibilityRegistry.ClearAllHostState();
         PendingDisclosurePeers.Clear();
         ApprovedWaitingPeers.Clear();
         _nextSnapshotRetryMs = 0;
         Snapshots.Clear();
+        SnapshotsByResumeKey.Clear();
         _resyncPending = false;
         Interlocked.Exchange(ref _worldRevision, 0);
         SnapshotStartedPeers.Clear();
         ReadyPeers.Clear();
-        RimStreamSession.ClearResumeApprovals();
+        RimCoopSession.ClearResumeApprovals();
+        ShortDisconnectReplayService.Shared.ResetAll();
         MirrorSyncRuntime.HostPublisher.Reset();
+        Commands.UniversalConfigDialogRelay.ResetSessionTracking();
+        Commands.GlobalAndDlcDialogSync.ResetSessionTracking();
+        Commands.UniversalFilterRelay.ResetSessionTracking();
+        Commands.UniversalWindowSideEffectRelay.ResetSessionTracking();
+        Commands.UniversalGizmoInteractionObserver.ResetSessionTracking();
+        WorldEventSync.Reset();
     }
 
     internal static void ResetSession()
     {
+        if (IsCurrentGameMirror) MirrorDesignatorGuard.Reset();
         ResetHostState();
         _hostWorld = null;
+        _hostWorldChanging = false;
         if (!IsCurrentGameMirror)
             MirrorSurrogateDefRegistry.ClearAll();
         ResetClientTransfer();
+        ResetGravshipCutsceneState();
+    }
+
+    internal static void SuspendClientForResume()
+    {
+        if (IsCurrentGameMirror) MirrorDesignatorGuard.Reset();
+        ResetClientTransfer();
+        ResetGravshipCutsceneState();
+    }
+
+    internal static void NotifyClientDisconnectingBeforeReset(long nowMs)
+    {
+        bool isMirrorLive = IsCurrentGameMirror && Current.ProgramState == ProgramState.Playing && Current.Game != null;
+        var maps = Current.Game?.Maps;
+        int mapCount = maps?.Count ?? 0;
+        int singleMapId = mapCount == 1 && maps![0] != null && !maps[0].Disposed ? maps[0].uniqueID : -1;
+        bool hadPendingOps = Commands.ClientCommandOutbox.Shared.InFlightCount > 0 || Commands.ColonyStateSync.HasPendingTrade;
+        ShortDisconnectReplayService.Shared.CaptureClientDisconnectTicket(isMirrorLive, mapCount, singleMapId, hadPendingOps, nowMs);
     }
 
     private static void OnClientAuthenticated(WelcomePayload welcome)
     {
+        MirrorDesignatorGuard.Reset();
         ResetClientTransfer();
-        _snapshotGeneration = RimStreamSession.ClientConnection?.ActiveGeneration ?? 0;
+        string localFp = RimCoopSession.CaptureLocalModManifest().FingerprintHex;
+        bool isAsymmetric = !string.IsNullOrEmpty(welcome.ManifestHash) &&
+                            !string.Equals(welcome.ManifestHash, localFp, StringComparison.OrdinalIgnoreCase);
+        _snapshotGeneration = RimCoopSession.ClientConnection?.ActiveGeneration ?? 0;
         Receiver.BindEpoch(welcome.HostEpoch);
+
+        long nowMs = Environment.TickCount64;
+        if (ShortDisconnectReplayService.Shared.TryBuildClientResumeOffer(welcome, nowMs, out byte[] offerWire))
+        {
+            RimCoopSession.TrySendToHost(PacketType.ReplayResumeSync, offerWire);
+        }
+        else
+        {
+            MirrorCompatibilityRegistry.BeginClientSession(welcome.HostEpoch, isAsymmetric);
+            RimCoopSession.TrySendToHost(
+                PacketType.ReplayResumeSync,
+                ShortDisconnectReplayService.EncodeRequestFullSnapshot(welcome.HostEpoch));
+        }
+    }
+
+    internal static void MarkClientResumedReady(long expectedEpoch)
+    {
+        if (!RimCoopSession.IsMirrorClient || !RimCoopSession.IsClientAuthenticated || !IsCurrentGameMirror)
+            return;
+        if (RimCoopSession.HostEpoch != expectedEpoch)
+            return;
+
+        _snapshotGeneration = RimCoopSession.ClientConnection?.ActiveGeneration ?? 0;
+        _readyGeneration = _snapshotGeneration;
+        _loadedSnapshot = null;
+        ClientSyncApplier.RefreshMirrorTileTemperatures(0, Current.Game?.tickManager?.TicksGame ?? 0, forceClear: true);
+    }
+
+    internal static void NotifyClientResumeRejectedOnClient()
+    {
+        long epoch = RimCoopSession.HostEpoch;
+        string hostManifestHash = RimCoopSession.CurrentWelcomeManifestHash;
+        string localFp = RimCoopSession.CaptureLocalModManifest().FingerprintHex;
+        bool isAsymmetric = !string.IsNullOrEmpty(hostManifestHash) &&
+                            !string.Equals(hostManifestHash, localFp, StringComparison.OrdinalIgnoreCase);
+        if (epoch > 0)
+            MirrorCompatibilityRegistry.BeginClientSession(epoch, isAsymmetric);
+        else
+            MirrorCompatibilityRegistry.ClearClientState();
+        UI.MirrorPlaceholderRenderer.ClearAll();
+        Commands.MirrorPartialStateGuard.ResetClientState();
+        Commands.MirrorInteractionGuard.ResetClientState();
+        Commands.Task3Session.ResetClient();
+        MirrorSyncRuntime.ClientApplier.Reset();
+        ThingScribeSerializer.ResetSessionState();
+        ClientVisualTicker.Reset();
+        WorldEventSync.Reset();
     }
 
     private static void OnClientDisconnected(int generation)
     {
+        MirrorDesignatorGuard.Reset();
         ResetClientTransfer();
     }
 
@@ -567,19 +1092,22 @@ public static class MirrorWorldBootstrap
         }
         if (packet.Type == PacketType.WorldSnapshotBegin)
         {
-            _readyGeneration = 0;
+            SupersedePendingClientCatchup();
             MirrorSyncRuntime.ClientApplier.Reset();
             ClientVisualTicker.Reset();
+            WorldEventSync.Reset();
         }
         if (packet.Type is PacketType.WorldSnapshotBegin or PacketType.WorldSnapshotChunk or PacketType.WorldSnapshotEnd)
+        {
             Receiver.HandlePacket(packet.Type, packet.Payload);
+        }
     }
 
     internal static bool TryDeferWorldUpdate(IncomingPacket packet)
     {
         if (packet.Type == PacketType.DefCatalogSync)
         {
-            if (_isLoadingMirror || _loadedSnapshot.HasValue)
+            if (_isLoadingMirror || _queuedSnapshotToLoad != null || _loadedSnapshot.HasValue)
             {
                 if (DeferredDeltas.Count >= MaxDeferredPackets || packet.Payload.Length > MaxDeferredBytes - _deferredBytes)
                 {
@@ -596,7 +1124,7 @@ public static class MirrorWorldBootstrap
         if (IsMirrorWorldReady || !PacketDescriptor.ShouldDeferDuringSnapshotLoad(packet.Type))
             return false;
 
-        if (Receiver.IsReceiving || _isLoadingMirror || _loadedSnapshot.HasValue)
+        if (Receiver.IsReceiving || _isLoadingMirror || _queuedSnapshotToLoad != null || _loadedSnapshot.HasValue)
         {
             if (DeferredDeltas.Count >= MaxDeferredPackets || packet.Payload.Length > MaxDeferredBytes - _deferredBytes)
             {
@@ -611,30 +1139,143 @@ public static class MirrorWorldBootstrap
 
     private static void OnClientSnapshotCompleted(CompletedSnapshot snapshot)
     {
-        if (!RimStreamSession.IsMirrorClient || snapshot.HostEpoch != RimStreamSession.HostEpoch)
+        if (!RimCoopSession.IsMirrorClient || snapshot.HostEpoch != RimCoopSession.HostEpoch)
             return;
+        Task3Session.OnSnapshotCompleted(snapshot);
 
+        if (ShouldDeferNativeMirrorLoad(LongEventHandler.AnyEventNowOrWaiting, _isLoadingMirror))
+        {
+            _queuedSnapshotToLoad = snapshot;
+            Log.Message($"[RimCoop.Mirror] Deferring native mirror load for snapshot {snapshot.SnapshotId:N} until active LongEvent completes.");
+            return;
+        }
+
+        StartNativeMirrorLoad(snapshot);
+    }
+
+    internal static int DrainDeferredDefCatalogsBeforeSnapshotLoad(long snapshotHostEpoch)
+    {
+        int count = DeferredDeltas.Count;
+        if (count == 0) return 0;
+
+        int applied = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var pkt = DeferredDeltas.Dequeue();
+            if (pkt.Type == PacketType.DefCatalogSync)
+            {
+                _deferredBytes = Math.Max(0, _deferredBytes - pkt.Payload.Length);
+                if (DefCatalogCodec.TryDecode(pkt.Payload, out var catalog) &&
+                    catalog != null &&
+                    catalog.HostEpoch == snapshotHostEpoch)
+                {
+                    MirrorSurrogateDefRegistry.ApplyCatalog(catalog);
+                    applied++;
+                }
+            }
+            else
+            {
+                DeferredDeltas.Enqueue(pkt);
+            }
+        }
+        return applied;
+    }
+
+    internal readonly record struct LocalPlaySettingsVisualSnapshot(
+        bool ShowRoofOverlay,
+        bool ShowBeauty,
+        bool ShowRoomStats,
+        bool ShowTemperatureOverlay,
+        bool ShowZones,
+        bool ShowColonistBar,
+        bool ShowFertilityOverlay,
+        bool ShowTerrainAffordanceOverlay,
+        bool ShowPollutionOverlay,
+        bool ShowVacuumOverlay,
+        bool ShowLearningHelper,
+        bool LockNorthUp,
+        bool UsePlanetDayNightSystem,
+        bool ShowImportantExpandingIcons,
+        bool ShowBasesExpandingIcons,
+        bool ShowExpandingLandmarks,
+        bool ShowWorldFeatures);
+
+    private static LocalPlaySettingsVisualSnapshot? _preservedClientVisualPlaySettings;
+
+    internal static LocalPlaySettingsVisualSnapshot CaptureLocalVisualPlaySettings(PlaySettings ps) =>
+        new(
+            ps.showRoofOverlay,
+            ps.showBeauty,
+            ps.showRoomStats,
+            ps.showTemperatureOverlay,
+            ps.showZones,
+            ps.showColonistBar,
+            ps.showFertilityOverlay,
+            ps.showTerrainAffordanceOverlay,
+            ps.showPollutionOverlay,
+            ps.showVacuumOverlay,
+            ps.showLearningHelper,
+            ps.lockNorthUp,
+            ps.usePlanetDayNightSystem,
+            ps.showImportantExpandingIcons,
+            ps.showBasesExpandingIcons,
+            ps.showExpandingLandmarks,
+            ps.showWorldFeatures);
+
+    internal static void ApplyLocalVisualPlaySettings(PlaySettings ps, in LocalPlaySettingsVisualSnapshot snap)
+    {
+        ps.showRoofOverlay = snap.ShowRoofOverlay;
+        ps.showBeauty = snap.ShowBeauty;
+        ps.showRoomStats = snap.ShowRoomStats;
+        ps.showTemperatureOverlay = snap.ShowTemperatureOverlay;
+        ps.showZones = snap.ShowZones;
+        ps.showColonistBar = snap.ShowColonistBar;
+        ps.showFertilityOverlay = snap.ShowFertilityOverlay;
+        ps.showTerrainAffordanceOverlay = snap.ShowTerrainAffordanceOverlay;
+        ps.showPollutionOverlay = snap.ShowPollutionOverlay;
+        ps.showVacuumOverlay = snap.ShowVacuumOverlay;
+        ps.showLearningHelper = snap.ShowLearningHelper;
+        ps.lockNorthUp = snap.LockNorthUp;
+        ps.usePlanetDayNightSystem = snap.UsePlanetDayNightSystem;
+        ps.showImportantExpandingIcons = snap.ShowImportantExpandingIcons;
+        ps.showBasesExpandingIcons = snap.ShowBasesExpandingIcons;
+        ps.showExpandingLandmarks = snap.ShowExpandingLandmarks;
+        ps.showWorldFeatures = snap.ShowWorldFeatures;
+    }
+
+    private static void StartNativeMirrorLoad(CompletedSnapshot snapshot)
+    {
+        if (Current.Game?.playSettings is { } existingPs)
+            _preservedClientVisualPlaySettings = CaptureLocalVisualPlaySettings(existingPs);
         CleanupPendingTempFile();
+        DrainDeferredDefCatalogsBeforeSnapshotLoad(snapshot.HostEpoch);
         string token = $"{MirrorSaveTokenPrefix}{snapshot.SnapshotId:N}";
         string tempPath = Path.Combine(Path.GetTempPath(), $"{token}.rws");
         try
         {
             byte[] dataToLoad = snapshot.Data;
-            if (MirrorSurrogateDefRegistry.HasActiveCatalog)
+            if (MirrorSurrogateDefRegistry.HasActiveCatalog || MirrorCompatibilityRegistry.IsClientCompatibilityActive)
             {
-                dataToLoad = MirrorXmlSanitizer.SanitizeXmlBytes(
+                dataToLoad = MirrorXmlSanitizer.SanitizeXmlBytesWithReport(
                     snapshot.Data,
                     MirrorSurrogateDefRegistry.CreateSanitizerContext(),
-                    out var stats);
-                Log.Message($"[RimStream.Mirror] Sanitized snapshot XML ({snapshot.Data.Length:N0} -> {dataToLoad.Length:N0} B): grids={stats.GridsRemapped}, classesRewritten={stats.MissingClassesRewritten}, elemsRemoved={stats.MissingElementsRemoved}, nulled={stats.MissingStandaloneNulled}, dictPruned={stats.DictEntriesPruned}, listPruned={stats.UnsafeListItemsPruned}, partsPruned={stats.BodyPartsPruned}, layersPruned={stats.PlanetLayersPruned}.");
+                    out var sanitizeReport);
+                var stats = sanitizeReport.Stats;
+                MirrorCompatibilityRegistry.StageClientSnapshotReport(snapshot.HostEpoch, snapshot.SnapshotId, sanitizeReport);
+                Log.Message($"[RimCoop.Mirror] Sanitized snapshot XML ({snapshot.Data.Length:N0} -> {dataToLoad.Length:N0} B): grids={stats.GridsRemapped}, classesRewritten={stats.MissingClassesRewritten}, elemsRemoved={stats.MissingElementsRemoved}, nulled={stats.MissingStandaloneNulled}, dictPruned={stats.DictEntriesPruned}, listPruned={stats.UnsafeListItemsPruned}, partsPruned={stats.BodyPartsPruned}, layersPruned={stats.PlanetLayersPruned}, records={sanitizeReport.Records.Count}, markers={sanitizeReport.RemovedMarkers.Count}.");
             }
             File.WriteAllBytes(tempPath, dataToLoad);
-            _pendingSaveToken = token;
-            _pendingTempFile = tempPath;
+            lock (LoadTokenLock)
+            {
+                _pendingSaveToken = token;
+                _pendingTempFile = tempPath;
+                ActiveLoadTokenPaths[token] = tempPath;
+            }
             _loadedSnapshot = new SnapshotEndPayload(snapshot.HostEpoch, snapshot.SnapshotId, snapshot.HostTick, snapshot.Sha256);
+            MirrorDesignatorGuard.Reset();
             _isLoadingMirror = true;
 
-            Log.Message($"[RimStream.Mirror] Verified snapshot {snapshot.SnapshotId:N} ({dataToLoad.Length:N0} B, tick={snapshot.HostTick}); loading native mirror Game.");
+            Log.Message($"[RimCoop.Mirror] Verified snapshot {snapshot.SnapshotId:N} ({dataToLoad.Length:N0} B, tick={snapshot.HostTick}); loading native mirror Game.");
             GameDataSaveLoader.LoadGame(token);
         }
         catch (Exception ex)
@@ -645,36 +1286,98 @@ public static class MirrorWorldBootstrap
         }
     }
 
+    internal static bool NotifyMirrorLoadStartingFinalizeInit(Game? loadingGame)
+    {
+        if (!_isLoadingMirror || _pendingSaveToken == null || _resolvedLoadToken != _pendingSaveToken)
+            return false;
+        if (loadingGame != null && ReferenceEquals(loadingGame, Current.Game))
+        {
+            _activeMirrorGame = new System.WeakReference<Game>(loadingGame);
+            return true;
+        }
+        return false;
+    }
+
     internal static void NotifyMirrorLoadFinished(Game? loadedGame)
     {
-        if (!_isLoadingMirror || _pendingSaveToken == null || _resolvedLoadToken != _pendingSaveToken ||
-            loadedGame == null || !ReferenceEquals(loadedGame, Current.Game) || !_loadedSnapshot.HasValue)
+        if (!_isLoadingMirror || _pendingSaveToken == null || _resolvedLoadToken != _pendingSaveToken)
             return;
 
-        _activeMirrorGame = new System.WeakReference<Game>(loadedGame);
+        if (loadedGame != null && ReferenceEquals(loadedGame, Current.Game))
+        {
+            _activeMirrorGame = new System.WeakReference<Game>(loadedGame);
+            if (_preservedClientVisualPlaySettings is { } savedVisuals && loadedGame.playSettings is { } loadedPs)
+                ApplyLocalVisualPlaySettings(loadedPs, savedVisuals);
+            if (_loadedSnapshot is { } snapMeta)
+            {
+                Commands.Task3Session.BindSnapshotScopeForTest(snapMeta.HostEpoch, snapMeta.SnapshotId, snapMeta.HostTick);
+                if (MirrorCompatibilityRegistry.TryCommitStagedSnapshotReport(snapMeta.HostEpoch, snapMeta.SnapshotId, out var committedSeeds))
+                {
+                    int defaultMapId = loadedGame.CurrentMap?.uniqueID
+                        ?? (loadedGame.Maps is { Count: > 0 } maps && maps[0] != null ? maps[0].uniqueID : 0);
+                    UI.MirrorPlaceholderRenderer.CommitRemovedSeeds(
+                        defaultMapId,
+                        committedSeeds,
+                        static (mId, tId) => Core.EntityLookup.FindMap(mId) is { } m && Core.EntityLookup.FindThingOnMap(m, tId) is { Spawned: true });
+                }
+            }
+            TolerantMirrorScribePatches.TryEmitOneTimeCompatJoinSummary();
+        }
+        _preservedClientVisualPlaySettings = null;
 
         _isLoadingMirror = false;
         CleanupPendingTempFile();
     }
 
+    internal static void SupersedePendingClientCatchup()
+    {
+        _readyGeneration = 0;
+        _loadedSnapshot = null;
+        _queuedSnapshotToLoad = null;
+        if (DeferredDeltas.Count == 0)
+        {
+            _deferredBytes = 0;
+            return;
+        }
+
+        // Discard world-delta packets queued for the superseded snapshot/topology, while preserving
+        // any DefCatalogSync already delivered ahead of the incoming WorldSnapshotBegin.
+        int count = DeferredDeltas.Count;
+        int retainedBytes = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var pending = DeferredDeltas.Dequeue();
+            if (pending.Type == PacketType.DefCatalogSync)
+            {
+                DeferredDeltas.Enqueue(pending);
+                retainedBytes += pending.Payload.Length;
+            }
+        }
+        _deferredBytes = retainedBytes;
+    }
+
     private static void FinishClientCatchup(SnapshotEndPayload snapshot)
     {
-        if (_isLoadingMirror || LongEventHandler.AnyEventNowOrWaiting || Current.ProgramState != ProgramState.Playing) return;
-        if (!IsCurrentGameMirror || !RimStreamSession.IsClientAuthenticated ||
-            _snapshotGeneration != RimStreamSession.ClientConnection?.ActiveGeneration || snapshot.HostEpoch != RimStreamSession.HostEpoch)
+        if (ShouldHoldClientCatchup(_isLoadingMirror, LongEventHandler.AnyEventNowOrWaiting, Receiver.IsReceiving, _queuedSnapshotToLoad != null)
+            || Current.ProgramState != ProgramState.Playing)
+            return;
+        if (!IsCurrentGameMirror || !RimCoopSession.IsClientAuthenticated ||
+            _snapshotGeneration != RimCoopSession.ClientConnection?.ActiveGeneration || snapshot.HostEpoch != RimCoopSession.HostEpoch)
         {
             ResetClientTransfer();
             return;
         }
 
         int budget = 128;
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         IsReplayingDeferredUpdates = true;
         try
         {
             while (budget-- > 0 && DeferredDeltas.TryDequeue(out var packet))
             {
                 _deferredBytes -= packet.Payload.Length;
-                RimStreamSession.ReplayWorldUpdate(packet);
+                RimCoopSession.ReplayWorldUpdate(packet);
+                if (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 3) break;
             }
         }
         finally
@@ -683,20 +1386,38 @@ public static class MirrorWorldBootstrap
         }
         if (DeferredDeltas.Count > 0) return;
 
-        if (!RimStreamSession.TrySendToHost(PacketType.WorldSnapshotReady, SnapshotProtocol.EncodeEnd(snapshot)))
+        if (!RimCoopSession.TrySendToHost(PacketType.WorldSnapshotReady, SnapshotProtocol.EncodeEnd(snapshot)))
         {
             RetrySnapshot("Could not acknowledge snapshot.");
             return;
         }
         _readyGeneration = _snapshotGeneration;
         _loadedSnapshot = null;
+        var readyMaps = Current.Game?.Maps;
+        int singleMapId = readyMaps is { Count: 1 } && readyMaps[0] != null && !readyMaps[0].Disposed
+            ? readyMaps[0].uniqueID
+            : -1;
+        ShortDisconnectReplayService.Shared.RecordClientBaselineFromSnapshot(
+            RimCoopSession.ServerId,
+            snapshot.HostEpoch,
+            ShortDisconnectReplayService.Shared.ClientWorldRevision,
+            snapshot.SnapshotId,
+            singleMapId,
+            mapTopologyGen: 1,
+            baselineStateSeq: ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq);
+        ClientSyncApplier.RefreshMirrorTileTemperatures(0, Current.Game?.tickManager?.TicksGame ?? 0, forceClear: true);
+        if (readyMaps != null)
+        {
+            for (int m = 0; m < readyMaps.Count; m++)
+                ClientVisualTicker.StepPawnRecentMemories(readyMaps[m]?.mapPawns?.AllHumanlikeSpawned);
+        }
     }
 
     private static void RetrySnapshot(string reason)
     {
-        Log.Warning($"[RimStream.Mirror] Retrying snapshot: {reason}");
+        Log.Warning($"[RimCoop.Mirror] Retrying snapshot: {reason}");
         ResetClientTransfer();
-        RimStreamSession.ClientConnection?.Reconnect();
+        RimCoopSession.ClientConnection?.Reconnect();
     }
 
     private static void ResetClientTransfer()
@@ -705,26 +1426,71 @@ public static class MirrorWorldBootstrap
         _readyGeneration = 0;
         _snapshotGeneration = 0;
         _loadedSnapshot = null;
+        _queuedSnapshotToLoad = null;
         DeferredDeltas.Clear();
         _deferredBytes = 0;
         _isLoadingMirror = false;
-        CleanupPendingTempFile();
+        CleanupPendingTempFile(deferIfLongEventActive: true);
     }
 
     internal static void ClearMirrorGameBinding()
     {
         _activeMirrorGame = null;
+        _preservedClientVisualPlaySettings = null;
+        RimCoopSession.ClearPreservedClientResumeState();
+        ShortDisconnectReplayService.Shared.ClearClientState();
         MirrorSurrogateDefRegistry.ClearAll();
+        MirrorCompatibilityRegistry.ClearClientState();
+        UI.MirrorPlaceholderRenderer.ClearAll();
+        Commands.MirrorPartialStateGuard.ResetClientState();
+        Commands.MirrorInteractionGuard.ResetClientState();
+        Commands.Task3Session.ResetClient();
+        ResetGravshipCutsceneState();
     }
 
-    private static void CleanupPendingTempFile()
+    private static void CleanupPendingTempFile(bool deferIfLongEventActive = false)
     {
         _resolvedLoadToken = null;
-        _pendingSaveToken = null;
-        if (_pendingTempFile != null)
+        string? oldToken;
+        string? oldFile;
+        bool defer = deferIfLongEventActive && LongEventHandler.AnyEventNowOrWaiting;
+        lock (LoadTokenLock)
         {
-            TryDeleteFile(_pendingTempFile);
+            oldToken = _pendingSaveToken;
+            oldFile = _pendingTempFile;
+            _pendingSaveToken = null;
             _pendingTempFile = null;
+            if (!defer && !string.IsNullOrEmpty(oldToken))
+                ActiveLoadTokenPaths.Remove(oldToken);
+        }
+        if (oldFile != null)
+        {
+            if (defer)
+                DeferredTempFilesToDelete.Add(oldFile);
+            else
+                TryDeleteFile(oldFile);
+        }
+    }
+
+    private static void DrainDeferredTempFiles()
+    {
+        if (DeferredTempFilesToDelete.Count == 0)
+            return;
+        for (int i = 0; i < DeferredTempFilesToDelete.Count; i++)
+            TryDeleteFile(DeferredTempFilesToDelete[i]);
+        DeferredTempFilesToDelete.Clear();
+        lock (LoadTokenLock)
+        {
+            if (_pendingSaveToken == null)
+                ActiveLoadTokenPaths.Clear();
+            else
+            {
+                string keep = _pendingSaveToken;
+                string? keepPath = _pendingTempFile;
+                ActiveLoadTokenPaths.Clear();
+                if (!string.IsNullOrEmpty(keepPath))
+                    ActiveLoadTokenPaths[keep] = keepPath;
+            }
         }
     }
 

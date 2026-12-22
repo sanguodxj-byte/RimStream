@@ -1,20 +1,21 @@
 {
-  "folder": "RimStream",
+  "folder": "RimCoop",
   "schema": 1,
   "files": [
-    "1.7/Assemblies/RimStream.deps.json",
-    "1.7/Assemblies/RimStream.dll",
-    "1.7/BridgeTools/RimStreamChecks.BridgeTools.dll",
+    "1.7/Assemblies/RimCoop.deps.json",
+    "1.7/Assemblies/RimCoop.dll",
+    "1.7/BridgeTools/RimCoopChecks.BridgeTools.dll",
     "About/About.xml",
     "About/Preview.png",
-    "Defs/KeyBindingDefs/RimStream_KeyBindings.xml",
-    "Languages/ChineseSimplified/DefInjected/KeyBindingCategoryDef/RimStream_KeyBindings.xml",
-    "Languages/ChineseSimplified/DefInjected/KeyBindingDef/RimStream_KeyBindings.xml",
-    "Languages/ChineseSimplified/Keyed/RimStream.xml",
-    "Languages/English/Keyed/RimStream.xml",
+    "About/PublishedFileId.txt",
+    "Defs/KeyBindingDefs/RimCoop_KeyBindings.xml",
+    "Languages/ChineseSimplified/DefInjected/KeyBindingCategoryDef/RimCoop_KeyBindings.xml",
+    "Languages/ChineseSimplified/DefInjected/KeyBindingDef/RimCoop_KeyBindings.xml",
+    "Languages/ChineseSimplified/Keyed/RimCoop.xml",
+    "Languages/English/Keyed/RimCoop.xml",
     "LoadFolders.xml"
   ],
-  "packageId": "sanguodxj.rimstream",
+  "packageId": "sanguodxj.rimcoop",
   "ignore": [
     "16",
     "Panda_Armed_Helicopter.html",
@@ -22,16 +23,9 @@
     "_Work"
   ],
   "retire": {
-    "1.7/Assemblies/RimStream.dll.1797168204.bak": "882199cad34aa1723908b952d2fcee1966a5d62bc42700f822376d9125c06b74",
-    "1.7/Assemblies/RimStream.dll.bak_20261214_054529": "2b04dbced223571b72563fec537e23f662d70dec8488658c55927271ff994760",
-    "1.7/Assemblies/RimStream.dll.old_1797174008": "65ea1b95c96a2d46f0b3bed0380f2a069abf1d1b772d4bb541ad63220b12d362",
-    "1.7/Assemblies/RimUiAutomation.BridgeTools.dll.bak_20261214_054612": "721cd257fa9252405d2a739d36d187cdec19ebd05c9e2985d9b8f2cdee34a4e6",
-    "1.7/Assemblies/RimStream.prev.dll": "0939ba3735c63a62190f49e66a4324571d6f74a3663e96ab0de88c83686973eb",
-    "1.7/Assemblies/RimUiAutomation.BridgeTools.dll.bak_1797196744": "524f1757c2fbcd8d30631400bd4aaf8a99bd464afcba2940dc137bc08d5b01b1",
-    "1.7/Assemblies/RimStream.pdb.old_1797174008": "8cc3a59a1a90dce3bd165fb29ee77a078694b601256a055361ba8450c6278be0",
-    "1.7/Assemblies/RimStream.prev2.dll": "7e00731203275ff9dea8d0f514b869cc365172e4ee55941de3998a76b7d66f17",
-    "1.7/Assemblies/RimStream.pdb": "c0f103b17bc30b90a96b9e71d3c1289d806ee0de8dac75e332d1d9bad6f18ddb",
-    "1.7/Assemblies/RimUiAutomation.BridgeTools.dll": "1e68db26ba9635230f670173e6059ee8673b7690c3e887231718b7c053a747d0"
+    "1.7/Assemblies/RimCoop.dll.bak_pre_draft_sync": "204bfcd2cd73e1cc6b31b460d9f44bcb5e4124743c457019c49ecc64caee33f7",
+    "1.7/Assemblies/RimCoop.dll.bak_pre_giddyup_fix": "84f6461afa43ff6238ad1cfc7dc739ab277c9bfbf2d83f78ddbb6185319fc6cd",
+    "1.7/Assemblies/RimCoop.dll.bak_pre_v4_perf_fix": "7210743396c28ff4a3020dfce54ee69d8972cdb4fbc09520650460b2407a2e60"
   },
   "review": [],
   "sourceRoots": [

@@ -1,4 +1,4 @@
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 /// <summary>
 /// Monotonic timed-buffer pose interpolator for Mirror Client pawns/vehicles.
@@ -17,6 +17,30 @@ public sealed class MirrorPawnInterpolator
     private sealed class PawnTrack
     {
         public int LastHostTick;
+        public double Interval, Jitter, Delay = DefaultInterpDelaySec;
+        public double LastRenderTime = double.NegativeInfinity;
+
+        public void ResetCadence()
+        {
+            Interval = Jitter = 0;
+            Delay = DefaultInterpDelaySec;
+        }
+
+        public void ObserveInterval(double gap)
+        {
+            // Idle pawns have no periodic deltas. Do not count their silence as network jitter.
+            if (gap > 0.25)
+            {
+                ResetCadence();
+                return;
+            }
+            if (gap < 0.010) return;
+            if (Interval == 0) Interval = gap;
+            Jitter += (Math.Abs(gap - Interval) - Jitter) * 0.2;
+            Interval += (gap - Interval) * 0.25;
+            double target = Math.Clamp(Interval + 0.010 + 1.5 * Jitter, DefaultInterpDelaySec, 0.175);
+            Delay += Math.Clamp(target - Delay, -0.004, 0.012);
+        }
         public readonly List<PoseSample> Samples = new(MaxSamplesPerPawn);
     }
 
@@ -56,6 +80,8 @@ public sealed class MirrorPawnInterpolator
         if (dx * dx + dz * dz > TeleportSnapDistanceSq)
         {
             samples.Clear();
+            track.ResetCadence();
+            track.LastRenderTime = double.NegativeInfinity;
             samples.Add(new PoseSample(nowSec, drawX, drawZ));
             track.LastHostTick = hostTick;
             snapped = true;
@@ -68,6 +94,7 @@ public sealed class MirrorPawnInterpolator
         }
         else
         {
+            if (dx != 0 || dz != 0) track.ObserveInterval(nowSec - last.TimeSec);
             if (samples.Count >= MaxSamplesPerPawn)
                 samples.RemoveAt(0);
             samples.Add(new PoseSample(nowSec, drawX, drawZ));
@@ -95,7 +122,10 @@ public sealed class MirrorPawnInterpolator
             return true;
         }
 
-        double renderTime = nowSec - Math.Max(0.0, InterpDelaySec);
+        // Preserve explicit fixed-delay overrides. Growing the buffer cannot rewind playback.
+        double delay = InterpDelaySec == DefaultInterpDelaySec ? track.Delay : Math.Max(0.0, InterpDelaySec);
+        double renderTime = Math.Max(nowSec - delay, track.LastRenderTime);
+        track.LastRenderTime = Math.Min(samples[^1].TimeSec, renderTime);
         if (renderTime <= samples[0].TimeSec)
         {
             x = samples[0].X;

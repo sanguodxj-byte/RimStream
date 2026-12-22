@@ -3,14 +3,14 @@ using System.Reflection;
 using System.Text;
 using System.Xml;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Minimal soft-reflection registration table for third-party systems that intentionally construct
@@ -23,13 +23,8 @@ public static class ModCompatRelayBridge
     private static bool _patched;
 
     // Cached Vehicle Framework reflection handles (resolved only if Vehicles.dll is loaded).
+    // ARCH-U23: VehicleTurret action targets now use UniversalActionRelay's generic ThingSubObject codec.
     private static Type? _vehiclePawnType;
-    private static Type? _compVehicleTurretsType;
-    private static PropertyInfo? _turretsListProp;
-    private static FieldInfo? _turretVehicleField;
-    private static FieldInfo? _turretKeyField;
-    private static MethodInfo? _turretSetTargetMethod;
-    private static MethodInfo? _turretSetAutoTargetMethod;
     private static MethodInfo? _vehicleFormingStartMethod;
     private static MethodInfo? _vehicleFormingStart7Method;
     private static MethodInfo? _vehicleExitMapCreateMethod;
@@ -67,12 +62,24 @@ public static class ModCompatRelayBridge
         if (_patched) return;
         _patched = true;
 
-        // 1. Universal data-layer hooks (CompColorable paint/dye tools, ARCH-U9 cargo dialogs, ARCH-U12 0MultiplayerAPI bridge)
-        UniversalTransferableRelay.ApplyAll(harmony);
-        MultiplayerApiShim.ApplyAll(harmony);
-        // 2. Thin soft-reflection declarations for parallel non-vanilla mod subsystems
         ApplyVehicleFrameworkBridge(harmony);
         ApplyGiantCreatureFrameworkBridge();
+        var mana = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "AManaOdyssey");
+        if (mana != null && !TargetVisualBridge.Register(new ManaTargetPreview(mana)))
+            Log.Warning("[RimCoop.ModCompat] Duplicate target preview provider or channel for AManaOdyssey.");
+        MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.Vfx.MapComponent_Vfx", type => new ManaVisualAdapter(type));
+        if (mana != null)
+        {
+            ManaInteractionBridge.Bind(mana);
+            MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.MapComponent_ManaCast", type =>
+            {
+                var adapter = new ManaPresentationAdapter(type);
+                adapter.BindControls();
+                return adapter;
+            });
+        }
+        MapVisualRegistry.Bind("IsekaiCreatures", "IsekaiCreatures.Vfx.IsekaiVfxRenderer", type => new BurstVisualAdapter(type, false));
+        MapVisualRegistry.Bind("IsekaiLeveling", "IsekaiLeveling.Effects.AuraPressureFxManager", type => new BurstVisualAdapter(type, true));
         ApplyNivarianStarryRoadBridge();
         ApplyCharacterStudioHotkeyBridge();
         ApplyFluffyWorkTabBridge();
@@ -90,7 +97,7 @@ public static class ModCompatRelayBridge
         if (tryCastSlot != null &&
             UniversalActionRelay.RegisterSelectedPawnSlotAction(tryCastSlot, injectHostTicksGameLastArg: true, mode: RelayMode.HostOnly))
         {
-            Log.Message("[RimStream.ModCompat] CharacterStudio selected-pawn hotkey slot relay activated.");
+            Log.Message("[RimCoop.ModCompat] CharacterStudio selected-pawn hotkey slot relay activated.");
         }
     }
 
@@ -100,20 +107,13 @@ public static class ModCompatRelayBridge
         var pawnExtType = GenTypes.GetTypeInAnyAssembly("WorkTab.Pawn_Extensions");
         if (pawnExtType == null) return;
 
-        var setPrioHour = AccessTools.Method(
-            pawnExtType,
-            "SetPriority",
-            new[] { typeof(Pawn), typeof(RimWorld.WorkGiverDef), typeof(int), typeof(int), typeof(bool) });
-        var setPrioList = AccessTools.Method(
-            pawnExtType,
-            "SetPriority",
-            new[] { typeof(Pawn), typeof(RimWorld.WorkGiverDef), typeof(int), typeof(List<int>) });
-
         int registered = 0;
-        if (setPrioHour != null && UniversalActionRelay.Register(setPrioHour, RelayMode.HostOnly)) registered++;
-        if (setPrioList != null && UniversalActionRelay.Register(setPrioList, RelayMode.HostOnly)) registered++;
+        if (UniversalActionRelay.TryRegisterHostOnly(pawnExtType, "SetPriority",
+            [typeof(Pawn), typeof(WorkGiverDef), typeof(int), typeof(int), typeof(bool)])) registered++;
+        if (UniversalActionRelay.TryRegisterHostOnly(pawnExtType, "SetPriority",
+            [typeof(Pawn), typeof(WorkGiverDef), typeof(int), typeof(List<int>)])) registered++;
         if (registered > 0)
-            Log.Message($"[RimStream.ModCompat] Fluffy WorkTab fine-grained priority relay activated ({registered} hooks).");
+            Log.Message($"[RimCoop.ModCompat] Fluffy WorkTab fine-grained priority relay activated ({registered} hooks).");
     }
     private static void ApplyNivarianStarryRoadBridge()
     {
@@ -125,29 +125,30 @@ public static class ModCompatRelayBridge
             "QueueDialogue",
             new[] { typeof(string), typeof(string), typeof(SoundDef), typeof(int) });
         if (method != null && UniversalActionRelay.Register(method, RelayMode.HostAndBroadcast))
-            Log.Message("[RimStream.ModCompat] NivarianStarryRoad dialogue subtitle relay activated.");
+            Log.Message("[RimCoop.ModCompat] NivarianStarryRoad dialogue subtitle relay activated.");
     }
 
     private static void ApplyGiantCreatureFrameworkBridge()
     {
+        RigPoseBridge.Register();
         int registered = 0;
         var cockpitType = GenTypes.GetTypeInAnyAssembly("GiantCreatureFramework.CompGiantCockpit");
         if (cockpitType != null)
         {
-            if (TryRegisterOptional(cockpitType, "EjectAll", new[] { typeof(bool) })) registered++;
-            if (TryRegisterOptional(cockpitType, "EjectSeat", new[] { typeof(int), typeof(bool) })) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(cockpitType, "EjectAll", new[] { typeof(bool) })) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(cockpitType, "EjectSeat", new[] { typeof(int), typeof(bool) })) registered++;
         }
 
         // ITab_GiantProvisions direct cargo/consumption actions (Dialog_LoadGiantProvisions is auto-covered by ARCH-U9)
         var provUtilType = GenTypes.GetTypeInAnyAssembly("GiantCreatureFramework.GiantCrewProvisionsUtility");
         if (provUtilType != null)
         {
-            if (TryRegisterOptional(provUtilType, "DropAllGiantCargoOnMap", new[] { typeof(Pawn) })) registered++;
-            if (TryRegisterOptional(provUtilType, "TryManualConsume", new[] { typeof(Pawn), typeof(Thing) })) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(provUtilType, "DropAllGiantCargoOnMap", new[] { typeof(Pawn) })) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(provUtilType, "TryManualConsume", new[] { typeof(Pawn), typeof(Thing) })) registered++;
         }
 
         if (registered > 0)
-            Log.Message($"[RimStream.ModCompat] GiantCreatureFramework soft relay bridge activated ({registered} hooks).");
+            Log.Message($"[RimCoop.ModCompat] GiantCreatureFramework soft relay bridge activated ({registered} hooks).");
     }
 
     private static void ApplyVehicleFrameworkBridge(Harmony harmony)
@@ -165,40 +166,23 @@ public static class ModCompatRelayBridge
         // 1. VehiclePawn embark / disembark / cargo actions (VehiclePawn inherits Pawn -> native Thing codec)
         if (vehiclePawnType != null)
         {
-            if (TryRegisterOptional(vehiclePawnType, "BoardPawn", new[] { typeof(Pawn) })) registered++;
-            if (TryRegisterOptional(vehiclePawnType, "DisembarkPawn", new[] { typeof(Pawn) })) registered++;
-            if (TryRegisterOptional(vehiclePawnType, "DisembarkAll", Type.EmptyTypes)) registered++;
-            if (TryRegisterOptional(vehiclePawnType, "DisembarkAllFromInventory", Type.EmptyTypes)) registered++;
-            if (TryRegisterOptional(vehiclePawnType, "AddOrTransfer", new[] { typeof(Thing), typeof(int) })) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(vehiclePawnType, "BoardPawn", new[] { typeof(Pawn) })) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(vehiclePawnType, "DisembarkPawn", new[] { typeof(Pawn) })) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(vehiclePawnType, "DisembarkAll", Type.EmptyTypes)) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(vehiclePawnType, "DisembarkAllFromInventory", Type.EmptyTypes)) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(vehiclePawnType, "AddOrTransfer", new[] { typeof(Thing), typeof(int) })) registered++;
         }
 
         // 2. CompVehicleTurrets deployment toggle (inherits ThingComp -> native ThingComp codec)
         if (compTurretsType != null)
         {
-            _compVehicleTurretsType = compTurretsType;
-            _turretsListProp = AccessTools.Property(compTurretsType, "Turrets");
-            if (TryRegisterOptional(compTurretsType, "ToggleDeployment", Type.EmptyTypes)) registered++;
+            if (UniversalActionRelay.TryRegisterHostOnly(compTurretsType, "ToggleDeployment", Type.EmptyTypes)) registered++;
         }
 
-        // 3. VehicleTurret targeting & auto-target toggle (via UniversalActionRelay customTargetEncoder/Resolver)
-        if (turretType != null && compTurretsType != null)
+        // 3. VehicleTurret targeting & auto-target toggle (ARCH-U23: generic ThingSubObject receiver resolution)
+        if (turretType != null)
         {
-            _turretVehicleField = AccessTools.Field(turretType, "vehicle");
-            _turretKeyField = AccessTools.Field(turretType, "key");
-            _turretSetTargetMethod = AccessTools.Method(turretType, "SetTarget", new[] { typeof(LocalTargetInfo) });
-            _turretSetAutoTargetMethod = AccessTools.PropertySetter(turretType, "AutoTarget");
-
-            if (_turretSetTargetMethod != null && _turretVehicleField != null && _turretKeyField != null &&
-                UniversalActionRelay.Register(_turretSetTargetMethod, RelayMode.HostOnly, EncodeVehicleTurretTarget, ResolveVehicleTurretTarget))
-            {
-                registered++;
-            }
-
-            if (_turretSetAutoTargetMethod != null && _turretVehicleField != null && _turretKeyField != null &&
-                UniversalActionRelay.Register(_turretSetAutoTargetMethod, RelayMode.HostOnly, EncodeVehicleTurretTarget, ResolveVehicleTurretTarget))
-            {
-                registered++;
-            }
+            registered += BindTurretSubObjectMethods(turretType);
         }
 
         // 4. MOD-03: VehicleCaravan formation, map exit & world pathing (Vehicles.World.*)
@@ -341,68 +325,24 @@ public static class ModCompatRelayBridge
         }
 
         if (registered > 0)
-            Log.Message($"[RimStream.ModCompat] Vehicle Framework soft relay bridge activated ({registered} hooks).");
+            Log.Message($"[RimCoop.ModCompat] Vehicle Framework soft relay bridge activated ({registered} hooks).");
     }
 
-    private static bool TryRegisterOptional(Type type, string methodName, Type[] paramTypes)
+    internal static int BindTurretSubObjectMethods(Type turretType)
     {
-        var method = AccessTools.Method(type, methodName, paramTypes);
-        if (method == null) return false;
-        return UniversalActionRelay.Register(method, RelayMode.HostOnly);
-    }
+        if (!UniversalActionRelay.IsThingSubObjectCandidateType(turretType))
+            return 0;
 
-    private static RelayArgValue EncodeVehicleTurretTarget(object? turretObj)
-    {
-        if (turretObj == null) return RelayArgValue.NullValue;
-        var vehicle = _turretVehicleField?.GetValue(turretObj) as Thing;
-        var key = _turretKeyField?.GetValue(turretObj) as string;
-        if (vehicle == null || string.IsNullOrEmpty(key)) return RelayArgValue.NullValue;
-        return RelayArgValue.FromString($"{vehicle.MapHeld?.uniqueID ?? -1}|{vehicle.thingIDNumber}|{key}");
-    }
+        int count = 0;
+        var setTarget = AccessTools.Method(turretType, "SetTarget", [typeof(LocalTargetInfo)]);
+        if (setTarget != null && UniversalActionRelay.Register(setTarget, RelayMode.HostOnly))
+            count++;
 
-    private static object? ResolveVehicleTurretTarget(RelayArgValue val)
-    {
-        if (val.Kind != RelayArgKind.String || string.IsNullOrEmpty(val.StrA)) return null;
-        int sep1 = val.StrA.IndexOf('|');
-        if (sep1 <= 0) return null;
-        int sep2 = val.StrA.IndexOf('|', sep1 + 1);
-        if (sep2 <= sep1 + 1) return null;
-        if (!int.TryParse(val.StrA.AsSpan(0, sep1), out int mapId) ||
-            !int.TryParse(val.StrA.AsSpan(sep1 + 1, sep2 - sep1 - 1), out int thingId))
-            return null;
+        var setAutoTarget = AccessTools.PropertySetter(turretType, "AutoTarget");
+        if (setAutoTarget != null && UniversalActionRelay.Register(setAutoTarget, RelayMode.HostOnly))
+            count++;
 
-        string turretKey = val.StrA.Substring(sep2 + 1);
-        var map = EntityLookup.FindMap(mapId);
-        var vehicle = map != null ? EntityLookup.FindThingOnMap(map, thingId) : EntityLookup.FindThingOrWorldPawn(mapId, thingId);
-        return vehicle != null ? FindVehicleTurret(vehicle, turretKey) : null;
-    }
-
-    private static object? FindVehicleTurret(Thing vehicle, string turretKey)
-    {
-        if (vehicle is not ThingWithComps twc || _compVehicleTurretsType == null || _turretsListProp == null || _turretKeyField == null)
-            return null;
-
-        ThingComp? comp = null;
-        var comps = twc.AllComps;
-        for (int i = 0; i < comps.Count; i++)
-        {
-            if (_compVehicleTurretsType.IsInstanceOfType(comps[i]))
-            {
-                comp = comps[i];
-                break;
-            }
-        }
-        if (comp == null) return null;
-
-        if (_turretsListProp.GetValue(comp) is not IEnumerable turrets)
-            return null;
-
-        foreach (var turret in turrets)
-        {
-            if (turret != null && string.Equals(_turretKeyField.GetValue(turret) as string, turretKey, StringComparison.Ordinal))
-                return turret;
-        }
-        return null;
+        return count;
     }
 
     internal static bool HasVehiclePawn(IReadOnlyList<Pawn> pawns)
@@ -425,8 +365,9 @@ public static class ModCompatRelayBridge
             if (formation != null)
                 _formationRecacheMethod?.Invoke(formation, null);
         }
-        catch
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ModCompatRelayBridge.Catch1", ex);
         }
     }
 
@@ -463,8 +404,9 @@ public static class ModCompatRelayBridge
             }
             return sb.ToString();
         }
-        catch
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ModCompatRelayBridge.Catch2", ex);
             return string.Empty;
         }
     }
@@ -496,7 +438,7 @@ public static class ModCompatRelayBridge
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.ModCompat] VehicleCaravanFormingUtility.StartFormingCaravan failed: {ex.Message}");
+            Log.Warning($"[RimCoop.ModCompat] VehicleCaravanFormingUtility.StartFormingCaravan failed: {ex.Message}");
             return false;
         }
         finally
@@ -534,7 +476,7 @@ public static class ModCompatRelayBridge
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.ModCompat] CaravanHelper.ExitMapAndCreateVehicleCaravan failed: {ex.Message}");
+            Log.Warning($"[RimCoop.ModCompat] CaravanHelper.ExitMapAndCreateVehicleCaravan failed: {ex.Message}");
             return false;
         }
         finally
@@ -640,8 +582,9 @@ public static class ModCompatRelayBridge
             if (seatsObj != null)
                 _clearAssignmentsMethod?.Invoke(seatsObj, null);
         }
-        catch
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ModCompatRelayBridge.Catch3", ex);
         }
     }
 
@@ -687,8 +630,9 @@ public static class ModCompatRelayBridge
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ModCompatRelayBridge.Catch4", ex);
         }
 
         PlanetTile vanillaExit = CaravanExitMapUtility.RandomBestExitTileFrom(map);
@@ -744,8 +688,9 @@ public static class ModCompatRelayBridge
                     return dlg;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ModCompatRelayBridge.Catch5", ex);
         }
         return Find.WindowStack?.WindowOfType<Dialog_FormCaravan>();
     }
@@ -789,28 +734,64 @@ public static class ModCompatRelayBridge
             IntVec3.Invalid);
     }
 
-    private static bool TryRouteCustomPath(object? tracker, object?[]? args)
+    private static bool TryResolveCustomCaravanPather(Caravan? caravan, out object? customPather, out MethodInfo? startPathMethod)
     {
-        if (tracker is not Caravan_PathFollower || _vehicleCaravanPatherField == null || _vehiclePatherStartPathMethod == null ||
+        customPather = null;
+        startPathMethod = null;
+        if (caravan == null) return false;
+
+        if (_vehicleCaravanPatherField != null && _vehiclePatherStartPathMethod != null &&
+            _vehicleCaravanPatherField.DeclaringType?.IsInstanceOfType(caravan) == true)
+        {
+            customPather = _vehicleCaravanPatherField.GetValue(caravan);
+            startPathMethod = _vehiclePatherStartPathMethod;
+            return customPather != null;
+        }
+
+        // Generic hierarchy fallback for any derived non-core Caravan holding a custom path follower with StartPath(4).
+        var caravanType = caravan.GetType();
+        if (!ThingScribeSerializer.IsNonCoreModType(caravanType))
+            return false;
+
+        for (Type? cur = caravanType; cur != null && cur != typeof(Caravan) && cur != typeof(object); cur = cur.BaseType)
+        {
+            var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                var ft = fields[i].FieldType;
+                if (ft == typeof(Caravan_PathFollower) || ft.IsValueType || !ThingScribeSerializer.IsNonCoreModType(ft))
+                    continue;
+                var candidateStart = AccessTools.Method(ft, "StartPath", [typeof(PlanetTile), typeof(CaravanArrivalAction), typeof(bool), typeof(bool)]);
+                if (candidateStart == null) continue;
+                customPather = fields[i].GetValue(caravan);
+                if (customPather != null)
+                {
+                    startPathMethod = candidateStart;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    internal static bool TryRouteCustomPath(object? tracker, object?[]? args)
+    {
+        if (tracker is not Caravan_PathFollower ||
             VanillaCaravanPatherCaravanField?.GetValue(tracker) is not Caravan caravan ||
-            !_vehicleCaravanPatherField.DeclaringType!.IsInstanceOfType(caravan) ||
-            _vehicleCaravanPatherField.GetValue(caravan) is not { } custom) return false;
-        _vehiclePatherStartPathMethod.Invoke(custom, args);
+            !TryResolveCustomCaravanPather(caravan, out var custom, out var startPath))
+        {
+            return false;
+        }
+        startPath!.Invoke(custom, args);
         return true;
     }
 
     internal static bool TryStartCustomCaravanPath(Caravan? caravan, PlanetTile destTile)
     {
-        if (caravan == null || !destTile.Valid || _vehicleCaravanPatherField == null || _vehiclePatherStartPathMethod == null)
-            return false;
-        if (!_vehicleCaravanPatherField.DeclaringType!.IsInstanceOfType(caravan))
+        if (caravan == null || !destTile.Valid || !TryResolveCustomCaravanPather(caravan, out var vp, out var startPath))
             return false;
 
-        object? vp = _vehicleCaravanPatherField.GetValue(caravan);
-        if (vp == null)
-            return false;
-
-        _vehiclePatherStartPathMethod.Invoke(vp, new object?[] { destTile, null, true, true });
+        startPath!.Invoke(vp, [destTile, null, true, true]);
         return true;
     }
 }

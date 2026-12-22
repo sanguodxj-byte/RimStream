@@ -1,4 +1,4 @@
-namespace RimStream.Gameplay;
+namespace RimCoop.Gameplay;
 
 public abstract record ColonyOrder(int MapId, int X, int Z)
 {

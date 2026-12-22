@@ -10,10 +10,12 @@
 
   <ItemGroup>
     <Compile Include="..\..\Source\Net\PacketType.cs" Link="Net\PacketType.cs" />
+    <Compile Include="..\..\Source\Net\PlaceholderMarkerProtocol.cs" Link="Net\PlaceholderMarkerProtocol.cs" />
     <Compile Include="..\..\Source\Mirror\SnapshotProtocol.cs" Link="Mirror\SnapshotProtocol.cs" />
     <Compile Include="..\..\Source\Mirror\SnapshotTransfer.cs" Link="Mirror\SnapshotTransfer.cs" />
     <Compile Include="..\..\Source\Mirror\DefCatalogProtocol.cs" Link="Mirror\DefCatalogProtocol.cs" />
     <Compile Include="..\..\Source\Mirror\MirrorXmlSanitizer.cs" Link="Mirror\MirrorXmlSanitizer.cs" />
+    <Compile Include="..\..\Source\Mirror\MirrorCompatibilityRegistry.cs" Link="Mirror\MirrorCompatibilityRegistry.cs" />
   </ItemGroup>
 
 </Project>

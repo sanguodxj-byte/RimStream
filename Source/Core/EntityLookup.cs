@@ -2,7 +2,7 @@ using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Core;
+namespace RimCoop.Core;
 
 /// <summary>
 /// Centralized runtime entity lookup and selection capture helpers shared across
@@ -38,6 +38,50 @@ public static class EntityLookup
         return null;
     }
 
+    // Index only dense batches, retaining no game references between pumps.
+    // Slot validation tolerates swap-removal, transfers and same-ID replacement.
+    [ThreadStatic] private static LookupBatch? batch;
+    internal sealed class LookupBatch : IDisposable
+    {
+        private readonly Dictionary<int, int> slots = new();
+        private List<Thing>? source;
+        private int queries;
+        internal int Depth;
+
+        internal Thing? Lookup(List<Thing> all, int id)
+        {
+            if (!ReferenceEquals(source, all))
+            {
+                source = all;
+                queries = 0;
+                slots.Clear();
+            }
+            if (++queries == 6)
+            {
+                slots.EnsureCapacity(all.Count);
+                for (int i = 0; i < all.Count; i++)
+                    if (all[i] is { thingIDNumber: >= 0 } thing) slots.TryAdd(thing.thingIDNumber, i);
+            }
+            if (queries < 6 || !slots.TryGetValue(id, out int pos) || (uint)pos >= (uint)all.Count) return null;
+            var candidate = all[pos];
+            return candidate?.thingIDNumber == id ? candidate : null;
+        }
+
+        public void Dispose()
+        {
+            if (--Depth != 0) return;
+            source = null;
+            slots.Clear();
+        }
+    }
+
+    internal static LookupBatch BeginBatch()
+    {
+        var current = batch ??= new();
+        current.Depth++;
+        return current;
+    }
+
     public static Thing? FindThingOnMap(Map? map, int thingId)
     {
         if (map == null || thingId < 0) return null;
@@ -45,9 +89,11 @@ public static class EntityLookup
         var all = map.listerThings?.AllThings;
         if (all != null)
         {
+            if (all.Count >= 512 && batch is { Depth: > 0 } scope &&
+                scope.Lookup(all, thingId) is { } cached) return cached;
             for (int i = 0; i < all.Count; i++)
             {
-                if (all[i].thingIDNumber == thingId)
+                if (all[i]?.thingIDNumber == thingId)
                     return all[i];
             }
         }
@@ -123,6 +169,68 @@ public static class EntityLookup
             }
         }
 
+        var caravans = Current.Game?.World?.worldObjects?.Caravans;
+        if (caravans != null)
+        {
+            for (int i = 0; i < caravans.Count; i++)
+            {
+                var cp = caravans[i]?.PawnsListForReading;
+                if (cp == null) continue;
+                for (int j = 0; j < cp.Count; j++)
+                {
+                    if (cp[j] != null && cp[j].thingIDNumber == pawnId)
+                        return cp[j];
+                }
+            }
+        }
+
+        if (Current.Game?.Gravship is { } activeGravship &&
+            FindPawnOnGravship(activeGravship, pawnId) is { } onActiveGravship)
+        {
+            return onActiveGravship;
+        }
+
+        var allWorldObjects = Current.Game?.World?.worldObjects?.AllWorldObjects;
+        if (allWorldObjects != null)
+        {
+            List<Thing>? tmpTransporterThings = null;
+            for (int i = 0; i < allWorldObjects.Count; i++)
+            {
+                var wo = allWorldObjects[i];
+                if (wo is Gravship gs && !ReferenceEquals(gs, Current.Game?.Gravship))
+                {
+                    if (FindPawnOnGravship(gs, pawnId) is { } onWoGravship)
+                        return onWoGravship;
+                }
+                else if (wo is TravellingTransporters tt)
+                {
+                    tmpTransporterThings ??= new List<Thing>(16);
+                    tmpTransporterThings.Clear();
+                    ThingOwnerUtility.GetAllThingsRecursively(tt, tmpTransporterThings);
+                    for (int j = 0; j < tmpTransporterThings.Count; j++)
+                    {
+                        if (tmpTransporterThings[j] is Pawn tp && tp.thingIDNumber == pawnId)
+                            return tp;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static readonly System.Reflection.FieldInfo? GravshipPawnsDictField =
+        typeof(Gravship).GetField("pawns", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+    private static Pawn? FindPawnOnGravship(Gravship gs, int pawnId)
+    {
+        if (GravshipPawnsDictField?.GetValue(gs) == null)
+            return null;
+        foreach (var p in gs.Pawns)
+        {
+            if (p != null && p.thingIDNumber == pawnId)
+                return p;
+        }
         return null;
     }
 
@@ -142,13 +250,25 @@ public static class EntityLookup
     // A held reference has a separate scope, including the carrier and intermediate holders.
     internal static bool TryDescribeHeldThing(Thing item, out Map map, out int rootId, out string path)
     {
+        if (item == null || item.Spawned || item.Destroyed || item.thingIDNumber < 0 || item.ParentHolder == null)
+        {
+            rootId = -1;
+            map = null!;
+            path = "";
+            return false;
+        }
+        return TryDescribeHolderOrigin(item, item.ParentHolder, out map, out rootId, out path);
+    }
+
+    internal static bool TryDescribeHolderOrigin(Thing item, IThingHolder? directHolder, out Map map, out int rootId, out string path)
+    {
         rootId = -1;
         map = null!;
         path = "";
-        if (item.Spawned || item.Destroyed || item.thingIDNumber < 0 || item.ParentHolder == null)
+        if (item == null || item.Destroyed || item.thingIDNumber < 0 || directHolder == null)
             return false;
         var signature = new System.Text.StringBuilder(item.def?.defName);
-        IThingHolder? holder = item.ParentHolder;
+        IThingHolder? holder = directHolder;
         for (int depth = 0; holder != null && depth < 64; depth++, holder = holder.ParentHolder)
         {
             if (holder is Map rootMap) { map = rootMap; break; }
@@ -177,6 +297,77 @@ public static class EntityLookup
         path = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(signature.ToString())));
         return true;
+    }
+
+    internal static Thing? FindAnyHeldThingOnMap(Map? map, int itemId, string? expectedDefName = null)
+    {
+        if (map == null || itemId < 0) return null;
+        var queue = new Queue<IThingHolder>();
+        var seen = new HashSet<IThingHolder>(ReferenceEqualityComparer.Instance);
+        void Add(IThingHolder? holder)
+        {
+            if (holder != null && seen.Add(holder)) queue.Enqueue(holder);
+        }
+        void AddOwners(Thing thing)
+        {
+            Add(thing as IThingHolder);
+            if (thing is ThingWithComps twc && twc.AllComps != null)
+                foreach (var comp in twc.AllComps) Add(comp as IThingHolder);
+        }
+
+        var all = map.listerThings?.AllThings;
+        if (all != null)
+        {
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i] != null) AddOwners(all[i]);
+            }
+        }
+        Add(map);
+
+        Thing? found = null;
+        var children = new List<IThingHolder>();
+        while (queue.TryDequeue(out var holder))
+        {
+            if (seen.Count > 4096) return null;
+            children.Clear();
+            ThingOwner? contents = null;
+            try
+            {
+                contents = holder.GetDirectlyHeldThings();
+            }
+            catch
+            {
+                // Isolate misbehaving third-party IThingHolder implementations.
+            }
+
+            if (contents != null)
+            {
+                for (int i = 0; i < contents.Count; i++)
+                {
+                    var t = contents[i];
+                    if (t == null) continue;
+                    if (t.thingIDNumber == itemId &&
+                        (string.IsNullOrEmpty(expectedDefName) || string.Equals(t.def?.defName, expectedDefName, StringComparison.Ordinal)))
+                    {
+                        if (found != null && !ReferenceEquals(found, t)) return null;
+                        found = t;
+                    }
+                    AddOwners(t);
+                }
+            }
+
+            try
+            {
+                holder.GetChildHolders(children);
+            }
+            catch
+            {
+                continue;
+            }
+            foreach (var child in children) Add(child);
+        }
+        return found;
     }
 
     internal static Thing? FindHeldThing(int mapId, int itemId, int rootId, string path)

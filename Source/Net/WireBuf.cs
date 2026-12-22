@@ -1,10 +1,10 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 /// <summary>
-/// Pure-.NET bounded binary wire read/write primitives for RimStream codecs.
+/// Pure-.NET bounded binary wire read/write primitives for RimCoop codecs.
 /// Zero Verse/Unity dependency so offline suites (NetChecks, MirrorChecks, SyncChecks, CommandChecks)
 /// share exact bounds validation.
 /// </summary>

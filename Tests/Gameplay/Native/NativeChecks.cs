@@ -1,5 +1,5 @@
 using System.Runtime.CompilerServices;
-using RimStream.Gameplay;
+using RimCoop.Gameplay;
 using RimWorld;
 using UnityEngine;
 using Verse;

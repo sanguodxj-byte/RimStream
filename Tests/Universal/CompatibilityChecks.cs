@@ -1,7 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using RimStream.Commands;
-using RimStream.Sync;
+using RimCoop.Commands;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
@@ -144,7 +144,7 @@ internal static class CompatibilityChecks
         pawn.health.summaryHealth = new SummaryHealthHandler(pawn);
         pawn.health.hediffSet = new HediffSet(pawn);
         map.listerThings.AllThings.Add(pawn);
-        var def = new HediffDef { defName = "RimStream_ProbeDistinctHediffs", hediffClass = typeof(ProbeHediff) };
+        var def = new HediffDef { defName = "RimCoop_ProbeDistinctHediffs", hediffClass = typeof(ProbeHediff) };
         DefDatabase<HediffDef>.Add(def);
         if (DefDatabase<PawnCapacityDef>.DefCount == 0) DefDatabase<PawnCapacityDef>.Add(new PawnCapacityDef { defName = "ProbeCapacity" });
         var a = new ProbeHediff { def = def, pawn = pawn, loadID = 701, marker = 11 };
@@ -163,10 +163,10 @@ internal static class CompatibilityChecks
         Apply(msg);
         Check(list.Count == 2 && a.marker == 11, "duplicate addition");
         var stale = msg with { IntParam = 409, XmlPayload = GenericITabCompSync.EncodeThingCompXmlPayload(
-            typeof(ProbeHediff).FullName!, "<RimStreamExposable><marker>50</marker></RimStreamExposable>") };
+            typeof(ProbeHediff).FullName!, "<RimCoopExposable><marker>50</marker></RimCoopExposable>") };
         Check(!Apply(stale) && a.marker == 11, "orphan edit targeted a sibling");
         Check(!Apply(msg with { IntParam = 701, XmlPayload = GenericITabCompSync.EncodeThingCompXmlPayload(
-            typeof(ProbeHediff).FullName!, "<RimStreamExposable><loadID>404</loadID></RimStreamExposable>") })
+            typeof(ProbeHediff).FullName!, "<RimCoopExposable><loadID>404</loadID></RimCoopExposable>") })
             && a.loadID == 701, "a diff moved an instance ID");
         Current.Game.uniqueIDsManager = new UniqueIDsManager();
         typeof(UniqueIDsManager).GetField("nextHediffID", All)!.SetValue(Current.Game.uniqueIDsManager, 8401);
@@ -310,7 +310,7 @@ internal static class CompatibilityChecks
         string edited = initial.Replace(">1<", ">3<").Replace(">A<", ">B<");
         Check(ThingScribeSerializer.TryBuildExposableTopLevelDiff(initial, edited, out var delta), "typed delta");
         Check(ThingScribeSerializer.TryMergeExposableTopLevelDiff(initial.Replace(">2<", ">9<"), delta, out var result) &&
-            result.Contains("<x>3</x>") && result.Contains("<y>9</y>") && !result.Contains("rimstream_"), "typed sibling lost");
+            result.Contains("<x>3</x>") && result.Contains("<y>9</y>") && !result.Contains("rimcoop_"), "typed sibling lost");
         Check(!ThingScribeSerializer.TryMergeExposableTopLevelDiff(initial.Replace(">1<", ">8<"), delta, out _), "stale leaf");
         Check(!ThingScribeSerializer.TryMergeExposableTopLevelDiff(initial.Replace(">A<", ">C<"), delta, out var rejected)
             && rejected.Length == 0, "conflicting list partially applied");

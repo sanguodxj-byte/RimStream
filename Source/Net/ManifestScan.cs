@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Verse;
 
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 internal sealed class ManifestScan : IDisposable
 {

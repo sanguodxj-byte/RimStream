@@ -13,6 +13,9 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="ContentChecks.cs" />
+    <Compile Include="ModSetupAlignmentChecks.cs" />
+    <Compile Include="SecureRoomAndRelayChecks.cs" />
+    <Compile Include="Task4PlaceholderMarkerChecks.cs" />
     <Compile Include="..\..\Source\Net\PackageContentStamp.cs" />
     <Compile Include="..\..\Source\Net\PacketType.cs" />
     <Compile Include="..\..\Source\Net\PacketDescriptor.cs" />
@@ -23,6 +26,9 @@
     <Compile Include="..\..\Source\Net\HandshakeProtocol.cs" />
     <Compile Include="..\..\Source\Net\HandshakeCoordinator.cs" />
     <Compile Include="..\..\Source\Net\CoopProtocol.cs" />
+    <Compile Include="..\..\Source\Net\ModSetupAlignmentPlanner.cs" />
+    <Compile Include="..\..\Source\Net\SecureRoomTransport.cs" />
+    <Compile Include="..\..\Source\Net\PlaceholderMarkerProtocol.cs" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="K4os.Compression.LZ4">

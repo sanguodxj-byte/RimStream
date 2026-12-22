@@ -1,14 +1,15 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
+using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Generic G3 synchronizer for non-Pawn ThingComp edits performed inside any vanilla or Mod ITab
@@ -20,20 +21,8 @@ public static class GenericITabCompSync
 {
     private readonly record struct CompTargetRef(int MapId, int ThingId);
 
-    private sealed record CompSnapshot(
-        int MapId,
-        int ThingId,
-        int CompIndex,
-        string CompTypeFullName,
-        string BeforeXml);
-
-    private sealed record HediffSnapshot(
-        int MapId,
-        int PawnId,
-        int HediffLoadId,
-        string HediffTypeFullName,
-        string HediffDefName,
-        string BeforeXml);
+    private sealed record TargetSnapshot(CompTargetRef Target, List<ExposableDiffSession.ModCompSnap> Comps,
+        List<ExposableDiffSession.ModHediffSnap>? Hediffs);
 
     private sealed class ZoneSnapshot(int mapId, int zoneId, string beforeXml)
     {
@@ -42,37 +31,61 @@ public static class GenericITabCompSync
         public string BeforeXml { get; } = beforeXml;
     }
 
-    private sealed class FillTabState
-    {
-        public bool IsClient { get; }
-        public List<CompSnapshot> Snapshots { get; }
-        public List<HediffSnapshot> Hediffs { get; }
-        public ZoneSnapshot? ZoneSnap { get; }
+    private sealed record ZoneTargetRef(int MapId, int ZoneId);
 
-        public FillTabState(bool isClient, List<CompSnapshot> snapshots, List<HediffSnapshot> hediffs, ZoneSnapshot? zoneSnap = null)
-        {
-            IsClient = isClient;
-            Snapshots = snapshots;
-            Hediffs = hediffs;
-            ZoneSnap = zoneSnap;
-        }
-    }
+    private sealed record WorldObjectSnapshot(int WorldObjectId, string TypeFullName, string ShortName, string BeforeXml);
+
+    internal sealed record ForcedApparelSnapshot(Pawn Pawn, Apparel[] BeforeItems, string BeforeCsv, bool IsClient);
+
+    private sealed record DropdownCaptureTarget(
+        CompTargetRef[] Things,
+        ZoneTargetRef? Zone,
+        bool CaptureGlobalComps = false,
+        int WorldObjectId = -1,
+        CompTargetRef? ForcedApparelPawn = null);
+
+    private sealed record FillTabState(
+        bool IsClient,
+        List<TargetSnapshot> Snapshots,
+        ZoneSnapshot? ZoneSnap = null,
+        List<ExposableDiffSession.GlobalCompSnap>? GlobalComps = null,
+        WorldObjectSnapshot? WorldObjSnap = null,
+        ForcedApparelSnapshot? ForcedApparelSnap = null);
 
     private sealed class InspectTabHubFrameState
     {
         public FillTabState? GenericState;
         public ColonyStateSync.BillTabBeforeState BillsState;
         public bool HasBillsState;
-        public (CompHoldingPlatformTarget? Comp, int Packed) EntityState;
+        public (Pawn? Pawn, MedicalCareCategory MedCare, bool SelfTend, bool IsClient) HealthCareState;
+        public bool HasHealthCareState;
+        public ForcedApparelSnapshot? GearForcedApparelState;
+        public (CompHoldingPlatformTarget? Comp, int Packed, bool IsClient) EntityState;
         public bool HasEntityState;
+        public ColonyStateSync.VisitorTabBeforeState VisitorState;
+        public bool HasVisitorState;
+        public (Thing? Studiable, CompStudiable? Comp, bool Enabled, bool IsClient) StudyNotesState;
+        public bool HasStudyNotesState;
+        public (Pawn? Pawn, int Packed, bool IsClient) TrainingFlagsState;
+        public bool HasTrainingFlagsState;
+        public (Pawn? Pawn, bool AwaitingExecution, bool IsClient) CharacterGuiltState;
+        public bool HasCharacterGuiltState;
+        public (List<(Pawn Pawn, bool BeCarried)>? Entries, bool IsClient) CaravanHealthState;
+        public bool HasCaravanHealthState;
+        public bool SetDirectDropTab;
+        public bool SetFormingCaravanTab;
     }
 
     private static readonly AccessTools.FieldRef<FloatMenu, List<FloatMenuOption>?> FloatMenuOptionsRef =
         AccessTools.FieldRefAccess<FloatMenu, List<FloatMenuOption>?>("options");
 
-    private static readonly ConditionalWeakTable<FloatMenuOption, CompTargetRef[]> DropdownTargetsByOption = new();
+    private static readonly ConditionalWeakTable<FloatMenuOption, DropdownCaptureTarget> DropdownTargetsByOption = new();
     private static FieldInfo? _closureInspectTabField;
     private static CompTargetRef[]? _activeDropdownCaptureTargets;
+    private static ZoneTargetRef? _activeDropdownCaptureZone;
+    private static bool _activeDropdownCaptureGlobalComps;
+    private static int _activeDropdownCaptureWorldObjectId = -1;
+    private static CompTargetRef? _activeDropdownCaptureForcedApparelPawn;
     private static bool _patched;
 
     private static readonly Type[] ExcludedTabBaseTypes =
@@ -147,7 +160,7 @@ public static class GenericITabCompSync
         }
         else
         {
-            Log.Warning("[RimStream.Commands] Could not resolve InspectTabBase.DoTabGUI ImmediateWindow closure; falling back to base FillTab.");
+            Log.Warning("[RimCoop.Commands] Could not resolve InspectTabBase.DoTabGUI ImmediateWindow closure; falling back to base FillTab.");
         }
 
         WindowLifecycleHub.EnsurePatched(harmony);
@@ -195,18 +208,30 @@ public static class GenericITabCompSync
 
         if (isHost && sourcePeerId > 0)
         {
-            string payload = EncodeThingCompXmlPayload(typeName, correction + liveXml);
-            if (System.Text.Encoding.UTF8.GetByteCount(payload) <= ColonyStateProtocol.MaxXmlBytes)
-            {
-                var reply = act with { Sequence = 0, XmlPayload = payload };
-                if (!RimStreamSession.TrySendToPeer(sourcePeerId, RimStream.Net.PacketType.ColonyStateAction,
-                        ColonyStateProtocol.EncodeColonyStateAction(reply)))
-                    RimStreamSession.HostServer?.DisconnectPeer(sourcePeerId);
-            }
-            else
-                RimStreamSession.HostServer?.DisconnectPeer(sourcePeerId);
+            SendUnicastCompOrHediffCorrection(act, sourcePeerId, typeName, liveXml);
         }
         return false;
+    }
+
+    internal static void SendUnicastCompOrHediffCorrection(
+        in ColonyStateActionPayload act,
+        int sourcePeerId,
+        string typeName,
+        string liveXml)
+    {
+        if (sourcePeerId <= 0) return;
+        string payload = EncodeThingCompXmlPayload(typeName, "CORRECTION:" + liveXml);
+        if (System.Text.Encoding.UTF8.GetByteCount(payload) <= ColonyStateProtocol.MaxXmlBytes)
+        {
+            var reply = act with { Sequence = 0, XmlPayload = payload };
+            if (!RimCoopSession.TrySendToPeer(sourcePeerId, RimCoop.Net.PacketType.ColonyStateAction,
+                    ColonyStateProtocol.EncodeColonyStateAction(reply)))
+                RimCoopSession.HostServer?.DisconnectPeer(sourcePeerId);
+        }
+        else
+        {
+            RimCoopSession.HostServer?.DisconnectPeer(sourcePeerId);
+        }
     }
 
     internal static bool TryApplyAction(in ColonyStateActionPayload act, bool isHost, int sourcePeerId = 0)
@@ -226,18 +251,42 @@ public static class GenericITabCompSync
 
         var comp = ComponentIdentity.Resolve(twc, compTypeFullName, act.IntParam);
         if (comp == null) return false;
-        if (twc is Pawn && !ThingScribeSerializer.IsNonCoreModType(comp.GetType()))
+        if (twc is Pawn && !ThingScribeSerializer.IsSyncablePawnInspectComp(comp))
             return false;
 
         if (!ThingScribeSerializer.TrySerializeThingComp(comp, out string liveXml))
             return false;
+        if (isHost && sourcePeerId > 0 &&
+            !MirrorPartialStateGuard.ValidateHostCompOrHediffWrite(sourcePeerId, twc, comp, liveXml, diffXml))
+        {
+            SendUnicastCompOrHediffCorrection(act, sourcePeerId, compTypeFullName, liveXml);
+            return false;
+        }
         if (!TryMergeEdit(act, isHost, sourcePeerId, compTypeFullName, liveXml, diffXml, out string mergedXml))
             return false;
+        if (string.Equals(liveXml, mergedXml, StringComparison.Ordinal)) return true;
 
         if (twc is Pawn pawnTarget)
             return ThingScribeSerializer.TryRefreshPawnCustomCompInPlace(pawnTarget, act.IntParam, compTypeFullName, mergedXml, map);
 
-        return ThingScribeSerializer.TryRefreshThingCompInPlace(comp, mergedXml, map);
+        bool refreshed = ThingScribeSerializer.TryRefreshThingCompInPlace(comp, mergedXml, map);
+        if (refreshed && comp is CompGenepackContainer genepackContainer)
+            ReconcileGenepackTargetContainers(map, genepackContainer, notifyHostRefresh: isHost);
+        return refreshed;
+    }
+
+    internal static void ReconcileGenepackTargetContainers(Map map, CompGenepackContainer container, bool notifyHostRefresh = false)
+    {
+        ThingScribeSerializer.ReconcileGenepackTargetContainers(
+            map,
+            container,
+            notifyHostRefresh
+                ? gp =>
+                {
+                    if (gp.Spawned)
+                        MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(gp, map);
+                }
+                : null);
     }
 
     private static bool TryApplyHediffAction(in ColonyStateActionPayload act, bool isHost, int sourcePeerId)
@@ -261,7 +310,7 @@ public static class GenericITabCompSync
         {
             if (h == null || h.loadID != act.IntParam) continue;
             if (target != null || h.GetType().FullName != hediffTypeFullName ||
-                h.def?.defName != act.DefName || !ThingScribeSerializer.IsNonCoreModType(h.GetType()))
+                h.def?.defName != act.DefName || !ExposableDiffSession.IsModStatefulHediff(h))
                 return false;
             target = h;
         }
@@ -271,12 +320,26 @@ public static class GenericITabCompSync
             // FULL is a creation notice. Never overwrite a sibling with the same def,
             // or load a stale creation over an already-live instance.
             if (target != null) return false;
+            if (isHost && sourcePeerId > 0 && !MirrorInteractionGuard.CanPeerMutateEntityOnHost(sourcePeerId, pawn))
+            {
+                MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
+                return false;
+            }
             string fullXml = diffXml.Substring(5);
             var hediffType = ThingScribeSerializer.ResolveTypeInLoadedAssemblies(hediffTypeFullName);
-            if (hediffType == null || hediffType.IsAbstract || !typeof(Hediff).IsAssignableFrom(hediffType) ||
-                !ThingScribeSerializer.IsNonCoreModType(hediffType))
+            if (isHost && sourcePeerId > 0 &&
+                (MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(sourcePeerId, hediffType) != DefDegradationReason.None ||
+                 MirrorPartialStateGuard.ClassifyDefOnHost(sourcePeerId, DefDatabase<HediffDef>.GetNamedSilentFail(act.DefName)) != DefDegradationReason.None))
+            {
+                MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
                 return false;
-            if (Activator.CreateInstance(hediffType, nonPublic: true) is not Hediff created)
+            }
+            bool allowedHediffType = hediffType != null && !hediffType.IsAbstract &&
+                typeof(Hediff).IsAssignableFrom(hediffType) &&
+                (ThingScribeSerializer.IsNonCoreModType(hediffType) || hediffType == typeof(HediffWithComps));
+            if (!allowedHediffType)
+                return false;
+            if (Activator.CreateInstance(hediffType!, nonPublic: true) is not Hediff created)
                 return false;
             if (!ThingScribeSerializer.TryRefreshExposableInPlace(created, fullXml, map))
                 return false;
@@ -284,7 +347,9 @@ public static class GenericITabCompSync
             if (created.def == null && !string.IsNullOrEmpty(act.DefName))
                 created.def = DefDatabase<HediffDef>.GetNamedSilentFail(act.DefName);
             if (created.def?.defName != act.DefName || created.loadID != act.IntParam ||
-                created.def.hediffClass != hediffType) return false;
+                created.def.hediffClass != hediffType ||
+                (!ExposableDiffSession.IsModStatefulHediff(created) && !ExposableDiffSession.IsModStatefulHediffDef(created.def)))
+                return false;
             // A mirror's allocator can lag the host. The host sends back its resulting set.
             if (isHost && Current.Game?.uniqueIDsManager is { } ids)
                 created.loadID = ids.GetNextHediffID();
@@ -297,8 +362,15 @@ public static class GenericITabCompSync
 
         if (!ThingScribeSerializer.TrySerializeExposable(target, out string liveXml))
             return false;
+        if (isHost && sourcePeerId > 0 &&
+            !MirrorPartialStateGuard.ValidateHostCompOrHediffWrite(sourcePeerId, pawn, target, liveXml, diffXml))
+        {
+            SendUnicastCompOrHediffCorrection(act, sourcePeerId, hediffTypeFullName, liveXml);
+            return false;
+        }
         if (!TryMergeEdit(act, isHost, sourcePeerId, hediffTypeFullName, liveXml, diffXml, out string mergedXml))
             return false;
+        if (string.Equals(liveXml, mergedXml, StringComparison.Ordinal)) return true;
         if (!ThingScribeSerializer.TryRefreshExposableInPlace(target, mergedXml, map))
             return false;
 
@@ -317,11 +389,27 @@ public static class GenericITabCompSync
 
         InspectTabHubFrameState? frame = null;
 
-        if (tab is ITab_Bills billsTab && ColonyStateSync.TryBeginBillsTabCapture(billsTab, out var billsBefore))
+        if ((tab is ITab_Bills || tab is ITab_Pawn_Health) && ColonyStateSync.TryBeginBillsTabCapture(tab, out var billsBefore))
         {
             frame ??= new InspectTabHubFrameState();
             frame.BillsState = billsBefore;
             frame.HasBillsState = true;
+        }
+
+        if (tab is ITab_Pawn_Health && TryBeginHealthTabCareCapture(out var healthCareBefore))
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.HealthCareState = healthCareBefore;
+            frame.HasHealthCareState = true;
+        }
+
+        if (tab is ITab_Pawn_Gear && TryBeginGearForcedApparelCapture(out var gearForcedBefore))
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.GearForcedApparelState = gearForcedBefore;
+            _activeDropdownCaptureForcedApparelPawn = new CompTargetRef(
+                gearForcedBefore!.Pawn.MapHeld?.uniqueID ?? -1,
+                gearForcedBefore.Pawn.thingIDNumber);
         }
 
         if (tab is ITab_Entity && ColonyStateSync.TryBeginEntityTabCapture(out var entityBefore))
@@ -331,7 +419,56 @@ public static class GenericITabCompSync
             frame.HasEntityState = true;
         }
 
-        if (!IsExcludedITabType(tab.GetType()) && TryBeginGenericFillTabCapture(out var genericBefore))
+        if (tab is ITab_Pawn_Visitor && ColonyStateSync.TryBeginVisitorTabCapture(out var visitorBefore))
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.VisitorState = visitorBefore;
+            frame.HasVisitorState = true;
+        }
+
+        if (tab is ITab_StudyNotes && TryBeginStudyNotesCapture(out var studyBefore))
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.StudyNotesState = studyBefore;
+            frame.HasStudyNotesState = true;
+        }
+
+        if (tab is ITab_Pawn_Training && TryBeginTrainingFlagsCapture(out var trainBefore))
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.TrainingFlagsState = trainBefore;
+            frame.HasTrainingFlagsState = true;
+        }
+
+        if (tab is ITab_Pawn_Character && TryBeginCharacterGuiltCapture(out var guiltBefore))
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.CharacterGuiltState = guiltBefore;
+            frame.HasCharacterGuiltState = true;
+        }
+
+        if (tab is WITab_Caravan_Health && TryBeginCaravanHealthCapture(out var caravanHealthBefore))
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.CaravanHealthState = caravanHealthBefore;
+            frame.HasCaravanHealthState = true;
+        }
+
+        if (tab is ITab_ContentsBooks or ITab_ContentsOutfitStand && MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.SetDirectDropTab = true;
+            ContainerFishingPortalSync.SetActiveDirectDropTab((ITab_ContentsBase)tab);
+        }
+
+        if (tab is ITab_Pawn_FormingCaravan fcTab && MirrorWorldBootstrap.IsCurrentGameMirror)
+        {
+            frame ??= new InspectTabHubFrameState();
+            frame.SetFormingCaravanTab = true;
+            ContainerFishingPortalSync.SetActiveFormingCaravanTab(fcTab);
+        }
+
+        if (!IsExcludedITabType(tab.GetType()) && TryBeginGenericFillTabCapture(tab, out var genericBefore))
         {
             frame ??= new InspectTabHubFrameState();
             frame.GenericState = genericBefore;
@@ -343,20 +480,322 @@ public static class GenericITabCompSync
     private static void InspectTabBase_DoTabGuiClosure_Postfix(InspectTabHubFrameState? __state)
     {
         _activeDropdownCaptureTargets = null;
-        if (__state == null || MirrorSyncRuntime.IsApplyingRemote)
+        _activeDropdownCaptureZone = null;
+        _activeDropdownCaptureGlobalComps = false;
+        _activeDropdownCaptureWorldObjectId = -1;
+        _activeDropdownCaptureForcedApparelPawn = null;
+        if (__state == null)
+            return;
+
+        if (__state.SetDirectDropTab)
+            ContainerFishingPortalSync.ClearActiveDirectDropTab();
+        if (__state.SetFormingCaravanTab)
+            ContainerFishingPortalSync.ClearActiveFormingCaravanTab();
+
+        if (MirrorSyncRuntime.IsApplyingRemote)
             return;
 
         if (__state.HasBillsState)
             ColonyStateSync.EndBillsTabCapture(__state.BillsState);
 
+        if (__state.HasHealthCareState)
+            EndHealthTabCareCapture(__state.HealthCareState);
+
+        if (__state.GearForcedApparelState != null)
+            EndForcedApparelCapture(__state.GearForcedApparelState);
+
         if (__state.HasEntityState)
             ColonyStateSync.EndEntityTabCapture(__state.EntityState);
+
+        if (__state.HasVisitorState)
+            ColonyStateSync.EndVisitorTabCapture(__state.VisitorState);
+
+        if (__state.HasStudyNotesState)
+            EndStudyNotesCapture(__state.StudyNotesState);
+
+        if (__state.HasTrainingFlagsState)
+            EndTrainingFlagsCapture(__state.TrainingFlagsState);
+
+        if (__state.HasCharacterGuiltState)
+            EndCharacterGuiltCapture(__state.CharacterGuiltState);
+
+        if (__state.HasCaravanHealthState)
+            EndCaravanHealthCapture(__state.CaravanHealthState);
 
         if (__state.GenericState != null)
             PublishDiffs(__state.GenericState);
     }
 
-    private static bool TryBeginGenericFillTabCapture(out FillTabState? state)
+    private static bool TryBeginHealthTabCareCapture(out (Pawn? Pawn, MedicalCareCategory MedCare, bool SelfTend, bool IsClient) state)
+    {
+        state = default;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        if (!isClient && !ColonyStateSync.CanBroadcastFromHost) return false;
+        var sel = Find.Selector?.SingleSelectedThing;
+        Pawn? pawn = (sel as Corpse)?.InnerPawn ?? sel as Pawn;
+        if (pawn?.playerSettings == null) return false;
+        ColonyStateSync.ClearOverviewTabHandledFlags();
+        state = (pawn, pawn.playerSettings.medCare, pawn.playerSettings.selfTend, isClient);
+        return true;
+    }
+
+    internal static void EndHealthTabCareCapture((Pawn? Pawn, MedicalCareCategory MedCare, bool SelfTend, bool IsClient) state)
+    {
+        try
+        {
+            var pawn = state.Pawn;
+            if (pawn?.playerSettings == null || MirrorSyncRuntime.IsApplyingRemote) return;
+            bool selfTendChanged = pawn.playerSettings.selfTend != state.SelfTend;
+            bool medCareChanged = pawn.playerSettings.medCare != state.MedCare;
+            if (!selfTendChanged && !medCareChanged) return;
+
+            if (state.IsClient && CoopPresenceManager.IsLocalSpectator)
+            {
+                if (selfTendChanged) pawn.playerSettings.selfTend = state.SelfTend;
+                if (medCareChanged) pawn.playerSettings.medCare = state.MedCare;
+                return;
+            }
+
+            if (selfTendChanged && ColonyStateSync.OverviewTabHandledSelfTendPawnId != pawn.thingIDNumber)
+                ColonyStateSync.EmitPawnSelfTendChange(pawn, pawn.playerSettings.selfTend, state.IsClient);
+            if (medCareChanged && ColonyStateSync.OverviewTabHandledMedCarePawnId != pawn.thingIDNumber)
+                ColonyStateSync.EmitPawnMedicalCareChange(pawn, pawn.playerSettings.medCare, state.IsClient);
+        }
+        finally
+        {
+            ColonyStateSync.ClearOverviewTabHandledFlags();
+        }
+    }
+
+    internal static string FormatForcedApparelIdsCsv(IReadOnlyList<Apparel>? list)
+    {
+        if (list == null || list.Count == 0) return string.Empty;
+        var ids = new List<int>(list.Count);
+        for (int i = 0; i < list.Count; i++)
+        {
+            var ap = list[i];
+            if (ap != null && !ap.Destroyed && !ids.Contains(ap.thingIDNumber))
+                ids.Add(ap.thingIDNumber);
+        }
+        if (ids.Count == 0) return string.Empty;
+        ids.Sort();
+        return string.Join(",", ids);
+    }
+
+    internal static bool TryCaptureForcedApparelSnapshot(Pawn? pawn, bool isClient, out ForcedApparelSnapshot? snap)
+    {
+        snap = null;
+        var forced = pawn?.outfits?.forcedHandler?.ForcedApparel;
+        if (pawn == null || forced == null) return false;
+        var items = forced.Count > 0 ? forced.ToArray() : Array.Empty<Apparel>();
+        snap = new ForcedApparelSnapshot(pawn, items, FormatForcedApparelIdsCsv(items), isClient);
+        return true;
+    }
+
+    private static bool TryBeginGearForcedApparelCapture(out ForcedApparelSnapshot? state)
+    {
+        state = null;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        if (!isClient && !ColonyStateSync.CanBroadcastFromHost) return false;
+        var sel = Find.Selector?.SingleSelectedThing;
+        Pawn? pawn = (sel as Corpse)?.InnerPawn ?? sel as Pawn;
+        return TryCaptureForcedApparelSnapshot(pawn, isClient, out state);
+    }
+
+    internal static void EndForcedApparelCapture(ForcedApparelSnapshot? snap)
+    {
+        if (snap?.Pawn?.outfits?.forcedHandler?.ForcedApparel is not { } forced || MirrorSyncRuntime.IsApplyingRemote)
+            return;
+        string afterCsv = FormatForcedApparelIdsCsv(forced);
+        if (string.Equals(afterCsv, snap.BeforeCsv, StringComparison.Ordinal))
+            return;
+        if (snap.IsClient && CoopPresenceManager.IsLocalSpectator)
+        {
+            RestoreForcedApparel(forced, snap.BeforeItems);
+            return;
+        }
+        int mapId = snap.Pawn.MapHeld?.uniqueID ?? -1;
+        bool sent = ColonyStateSync.EmitStateAction(
+            snap.IsClient, mapId, ColonyStateActionKind.PawnMedicalCareUpdate,
+            snap.Pawn.thingIDNumber, 0, "forcedApparelIds", afterCsv);
+        if (snap.IsClient && !sent)
+        {
+            RestoreForcedApparel(forced, snap.BeforeItems);
+            NotifyClientSendFailed();
+        }
+    }
+
+    private static void RestoreForcedApparel(List<Apparel> target, IReadOnlyList<Apparel> before)
+    {
+        target.Clear();
+        for (int i = 0; i < before.Count; i++)
+        {
+            if (before[i] != null) target.Add(before[i]);
+        }
+    }
+
+    private static void NotifyClientSendFailed()
+    {
+        if (CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null) return;
+        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+    }
+
+    private static bool TryBeginStudyNotesCapture(out (Thing? Studiable, CompStudiable? Comp, bool Enabled, bool IsClient) state)
+    {
+        state = default;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        if (!isClient && !ColonyStateSync.CanBroadcastFromHost) return false;
+        var sel = Find.Selector?.SingleSelectedThing;
+        Thing? studiable = (sel as Building_HoldingPlatform)?.HeldPawn ?? sel;
+        var comp = studiable?.TryGetComp<CompStudiable>();
+        if (studiable == null || comp == null) return false;
+        state = (studiable, comp, comp.studyEnabled, isClient);
+        return true;
+    }
+
+    internal static void EndStudyNotesCapture((Thing? Studiable, CompStudiable? Comp, bool Enabled, bool IsClient) state)
+    {
+        if (state.Studiable == null || state.Comp == null || state.Comp.studyEnabled == state.Enabled) return;
+        if (state.IsClient && CoopPresenceManager.IsLocalSpectator)
+        {
+            state.Comp.studyEnabled = state.Enabled;
+            return;
+        }
+        int mapId = state.Studiable.MapHeld?.uniqueID ?? -1;
+        bool sent = ColonyStateSync.EmitStateAction(
+            state.IsClient, mapId, ColonyStateActionKind.PawnMedicalCareUpdate,
+            state.Studiable.thingIDNumber, state.Comp.studyEnabled ? 1 : 0, "studyEnabled");
+        if (state.IsClient && !sent)
+        {
+            state.Comp.studyEnabled = state.Enabled;
+            NotifyClientSendFailed();
+        }
+    }
+
+    private static bool TryBeginTrainingFlagsCapture(out (Pawn? Pawn, int Packed, bool IsClient) state)
+    {
+        state = default;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        if (!isClient && !ColonyStateSync.CanBroadcastFromHost) return false;
+        if (Find.Selector?.SingleSelectedThing is not Pawn pawn || pawn.playerSettings == null) return false;
+        int packed = PackTrainingFlags(pawn.playerSettings);
+        state = (pawn, packed, isClient);
+        return true;
+    }
+
+    internal static void EndTrainingFlagsCapture((Pawn? Pawn, int Packed, bool IsClient) state)
+    {
+        if (state.Pawn?.playerSettings == null) return;
+        int after = PackTrainingFlags(state.Pawn.playerSettings);
+        if (after == state.Packed) return;
+        if (state.IsClient && CoopPresenceManager.IsLocalSpectator)
+        {
+            state.Pawn.playerSettings.followDrafted = (state.Packed & 1) != 0;
+            state.Pawn.playerSettings.followFieldwork = (state.Packed & 2) != 0;
+            state.Pawn.playerSettings.animalForage = (state.Packed & 4) != 0;
+            state.Pawn.playerSettings.animalDig = (state.Packed & 8) != 0;
+            return;
+        }
+        int mapId = state.Pawn.MapHeld?.uniqueID ?? -1;
+        bool sent = ColonyStateSync.EmitStateAction(
+            state.IsClient, mapId, ColonyStateActionKind.PawnMedicalCareUpdate,
+            state.Pawn.thingIDNumber, after, "trainingFlags");
+        if (state.IsClient && !sent)
+        {
+            state.Pawn.playerSettings.followDrafted = (state.Packed & 1) != 0;
+            state.Pawn.playerSettings.followFieldwork = (state.Packed & 2) != 0;
+            state.Pawn.playerSettings.animalForage = (state.Packed & 4) != 0;
+            state.Pawn.playerSettings.animalDig = (state.Packed & 8) != 0;
+            NotifyClientSendFailed();
+        }
+    }
+
+    private static int PackTrainingFlags(Pawn_PlayerSettings ps) =>
+        (ps.followDrafted ? 1 : 0) |
+        (ps.followFieldwork ? 2 : 0) |
+        (ps.animalForage ? 4 : 0) |
+        (ps.animalDig ? 8 : 0);
+
+    private static bool TryBeginCharacterGuiltCapture(out (Pawn? Pawn, bool AwaitingExecution, bool IsClient) state)
+    {
+        state = default;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        if (!isClient && !ColonyStateSync.CanBroadcastFromHost) return false;
+        if (Find.Selector?.SingleSelectedThing is not Pawn pawn || pawn.guilt == null) return false;
+        state = (pawn, pawn.guilt.awaitingExecution, isClient);
+        return true;
+    }
+
+    internal static void EndCharacterGuiltCapture((Pawn? Pawn, bool AwaitingExecution, bool IsClient) state)
+    {
+        if (state.Pawn?.guilt == null || state.Pawn.guilt.awaitingExecution == state.AwaitingExecution) return;
+        if (state.IsClient && CoopPresenceManager.IsLocalSpectator)
+        {
+            state.Pawn.guilt.awaitingExecution = state.AwaitingExecution;
+            return;
+        }
+        int mapId = state.Pawn.MapHeld?.uniqueID ?? -1;
+        bool sent = ColonyStateSync.EmitStateAction(
+            state.IsClient, mapId, ColonyStateActionKind.PawnMedicalCareUpdate,
+            state.Pawn.thingIDNumber, state.Pawn.guilt.awaitingExecution ? 1 : 0, "awaitingExecution");
+        if (state.IsClient && !sent)
+        {
+            state.Pawn.guilt.awaitingExecution = state.AwaitingExecution;
+            NotifyClientSendFailed();
+        }
+    }
+
+    private static bool TryBeginCaravanHealthCapture(out (List<(Pawn Pawn, bool BeCarried)>? Entries, bool IsClient) state)
+    {
+        state = default;
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        if (!isClient && !ColonyStateSync.CanBroadcastFromHost) return false;
+        var ev = Event.current;
+        if (ev == null || ev.type is not (EventType.MouseDown or EventType.MouseUp or EventType.MouseDrag or EventType.KeyDown or EventType.KeyUp or EventType.Used))
+            return false;
+        if (Find.WorldSelector?.SingleSelectedObject is not Caravan caravan) return false;
+        var pawns = caravan.PawnsListForReading;
+        if (pawns == null || pawns.Count == 0) return false;
+
+        var list = new List<(Pawn, bool)>(pawns.Count);
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            var p = pawns[i];
+            if (p?.health != null)
+                list.Add((p, p.health.beCarriedByCaravanIfSick));
+        }
+        if (list.Count == 0) return false;
+        state = (list, isClient);
+        return true;
+    }
+
+    private static void EndCaravanHealthCapture((List<(Pawn Pawn, bool BeCarried)>? Entries, bool IsClient) state)
+    {
+        if (state.Entries == null) return;
+        bool sendFailed = false;
+        for (int i = 0; i < state.Entries.Count; i++)
+        {
+            var (pawn, before) = state.Entries[i];
+            if (pawn?.health == null || pawn.health.beCarriedByCaravanIfSick == before) continue;
+            if (state.IsClient && CoopPresenceManager.IsLocalSpectator)
+            {
+                pawn.health.beCarriedByCaravanIfSick = before;
+                continue;
+            }
+            bool sent = ColonyStateSync.EmitStateAction(
+                state.IsClient, -1, ColonyStateActionKind.PawnMedicalCareUpdate,
+                pawn.thingIDNumber, pawn.health.beCarriedByCaravanIfSick ? 1 : 0, "beCarriedIfSick");
+            if (state.IsClient && !sent)
+            {
+                pawn.health.beCarriedByCaravanIfSick = before;
+                sendFailed = true;
+            }
+        }
+        if (sendFailed) NotifyClientSendFailed();
+    }
+
+    private static bool TryBeginGenericFillTabCapture(InspectTabBase tab, out FillTabState? state)
     {
         state = null;
         bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
@@ -374,50 +813,163 @@ public static class GenericITabCompSync
             or EventType.Used;
         if (!interactive) return false;
 
+        bool isNonCoreTab = ThingScribeSerializer.IsNonCoreModType(tab.GetType());
         var targets = CaptureSelectedTargets();
         ZoneSnapshot? zoneSnap = CaptureSelectedZone();
-        if (targets.Length == 0 && zoneSnap == null) return false;
+        var snapshots = targets.Length > 0 ? CaptureSnapshots(targets) : new List<TargetSnapshot>(0);
+        List<ExposableDiffSession.GlobalCompSnap>? globalComps = isNonCoreTab
+            ? ExposableDiffSession.CaptureGlobalComps(Current.Game?.CurrentMap)
+            : null;
+        WorldObjectSnapshot? worldObjSnap = isNonCoreTab && tab is WITab
+            ? CaptureSelectedNonCoreWorldObject()
+            : null;
 
-        var (snapshots, hediffs) = CaptureSnapshots(targets);
-        if (snapshots.Count == 0 && hediffs.Count == 0 && zoneSnap == null) return false;
+        bool hasGlobals = globalComps != null && globalComps.Count > 0;
+        if (snapshots.Count == 0 && zoneSnap == null && !hasGlobals && worldObjSnap == null)
+            return false;
 
-        state = new FillTabState(isClient, snapshots, hediffs, zoneSnap);
+        state = new FillTabState(isClient, snapshots, zoneSnap, globalComps, worldObjSnap);
         _activeDropdownCaptureTargets = targets;
+        _activeDropdownCaptureZone = zoneSnap != null ? new ZoneTargetRef(zoneSnap.MapId, zoneSnap.ZoneId) : null;
+        _activeDropdownCaptureGlobalComps = isNonCoreTab;
+        _activeDropdownCaptureWorldObjectId = worldObjSnap?.WorldObjectId ?? -1;
         return true;
+    }
+
+    private static WorldObjectSnapshot? CaptureSelectedNonCoreWorldObject()
+    {
+        var wo = Find.World?.UI?.selector?.SingleSelectedObject;
+        if (wo == null || wo.Destroyed || !ThingScribeSerializer.IsNonCoreModType(wo.GetType()))
+            return null;
+        if (!ThingScribeSerializer.TrySerializeExposable(wo, out string xml))
+            return null;
+        return new WorldObjectSnapshot(wo.ID, wo.GetType().FullName ?? wo.GetType().Name, wo.GetType().Name, xml);
+    }
+
+    private static WorldObjectSnapshot? CaptureNonCoreWorldObjectById(int worldObjectId)
+    {
+        var wo = EntityLookup.FindUniqueWorldObject(worldObjectId);
+        if (wo == null || wo.Destroyed || !ThingScribeSerializer.IsNonCoreModType(wo.GetType()))
+            return null;
+        if (!ThingScribeSerializer.TrySerializeExposable(wo, out string xml))
+            return null;
+        return new WorldObjectSnapshot(wo.ID, wo.GetType().FullName ?? wo.GetType().Name, wo.GetType().Name, xml);
+    }
+
+    internal static void SetActiveDropdownTarget(ThingWithComps? target)
+    {
+        if (target?.Map != null && target.Spawned)
+            _activeDropdownCaptureTargets = new[] { new CompTargetRef(target.Map.uniqueID, target.thingIDNumber) };
+        else
+            _activeDropdownCaptureTargets = null;
+
+        if (target is Pawn pawn && pawn.outfits?.forcedHandler != null)
+            _activeDropdownCaptureForcedApparelPawn = new CompTargetRef(pawn.MapHeld?.uniqueID ?? -1, pawn.thingIDNumber);
+        else
+            _activeDropdownCaptureForcedApparelPawn = null;
+    }
+
+    internal static void SetActiveDropdownTargets(IReadOnlyList<Pawn>? pawns, int limit = 128)
+    {
+        if (pawns == null || pawns.Count == 0 || limit <= 0)
+        {
+            _activeDropdownCaptureTargets = null;
+            return;
+        }
+        int count = Math.Min(pawns.Count, limit);
+        List<CompTargetRef>? list = null;
+        for (int i = 0; i < count; i++)
+        {
+            var p = pawns[i];
+            if (p?.Map != null && p.Spawned)
+                (list ??= new List<CompTargetRef>(count)).Add(new CompTargetRef(p.Map.uniqueID, p.thingIDNumber));
+        }
+        _activeDropdownCaptureTargets = list is { Count: > 0 } ? list.ToArray() : null;
+    }
+
+    internal static void ClearActiveDropdownTarget()
+    {
+        _activeDropdownCaptureTargets = null;
+        _activeDropdownCaptureZone = null;
+        _activeDropdownCaptureGlobalComps = false;
+        _activeDropdownCaptureWorldObjectId = -1;
+        _activeDropdownCaptureForcedApparelPawn = null;
     }
 
     private static void WindowStack_Add_Postfix(Window __0)
     {
-        if (_activeDropdownCaptureTargets is not { Length: > 0 } targets) return;
+        var targets = _activeDropdownCaptureTargets;
+        var zoneTarget = _activeDropdownCaptureZone;
+        bool captureGlobals = _activeDropdownCaptureGlobalComps;
+        int worldObjId = _activeDropdownCaptureWorldObjectId;
+        var forcedPawn = _activeDropdownCaptureForcedApparelPawn;
+        if ((targets == null || targets.Length == 0) && zoneTarget == null && !captureGlobals && worldObjId < 0 && !forcedPawn.HasValue) return;
         if (__0 is not FloatMenu menu) return;
 
         var options = FloatMenuOptionsRef(menu);
         if (options == null || options.Count == 0) return;
 
+        var capture = new DropdownCaptureTarget(targets ?? Array.Empty<CompTargetRef>(), zoneTarget, captureGlobals, worldObjId, forcedPawn);
         for (int i = 0; i < options.Count; i++)
         {
             var opt = options[i];
             if (opt == null) continue;
             DropdownTargetsByOption.Remove(opt);
-            DropdownTargetsByOption.Add(opt, targets);
+            DropdownTargetsByOption.Add(opt, capture);
         }
     }
 
     internal static object? BeginDropdownOptionCapture(FloatMenuOption? option)
     {
         if (MirrorSyncRuntime.IsApplyingRemote || option == null || option.Disabled) return null;
-        if (!DropdownTargetsByOption.TryGetValue(option, out var targets) || targets.Length == 0)
+        if (!DropdownTargetsByOption.TryGetValue(option, out var capture))
+            return null;
+        if (capture.Things.Length == 0 && capture.Zone == null && !capture.CaptureGlobalComps &&
+            capture.WorldObjectId < 0 && !capture.ForcedApparelPawn.HasValue)
             return null;
 
         bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
         bool isHost = ColonyStateSync.CanBroadcastFromHost;
-        if (!isClient && !isHost) return null;
-        if (isClient && !MirrorWorldBootstrap.IsMirrorWorldReady) return null;
+        if (!isClient && !isHost && UniversalConfigDialogRelay.TestEmitOverride == null) return null;
+        if (isClient && !MirrorWorldBootstrap.IsMirrorWorldReady && UniversalConfigDialogRelay.TestEmitOverride == null) return null;
 
-        var (snapshots, hediffs) = CaptureSnapshots(targets);
-        if (snapshots.Count == 0 && hediffs.Count == 0) return null;
+        var snapshots = capture.Things.Length > 0 ? CaptureSnapshots(capture.Things) : new List<TargetSnapshot>();
+        ZoneSnapshot? zoneSnap = capture.Zone != null ? CaptureZoneById(capture.Zone.MapId, capture.Zone.ZoneId) : null;
+        List<ExposableDiffSession.GlobalCompSnap>? globalComps = capture.CaptureGlobalComps
+            ? ExposableDiffSession.CaptureGlobalComps(Current.Game?.CurrentMap)
+            : null;
+        WorldObjectSnapshot? worldObjSnap = capture.WorldObjectId >= 0
+            ? CaptureNonCoreWorldObjectById(capture.WorldObjectId)
+            : null;
+        ForcedApparelSnapshot? forcedApparelSnap = null;
+        if (capture.ForcedApparelPawn is { } fp)
+        {
+            var fpPawn = EntityLookup.FindPawnEverywhere(fp.MapId, fp.ThingId);
+            TryCaptureForcedApparelSnapshot(fpPawn, isClient || UniversalConfigDialogRelay.TestEmitOverride != null && !isHost, out forcedApparelSnap);
+        }
+        bool hasGlobals = globalComps != null && globalComps.Count > 0;
+        if (snapshots.Count == 0 && zoneSnap == null && !hasGlobals && worldObjSnap == null && forcedApparelSnap == null) return null;
 
-        return new FillTabState(isClient, snapshots, hediffs);
+        return new FillTabState(
+            isClient || (UniversalConfigDialogRelay.TestEmitOverride != null && !isHost),
+            snapshots, zoneSnap, globalComps, worldObjSnap, forcedApparelSnap);
+    }
+
+    private static ZoneSnapshot? CaptureZoneById(int mapId, int zoneId)
+    {
+        var map = ColonyStateSync.FindMap(mapId);
+        var zones = map?.zoneManager?.AllZones;
+        if (zones == null) return null;
+        for (int i = 0; i < zones.Count; i++)
+        {
+            if (zones[i] != null && zones[i].ID == zoneId)
+            {
+                return ThingScribeSerializer.TrySerializeExposable(zones[i], out string xml)
+                    ? new ZoneSnapshot(mapId, zoneId, xml)
+                    : null;
+            }
+        }
+        return null;
     }
 
     internal static void EndDropdownOptionCapture(object? stateObj)
@@ -426,116 +978,29 @@ public static class GenericITabCompSync
         PublishDiffs(state);
     }
 
-    private static void PublishDiffs(FillTabState state)
+    private static bool PublishDiffs(FillTabState state)
     {
-        for (int i = 0; i < state.Snapshots.Count; i++)
+        bool anyEmitted = false;
+        if (state.ForcedApparelSnap != null)
+            EndForcedApparelCapture(state.ForcedApparelSnap);
+
+        if (state.IsClient && CoopPresenceManager.IsLocalSpectator)
+            return false;
+
+        foreach (var snap in state.Snapshots)
         {
-            var snap = state.Snapshots[i];
-            var map = ColonyStateSync.FindMap(snap.MapId);
-            if (map == null) continue;
+            var map = ColonyStateSync.FindMap(snap.Target.MapId);
+            if (map == null || ColonyStateSync.FindThingOnMap(map, snap.Target.ThingId) is not ThingWithComps twc ||
+                !twc.Spawned) continue;
 
-            if (ColonyStateSync.FindThingOnMap(map, snap.ThingId) is not ThingWithComps twc ||
-                !twc.Spawned)
-                continue;
-
-            var comps = twc.AllComps;
-            if (comps == null || snap.CompIndex < 0 || snap.CompIndex >= comps.Count)
-                continue;
-
-            var comp = comps[snap.CompIndex];
-            if (comp == null || ComponentIdentity.Resolve(twc, snap.CompTypeFullName, snap.CompIndex) != comp)
-                continue;
-            if (twc is Pawn && !ThingScribeSerializer.IsNonCoreModType(comp.GetType()))
-                continue;
-
-            if (!ThingScribeSerializer.TrySerializeThingComp(comp, out string afterXml))
-                continue;
-            if (string.Equals(snap.BeforeXml, afterXml, StringComparison.Ordinal))
-                continue;
-            if (!ThingScribeSerializer.TryBuildExposableTopLevelDiff(snap.BeforeXml, afterXml, out string diffXml))
-                continue;
-
-            string encodedPayload = EncodeThingCompXmlPayload(snap.CompTypeFullName, diffXml);
-            if (encodedPayload.Length > ColonyStateProtocol.MaxXmlBytes / 2)
-                continue;
-
-            string shortName = comp.GetType().Name;
-            if (state.IsClient)
+            ExposableDiffSession.FlushThingCompsDiff(snap.Target.MapId, twc, snap.Comps, state.IsClient,
+                advanceBaseline: false);
+            anyEmitted = true;
+            if (twc is Pawn pawn && snap.Hediffs is { Count: > 0 } hediffs)
             {
-                MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(twc.thingIDNumber, 350);
-                ColonyStateSync.SendClientStateAction(
-                    snap.MapId,
-                    ColonyStateActionKind.ThingCompScribe,
-                    snap.ThingId,
-                    snap.CompIndex,
-                    shortName,
-                    encodedPayload);
-            }
-            else if (ColonyStateSync.CanBroadcastFromHost)
-            {
-                ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-                    RimStreamSession.HostEpoch,
-                    snap.MapId,
-                    0,
-                    ColonyStateActionKind.ThingCompScribe,
-                    snap.ThingId,
-                    snap.CompIndex,
-                    shortName,
-                    encodedPayload));
-            }
-        }
-
-        for (int i = 0; i < state.Hediffs.Count; i++)
-        {
-            var hSnap = state.Hediffs[i];
-            var map = ColonyStateSync.FindMap(hSnap.MapId);
-            if (map == null) continue;
-            if (ColonyStateSync.FindThingOnMap(map, hSnap.PawnId) is not Pawn pawn || !pawn.Spawned || pawn.health?.hediffSet?.hediffs == null)
-                continue;
-
-            Hediff? targetHediff = null;
-            var hediffs = pawn.health.hediffSet.hediffs;
-            for (int k = 0; k < hediffs.Count; k++)
-            {
-                var h = hediffs[k];
-                if (h != null &&
-                    h.loadID == hSnap.HediffLoadId &&
-                    string.Equals(h.GetType().FullName, hSnap.HediffTypeFullName, StringComparison.Ordinal))
-                {
-                    targetHediff = h;
-                    break;
-                }
-            }
-            if (targetHediff == null) continue;
-            if (!ThingScribeSerializer.TrySerializeExposable(targetHediff, out string afterXml)) continue;
-            if (string.Equals(hSnap.BeforeXml, afterXml, StringComparison.Ordinal)) continue;
-            if (!ThingScribeSerializer.TryBuildExposableTopLevelDiff(hSnap.BeforeXml, afterXml, out string diffXml)) continue;
-
-            string encodedPayload = EncodeThingCompXmlPayload(hSnap.HediffTypeFullName, diffXml);
-            if (encodedPayload.Length > ColonyStateProtocol.MaxXmlBytes / 2) continue;
-
-            if (state.IsClient)
-            {
-                MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(pawn.thingIDNumber, 350);
-                ColonyStateSync.SendClientStateAction(
-                    hSnap.MapId,
-                    ColonyStateActionKind.PawnHediffScribe,
-                    hSnap.PawnId,
-                    hSnap.HediffLoadId,
-                    hSnap.HediffDefName,
-                    encodedPayload);
-            }
-            else if (ColonyStateSync.CanBroadcastFromHost)
-            {
-                ColonyStateSync.BroadcastColonyState(new ColonyStateActionPayload(
-                    RimStreamSession.HostEpoch,
-                    hSnap.MapId,
-                    0,
-                    ColonyStateActionKind.PawnHediffScribe,
-                    hSnap.PawnId,
-                    hSnap.HediffLoadId,
-                    hSnap.HediffDefName,
-                    encodedPayload));
+                ExposableDiffSession.FlushPawnHediffsDiff(snap.Target.MapId, pawn, hediffs, state.IsClient,
+                    advanceBaseline: false, detectAddedNonCoreHediffs: false);
+                anyEmitted = true;
             }
         }
 
@@ -556,16 +1021,67 @@ public static class GenericITabCompSync
                 !string.Equals(zSnap.BeforeXml, afterXml, StringComparison.Ordinal) &&
                 ThingScribeSerializer.TryBuildExposableTopLevelDiff(zSnap.BeforeXml, afterXml, out string diffXml))
             {
-                ColonyStateSync.EmitStateAction(
-                    state.IsClient,
-                    zSnap.MapId,
-                    ColonyStateActionKind.FishingZoneSettings,
-                    zSnap.ZoneId,
-                    0,
-                    "ZoneScribe",
-                    EncodeThingCompXmlPayload(liveZone.GetType().FullName!, diffXml));
+                if (ColonyStateSync.EmitStateAction(
+                        state.IsClient,
+                        zSnap.MapId,
+                        ColonyStateActionKind.FishingZoneSettings,
+                        zSnap.ZoneId,
+                        0,
+                        "ZoneScribe",
+                        EncodeThingCompXmlPayload(liveZone.GetType().FullName!, diffXml)))
+                {
+                    anyEmitted = true;
+                }
             }
         }
+
+        if (state.GlobalComps != null)
+        {
+            for (int i = 0; i < state.GlobalComps.Count; i++)
+            {
+                var gc = state.GlobalComps[i];
+                if (!gc.TryBuildEdit(out _, out string encoded)) continue;
+                if (ColonyStateSync.EmitStateAction(
+                        state.IsClient,
+                        gc.MapId,
+                        ColonyStateActionKind.ModGlobalComponentScribe,
+                        0,
+                        gc.Scope,
+                        gc.ShortName,
+                        encoded))
+                {
+                    anyEmitted = true;
+                }
+            }
+        }
+
+        if (state.WorldObjSnap is { } woSnap)
+        {
+            var matched = EntityLookup.FindUniqueWorldObject(woSnap.WorldObjectId);
+            if (matched != null && !matched.Destroyed &&
+                string.Equals(matched.GetType().FullName ?? matched.GetType().Name, woSnap.TypeFullName, StringComparison.Ordinal) &&
+                ThingScribeSerializer.TrySerializeExposable(matched, out string afterXml) &&
+                !string.Equals(woSnap.BeforeXml, afterXml, StringComparison.Ordinal) &&
+                ThingScribeSerializer.TryBuildExposableTopLevelDiff(woSnap.BeforeXml, afterXml, out string diffXml))
+            {
+                string encoded = EncodeThingCompXmlPayload(woSnap.TypeFullName, diffXml);
+                if (encoded.Length <= ColonyStateProtocol.MaxXmlBytes / 2)
+                {
+                    if (ColonyStateSync.EmitStateAction(
+                        state.IsClient,
+                        -1,
+                        ColonyStateActionKind.ModGlobalComponentScribe,
+                        woSnap.WorldObjectId,
+                        3, // WorldObject scope
+                        woSnap.ShortName,
+                        encoded))
+                    {
+                        anyEmitted = true;
+                    }
+                }
+            }
+        }
+        return anyEmitted;
     }
 
     private static ZoneSnapshot? CaptureSelectedZone()
@@ -592,58 +1108,21 @@ public static class GenericITabCompSync
         return result.ToArray();
     }
 
-    private static (List<CompSnapshot> Comps, List<HediffSnapshot> Hediffs) CaptureSnapshots(CompTargetRef[] targets)
+    private static List<TargetSnapshot> CaptureSnapshots(CompTargetRef[] targets)
     {
-        var list = new List<CompSnapshot>(targets.Length * 3);
-        var hediffList = new List<HediffSnapshot>();
-        for (int i = 0; i < targets.Length; i++)
+        var snapshots = new List<TargetSnapshot>(targets.Length);
+        foreach (var target in targets)
         {
-            var tRef = targets[i];
-            var map = ColonyStateSync.FindMap(tRef.MapId);
-            if (map == null) continue;
+            var map = ColonyStateSync.FindMap(target.MapId);
+            if (map == null || ColonyStateSync.FindThingOnMap(map, target.ThingId) is not ThingWithComps twc ||
+                !twc.Spawned) continue;
 
-            if (ColonyStateSync.FindThingOnMap(map, tRef.ThingId) is not ThingWithComps twc ||
-                !twc.Spawned)
-                continue;
-
-            bool isPawn = twc is Pawn;
-            var comps = twc.AllComps;
-            if (comps != null)
-            {
-                for (int c = 0; c < comps.Count; c++)
-                {
-                    var comp = comps[c];
-                    if (comp == null) continue;
-                    if (isPawn && !ThingScribeSerializer.IsNonCoreModType(comp.GetType()))
-                        continue;
-                    if (!ThingScribeSerializer.TrySerializeThingComp(comp, out string xml))
-                        continue;
-                    string typeName = ComponentIdentity.Key(comp);
-                    list.Add(new CompSnapshot(tRef.MapId, tRef.ThingId, c, typeName, xml));
-                }
-            }
-
-            if (twc is Pawn pawn && pawn.health?.hediffSet?.hediffs is { } hediffs)
-            {
-                for (int h = 0; h < hediffs.Count; h++)
-                {
-                    var hediff = hediffs[h];
-                    if (hediff == null || !ThingScribeSerializer.IsNonCoreModType(hediff.GetType()))
-                        continue;
-                    if (!ThingScribeSerializer.TrySerializeExposable(hediff, out string hXml))
-                        continue;
-                    string hTypeName = hediff.GetType().FullName ?? hediff.GetType().Name;
-                    hediffList.Add(new HediffSnapshot(
-                        tRef.MapId,
-                        tRef.ThingId,
-                        hediff.loadID,
-                        hTypeName,
-                        hediff.def?.defName ?? string.Empty,
-                        hXml));
-                }
-            }
+            var comps = ExposableDiffSession.CaptureThingComps(twc, nonCoreOnly: twc is Pawn);
+            var hediffs = twc is Pawn pawn ? ExposableDiffSession.CapturePawnHediffs(pawn, nonCoreOnly: true) : null;
+            if (comps.Count != 0 || hediffs is { Count: > 0 })
+                snapshots.Add(new(target, comps, hediffs));
         }
-        return (list, hediffList);
+        return snapshots;
     }
 
     public static bool IsExcludedITabType(Type tabType)
@@ -664,7 +1143,9 @@ public static class GenericITabCompSync
             return false;
         }
 
-        if (typeof(ITab_PenAutoCut).IsAssignableFrom(tabType))
+        if (typeof(ITab_PenAutoCut).IsAssignableFrom(tabType) ||
+            typeof(ITab_PenFood).IsAssignableFrom(tabType) ||
+            typeof(ITab_ContentsGenepackHolder).IsAssignableFrom(tabType))
             return false;
 
         if (tabType.Name.StartsWith("ITab_Pawn_", StringComparison.Ordinal))

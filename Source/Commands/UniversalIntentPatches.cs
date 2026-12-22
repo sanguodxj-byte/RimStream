@@ -2,16 +2,16 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Mirror-client Harmony interception for M4 Phase-2 universal intent funnels:
@@ -28,6 +28,9 @@ public static class UniversalIntentPatches
         public int[] PawnIds = Array.Empty<int>();
         public int OptionIndex;
         public long OptionKey;
+        public int TargetThingId = -1;
+        public float ClickX = float.NaN;
+        public float ClickZ = float.NaN;
     }
 
     private sealed class RightClickGizmoOrigin
@@ -61,11 +64,13 @@ public static class UniversalIntentPatches
     private static readonly FieldInfo? DesignatorBuildResetStuffField = AccessTools.Field(typeof(Designator_Build), "resetStuffAfterDeselect");
     private static readonly FieldInfo? DesignatorBuildWriteStuffField = AccessTools.Field(typeof(Designator_Build), "writeStuff");
     private static readonly FieldInfo? DesignatorPlaceRotField = AccessTools.Field(typeof(Designator_Place), "placingRot");
+    [ThreadStatic] private static (Designator_Build? Owner, BuildableDef? Def) _forwardedBuild;
 
     internal readonly struct DesignatorStateSnapshot
     {
         public bool Saved { get; init; }
         public bool IsBuild { get; init; }
+        public (Designator_Build? Owner, BuildableDef? Def) PreviousBuild { get; init; }
         public BuildableDef? EntDef { get; init; }
         public ThingDef? StuffDef { get; init; }
         public ThingDef? ResetStuff { get; init; }
@@ -79,7 +84,19 @@ public static class UniversalIntentPatches
     }
     private static readonly List<Func<Command, bool>> LocalOnlyGizmoPredicates = new();
     private static readonly List<Func<FloatMenuOption, bool>> LocalOnlyFloatMenuPredicates = new();
+    private static readonly List<Func<Designator, bool>> LocalOnlyDesignatorPredicates = new();
     private static readonly Dictionary<Type, bool> ColorRelayDesignatorTypeCache = new();
+    private static readonly Dictionary<Type, bool> ClientLocalReadOnlyDesignatorCache = new();
+    private static readonly Dictionary<Type, bool> ClientMouseOnlyDesignatorCache = new();
+    private static readonly Dictionary<Type, bool> ClientMouseOnlySingleCellDesignatorCache = new();
+    private static readonly Dictionary<Type, bool> UnimplementedCellDesignatorCache = new();
+    private static readonly Dictionary<Type, FieldInfo[]> CustomAreaFieldCache = new();
+    private static readonly Dictionary<Type, FieldInfo[]> CustomDefFieldCache = new();
+    internal const string CustomDesignatorDefFieldPrefix = "$f:";
+    private readonly record struct PendingDirectDesignation(int MapId, string DesignatorTypeName, string ColorDefName, int TargetThingId, GridCell Cell);
+    private static readonly List<PendingDirectDesignation> PendingDirectDesignations = new();
+    private static readonly FieldInfo? EyedropModeField = AccessTools.Field(typeof(DesignatorWithEyedropper), "eyedropMode");
+    internal static Action<DesignatorInvokePayload>? TestDesignatorSendOverride;
     private static PendingTargetedGizmo? _pendingTargetedGizmo;
     private static int _localReplayDepth;
     private static int _blueprintExpandDepth;
@@ -134,9 +151,250 @@ public static class UniversalIntentPatches
     /// (BuildCopyCommandUtility.BuildCopyCommand / BuildCommand) whose subsequent action submits
     /// authoritative mutations via UniversalActionRelay / DesignatorInvoke / Dedicated relays.
     /// </summary>
+    private static string TranslateOrKey(string key) =>
+        LanguageDatabase.activeLanguage != null ? (string)key.Translate() : key;
+
     public static bool IsDirectLocalClientCommand(Command? cmd)
     {
-        return cmd is Command_Ability or Command_Ritual or Command_SetPlantToGrow || IsBuildCopyCommand(cmd);
+        return cmd is Command_Ability or Command_Ritual or Command_SetPlantToGrow or Command_SelectStorage ||
+               IsBuildCopyCommand(cmd) ||
+               IsStorageClipboardCommand(cmd) ||
+               IsLocalOnlyVisualOverlayToggle(cmd) ||
+               IsLocalOnlyReverseDesignationCommand(cmd) ||
+               IsLocalOnlyDlcInspectOrSelectionCommand(cmd);
+    }
+
+    internal static bool IsLocalOnlyVisualOverlayToggle(Command? cmd)
+    {
+        if (cmd is not Command_Toggle ct || ct.toggleAction == null)
+            return false;
+        var dt = ct.toggleAction.Method.DeclaringType;
+        return IsTypeOrNestedIn(dt, typeof(CompSubstructureFootprint)) ||
+               IsTypeOrNestedIn(dt, typeof(CompToggleDrawAffectedMeditationFoci));
+    }
+
+    internal static bool IsLocalOnlyReverseDesignationCommand(Command? cmd)
+    {
+        if (cmd is not Command_Action { action: { Target: { } target, Method.DeclaringType: { } dt } })
+            return false;
+        if (!IsTypeOrNestedIn(dt, typeof(Designator)))
+            return false;
+        var fields = target.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        for (int i = 0; i < fields.Length; i++)
+        {
+            if (typeof(Designator).IsAssignableFrom(fields[i].FieldType) &&
+                fields[i].GetValue(target) is Designator capturedDes)
+            {
+                return IsClientLocalReadOnlyDesignator(capturedDes);
+            }
+        }
+        return false;
+    }
+
+    private static readonly Dictionary<MethodInfo, bool> PureLocalCommandActionCache = new();
+
+    internal static bool IsPureLocalCommandAction(Action? action)
+    {
+        if (action == null)
+            return false;
+        var root = action.Method;
+        if (root == null)
+            return false;
+
+        lock (PureLocalCommandActionCache)
+        {
+            if (PureLocalCommandActionCache.TryGetValue(root, out bool cached))
+                return cached;
+        }
+
+        bool isPureLocal = ClassifyPureLocalCommandActionMethod(root);
+        lock (PureLocalCommandActionCache)
+        {
+            PureLocalCommandActionCache[root] = isPureLocal;
+        }
+        return isPureLocal;
+    }
+
+    private static bool ClassifyPureLocalCommandActionMethod(MethodInfo root)
+    {
+        var rootOwner = root.DeclaringType;
+        if (rootOwner == null) return false;
+        while (rootOwner.DeclaringType != null)
+            rootOwner = rootOwner.DeclaringType;
+
+        bool hasLocalSink = false;
+        var visited = new HashSet<MethodBase>();
+        var queue = new Queue<(MethodInfo Method, int Depth)>();
+        visited.Add(root);
+        queue.Enqueue((root, 0));
+
+        while (queue.Count > 0)
+        {
+            var (method, depth) = queue.Dequeue();
+            if (method.GetMethodBody() == null)
+                return false;
+
+            List<CodeInstruction> instructions;
+            try { instructions = PatchProcessor.GetCurrentInstructions(method); }
+            catch { return false; }
+
+            for (int i = 0; i < instructions.Count; i++)
+            {
+                var instr = instructions[i];
+                if (instr.opcode == OpCodes.Calli ||
+                    instr.opcode == OpCodes.Stelem || instr.opcode == OpCodes.Stelem_I ||
+                    instr.opcode == OpCodes.Stelem_I1 || instr.opcode == OpCodes.Stelem_I2 ||
+                    instr.opcode == OpCodes.Stelem_I4 || instr.opcode == OpCodes.Stelem_I8 ||
+                    instr.opcode == OpCodes.Stelem_R4 || instr.opcode == OpCodes.Stelem_R8 ||
+                    instr.opcode == OpCodes.Stelem_Ref ||
+                    instr.opcode == OpCodes.Stind_I || instr.opcode == OpCodes.Stind_I1 ||
+                    instr.opcode == OpCodes.Stind_I2 || instr.opcode == OpCodes.Stind_I4 ||
+                    instr.opcode == OpCodes.Stind_I8 || instr.opcode == OpCodes.Stind_R4 ||
+                    instr.opcode == OpCodes.Stind_R8 || instr.opcode == OpCodes.Stind_Ref ||
+                    instr.opcode == OpCodes.Stobj)
+                {
+                    return false;
+                }
+
+                if (instr.opcode == OpCodes.Stfld || instr.opcode == OpCodes.Stsfld)
+                {
+                    // Fail-closed: only allow field writes to value types or compiler-generated closure classes.
+                    if (instr.operand is not FieldInfo sf ||
+                        instr.opcode == OpCodes.Stsfld ||
+                        sf.DeclaringType == null)
+                    {
+                        return false;
+                    }
+                    bool allowed = sf.DeclaringType.IsValueType ||
+                                   (sf.DeclaringType == method.DeclaringType &&
+                                    sf.DeclaringType.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), inherit: false));
+                    if (!allowed)
+                        return false;
+                    continue;
+                }
+
+                if (instr.opcode == OpCodes.Newobj)
+                {
+                    if (instr.operand is not ConstructorInfo ctor || ctor.DeclaringType == null)
+                        return false;
+                    var ct = ctor.DeclaringType;
+                    if (ct == typeof(GlobalTargetInfo) || ct == typeof(TargetInfo) || ct == typeof(LookTargets) ||
+                        ct == typeof(IntVec3) || ct == typeof(Vector2) || ct == typeof(Vector3) || ct == typeof(Rect) ||
+                        (ct.IsGenericType && ct.GetGenericTypeDefinition() == typeof(List<>)))
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+
+                if (instr.opcode != OpCodes.Call && instr.opcode != OpCodes.Callvirt)
+                    continue;
+                if (instr.operand is not MethodBase callee || callee.DeclaringType == null)
+                    return false;
+
+                var decl = callee.DeclaringType;
+                string name = callee.Name;
+
+                if (decl == typeof(Selector) && name is nameof(Selector.Select) or nameof(Selector.Deselect) or nameof(Selector.ClearSelection))
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+                if (decl == typeof(WorldSelector) && name is nameof(WorldSelector.Select) or nameof(WorldSelector.Deselect) or nameof(WorldSelector.ClearSelection))
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+                if (decl == typeof(CameraJumper) && name is nameof(CameraJumper.TryJump) or nameof(CameraJumper.TryJumpAndSelect) or nameof(CameraJumper.TryHideWorld) or nameof(CameraJumper.TryShowWorld))
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+                if (decl == typeof(InspectPaneUtility) && name == nameof(InspectPaneUtility.OpenTab))
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+                if (decl == typeof(MainTabsRoot) && name is nameof(MainTabsRoot.SetCurrentTab) or nameof(MainTabsRoot.EscapeCurrentTab) or nameof(MainTabsRoot.ToggleTab))
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+                if (decl == typeof(GUIUtility) && name == "set_systemCopyBuffer")
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+                if (decl == typeof(MainTabWindow_Quests) && name == nameof(MainTabWindow_Quests.Select))
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+
+                // Pure read-only getters, sound-on-camera, value conversions, and collection iteration
+                if (decl == typeof(Verse.Sound.SoundStarter) && name == nameof(Verse.Sound.SoundStarter.PlayOneShotOnCamera))
+                    continue;
+                if (decl == typeof(GlobalTargetInfo) || decl == typeof(TargetInfo) || decl == typeof(LookTargets))
+                    continue;
+                if (decl == typeof(Selector) && name is nameof(Selector.IsSelected) ||
+                    decl == typeof(WorldSelector) && name is nameof(WorldSelector.IsSelected))
+                    continue;
+                if (name.StartsWith("get_", StringComparison.Ordinal) ||
+                    name is "op_Implicit" or "op_Equality" or "op_Inequality" or "Equals" or "GetTypeFromHandle" or "GetEnumerator" or "MoveNext" or "Dispose" or "FirstOrDefault" or "Contains")
+                {
+                    continue;
+                }
+
+                // Recurse into small private helpers declared on the same outer type
+                if (depth < 2 && callee is MethodInfo mi && IsTypeOrNestedIn(decl, rootOwner) && visited.Add(mi))
+                {
+                    queue.Enqueue((mi, depth + 1));
+                    continue;
+                }
+
+                // Any other call could mutate simulation state -> fail closed.
+                return false;
+            }
+        }
+
+        return hasLocalSink;
+    }
+
+    internal static bool IsLocalOnlyDlcInspectOrSelectionCommand(Command? cmd)
+    {
+        if (cmd is not Command_Action ca || ca.action == null)
+            return false;
+        var dt = ca.action.Method.DeclaringType;
+        if (IsTypeOrNestedIn(dt, typeof(Pawn_MechanitorTracker)) ||
+            IsTypeOrNestedIn(dt, typeof(GeneSetHolderBase)))
+            return true;
+        if (IsTypeOrNestedIn(dt, typeof(Building_GrowthVat)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("InspectGenes") + "...", StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(CompPilotConsole)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("ViewRange"), StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(StorageGroupUtility)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("SelectAllLinked"), StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(MechanitorUtility)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("CommandSelectOverseer"), StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(CompTransporter)))
+            return ca.action.Method.Name is "SelectAllInGroup" or "SelectPreviousInGroup" or "SelectNextInGroup";
+        if (IsTypeOrNestedIn(dt, typeof(HediffWithParents)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("InspectBabyGenes") + "...", StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(QuestUtility)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("CommandSelectMonumentMarker"), StringComparison.Ordinal) ||
+                   string.Equals(ca.defaultDesc, TranslateOrKey("CommandOpenLinkedQuestDesc"), StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(AnomalyUtility)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("EntityCodex") + "...", StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(CompShipPart)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("CommandShipLaunchReport"), StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(Pawn_RoyaltyTracker)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("ChooseRoyalPermit"), StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(PocketMapExit)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("CommandViewSurface"), StringComparison.Ordinal);
+        if (IsTypeOrNestedIn(dt, typeof(Pawn_ConnectionsTracker)))
+            return string.Equals(ca.defaultLabel, TranslateOrKey("CommandSelectConnectedTree"), StringComparison.Ordinal);
+
+        return IsPureLocalCommandAction(ca.action);
     }
 
     public static bool IsBuildCopyCommand(Command? cmd)
@@ -146,7 +404,122 @@ public static class UniversalIntentPatches
         return IsTypeOrNestedIn(ca.action.Method.DeclaringType, typeof(BuildCopyCommandUtility));
     }
 
-    private static bool IsTypeOrNestedIn(Type? candidate, Type target)
+    private static Texture2D? _copySettingsTex;
+    private static bool _copySettingsTexResolved;
+
+    private static Texture2D? GetCopySettingsTexture()
+    {
+        if (!_copySettingsTexResolved && UnityData.IsInMainThread)
+        {
+            _copySettingsTexResolved = true;
+            _copySettingsTex = ContentFinder<Texture2D>.Get("UI/Commands/CopySettings", reportFailure: false);
+        }
+        return _copySettingsTex;
+    }
+
+    internal static bool IsNonCoreCopySettingsCommand(Command? cmd, Texture? copySettingsTexOverride = null)
+    {
+        if (cmd is not Command_Action ca || ca.action == null || ca.icon == null)
+            return false;
+        if (!ThingScribeSerializer.IsNonCoreModType(ca.action.Method.DeclaringType))
+            return false;
+        Texture? copyTex = copySettingsTexOverride ?? GetCopySettingsTexture();
+        return copyTex != null && ReferenceEquals(ca.icon, copyTex);
+    }
+
+    public static bool IsStorageClipboardCommand(Command? cmd)
+    {
+        if (cmd is not Command_Action ca || ca.action == null)
+            return false;
+        return IsTypeOrNestedIn(ca.action.Method.DeclaringType, typeof(StorageSettingsClipboard));
+    }
+
+    internal static bool IsLocalWorldGizmo(Command? cmd)
+    {
+        if (cmd == null) return false;
+        if (IsDirectLocalClientCommand(cmd)) return true;
+
+        // Caravan pause toggle mutates Caravan_PathFollower.Paused (already registered in UniversalActionRelay).
+        if (cmd is Command_Toggle toggle && toggle.toggleAction != null &&
+            IsTypeOrNestedIn(toggle.toggleAction.Method.DeclaringType, typeof(Caravan)))
+        {
+            return true;
+        }
+
+        if (cmd is Command_Action ca && ca.action != null)
+        {
+            var dt = ca.action.Method.DeclaringType;
+            // Pure UI / camera / local-dialog / local-WorldTargeter world gizmos
+            if (IsTypeOrNestedIn(dt, typeof(WorldGizmoUtility)) ||
+                IsTypeOrNestedIn(dt, typeof(WorldGrid)) ||
+                IsTypeOrNestedIn(dt, typeof(PlanetLayer)) ||
+                IsTypeOrNestedIn(dt, typeof(FormCaravanComp)) ||
+                IsTypeOrNestedIn(dt, typeof(RoutePlannerWaypoint)) ||
+                IsTypeOrNestedIn(dt, typeof(RoyalTitlePermitWorker_CallShuttle)))
+            {
+                return true;
+            }
+            // Caravan Split dialog (Dialog_SplitCaravan has dedicated SplitCaravan relay on submit)
+            if (ca.hotKey == KeyBindingDefOf.Misc5 && IsTypeOrNestedIn(dt, typeof(Caravan)))
+                return true;
+            // Odyssey Passenger Shuttle Caravan "Launch group" gizmo (CaravanShuttleUtility.LaunchShuttle is registered in UniversalActionRelay)
+            if (IsTypeOrNestedIn(dt, typeof(Caravan)) &&
+                string.Equals(ca.defaultLabel, TranslateOrKey("CommandLaunchGroup"), StringComparison.Ordinal))
+                return true;
+            // MapParent "Zoom in" / ShowMap button (pure local camera/map switch)
+            if (ca.hotKey == KeyBindingDefOf.Misc1 && IsTypeOrNestedIn(dt, typeof(MapParent)))
+                return true;
+            // Settlement read-only "Show what will buy / sellable items" info dialog
+            if (IsTypeOrNestedIn(dt, typeof(Settlement)) &&
+                string.Equals(ca.defaultLabel, TranslateOrKey("CommandShowSellableItems"), StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static int[] CaptureSelectedWorldObjectIds()
+    {
+        var selected = Find.WorldSelector?.SelectedObjects;
+        if (selected == null || selected.Count == 0) return Array.Empty<int>();
+        var ids = new List<int>(Math.Min(selected.Count, UniversalIntentProtocol.MaxSelectedIds));
+        for (int i = 0; i < selected.Count && ids.Count < UniversalIntentProtocol.MaxSelectedIds; i++)
+        {
+            var wo = selected[i];
+            if (wo != null && wo.ID >= 0)
+                ids.Add(wo.ID);
+        }
+        return ids.ToArray();
+    }
+
+    private static bool SelectedWorldObjectsContainCommand(Command cmd)
+    {
+        var selected = Find.WorldSelector?.SelectedObjects;
+        if (selected == null || selected.Count == 0) return false;
+        long key = IntentIdentity.CommandKey(cmd);
+        string typeName = cmd.GetType().FullName ?? cmd.GetType().Name;
+        string label = cmd.Label ?? cmd.defaultLabel ?? string.Empty;
+        for (int i = 0; i < selected.Count; i++)
+        {
+            var wo = selected[i];
+            if (wo == null) continue;
+            foreach (var g in wo.GetGizmos())
+            {
+                if (g is not Command c) continue;
+                if (ReferenceEquals(c, cmd)) return true;
+                if ((c.GetType().FullName ?? c.GetType().Name) == typeName &&
+                    ((key != 0 && IntentIdentity.CommandKey(c) == key) ||
+                     (string.Equals(c.Label ?? c.defaultLabel ?? string.Empty, label, StringComparison.Ordinal) &&
+                      Math.Abs(c.Order - cmd.Order) <= 0.01f)))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsTypeOrNestedIn(Type? candidate, Type target)
     {
         for (Type? t = candidate; t != null; t = t.DeclaringType)
         {
@@ -176,6 +549,13 @@ public static class UniversalIntentPatches
         return false;
     }
 
+    public static void RegisterLocalOnlyDesignatorPredicate(Func<Designator, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        if (!LocalOnlyDesignatorPredicates.Contains(predicate))
+            LocalOnlyDesignatorPredicates.Add(predicate);
+    }
+
     public static void ApplyAll(Harmony harmony)
     {
         // 1. FloatMenuMakerMap.GetOptions -> tag generated options with click cell + selected pawns
@@ -189,7 +569,7 @@ public static class UniversalIntentPatches
 
         // 2. FloatMenuOption.Chosen -> unified single patch site for mirror-client FloatMenuInvoke (33)
         // AND GenericITabCompSync ITab dropdown diff capture (eliminating duplicate FloatMenuOption.Chosen patch).
-        // ARCH-U18a: Priority.First ensures RimStream's mirror-client funnel preempts third-party Prefixes.
+        // ARCH-U18a: Priority.First ensures RimCoop's mirror-client funnel preempts third-party Prefixes.
         var chosen = AccessTools.Method(typeof(FloatMenuOption), nameof(FloatMenuOption.Chosen));
         if (chosen != null)
         {
@@ -215,6 +595,7 @@ public static class UniversalIntentPatches
         // 4. Command.ProcessInput & RightClickFloatMenuOptions (+ concrete non-Designator Command subclasses)
         // ARCH-U18a: Priority.First preempts third-party UI/command-bar Prefixes on mirror client
         var cmdPrefix = new HarmonyMethod(typeof(UniversalIntentPatches), nameof(Command_ProcessInput_Prefix)) { priority = Priority.First };
+        var cmdFinalizer = new HarmonyMethod(typeof(UniversalIntentPatches), nameof(Command_ProcessInput_Finalizer)) { priority = Priority.Last };
         var rcPostfix = new HarmonyMethod(typeof(UniversalIntentPatches), nameof(Gizmo_RightClickFloatMenuOptions_Postfix));
         var patchedCmdMethods = new HashSet<MethodInfo>();
         var patchedRcGetters = new HashSet<MethodInfo>();
@@ -228,11 +609,11 @@ public static class UniversalIntentPatches
                 {
                     try
                     {
-                        harmony.Patch(m, prefix: cmdPrefix);
+                        harmony.Patch(m, prefix: cmdPrefix, finalizer: cmdFinalizer);
                     }
                     catch (Exception ex)
                     {
-                        Log.Warning($"[RimStream.Commands] Skip command patch {cmdType.FullName}.ProcessInput: {ex.Message}");
+                        Log.Warning($"[RimCoop.Commands] Skip command patch {cmdType.FullName}.ProcessInput: {ex.Message}");
                     }
                 }
             }
@@ -246,7 +627,7 @@ public static class UniversalIntentPatches
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"[RimStream.Commands] Skip gizmo right-click patch {cmdType.FullName}: {ex.Message}");
+                    Log.Warning($"[RimCoop.Commands] Skip gizmo right-click patch {cmdType.FullName}: {ex.Message}");
                 }
             }
         }
@@ -266,7 +647,11 @@ public static class UniversalIntentPatches
 
         // 5. Designator.DesignateSingleCell / DesignateMultiCell / DesignateThing (+ all concrete subclass overrides) -> generic DesignatorInvoke (35)
         // ARCH-U18a: Priority.First preempts third-party Designator Prefixes (e.g. Replace Stuff) on mirror client.
-        // Priority.Last Postfix restores Designator_Build/Place state clobbered by third-party Postfixes (e.g. NanameFloors) whose Prefix was skipped.
+        // A skipped prefix can leave its paired postfix with an empty __state. A later
+        // postfix may read PlacingDef before our final restore. Keep that read scoped
+        // to the exact build tool being forwarded, even for nested designations.
+        harmony.Patch(AccessTools.PropertyGetter(typeof(Designator_Build), nameof(Designator_Build.PlacingDef)),
+            postfix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(Build_PlacingDef_Postfix)));
         var singlePrefix = new HarmonyMethod(typeof(UniversalIntentPatches), nameof(Designator_DesignateSingleCell_Prefix)) { priority = Priority.First };
         var multiPrefix = new HarmonyMethod(typeof(UniversalIntentPatches), nameof(Designator_DesignateMultiCell_Prefix)) { priority = Priority.First };
         var thingPrefix = new HarmonyMethod(typeof(UniversalIntentPatches), nameof(Designator_DesignateThing_Prefix)) { priority = Priority.First };
@@ -280,11 +665,14 @@ public static class UniversalIntentPatches
                 if (m == null || m.IsAbstract || !patchedDesMethods.Add(m)) return;
                 try
                 {
-                    harmony.Patch(m, prefix: prefix, postfix: postfix);
+                    if (typeof(Designator_Build).IsAssignableFrom(m.DeclaringType))
+                        harmony.Patch(m, prefix: prefix, finalizer: postfix);
+                    else
+                        harmony.Patch(m, prefix: prefix, postfix: postfix);
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"[RimStream.Commands] Skip designator patch {desType.FullName}.{m.Name}: {ex.Message}");
+                    Log.Warning($"[RimCoop.Commands] Skip designator patch {desType.FullName}.{m.Name}: {ex.Message}");
                 }
             }
 
@@ -298,6 +686,27 @@ public static class UniversalIntentPatches
         {
             PatchDesignatorType(subType);
         }
+
+        // 6. M3: Intercept direct DesignationManager.AddDesignation calls made on Mirror Clients by
+        // non-standard mod designators/draggers that bypass DesignateSingleCell/DesignateMultiCell (e.g. StripMine).
+        var addDes = AccessTools.DeclaredMethod(typeof(DesignationManager), nameof(DesignationManager.AddDesignation), new[] { typeof(Designation) });
+        if (addDes != null)
+        {
+            harmony.Patch(
+                addDes,
+                prefix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(DesignationManager_AddDesignation_Prefix)) { priority = Priority.First });
+        }
+    }
+
+    internal static int ResolveExplicitFloatMenuTargetThingId(FloatMenuOption? opt)
+    {
+        if (opt == null || opt.isGoto)
+            return -1;
+        if (opt.revalidateClickTarget is { Spawned: true } rct)
+            return rct.thingIDNumber;
+        if (opt.iconThing is Pawn { Spawned: true } iconPawn)
+            return iconPawn.thingIDNumber;
+        return -1;
     }
 
     private static void FloatMenuMakerMap_GetOptions_Postfix(
@@ -325,6 +734,7 @@ public static class UniversalIntentPatches
         {
             var opt = __result[i];
             if (opt == null) continue;
+            int targetThingId = ResolveExplicitFloatMenuTargetThingId(opt);
             FloatMenuOrigins.Remove(opt);
             FloatMenuOrigins.Add(opt, new FloatMenuOrigin
             {
@@ -333,7 +743,10 @@ public static class UniversalIntentPatches
                 CellZ = cell.z,
                 PawnIds = pawnIds,
                 OptionIndex = i,
-                OptionKey = IntentIdentity.OptionKey(opt)
+                OptionKey = IntentIdentity.OptionKey(opt),
+                TargetThingId = targetThingId,
+                ClickX = clickPos.x,
+                ClickZ = clickPos.z
             });
         }
     }
@@ -365,11 +778,25 @@ public static class UniversalIntentPatches
         if (__result is ICollection<FloatMenuOption> { Count: 0 }) return;
         if (ShouldAllowLocalOnlyGizmo(cmd)) return;
 
-        var map = Find.CurrentMap;
-        if (map == null) return;
-        int[] selectedIds = CaptureSelectedThingIds();
-        int selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
-        if (selectedIds.Length == 0 && selectedZoneId < 0) return;
+        int targetMapId;
+        int[] selectedIds;
+        int selectedZoneId = -1;
+        if (WorldRendererUtility.WorldSelected)
+        {
+            if (IsLocalWorldGizmo(cmd)) return;
+            selectedIds = CaptureSelectedWorldObjectIds();
+            if (selectedIds.Length == 0 || !SelectedWorldObjectsContainCommand(cmd)) return;
+            targetMapId = -1;
+        }
+        else
+        {
+            var map = Find.CurrentMap;
+            if (map == null) return;
+            selectedIds = CaptureSelectedThingIds();
+            selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
+            if (selectedIds.Length == 0 && selectedZoneId < 0) return;
+            targetMapId = map.uniqueID;
+        }
 
         string typeName = cmd.GetType().FullName ?? cmd.GetType().Name;
         string label = cmd.Label ?? cmd.defaultLabel ?? string.Empty;
@@ -382,7 +809,7 @@ public static class UniversalIntentPatches
             RightClickGizmoOrigins.Remove(opt);
             RightClickGizmoOrigins.Add(opt, new RightClickGizmoOrigin
             {
-                MapId = map.uniqueID,
+                MapId = targetMapId,
                 SelectedThingIds = selectedIds,
                 SelectedZoneId = selectedZoneId,
                 GizmoTypeName = typeName,
@@ -399,51 +826,70 @@ public static class UniversalIntentPatches
         __result = tagged;
     }
 
+    private static object? BeginLocalDropdownCaptures(FloatMenuOption? option)
+    {
+        object? itab = GenericITabCompSync.BeginDropdownOptionCapture(option);
+        object? gizmo = UniversalGizmoInteractionObserver.BeginDropdownOptionCapture(option);
+        if (itab == null && gizmo == null) return null;
+        return (itab, gizmo);
+    }
+
     [HarmonyPriority(Priority.First)]
     private static bool FloatMenuOption_Chosen_Prefix(FloatMenuOption __instance, out object? __state)
     {
         __state = null;
         if (!MirrorWorldBootstrap.IsCurrentGameMirror)
         {
-            __state = GenericITabCompSync.BeginDropdownOptionCapture(__instance);
+            __state = BeginLocalDropdownCaptures(__instance);
             return true;
         }
         if (_localReplayDepth > 0)
         {
-            __state = GenericITabCompSync.BeginDropdownOptionCapture(__instance);
+            __state = BeginLocalDropdownCaptures(__instance);
             return true;
         }
         if (__instance == null || __instance.Disabled) return false;
         if (ShouldAllowLocalOnlyFloatMenu(__instance))
         {
-            __state = GenericITabCompSync.BeginDropdownOptionCapture(__instance);
+            __state = BeginLocalDropdownCaptures(__instance);
             return true;
         }
 
         if (FloatMenuOrigins.TryGetValue(__instance, out var origin))
         {
-            if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+            if (CoopPresenceManager.IsLocalSpectator || !MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+            if (!MirrorInteractionGuard.TryFilterOrBlockClientFloatMenu(
+                    origin.MapId, origin.PawnIds, origin.TargetThingId, origin.CellX, origin.CellZ, out int[] effectivePawnIds))
+            {
+                return false;
+            }
 
-            long epoch = RimStreamSession.HostEpoch;
+            long epoch = RimCoopSession.HostEpoch;
             if (epoch <= 0) return false;
 
             string label = __instance.Label ?? string.Empty;
             if (string.IsNullOrEmpty(label)) return false;
 
             int seq = UniversalIntentRouter.Shared.NextClientSequence();
+            bool queueOrder = KeyBindingDefOf.QueueOrder?.IsDownEvent ?? false;
             var payload = new FloatMenuInvokePayload(
-                epoch, origin.MapId, seq, origin.CellX, origin.CellZ, origin.PawnIds, label, origin.OptionIndex,
-                origin.OptionKey, IntentIdentity.Language);
+                epoch, origin.MapId, seq, origin.CellX, origin.CellZ, effectivePawnIds, label, origin.OptionIndex,
+                origin.OptionKey, IntentIdentity.Language, origin.TargetThingId, origin.ClickX, origin.ClickZ, queueOrder);
             byte[] bytes = UniversalIntentProtocol.EncodeFloatMenu(payload);
-            RimStreamSession.TrySendToHost(PacketType.FloatMenuInvoke, bytes);
+            RimCoopSession.TrySendToHost(PacketType.FloatMenuInvoke, bytes);
             return false;
         }
 
         if (RightClickGizmoOrigins.TryGetValue(__instance, out var rcOrigin))
         {
-            if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+            if (CoopPresenceManager.IsLocalSpectator || !MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+            if (!MirrorInteractionGuard.TryFilterOrBlockClientSelectionIds(
+                    rcOrigin.MapId, rcOrigin.SelectedThingIds, allowSplit: false, out int[] effectiveRcIds))
+            {
+                return false;
+            }
 
-            long epoch = RimStreamSession.HostEpoch;
+            long epoch = RimCoopSession.HostEpoch;
             if (epoch <= 0) return false;
 
             string optionLabel = __instance.Label ?? string.Empty;
@@ -451,38 +897,103 @@ public static class UniversalIntentPatches
 
             int seq = UniversalIntentRouter.Shared.NextClientSequence();
             var payload = new GizmoInvokePayload(
-                epoch, rcOrigin.MapId, seq, rcOrigin.SelectedThingIds,
+                epoch, rcOrigin.MapId, seq, effectiveRcIds,
                 rcOrigin.GizmoTypeName, rcOrigin.GizmoLabel, rcOrigin.GizmoOrder,
                 HasTarget: false, TargetCellX: 0, TargetCellZ: 0, TargetThingId: -1,
                 IsRightClick: true, RightClickOptionIndex: rcOrigin.OptionIndex, RightClickOptionLabel: optionLabel,
                 SelectedZoneId: rcOrigin.SelectedZoneId, CommandKey: rcOrigin.CommandKey,
                 OptionKey: rcOrigin.OptionKey, LanguageKey: IntentIdentity.Language);
-            ClearInspectSuppressionFor(rcOrigin.SelectedThingIds);
+            ClearInspectSuppressionFor(effectiveRcIds);
             byte[] bytes = UniversalIntentProtocol.EncodeGizmo(payload);
-            RimStreamSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
+            RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
             return false;
         }
 
-        // Non-map FloatMenu (e.g., pure UI/ITab dropdown or client-replayed RemotePrompt): allow locally & capture ITab comp diffs.
-        __state = GenericITabCompSync.BeginDropdownOptionCapture(__instance);
+        // Non-map FloatMenu (e.g., pure UI/ITab/Gizmo dropdown or client-replayed RemotePrompt): allow locally & capture diffs.
+        __state = BeginLocalDropdownCaptures(__instance);
         return true;
     }
 
     private static void FloatMenuOption_Chosen_Postfix(object? __state)
     {
-        GenericITabCompSync.EndDropdownOptionCapture(__state);
+        if (__state is ValueTuple<object?, object?> pair)
+        {
+            GenericITabCompSync.EndDropdownOptionCapture(pair.Item1);
+            UniversalGizmoInteractionObserver.EndDropdownOptionCapture(pair.Item2);
+        }
+        else
+        {
+            GenericITabCompSync.EndDropdownOptionCapture(__state);
+        }
     }
 
     [HarmonyPriority(Priority.First)]
-    private static bool Command_ProcessInput_Prefix(Command __instance)
+    private static bool Command_ProcessInput_Prefix(Command __instance, Event? __0, out object? __state)
     {
+        __state = null;
         if (!MirrorWorldBootstrap.IsCurrentGameMirror) return true;
         if (_localReplayDepth > 0) return true;
         if (__instance is Designator) return true;
         if (__instance == null) return false;
-        if (ShouldAllowLocalOnlyGizmo(__instance)) return true;
+        if (__instance is MirrorInteractionGuard.ReadOnlyCommandProxy readOnlyProxy)
+        {
+            MirrorInteractionGuard.NotifyBlockedOnce(readOnlyProxy.disabledReason);
+            return false;
+        }
+        if (HostInteractionBus.HandleTargetCommand(__instance)) return false;
+        if (ShouldAllowLocalOnlyGizmo(__instance))
+            return true;
+        if (UniversalGizmoInteractionObserver.IsStatefulModCommand(__instance))
+        {
+            if (CoopPresenceManager.IsLocalSpectator) return false;
+            if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+            if (!MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, Find.CurrentMap, CaptureSelectedThingIds(), out _))
+                return false;
+            __state = UniversalGizmoInteractionObserver.BeginDirectCommandObservation(__instance);
+            return true;
+        }
         if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
         if (__instance.Disabled) return false;
+        if (!Agent.AgentGameplayActions.IsDirectlyInvokableCommand(__instance)) return false;
+
+        bool isDirectRightClick = __0?.button == 1;
+        string typeName = __instance.GetType().FullName ?? __instance.GetType().Name;
+        string label = __instance.Label ?? __instance.defaultLabel ?? string.Empty;
+
+        // World Map / Caravan gizmos (#7 item 24): branch on WorldRendererUtility.WorldSelected
+        // so WorldObject gizmos resolve Find.WorldSelector.SelectedObjects (MapId = -1) instead of
+        // leaking to empty/stale map Thing selections.
+        if (WorldRendererUtility.WorldSelected)
+        {
+            if (IsLocalWorldGizmo(__instance))
+                return true;
+
+            int[] worldIds = CaptureSelectedWorldObjectIds();
+            if (worldIds.Length == 0 || !SelectedWorldObjectsContainCommand(__instance))
+                return true;
+
+            if (CoopPresenceManager.IsLocalSpectator) return false;
+            if (!MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, null, worldIds, out worldIds))
+                return false;
+            long worldEpoch = RimCoopSession.HostEpoch;
+            if (worldEpoch <= 0) return false;
+
+            int worldFrame = RealTime.frameCount;
+            string worldDedupKey = $"W|{typeName}|{label}|{__instance.Order}|{(isDirectRightClick ? 1 : 0)}|{string.Join(",", worldIds)}";
+            if (worldFrame == _lastGizmoFrame && string.Equals(worldDedupKey, _lastGizmoKey, StringComparison.Ordinal))
+                return false;
+            _lastGizmoFrame = worldFrame;
+            _lastGizmoKey = worldDedupKey;
+
+            int worldSeq = UniversalIntentRouter.Shared.NextClientSequence();
+            var worldPayload = new GizmoInvokePayload(
+                worldEpoch, -1, worldSeq, worldIds, typeName, label, __instance.Order,
+                HasTarget: false, TargetCellX: 0, TargetCellZ: 0, TargetThingId: -1,
+                IsRightClick: isDirectRightClick, RightClickOptionIndex: -1, RightClickOptionLabel: string.Empty,
+                SelectedZoneId: -1, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
+            RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, UniversalIntentProtocol.EncodeGizmo(worldPayload));
+            return false;
+        }
 
         var map = Find.CurrentMap;
         if (map == null) return false;
@@ -490,9 +1001,11 @@ public static class UniversalIntentPatches
         int[] selectedIds = CaptureSelectedThingIds();
         int selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
         if (selectedIds.Length == 0 && selectedZoneId < 0) return true;
-
-        string typeName = __instance.GetType().FullName ?? __instance.GetType().Name;
-        string label = __instance.Label ?? __instance.defaultLabel ?? string.Empty;
+        if (selectedIds.Length > 0 &&
+            !MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, map, selectedIds, out selectedIds))
+        {
+            return false;
+        }
 
         // All Command_Ability inputs (local 1-step, 2-step DestinationSelector like Skip, self-cast,
         // and world-map targeting like Farskip), Command_Ritual setup dialogs (Ideology rituals and
@@ -500,7 +1013,7 @@ public static class UniversalIntentPatches
         // local designator selectors run directly on the Mirror Client.
         if (IsDirectLocalClientCommand(__instance))
             return true;
-        if (__instance is Command_VerbTarget { verb.Targetable: true } or Command_Target)
+        if (!isDirectRightClick && __instance is Command_VerbTarget { verb.Targetable: true } or Command_Target)
         {
             _pendingTargetedGizmo = new PendingTargetedGizmo
             {
@@ -515,13 +1028,14 @@ public static class UniversalIntentPatches
             return true;
         }
 
-        long epoch = RimStreamSession.HostEpoch;
+        if (CoopPresenceManager.IsLocalSpectator) return false;
+        long epoch = RimCoopSession.HostEpoch;
         if (epoch <= 0) return false;
 
         // GizmoGridDrawer invokes ProcessInput once per grouped gizmo on multi-select in the same frame.
         // Deduplicate per frame so the host receives a single GizmoInvoke for the full selection.
         int frame = RealTime.frameCount;
-        string dedupKey = $"{typeName}|{label}|{__instance.Order}|{selectedZoneId}";
+        string dedupKey = $"{typeName}|{label}|{__instance.Order}|{(isDirectRightClick ? 1 : 0)}|{selectedZoneId}|{string.Join(",", selectedIds)}";
         if (frame == _lastGizmoFrame && string.Equals(dedupKey, _lastGizmoKey, StringComparison.Ordinal))
             return false;
         _lastGizmoFrame = frame;
@@ -531,11 +1045,21 @@ public static class UniversalIntentPatches
         var payload = new GizmoInvokePayload(
             epoch, map.uniqueID, seq, selectedIds, typeName, label, __instance.Order,
             HasTarget: false, TargetCellX: 0, TargetCellZ: 0, TargetThingId: -1,
+            IsRightClick: isDirectRightClick, RightClickOptionIndex: -1, RightClickOptionLabel: string.Empty,
             SelectedZoneId: selectedZoneId, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
         ClearInspectSuppressionFor(selectedIds);
         byte[] bytes = UniversalIntentProtocol.EncodeGizmo(payload);
-        RimStreamSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
+        RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
+        if (!isDirectRightClick && IsNonCoreCopySettingsCommand(__instance))
+            return true;
         return false;
+    }
+
+    private static Exception? Command_ProcessInput_Finalizer(object? __state, Exception? __exception)
+    {
+        if (__state != null)
+            UniversalGizmoInteractionObserver.EndDirectCommandObservation(__state);
+        return __exception;
     }
 
     private static void ClearInspectSuppressionFor(int[] thingIds)
@@ -590,9 +1114,28 @@ public static class UniversalIntentPatches
             action(target);
     }
 
+    internal static void ClearMirrorSelection()
+    {
+        _pendingTargetedGizmo = null;
+        _lastGizmoFrame = -1;
+        _lastGizmoKey = string.Empty;
+        PendingDirectDesignations.Clear();
+    }
+
     private static void Targeter_ClearPendingConfirmation()
     {
         if (MirrorWorldBootstrap.IsCurrentGameMirror) _pendingTargetedGizmo = null;
+    }
+
+    internal static bool HasPendingTargetedGizmo =>
+        MirrorWorldBootstrap.IsCurrentGameMirror && _pendingTargetedGizmo != null;
+
+    internal static bool TryConfirmPendingTargetedGizmoFromAgent(LocalTargetInfo target)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || _pendingTargetedGizmo == null)
+            return false;
+        SendGizmoTarget(target);
+        return true;
     }
 
     private static void SendGizmoTarget(LocalTargetInfo target)
@@ -601,18 +1144,28 @@ public static class UniversalIntentPatches
         _pendingTargetedGizmo = null;
         if (pending == null || !target.IsValid || !MirrorWorldBootstrap.IsMirrorWorldReady) return;
 
-        long epoch = RimStreamSession.HostEpoch;
+        long epoch = RimCoopSession.HostEpoch;
         if (epoch <= 0 || Find.CurrentMap?.uniqueID != pending.MapId) return;
         int targetThingId = target.Thing?.thingIDNumber ?? -1;
+        if (!MirrorInteractionGuard.ShouldAllowClientMapTargetConfirmation(pending.MapId, target.Cell.x, target.Cell.z, targetThingId))
+            return;
+        if (!MirrorInteractionGuard.TryFilterOrBlockClientSelectionIds(pending.MapId, pending.SelectedThingIds, allowSplit: true, out int[] effectiveSelectedIds))
+            return;
 
         int seq = UniversalIntentRouter.Shared.NextClientSequence();
         var payload = new GizmoInvokePayload(
-            epoch, pending.MapId, seq, pending.SelectedThingIds,
+            epoch, pending.MapId, seq, effectiveSelectedIds,
             pending.GizmoTypeName, pending.GizmoLabel, pending.GizmoOrder,
             HasTarget: true, TargetCellX: target.Cell.x, TargetCellZ: target.Cell.z, TargetThingId: targetThingId,
             SelectedZoneId: pending.SelectedZoneId, CommandKey: pending.CommandKey, LanguageKey: IntentIdentity.Language);
         byte[] bytes = UniversalIntentProtocol.EncodeGizmo(payload);
-        RimStreamSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
+        RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
+    }
+
+    private static void Build_PlacingDef_Postfix(Designator_Build __instance, ref BuildableDef? __result)
+    {
+        if (__result == null && ReferenceEquals(__instance, _forwardedBuild.Owner))
+            __result = _forwardedBuild.Def;
     }
 
     private static DesignatorStateSnapshot CaptureDesignatorState(Designator? designator)
@@ -650,8 +1203,12 @@ public static class UniversalIntentPatches
         }
 
         if (!isPlace && !isBuild) return default;
+        var previous = _forwardedBuild;
+        if (designator is Designator_Build owner)
+            _forwardedBuild = (owner, entDef);
         return new DesignatorStateSnapshot
         {
+            PreviousBuild = previous,
             Saved = true,
             IsBuild = isBuild,
             EntDef = entDef,
@@ -689,6 +1246,7 @@ public static class UniversalIntentPatches
     [HarmonyPriority(Priority.Last)]
     private static void Designator_RestoreState_Postfix(Designator __instance, bool __runOriginal, DesignatorStateSnapshot __state)
     {
+        if (__state.IsBuild) _forwardedBuild = __state.PreviousBuild;
         if (__runOriginal || !__state.Saved || __instance == null) return;
         RestoreDesignatorState(__instance, __state);
     }
@@ -699,42 +1257,60 @@ public static class UniversalIntentPatches
         __state = default;
         if (!MirrorWorldBootstrap.IsCurrentGameMirror) return true;
         if (_blueprintExpandDepth > 0 || _colorRelayCaptureDepth > 0) return true;
-        var captured = CaptureDesignatorState(__instance);
         if (!MirrorWorldBootstrap.IsMirrorWorldReady)
         {
-            __state = captured;
+            __state = CaptureDesignatorState(__instance);
             return false;
         }
         if (__instance == null)
         {
-            __state = captured;
             return false;
         }
-        if (__instance is DesignatorWithEyedropper && Traverse.Create(__instance).Field("eyedropMode").GetValue<bool>())
+        if (__instance is Designator_MoveGravship)
+            return true;
+        if (IsClientLocalReadOnlyDesignator(__instance))
             return true;
 
-        __state = captured;
+        __state = CaptureDesignatorState(__instance);
+        if (CoopPresenceManager.IsLocalSpectator)
+            return false;
         var map = __instance.Map ?? Find.CurrentMap;
         if (map == null || !__0.InBounds(map)) return false;
+        if (!MirrorInteractionGuard.ShouldAllowClientDesignator(__instance, map, null, new[] { __0 }))
+            return false;
 
-        long epoch = RimStreamSession.HostEpoch;
+        long epoch = RimCoopSession.HostEpoch;
         if (epoch > 0)
         {
-            if (IsExpandableBlueprintDesignator(__instance) &&
-                TryExpandAndSendBlueprintDesignator(map, epoch, () => __instance.DesignateSingleCell(__0)))
+            if (IsExpandableBlueprintDesignator(__instance))
             {
-                return false;
+                if (TryExpandAndSendBlueprintDesignator(map, epoch, () => __instance.DesignateSingleCell(__0), __instance))
+                    return false;
+                if (__instance is Designator_Plan_Copy or Designator_Plan_CopySelectionPaste ||
+                    UsesClientOnlyMousePositionInDesignate(__instance.GetType()))
+                    return false;
             }
             if (IsClientColorRelayDesignator(__instance))
             {
                 RunClientColorRelayCapture(() => __instance.DesignateSingleCell(__0));
                 return false;
             }
-            SendDesignator(__instance, map.uniqueID, epoch, targetThingId: -1, new[] { new GridCell(__0.x, __0.z) });
+            if (HasUnimplementedCellDesignation(__instance.GetType()))
+            {
+                return false;
+            }
+            if (UsesClientOnlyMousePositionInSingleCell(__instance.GetType()))
+            {
+                Log.WarningOnce(
+                    $"[RimCoop.Commands] Suppressed client-only mouse/selection designator '{__instance.GetType().FullName}' to prevent Host InvalidOperationException.",
+                    unchecked(7841401 ^ (__instance.GetType().FullName?.GetHashCode() ?? 0)));
+                return false;
+            }
+            bool sent = SendDesignator(__instance, map.uniqueID, epoch, targetThingId: -1, new[] { new GridCell(__0.x, __0.z) });
             // PLAY-48: Vanilla Designator_Install.DesignateSingleCell calls Find.DesignatorManager.Deselect()
             // after placing the one-shot install/reinstall blueprint; mirror that local cursor cleanup on Client
-            // only when the clicked cell passes CanDesignateCell.
-            if (__instance is Designator_Install && __instance.CanDesignateCell(__0).Accepted)
+            // only when the packet was accepted and the clicked cell passes CanDesignateCell.
+            if (sent && __instance is Designator_Install && __instance.CanDesignateCell(__0).Accepted)
             {
                 Find.DesignatorManager?.Deselect();
             }
@@ -748,19 +1324,22 @@ public static class UniversalIntentPatches
         __state = default;
         if (!MirrorWorldBootstrap.IsCurrentGameMirror) return true;
         if (_blueprintExpandDepth > 0 || _colorRelayCaptureDepth > 0) return true;
-        var captured = CaptureDesignatorState(__instance);
         if (!MirrorWorldBootstrap.IsMirrorWorldReady || __instance == null || __0 == null)
         {
-            __state = captured;
+            __state = CaptureDesignatorState(__instance);
             return false;
         }
 
-        if (__instance is DesignatorWithEyedropper && Traverse.Create(__instance).Field("eyedropMode").GetValue<bool>())
+        if (__instance is Designator_MoveGravship)
+            return true;
+        if (IsClientLocalReadOnlyDesignator(__instance))
             return true;
 
-        __state = captured;
+        __state = CaptureDesignatorState(__instance);
+        if (CoopPresenceManager.IsLocalSpectator)
+            return false;
         var map = __instance.Map ?? Find.CurrentMap;
-        long epoch = RimStreamSession.HostEpoch;
+        long epoch = RimCoopSession.HostEpoch;
         if (map == null || epoch <= 0) return false;
 
         var rawCells = new List<IntVec3>();
@@ -770,22 +1349,58 @@ public static class UniversalIntentPatches
             if (!c.InBounds(map)) continue;
             if (cellList.Count >= UniversalIntentProtocol.MaxDesignatorCells)
             {
-                Messages.Message("RimStream_SelectionTooLarge".Translate(), MessageTypeDefOf.RejectInput, historical: false);
+                Messages.Message("RimCoop_SelectionTooLarge".Translate(), MessageTypeDefOf.RejectInput, historical: false);
                 return false;
             }
             rawCells.Add(c);
             cellList.Add(new GridCell(c.x, c.z));
         }
         if (cellList.Count == 0) return false;
-
-        if (IsExpandableBlueprintDesignator(__instance) &&
-            TryExpandAndSendBlueprintDesignator(map, epoch, () => __instance.DesignateMultiCell(rawCells)))
-        {
+        if (!MirrorInteractionGuard.ShouldAllowClientDesignator(__instance, map, null, rawCells))
             return false;
+
+        if (IsExpandableBlueprintDesignator(__instance))
+        {
+            if (TryExpandAndSendBlueprintDesignator(map, epoch, () => __instance.DesignateMultiCell(rawCells), __instance))
+                return false;
+
+            // M3: Drag-primed shape/plan designators (e.g. BaseShapePlanDesignator) read UI.MouseMapPosition
+            // in DesignateMultiCell and require hover-primed shape buffers that are empty on non-drag/programmatic
+            // multi-cell calls, while their DesignateSingleCell places plans directly without mouse queries.
+            bool isMouseDependentMulti = UsesClientOnlyMousePositionInDesignate(__instance.GetType());
+            if (isMouseDependentMulti &&
+                !UsesClientOnlyMousePositionInSingleCell(__instance.GetType()) &&
+                HasNonCoreDesignateSingleCellOverride(__instance.GetType()) &&
+                (Current.Root_Play?.uiRoot as UIRoot_Play)?.mapUI?.designatorManager?.Dragger?.Dragging != true)
+            {
+                TryExpandAndSendBlueprintDesignator(map, epoch, () =>
+                {
+                    for (int i = 0; i < rawCells.Count; i++)
+                    {
+                        if (__instance.CanDesignateCell(rawCells[i]).Accepted)
+                            __instance.DesignateSingleCell(rawCells[i]);
+                    }
+                }, __instance);
+                return false;
+            }
+
+            if (isMouseDependentMulti || __instance is Designator_Plan_Copy or Designator_Plan_CopySelectionPaste)
+                return false;
         }
         if (IsClientColorRelayDesignator(__instance))
         {
             RunClientColorRelayCapture(() => __instance.DesignateMultiCell(rawCells));
+            return false;
+        }
+        if (HasUnimplementedCellDesignation(__instance.GetType()))
+        {
+            return false;
+        }
+        if (UsesClientOnlyMousePositionInDesignate(__instance.GetType()))
+        {
+            Log.WarningOnce(
+                $"[RimCoop.Commands] Suppressed client-only mouse/selection designator '{__instance.GetType().FullName}' to prevent Host InvalidOperationException.",
+                unchecked(7841401 ^ (__instance.GetType().FullName?.GetHashCode() ?? 0)));
             return false;
         }
 
@@ -798,18 +1413,37 @@ public static class UniversalIntentPatches
     {
         __state = default;
         if (!MirrorWorldBootstrap.IsCurrentGameMirror) return true;
-        if (_colorRelayCaptureDepth > 0) return true;
+        if (_blueprintExpandDepth > 0 || _colorRelayCaptureDepth > 0) return true;
+        if (__instance != null && IsClientLocalReadOnlyDesignator(__instance))
+            return true;
         __state = CaptureDesignatorState(__instance);
+        if (CoopPresenceManager.IsLocalSpectator) return false;
         if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
         if (__instance == null || __0 == null) return false;
 
         var map = __instance.Map ?? __0.Map ?? Find.CurrentMap;
-        long epoch = RimStreamSession.HostEpoch;
+        long epoch = RimCoopSession.HostEpoch;
         if (map == null || epoch <= 0) return false;
+        if (!MirrorInteractionGuard.ShouldAllowClientDesignator(__instance, map, __0, null))
+            return false;
 
+        if (IsExpandableBlueprintDesignator(__instance))
+        {
+            if (TryExpandAndSendBlueprintDesignator(map, epoch, () => __instance.DesignateThing(__0), __instance))
+                return false;
+            if (UsesClientOnlyMousePositionInDesignate(__instance.GetType()))
+                return false;
+        }
         if (IsClientColorRelayDesignator(__instance))
         {
             RunClientColorRelayCapture(() => __instance.DesignateThing(__0));
+            return false;
+        }
+        if (UsesClientOnlyMousePositionInDesignate(__instance.GetType()))
+        {
+            Log.WarningOnce(
+                $"[RimCoop.Commands] Suppressed client-only mouse/selection designator '{__instance.GetType().FullName}' to prevent Host InvalidOperationException.",
+                unchecked(7841401 ^ (__instance.GetType().FullName?.GetHashCode() ?? 0)));
             return false;
         }
 
@@ -817,13 +1451,18 @@ public static class UniversalIntentPatches
         return false;
     }
 
-    private static void SendDesignator(Designator designator, int mapId, long epoch, int targetThingId, GridCell[] cells, bool isMultiCell = false)
+    private static bool SendDesignator(Designator designator, int mapId, long epoch, int targetThingId, GridCell[] cells, bool isMultiCell = false)
     {
         string typeName = designator.GetType().FullName ?? designator.GetType().Name;
         string buildDef = string.Empty;
         string stuffDef = string.Empty;
         byte rot = 0;
         int selectedAreaId = -1;
+        string styleDefName = string.Empty;
+        bool styleOverridden = false;
+        int sourcePreceptId = -1;
+        bool hasGlowerColor = false;
+        int glowerR = 0, glowerG = 0, glowerB = 0;
 
         if (designator is Designator_Place placement)
         {
@@ -831,26 +1470,754 @@ public static class UniversalIntentPatches
             stuffDef = placement.StuffDef?.defName ?? string.Empty;
             var placingRot = Traverse.Create(placement).Field("placingRot").GetValue<Rot4>();
             rot = placingRot.AsByte;
+            if (placement is Designator_Build build)
+            {
+                styleDefName = build.styleDef?.defName ?? string.Empty;
+                styleOverridden = build.styleOverridden;
+                sourcePreceptId = build.sourcePrecept?.Id ?? -1;
+                if (build.glowerColorOverride is { } gc)
+                {
+                    hasGlowerColor = true;
+                    glowerR = gc.r;
+                    glowerG = gc.g;
+                    glowerB = gc.b;
+                }
+            }
         }
         else if (designator is Designator_AreaAllowed)
         {
             selectedAreaId = Designator_AreaAllowed.SelectedArea?.ID ?? -1;
-            if (selectedAreaId < 0) return;
+            if (selectedAreaId < 0) return false;
         }
         else if (designator is Designator_Paint || designator is Designator_Plan_Add)
         {
             var colorDef = Traverse.Create(designator).Field("colorDef").GetValue<ColorDef>();
             stuffDef = colorDef?.defName ?? string.Empty;
         }
+        else if (ThingScribeSerializer.IsNonCoreModType(designator.GetType()))
+        {
+            if (TryExtractCustomDesignatorArea(designator, out var customArea) &&
+                customArea != null &&
+                customArea.ID >= 0)
+            {
+                selectedAreaId = customArea.ID;
+            }
+            if (TryEncodeCustomDesignatorDefFields(designator, out string encodedDefFields))
+            {
+                stuffDef = encodedDefFields;
+            }
+        }
 
         int seq = UniversalIntentRouter.Shared.NextClientSequence();
         int selectedZoneId = Find.Selector?.SelectedZone?.ID ?? -1;
         var payload = new DesignatorInvokePayload(
             epoch, mapId, seq, typeName, buildDef, stuffDef, rot, targetThingId, cells,
-            selectedAreaId, isMultiCell, selectedZoneId, CaptureSelectedThingIds());
+            selectedAreaId, isMultiCell, selectedZoneId, CaptureSelectedThingIds(),
+            styleDefName, styleOverridden, sourcePreceptId, hasGlowerColor, glowerR, glowerG, glowerB);
+        return EmitDesignatorPayload(payload);
+    }
+
+    private static bool EmitDesignatorPayload(in DesignatorInvokePayload payload)
+    {
+        if (TestDesignatorSendOverride != null)
+        {
+            TestDesignatorSendOverride(payload);
+            return true;
+        }
         byte[] bytes = UniversalIntentProtocol.EncodeDesignator(payload);
-        if (!RimStreamSession.TrySendToHost(PacketType.DesignatorInvoke, bytes))
-            Messages.Message("RimStream_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false);
+        bool sent = RimCoopSession.TrySendToHost(PacketType.DesignatorInvoke, bytes);
+        if (!sent && LanguageDatabase.activeLanguage != null)
+        {
+            MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
+        }
+        if (sent) Task3Session.RegisterSubmittedDesignator(payload);
+        return sent;
+    }
+
+    // ==================== M3: Generic Client-Local Read-Only Designator Pass-Through ====================
+
+    internal static bool IsClientLocalReadOnlyDesignator(Designator? designator)
+    {
+        if (designator == null) return false;
+
+        if (designator is Designator_Eyedropper)
+            return true;
+
+        if (designator is DesignatorWithEyedropper && EyedropModeField?.GetValue(designator) is true)
+            return true;
+
+        // RimWorld 1.7 Plan clipboard selector only copies cells locally and selects Designator_Plan_CopySelectionPaste.
+        if (designator is Designator_Plan_CopySelection)
+            return true;
+
+        for (int i = 0; i < LocalOnlyDesignatorPredicates.Count; i++)
+        {
+            if (LocalOnlyDesignatorPredicates[i](designator))
+                return true;
+        }
+
+        var type = designator.GetType();
+        if (!ThingScribeSerializer.IsNonCoreModType(type))
+            return false;
+
+        if (IsCoreMutatingDesignatorBase(type))
+            return false;
+
+        lock (ClientLocalReadOnlyDesignatorCache)
+        {
+            if (ClientLocalReadOnlyDesignatorCache.TryGetValue(type, out bool cached))
+                return cached;
+        }
+
+        bool isReadOnly = ClassifyClientLocalReadOnlyDesignatorType(type);
+        lock (ClientLocalReadOnlyDesignatorCache)
+        {
+            ClientLocalReadOnlyDesignatorCache[type] = isReadOnly;
+        }
+        return isReadOnly;
+    }
+
+    private static bool IsCoreMutatingDesignatorBase(Type? type)
+    {
+        for (Type? cur = type; cur != null && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (ThingScribeSerializer.IsNonCoreModType(cur))
+                continue;
+            if (cur == typeof(Designator) ||
+                cur == typeof(Designator_Cells) ||
+                cur == typeof(DesignatorWithEyedropper) ||
+                cur == typeof(Designator_Eyedropper))
+            {
+                return false;
+            }
+            // Any other core/DLC Designator base (Designator_AreaHome, Designator_AreaBuildRoof,
+            // Designator_AreaNoRoof, Designator_Strip, Designator_Open, Designator_Place, Designator_Zone,
+            // Designator_Mine, Designator_Plan, etc.) performs authoritative world mutations.
+            return true;
+        }
+        return false;
+    }
+
+    private static bool ClassifyClientLocalReadOnlyDesignatorType(Type type)
+    {
+        var roots = new List<MethodInfo>(3);
+        AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateSingleCell), new[] { typeof(IntVec3) }), roots);
+        AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateMultiCell), new[] { typeof(IEnumerable<IntVec3>) }), roots);
+        AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateThing), new[] { typeof(Thing) }), roots);
+
+        bool hasLocalUiOrSelectionCall = false;
+        if (roots.Count > 0)
+        {
+            if (InspectDesignatorIl(
+                    type,
+                    roots,
+                    out bool hasWorldMutation,
+                    out bool hasLocalUiCall,
+                    out _,
+                    out _,
+                    out _,
+                    out _,
+                    out bool hasUninspectedNonCoreSideEffect))
+            {
+                if (hasWorldMutation || hasUninspectedNonCoreSideEffect)
+                    return false;
+                hasLocalUiOrSelectionCall = hasLocalUiCall;
+            }
+            else
+            {
+                // Fail-closed: if IL cannot be inspected safely, never classify as client-local read-only.
+                return false;
+            }
+        }
+
+        if (hasLocalUiOrSelectionCall)
+            return true;
+
+        string name = type.FullName ?? type.Name;
+        return name.IndexOf("SelectSimilar", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("Eyedropper", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("Pipette", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("ColorPicker", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("CopyPlan", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("CopyBlueprint", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("Visibility", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("Collapsible", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("CategoryToggle", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("GroupToggle", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("Measure", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("Ruler", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    internal static bool UsesClientOnlyMousePositionInDesignate(Type? type)
+    {
+        if (type == null || !ThingScribeSerializer.IsNonCoreModType(type))
+            return false;
+
+        lock (ClientMouseOnlyDesignatorCache)
+        {
+            if (ClientMouseOnlyDesignatorCache.TryGetValue(type, out bool cached))
+                return cached;
+        }
+
+        var roots = new List<MethodInfo>(3);
+        AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateSingleCell), new[] { typeof(IntVec3) }), roots);
+        AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateMultiCell), new[] { typeof(IEnumerable<IntVec3>) }), roots);
+        AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateThing), new[] { typeof(Thing) }), roots);
+
+        bool usesMouse = roots.Count > 0 &&
+            InspectDesignatorIl(type, roots, out _, out _, out _, out _, out _, out bool callsMousePos, out _) &&
+            callsMousePos;
+
+        lock (ClientMouseOnlyDesignatorCache)
+        {
+            ClientMouseOnlyDesignatorCache[type] = usesMouse;
+        }
+        return usesMouse;
+    }
+
+    internal static bool UsesClientOnlyMousePositionInSingleCell(Type? type)
+    {
+        if (type == null || !ThingScribeSerializer.IsNonCoreModType(type))
+            return false;
+
+        lock (ClientMouseOnlySingleCellDesignatorCache)
+        {
+            if (ClientMouseOnlySingleCellDesignatorCache.TryGetValue(type, out bool cached))
+                return cached;
+        }
+
+        var roots = new List<MethodInfo>(1);
+        AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateSingleCell), new[] { typeof(IntVec3) }), roots);
+        bool usesMouse = roots.Count > 0 &&
+            InspectDesignatorIl(type, roots, out _, out _, out _, out _, out _, out bool callsMousePos, out _) &&
+            callsMousePos;
+
+        lock (ClientMouseOnlySingleCellDesignatorCache)
+        {
+            ClientMouseOnlySingleCellDesignatorCache[type] = usesMouse;
+        }
+        return usesMouse;
+    }
+
+    private static bool HasNonCoreDesignateSingleCellOverride(Type? type)
+    {
+        if (type == null) return false;
+        var m = AccessTools.Method(type, nameof(Designator.DesignateSingleCell), new[] { typeof(IntVec3) });
+        return m != null && !m.IsAbstract && m.DeclaringType != null &&
+               m.DeclaringType != typeof(Designator) &&
+               ThingScribeSerializer.IsNonCoreModType(m.DeclaringType);
+    }
+
+    private static bool IsOwnedByDesignatorType(Type? candidate, Type rootType)
+    {
+        if (candidate == null) return false;
+        if (candidate == rootType || candidate.IsAssignableFrom(rootType)) return true;
+        for (Type? nested = candidate.DeclaringType; nested != null; nested = nested.DeclaringType)
+        {
+            if (nested == rootType || nested.IsAssignableFrom(rootType))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool InspectDesignatorIl(
+        Type type,
+        List<MethodInfo> roots,
+        out bool hasWorldMutation,
+        out bool hasLocalUiOrSelectionCall,
+        out bool hasBlueprintOrPlanCall,
+        out bool hasDesignationCall,
+        out bool hasOtherWorldMutation,
+        out bool hasMousePositionCall,
+        out bool hasUninspectedNonCoreSideEffect)
+    {
+        hasWorldMutation = false;
+        hasLocalUiOrSelectionCall = false;
+        hasBlueprintOrPlanCall = false;
+        hasDesignationCall = false;
+        hasOtherWorldMutation = false;
+        hasMousePositionCall = false;
+        hasUninspectedNonCoreSideEffect = false;
+
+        var visited = new HashSet<MethodBase>();
+        var queue = new Queue<(MethodInfo Method, int Depth)>();
+        for (int i = 0; i < roots.Count; i++)
+        {
+            if (visited.Add(roots[i]))
+                queue.Enqueue((roots[i], 0));
+        }
+
+        while (queue.Count > 0)
+        {
+            var (method, depth) = queue.Dequeue();
+            if (method.GetMethodBody() == null) continue;
+
+            List<CodeInstruction> instructions;
+            try { instructions = PatchProcessor.GetCurrentInstructions(method); }
+            catch { return false; }
+
+            for (int i = 0; i < instructions.Count; i++)
+            {
+                var instr = instructions[i];
+                if ((instr.opcode == OpCodes.Stfld || instr.opcode == OpCodes.Stsfld) &&
+                    instr.operand is FieldInfo storedField)
+                {
+                    if ((instr.opcode == OpCodes.Stsfld || storedField.DeclaringType?.IsValueType != true) &&
+                        !IsOwnedByDesignatorType(storedField.DeclaringType, type))
+                    {
+                        hasUninspectedNonCoreSideEffect = true;
+                    }
+                    continue;
+                }
+
+                if (instr.opcode != OpCodes.Call && instr.opcode != OpCodes.Callvirt)
+                    continue;
+                if (instr.operand is not MethodBase callee)
+                    continue;
+
+                var decl = callee.DeclaringType;
+                if (decl == null) continue;
+                string calleeName = callee.Name;
+
+                if (decl == typeof(Verse.UI) && (calleeName == nameof(Verse.UI.MouseMapPosition) || calleeName == nameof(Verse.UI.MouseCell)))
+                {
+                    hasMousePositionCall = true;
+                }
+                else if (decl == typeof(Selector) && calleeName == nameof(Selector.Select))
+                {
+                    hasLocalUiOrSelectionCall = true;
+                }
+                else if (decl == typeof(DesignatorManager) && calleeName == nameof(DesignatorManager.Select))
+                {
+                    hasLocalUiOrSelectionCall = true;
+                }
+                else if (decl == typeof(GenConstruct) && calleeName.StartsWith("PlaceBlueprint", StringComparison.Ordinal))
+                {
+                    hasWorldMutation = true;
+                    hasBlueprintOrPlanCall = true;
+                }
+                else if (decl == typeof(PlanManager) || decl == typeof(Plan))
+                {
+                    if (calleeName.StartsWith("Add", StringComparison.Ordinal) ||
+                        calleeName.StartsWith("Remove", StringComparison.Ordinal) ||
+                        calleeName.StartsWith("Register", StringComparison.Ordinal) ||
+                        calleeName.StartsWith("Deregister", StringComparison.Ordinal))
+                    {
+                        hasWorldMutation = true;
+                        hasBlueprintOrPlanCall = true;
+                    }
+                }
+                else if (decl == typeof(DesignationManager) &&
+                         (calleeName == nameof(DesignationManager.AddDesignation) ||
+                          calleeName == nameof(DesignationManager.RemoveDesignation) ||
+                          calleeName == nameof(DesignationManager.TryRemoveDesignation) ||
+                          calleeName == nameof(DesignationManager.TryRemoveDesignationOn) ||
+                          calleeName == nameof(DesignationManager.RemoveAllDesignationsOn)))
+                {
+                    hasWorldMutation = true;
+                    hasDesignationCall = true;
+                }
+                else if (decl == typeof(GenSpawn) ||
+                         decl == typeof(GenPlace) ||
+                         decl == typeof(TerrainGrid) ||
+                         decl == typeof(RoofGrid) ||
+                         decl == typeof(ZoneManager) ||
+                         decl == typeof(AreaManager) ||
+                         typeof(Area).IsAssignableFrom(decl) ||
+                         typeof(Zone).IsAssignableFrom(decl) ||
+                         decl == typeof(CompColorable) ||
+                         decl == typeof(ForbidUtility) ||
+                         decl == typeof(Verse.AI.Pawn_JobTracker) ||
+                         typeof(ThingOwner).IsAssignableFrom(decl) ||
+                         (typeof(Thing).IsAssignableFrom(decl) &&
+                          (calleeName == nameof(Thing.Destroy) || calleeName == nameof(Thing.DeSpawn))) ||
+                         (typeof(Designator).IsAssignableFrom(decl) &&
+                          decl != type &&
+                          !decl.IsAssignableFrom(type) &&
+                          (calleeName == nameof(Designator.DesignateSingleCell) ||
+                           calleeName == nameof(Designator.DesignateMultiCell) ||
+                           calleeName == nameof(Designator.DesignateThing))))
+                {
+                    hasWorldMutation = true;
+                    hasOtherWorldMutation = true;
+                }
+                else if (typeof(Delegate).IsAssignableFrom(decl) && calleeName == "Invoke")
+                {
+                    hasUninspectedNonCoreSideEffect = true;
+                }
+                else if (ThingScribeSerializer.IsNonCoreModType(decl))
+                {
+                    bool canInspectHelper =
+                        depth < 2 &&
+                        visited.Count < 48 &&
+                        callee is MethodInfo helper &&
+                        helper != method &&
+                        helper.DeclaringType != null &&
+                        helper.DeclaringType.Assembly == type.Assembly &&
+                        !helper.IsAbstract &&
+                        (!helper.IsVirtual || helper.IsFinal || helper.DeclaringType == type) &&
+                        helper.GetMethodBody() != null;
+
+                    if (canInspectHelper)
+                    {
+                        var helperMethod = (MethodInfo)callee;
+                        if (visited.Add(helperMethod))
+                            queue.Enqueue((helperMethod, depth + 1));
+                    }
+                    else if (callee != method && !IsOwnedByDesignatorType(decl, type))
+                    {
+                        // Fail-closed on uninspected external/virtual/deep non-core calls.
+                        hasUninspectedNonCoreSideEffect = true;
+                    }
+                    else if (callee != method && depth >= 2)
+                    {
+                        hasUninspectedNonCoreSideEffect = true;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    internal static bool HasUnimplementedCellDesignation(Type? type)
+    {
+        if (type == null || !ThingScribeSerializer.IsNonCoreModType(type))
+            return false;
+
+        lock (UnimplementedCellDesignatorCache)
+        {
+            if (UnimplementedCellDesignatorCache.TryGetValue(type, out bool cached))
+                return cached;
+        }
+
+        var single = AccessTools.Method(type, nameof(Designator.DesignateSingleCell), new[] { typeof(IntVec3) });
+        var multi = AccessTools.Method(type, nameof(Designator.DesignateMultiCell), new[] { typeof(IEnumerable<IntVec3>) });
+        bool unimplemented = single != null && single.DeclaringType == typeof(Designator) &&
+                             multi != null && multi.DeclaringType == typeof(Designator);
+
+        lock (UnimplementedCellDesignatorCache)
+        {
+            UnimplementedCellDesignatorCache[type] = unimplemented;
+        }
+        return unimplemented;
+    }
+
+    internal static bool IsSupportedCustomDesignatorFieldType(Type ft) =>
+        typeof(Def).IsAssignableFrom(ft) ||
+        ft == typeof(bool) ||
+        ft == typeof(int) ||
+        ft == typeof(short) ||
+        ft == typeof(byte) ||
+        ft == typeof(sbyte) ||
+        ft.IsEnum;
+
+    internal static FieldInfo[] GetCustomDefFields(Type desType)
+    {
+        lock (CustomDefFieldCache)
+        {
+            if (CustomDefFieldCache.TryGetValue(desType, out var cached))
+                return cached;
+        }
+
+        var list = new List<FieldInfo>();
+        for (Type? cur = desType; cur != null && cur != typeof(Designator) && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (!ThingScribeSerializer.IsNonCoreModType(cur))
+                continue;
+            var declared = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < declared.Length; i++)
+            {
+                var f = declared[i];
+                if (f.IsInitOnly || !IsSupportedCustomDesignatorFieldType(f.FieldType))
+                    continue;
+                if (typeof(SoundDef).IsAssignableFrom(f.FieldType) ||
+                    typeof(KeyBindingDef).IsAssignableFrom(f.FieldType) ||
+                    typeof(DrawStyleCategoryDef).IsAssignableFrom(f.FieldType))
+                    continue;
+                list.Add(f);
+            }
+        }
+
+        var arr = list.ToArray();
+        lock (CustomDefFieldCache)
+        {
+            CustomDefFieldCache[desType] = arr;
+        }
+        return arr;
+    }
+
+    internal static bool TryEncodeCustomDesignatorDefFields(Designator? designator, out string encoded)
+    {
+        encoded = string.Empty;
+        if (designator == null || designator is Designator_Place)
+            return false;
+
+        var fields = GetCustomDefFields(designator.GetType());
+        if (fields.Length == 0)
+            return false;
+
+        List<(FieldInfo Field, string EncodedValue)>? populated = null;
+        for (int i = 0; i < fields.Length; i++)
+        {
+            var f = fields[i];
+            if (f.Name.IndexOfAny(new[] { '=', '|' }) >= 0)
+                continue;
+            object? val;
+            try { val = f.GetValue(designator); }
+            catch { continue; }
+            if (val == null) continue;
+
+            string? serialized = val switch
+            {
+                Def def when !string.IsNullOrEmpty(def.defName) && def.defName.IndexOfAny(new[] { '=', '|' }) < 0 => def.defName,
+                bool b => b ? "1" : "0",
+                Enum e => (e.GetTypeCode() == TypeCode.UInt64
+                    ? unchecked((long)Convert.ToUInt64(e, System.Globalization.CultureInfo.InvariantCulture))
+                    : Convert.ToInt64(e, System.Globalization.CultureInfo.InvariantCulture))
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture),
+                int n => n.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                short s => s.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                byte by => by.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                sbyte sbv => sbv.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                _ => null
+            };
+            if (serialized != null)
+            {
+                populated ??= new List<(FieldInfo, string)>(2);
+                populated.Add((f, serialized));
+            }
+        }
+
+        if (populated == null || populated.Count == 0)
+            return false;
+
+        if (populated.Count == 1 &&
+            string.Equals(populated[0].Field.Name, "colorDef", StringComparison.Ordinal) &&
+            populated[0].Field.FieldType == typeof(ColorDef))
+        {
+            if (System.Text.Encoding.UTF8.GetByteCount(populated[0].EncodedValue) <= UniversalIntentProtocol.MaxDefNameBytes)
+            {
+                encoded = populated[0].EncodedValue;
+                return true;
+            }
+            return false;
+        }
+
+        var sb = new System.Text.StringBuilder(CustomDesignatorDefFieldPrefix);
+        int count = 0;
+        for (int i = 0; i < populated.Count; i++)
+        {
+            string entry = (count > 0 ? "|" : string.Empty) + populated[i].Field.Name + "=" + populated[i].EncodedValue;
+            if (System.Text.Encoding.UTF8.GetByteCount(sb.ToString() + entry) > UniversalIntentProtocol.MaxDefNameBytes)
+                break;
+            sb.Append(entry);
+            count++;
+        }
+
+        if (count == 0)
+            return false;
+
+        encoded = sb.ToString();
+        return true;
+    }
+
+    internal static bool TryExtractCustomDesignatorArea(Designator? designator, out Area? area)
+    {
+        area = null;
+        if (designator == null) return false;
+        var fields = GetCustomAreaFields(designator.GetType());
+        for (int i = 0; i < fields.Length; i++)
+        {
+            object? val = fields[i].IsStatic ? fields[i].GetValue(null) : fields[i].GetValue(designator);
+            if (val is Area found)
+            {
+                area = found;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static FieldInfo[] GetCustomAreaFields(Type desType)
+    {
+        lock (CustomAreaFieldCache)
+        {
+            if (CustomAreaFieldCache.TryGetValue(desType, out var cached))
+                return cached;
+        }
+
+        var list = new List<FieldInfo>();
+        for (Type? cur = desType; cur != null && cur != typeof(Designator) && cur != typeof(object); cur = cur.BaseType)
+        {
+            var declared = cur.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < declared.Length; i++)
+            {
+                if (typeof(Area).IsAssignableFrom(declared[i].FieldType))
+                    list.Add(declared[i]);
+            }
+        }
+
+        var arr = list.ToArray();
+        lock (CustomAreaFieldCache)
+        {
+            CustomAreaFieldCache[desType] = arr;
+        }
+        return arr;
+    }
+
+    // ==================== M3: Direct DesignationManager.AddDesignation Relay (StripMine / Custom Draggers) ====================
+
+    internal static bool TryMapDesignationToStandardDesignator(Designation? des, out string designatorTypeName, out string colorDefName)
+    {
+        designatorTypeName = string.Empty;
+        colorDefName = string.Empty;
+        var def = des?.def;
+        if (def == null) return false;
+
+        if (def == DesignationDefOf.Plan || (def.defName != null && def.defName.StartsWith("Plan", StringComparison.Ordinal)))
+        {
+            designatorTypeName = typeof(Designator_Plan_Add).FullName ?? "RimWorld.Designator_Plan_Add";
+            colorDefName = des!.colorDef?.defName ?? string.Empty;
+            return true;
+        }
+        if (def == DesignationDefOf.Mine) { designatorTypeName = typeof(Designator_Mine).FullName!; return true; }
+        if (def == DesignationDefOf.MineVein) { designatorTypeName = typeof(Designator_MineVein).FullName!; return true; }
+        if (def == DesignationDefOf.Deconstruct) { designatorTypeName = typeof(Designator_Deconstruct).FullName!; return true; }
+        if (def == DesignationDefOf.Uninstall) { designatorTypeName = typeof(Designator_Uninstall).FullName!; return true; }
+        if (def == DesignationDefOf.Haul) { designatorTypeName = typeof(Designator_Haul).FullName!; return true; }
+        if (def == DesignationDefOf.CutPlant) { designatorTypeName = typeof(Designator_PlantsCut).FullName!; return true; }
+        if (def == DesignationDefOf.HarvestPlant) { designatorTypeName = typeof(Designator_PlantsHarvest).FullName!; return true; }
+        if (def == DesignationDefOf.Hunt) { designatorTypeName = typeof(Designator_Hunt).FullName!; return true; }
+        if (def == DesignationDefOf.Tame) { designatorTypeName = typeof(Designator_Tame).FullName!; return true; }
+        if (def == DesignationDefOf.Slaughter) { designatorTypeName = typeof(Designator_Slaughter).FullName!; return true; }
+        if (def == DesignationDefOf.Strip) { designatorTypeName = typeof(Designator_Strip).FullName!; return true; }
+        if (def == DesignationDefOf.SmoothFloor || def == DesignationDefOf.SmoothWall)
+        {
+            designatorTypeName = typeof(Designator_SmoothSurface).FullName!;
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool ShouldSuppressDirectDesignationWithoutRelay(
+        bool isMirrorClient,
+        bool isApplyingRemote,
+        bool isRunningMirrorModComponentUpdate) =>
+        UniversalWindowSideEffectRelay.ShouldSuppressMirrorModUpdateSideEffect(
+            isMirrorClient, isApplyingRemote, isRunningMirrorModComponentUpdate);
+
+    internal static bool InvokeAddDesignationPrefixForTest(DesignationManager manager, Designation des) =>
+        DesignationManager_AddDesignation_Prefix(manager, des);
+
+    private static bool DesignationManager_AddDesignation_Prefix(DesignationManager __instance, Designation __0)
+    {
+        bool isMirrorOrTest = (MirrorWorldBootstrap.IsCurrentGameMirror && MirrorWorldBootstrap.IsMirrorWorldReady) ||
+                              TestDesignatorSendOverride != null;
+        if (ShouldSuppressDirectDesignationWithoutRelay(
+                isMirrorOrTest,
+                MirrorSyncRuntime.IsApplyingRemote,
+                MirrorClientPatches.IsRunningMirrorModComponentUpdate))
+        {
+            return false;
+        }
+        if (!isMirrorOrTest || MirrorSyncRuntime.IsApplyingRemote || _blueprintExpandDepth > 0 || _colorRelayCaptureDepth > 0)
+            return true;
+        if (__instance?.map == null || __0 == null || !__0.target.IsValid)
+            return true;
+        if (!TryMapDesignationToStandardDesignator(__0, out string desTypeName, out string colorDefName))
+            return true;
+
+        int targetThingId = __0.target.HasThing && __0.target.Thing != null ? __0.target.Thing.thingIDNumber : -1;
+        var cell = __0.target.Cell.IsValid ? new GridCell(__0.target.Cell.x, __0.target.Cell.z) : default;
+        if (targetThingId < 0 && !__0.target.Cell.IsValid)
+            return true;
+
+        if (PendingDirectDesignations.Count < UniversalIntentProtocol.MaxDesignatorCells)
+        {
+            PendingDirectDesignations.Add(new PendingDirectDesignation(__instance.map.uniqueID, desTypeName, colorDefName, targetThingId, cell));
+        }
+        return false;
+    }
+
+    internal static void FlushPendingDirectDesignations()
+    {
+        if (PendingDirectDesignations.Count == 0)
+            return;
+
+        long epoch = TestDesignatorSendOverride != null ? Math.Max(1L, RimCoopSession.HostEpoch) : RimCoopSession.HostEpoch;
+        if (epoch <= 0)
+        {
+            PendingDirectDesignations.Clear();
+            return;
+        }
+
+        try
+        {
+            var cellGroups = new Dictionary<(int MapId, string TypeName, string ColorDef), List<GridCell>>();
+            for (int i = 0; i < PendingDirectDesignations.Count; i++)
+            {
+                var item = PendingDirectDesignations[i];
+                if (item.TargetThingId >= 0)
+                {
+                    EmitDesignatorPayload(new DesignatorInvokePayload(
+                        epoch,
+                        item.MapId,
+                        UniversalIntentRouter.Shared.NextClientSequence(),
+                        item.DesignatorTypeName,
+                        BuildDefName: string.Empty,
+                        StuffDefName: item.ColorDefName,
+                        Rotation: 0,
+                        TargetThingId: item.TargetThingId,
+                        Cells: Array.Empty<GridCell>(),
+                        SelectedAreaId: -1,
+                        IsMultiCell: false,
+                        SelectedZoneId: -1,
+                        SelectedThingIds: Array.Empty<int>()));
+                }
+                else
+                {
+                    var key = (item.MapId, item.DesignatorTypeName, item.ColorDefName);
+                    if (!cellGroups.TryGetValue(key, out var list))
+                    {
+                        list = new List<GridCell>();
+                        cellGroups[key] = list;
+                    }
+                    list.Add(item.Cell);
+                }
+            }
+
+            int maxCells = UniversalIntentProtocol.MaxDesignatorCells;
+            foreach (var kv in cellGroups)
+            {
+                var all = kv.Value;
+                for (int offset = 0; offset < all.Count; offset += maxCells)
+                {
+                    int take = Math.Min(maxCells, all.Count - offset);
+                    var chunk = new GridCell[take];
+                    all.CopyTo(offset, chunk, 0, take);
+                    EmitDesignatorPayload(new DesignatorInvokePayload(
+                        epoch,
+                        kv.Key.MapId,
+                        UniversalIntentRouter.Shared.NextClientSequence(),
+                        kv.Key.TypeName,
+                        BuildDefName: string.Empty,
+                        StuffDefName: kv.Key.ColorDef,
+                        Rotation: 0,
+                        TargetThingId: -1,
+                        Cells: chunk,
+                        SelectedAreaId: -1,
+                        IsMultiCell: take > 1,
+                        SelectedZoneId: -1,
+                        SelectedThingIds: Array.Empty<int>()));
+                }
+            }
+        }
+        finally
+        {
+            PendingDirectDesignations.Clear();
+        }
     }
 
     // ==================== ARCH-U19: Client Color Relay Designator Classifier & Capture ====================
@@ -993,7 +2360,7 @@ public static class UniversalIntentPatches
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream] Color relay Designator local capture threw: {ex.Message}");
+            Log.Warning($"[RimCoop] Color relay Designator local capture threw: {ex.Message}");
         }
         finally
         {
@@ -1009,6 +2376,10 @@ public static class UniversalIntentPatches
     internal static bool IsExpandableBlueprintDesignator(Designator? designator)
     {
         if (designator == null) return false;
+        // RimWorld 1.7 Plan copy/paste designators inherit Designator_Plan_Add and stamp client-local grid+rotation;
+        // expand them via the PlanManager-diff path into standard Designator_Plan_Add payloads grouped by ColorDef.
+        if (designator is Designator_Plan_Copy or Designator_Plan_CopySelectionPaste)
+            return true;
         if (designator is Designator_Place ||
             designator is Designator_Zone ||
             designator is Designator_AreaAllowed ||
@@ -1030,7 +2401,9 @@ public static class UniversalIntentPatches
         bool isBlueprintOrPlan =
             fullName.IndexOf("Blueprint", StringComparison.OrdinalIgnoreCase) >= 0 ||
             fullName.IndexOf("MorePlanning", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            fullName.IndexOf(".Planning.", StringComparison.OrdinalIgnoreCase) >= 0;
+            fullName.IndexOf("Planning", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            fullName.IndexOf("Prefab", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            fullName.IndexOf("Projection", StringComparison.OrdinalIgnoreCase) >= 0;
 
         if (!isBlueprintOrPlan)
         {
@@ -1039,7 +2412,10 @@ public static class UniversalIntentPatches
                 var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
                 for (int i = 0; i < fields.Length; i++)
                 {
-                    if (fields[i].FieldType.Name.IndexOf("Blueprint", StringComparison.OrdinalIgnoreCase) >= 0)
+                    string fn = fields[i].FieldType.Name;
+                    if (fn.IndexOf("Blueprint", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fn.IndexOf("Prefab", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fn.IndexOf("Projection", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         isBlueprintOrPlan = true;
                         break;
@@ -1049,11 +2425,42 @@ public static class UniversalIntentPatches
             }
         }
 
+        // M3: Generically recognize custom mod blueprint/designation producers (e.g. static stuff/style
+        // eave builders or mode-filtered pipe/deconstruct designators) whose Designate* methods produce
+        // standard blueprints or designations without spawning/destroying arbitrary entities directly.
+        if (!isBlueprintOrPlan && !IsClientLocalReadOnlyDesignator(designator))
+        {
+            var roots = new List<MethodInfo>(3);
+            AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateSingleCell), new[] { typeof(IntVec3) }), roots);
+            AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateMultiCell), new[] { typeof(IEnumerable<IntVec3>) }), roots);
+            AddNonCoreOverride(AccessTools.Method(type, nameof(Designator.DesignateThing), new[] { typeof(Thing) }), roots);
+            if (roots.Count > 0 &&
+                InspectDesignatorIl(
+                    type,
+                    roots,
+                    out _,
+                    out _,
+                    out bool hasBpOrPlan,
+                    out bool hasDesCall,
+                    out bool hasOtherMutation,
+                    out _,
+                    out bool hasUninspectedNonCoreSideEffect) &&
+                !hasOtherMutation &&
+                !hasUninspectedNonCoreSideEffect &&
+                (hasBpOrPlan || hasDesCall))
+            {
+                isBlueprintOrPlan = true;
+            }
+        }
+
         ExpandableBlueprintTypeCache[type] = isBlueprintOrPlan;
         return isBlueprintOrPlan;
     }
 
-    private static bool TryExpandAndSendBlueprintDesignator(Map map, long epoch, Action localRun)
+    internal static bool TryExpandAndSendBlueprintDesignatorForTest(Map map, long epoch, Action localRun, Designator? sourceDesignator = null) =>
+        TryExpandAndSendBlueprintDesignator(map, epoch, localRun, sourceDesignator);
+
+    private static bool TryExpandAndSendBlueprintDesignator(Map map, long epoch, Action localRun, Designator? sourceDesignator = null)
     {
         var beforeBlueprints = new HashSet<Thing>();
         var existingBps = map.listerThings?.ThingsInGroup(ThingRequestGroup.Blueprint);
@@ -1075,8 +2482,21 @@ public static class UniversalIntentPatches
             }
         }
 
+        var beforePlanCells = new Dictionary<IntVec3, (Plan Plan, ColorDef? Color)>();
+        var existingPlans = map.planManager?.AllPlans;
+        if (existingPlans != null)
+        {
+            for (int i = 0; i < existingPlans.Count; i++)
+            {
+                var plan = existingPlans[i];
+                if (plan?.Cells == null) continue;
+                foreach (var c in plan.Cells)
+                    beforePlanCells[c] = (plan, plan.Color);
+            }
+        }
+
         int windowCountBefore = Find.UIRoot != null ? (Find.WindowStack?.Count ?? 0) : 0;
-        Designator? selectedBefore = Find.MapUI != null ? Find.DesignatorManager?.SelectedDesignator : null;
+        Designator? selectedBefore = (Current.Root_Play?.uiRoot as UIRoot_Play)?.mapUI?.designatorManager?.SelectedDesignator;
 
         _blueprintExpandDepth++;
         try
@@ -1085,7 +2505,7 @@ public static class UniversalIntentPatches
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream] Blueprint Designator local expansion threw: {ex.Message}");
+            Log.Warning($"[RimCoop] Blueprint Designator local expansion threw: {ex.Message}");
         }
         finally
         {
@@ -1114,24 +2534,106 @@ public static class UniversalIntentPatches
         }
 
         var capturedPlans = new List<(string ColorDef, GridCell Cell)>();
+        var capturedCustomPlans = new List<(string DesignatorTypeName, string ColorDef, GridCell Cell)>();
+        var capturedPlanRemovals = new List<GridCell>();
+        var capturedStandardDesignations = new List<(string DesignatorTypeName, int TargetThingId, GridCell Cell)>();
+        bool canReplaySourceSingleCell = sourceDesignator != null &&
+            ThingScribeSerializer.IsNonCoreModType(sourceDesignator.GetType()) &&
+            HasNonCoreDesignateSingleCellOverride(sourceDesignator.GetType()) &&
+            !UsesClientOnlyMousePositionInSingleCell(sourceDesignator.GetType());
         var toRemoveDes = new List<Designation>();
+        var afterDesSet = new HashSet<Designation>();
         var afterDes = map.designationManager?.AllDesignations;
         if (afterDes != null)
         {
             for (int i = 0; i < afterDes.Count; i++)
             {
                 var des = afterDes[i];
-                if (des == null || beforeDesignations.Contains(des)) continue;
+                if (des == null) continue;
+                afterDesSet.Add(des);
+                if (beforeDesignations.Contains(des)) continue;
                 // Always clean up every designation added during client-local blueprint sandbox expansion.
                 toRemoveDes.Add(des);
-                if ((des.def == DesignationDefOf.Plan ||
-                     (des.def?.defName != null && des.def.defName.StartsWith("Plan", StringComparison.Ordinal))) &&
-                    des.target.IsValid && des.target.Cell.IsValid)
+                if (des.def == DesignationDefOf.Plan && des.target.IsValid && des.target.Cell.IsValid)
                 {
                     capturedPlans.Add((
                         des.colorDef?.defName ?? string.Empty,
                         new GridCell(des.target.Cell.x, des.target.Cell.z)));
                 }
+                else if (des.def?.defName != null &&
+                         des.def.defName.StartsWith("Plan", StringComparison.Ordinal) &&
+                         des.target.IsValid && des.target.Cell.IsValid)
+                {
+                    if (canReplaySourceSingleCell)
+                    {
+                        capturedCustomPlans.Add((
+                            sourceDesignator!.GetType().FullName ?? sourceDesignator.GetType().Name,
+                            des.colorDef?.defName ?? string.Empty,
+                            new GridCell(des.target.Cell.x, des.target.Cell.z)));
+                    }
+                    else
+                    {
+                        capturedPlans.Add((
+                            des.colorDef?.defName ?? string.Empty,
+                            new GridCell(des.target.Cell.x, des.target.Cell.z)));
+                    }
+                }
+                else if (des.target.IsValid &&
+                         TryMapDesignationToStandardDesignator(des, out string stdDesType, out _))
+                {
+                    int targetId = des.target.HasThing && des.target.Thing != null ? des.target.Thing.thingIDNumber : -1;
+                    var cell = des.target.Cell.IsValid ? new GridCell(des.target.Cell.x, des.target.Cell.z) : default;
+                    if (targetId >= 0 || des.target.Cell.IsValid)
+                        capturedStandardDesignations.Add((stdDesType, targetId, cell));
+                }
+            }
+        }
+
+        // Roll back ALL removed designations locally so Host remains single source of truth;
+        // also relay removed Plan* designations via Designator_Plan_Remove.
+        var toRestoreDes = new List<Designation>();
+        foreach (var prevDes in beforeDesignations)
+        {
+            if (prevDes == null || afterDesSet.Contains(prevDes)) continue;
+            toRestoreDes.Add(prevDes);
+            if ((prevDes.def == DesignationDefOf.Plan ||
+                 (prevDes.def?.defName != null && prevDes.def.defName.StartsWith("Plan", StringComparison.Ordinal))) &&
+                prevDes.target.IsValid && prevDes.target.Cell.IsValid)
+            {
+                capturedPlanRemovals.Add(new GridCell(prevDes.target.Cell.x, prevDes.target.Cell.z));
+            }
+        }
+
+        // RimWorld 1.7 PlanManager diff (added & removed plan cells) with full O(N) local rollback.
+        var afterPlanCells = new Dictionary<IntVec3, (Plan Plan, ColorDef? Color)>();
+        var currentPlans = map.planManager?.AllPlans;
+        if (currentPlans != null)
+        {
+            for (int i = 0; i < currentPlans.Count; i++)
+            {
+                var plan = currentPlans[i];
+                if (plan?.Cells == null) continue;
+                foreach (var c in plan.Cells)
+                    afterPlanCells[c] = (plan, plan.Color);
+            }
+        }
+
+        var addedPlanCellsToUndo = new List<(Plan Plan, IntVec3 Cell)>();
+        foreach (var kv in afterPlanCells)
+        {
+            if (!beforePlanCells.TryGetValue(kv.Key, out var oldInfo) || oldInfo.Color != kv.Value.Color)
+            {
+                capturedPlans.Add((kv.Value.Color?.defName ?? string.Empty, new GridCell(kv.Key.x, kv.Key.z)));
+                addedPlanCellsToUndo.Add((kv.Value.Plan, kv.Key));
+            }
+        }
+        var removedPlanCellsToRestore = new List<(IntVec3 Cell, Plan OrigPlan, ColorDef? Color)>();
+        foreach (var kv in beforePlanCells)
+        {
+            if (!afterPlanCells.ContainsKey(kv.Key))
+            {
+                capturedPlanRemovals.Add(new GridCell(kv.Key.x, kv.Key.z));
+                removedPlanCellsToRestore.Add((kv.Key, kv.Value.Plan, kv.Value.Color));
             }
         }
 
@@ -1160,14 +2662,72 @@ public static class UniversalIntentPatches
             }
         }
 
+        for (int i = 0; i < toRestoreDes.Count; i++)
+        {
+            try
+            {
+                _blueprintExpandDepth++;
+                map.designationManager?.AddDesignation(toRestoreDes[i]);
+            }
+            catch
+            {
+                // best-effort restore
+            }
+            finally
+            {
+                _blueprintExpandDepth = Math.Max(0, _blueprintExpandDepth - 1);
+            }
+        }
+
+        for (int i = 0; i < addedPlanCellsToUndo.Count; i++)
+        {
+            try { addedPlanCellsToUndo[i].Plan.RemoveCell(addedPlanCellsToUndo[i].Cell); }
+            catch { }
+        }
+        if (removedPlanCellsToRestore.Count > 0 && map.planManager != null)
+        {
+            var livePlans = new HashSet<Plan>(ReferenceEqualityComparer.Instance);
+            if (map.planManager.AllPlans != null)
+            {
+                for (int i = 0; i < map.planManager.AllPlans.Count; i++)
+                {
+                    if (map.planManager.AllPlans[i] != null)
+                        livePlans.Add(map.planManager.AllPlans[i]);
+                }
+            }
+            var fallbackPlansByColor = new Dictionary<ColorDef, Plan>();
+            for (int i = 0; i < removedPlanCellsToRestore.Count; i++)
+            {
+                try
+                {
+                    var (rc, origPlan, color) = removedPlanCellsToRestore[i];
+                    if (map.planManager.PlanAt(rc) != null) continue;
+                    if (origPlan != null && livePlans.Contains(origPlan))
+                    {
+                        origPlan.AddCell(rc);
+                    }
+                    else if (color != null)
+                    {
+                        if (!fallbackPlansByColor.TryGetValue(color, out var restored))
+                        {
+                            restored = new Plan(color, map.planManager);
+                            fallbackPlansByColor[color] = restored;
+                        }
+                        restored.AddCell(rc);
+                    }
+                }
+                catch { }
+            }
+        }
+
         int windowCountAfter = Find.UIRoot != null ? (Find.WindowStack?.Count ?? 0) : 0;
-        Designator? selectedAfter = Find.MapUI != null ? Find.DesignatorManager?.SelectedDesignator : null;
+        Designator? selectedAfter = (Current.Root_Play?.uiRoot as UIRoot_Play)?.mapUI?.designatorManager?.SelectedDesignator;
 
         if (ShouldTreatEmptyBlueprintSandboxAsHandled(
                 capturedBuilds.Count,
-                capturedPlans.Count,
+                capturedPlans.Count + capturedCustomPlans.Count + capturedPlanRemovals.Count + capturedStandardDesignations.Count,
                 toDestroy.Count,
-                toRemoveDes.Count,
+                toRemoveDes.Count + addedPlanCellsToUndo.Count + removedPlanCellsToRestore.Count,
                 windowCountBefore,
                 windowCountAfter,
                 selectedBefore,
@@ -1176,24 +2736,25 @@ public static class UniversalIntentPatches
             return true;
         }
 
-        if (capturedBuilds.Count == 0 && capturedPlans.Count == 0)
+        if (capturedBuilds.Count == 0 && capturedPlans.Count == 0 && capturedCustomPlans.Count == 0 &&
+            capturedPlanRemovals.Count == 0 && capturedStandardDesignations.Count == 0)
+        {
             return false;
+        }
 
         var payloads = BuildBatchedBlueprintPayloads(
             epoch,
             map.uniqueID,
             capturedBuilds,
             capturedPlans,
-            () => UniversalIntentRouter.Shared.NextClientSequence());
+            () => UniversalIntentRouter.Shared.NextClientSequence(),
+            capturedPlanRemovals,
+            capturedStandardDesignations,
+            capturedCustomPlans);
 
         for (int i = 0; i < payloads.Count; i++)
         {
-            byte[] bytes = UniversalIntentProtocol.EncodeDesignator(payloads[i]);
-            if (!RimStreamSession.TrySendToHost(PacketType.DesignatorInvoke, bytes))
-            {
-                Messages.Message("RimStream_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false);
-                break;
-            }
+            EmitDesignatorPayload(payloads[i]);
         }
         return true;
     }
@@ -1203,7 +2764,10 @@ public static class UniversalIntentPatches
         int mapId,
         IReadOnlyList<(string BuildDef, string StuffDef, byte Rot, GridCell Cell)> builds,
         IReadOnlyList<(string ColorDef, GridCell Cell)> plans,
-        Func<int> nextSeq)
+        Func<int> nextSeq,
+        IReadOnlyList<GridCell>? planRemovals = null,
+        IReadOnlyList<(string DesignatorTypeName, int TargetThingId, GridCell Cell)>? standardDesignations = null,
+        IReadOnlyList<(string DesignatorTypeName, string ColorDef, GridCell Cell)>? customSingleCellPlans = null)
     {
         var result = new List<DesignatorInvokePayload>();
         int maxCells = UniversalIntentProtocol.MaxDesignatorCells;
@@ -1281,6 +2845,136 @@ public static class UniversalIntentPatches
                         planType,
                         BuildDefName: string.Empty,
                         StuffDefName: kv.Key,
+                        Rotation: 0,
+                        TargetThingId: -1,
+                        chunk,
+                        SelectedAreaId: -1,
+                        IsMultiCell: take > 1,
+                        SelectedZoneId: -1,
+                        SelectedThingIds: Array.Empty<int>()));
+                }
+            }
+        }
+
+        if (customSingleCellPlans != null && customSingleCellPlans.Count > 0)
+        {
+            var groups = new Dictionary<(string TypeName, string ColorDef), List<GridCell>>();
+            for (int i = 0; i < customSingleCellPlans.Count; i++)
+            {
+                var cp = customSingleCellPlans[i];
+                if (string.IsNullOrEmpty(cp.DesignatorTypeName)) continue;
+                var key = (cp.DesignatorTypeName, cp.ColorDef ?? string.Empty);
+                if (!groups.TryGetValue(key, out var list))
+                {
+                    list = new List<GridCell>();
+                    groups[key] = list;
+                }
+                list.Add(cp.Cell);
+            }
+
+            foreach (var kv in groups)
+            {
+                var all = kv.Value;
+                for (int offset = 0; offset < all.Count; offset += maxCells)
+                {
+                    int take = Math.Min(maxCells, all.Count - offset);
+                    var chunk = new GridCell[take];
+                    all.CopyTo(offset, chunk, 0, take);
+                    // IsMultiCell = false instructs Host NativeUniversalExecutors to replay DesignateSingleCell
+                    // per expanded cell (avoiding mouse-dependent DesignateMultiCell while preserving custom PlanDesignation types).
+                    result.Add(new DesignatorInvokePayload(
+                        epoch,
+                        mapId,
+                        nextSeq(),
+                        kv.Key.TypeName,
+                        BuildDefName: string.Empty,
+                        StuffDefName: kv.Key.ColorDef,
+                        Rotation: 0,
+                        TargetThingId: -1,
+                        chunk,
+                        SelectedAreaId: -1,
+                        IsMultiCell: false,
+                        SelectedZoneId: -1,
+                        SelectedThingIds: Array.Empty<int>()));
+                }
+            }
+        }
+
+        if (planRemovals != null && planRemovals.Count > 0)
+        {
+            string removeType = typeof(Designator_Plan_Remove).FullName ?? "RimWorld.Designator_Plan_Remove";
+            for (int offset = 0; offset < planRemovals.Count; offset += maxCells)
+            {
+                int take = Math.Min(maxCells, planRemovals.Count - offset);
+                var chunk = new GridCell[take];
+                for (int j = 0; j < take; j++) chunk[j] = planRemovals[offset + j];
+                result.Add(new DesignatorInvokePayload(
+                    epoch,
+                    mapId,
+                    nextSeq(),
+                    removeType,
+                    BuildDefName: string.Empty,
+                    StuffDefName: string.Empty,
+                    Rotation: 0,
+                    TargetThingId: -1,
+                    chunk,
+                    SelectedAreaId: -1,
+                    IsMultiCell: take > 1,
+                    SelectedZoneId: -1,
+                    SelectedThingIds: Array.Empty<int>()));
+            }
+        }
+
+        if (standardDesignations != null && standardDesignations.Count > 0)
+        {
+            var cellGroups = new Dictionary<string, List<GridCell>>(StringComparer.Ordinal);
+            for (int i = 0; i < standardDesignations.Count; i++)
+            {
+                var item = standardDesignations[i];
+                if (string.IsNullOrEmpty(item.DesignatorTypeName)) continue;
+                if (item.TargetThingId >= 0)
+                {
+                    result.Add(new DesignatorInvokePayload(
+                        epoch,
+                        mapId,
+                        nextSeq(),
+                        item.DesignatorTypeName,
+                        BuildDefName: string.Empty,
+                        StuffDefName: string.Empty,
+                        Rotation: 0,
+                        TargetThingId: item.TargetThingId,
+                        Cells: Array.Empty<GridCell>(),
+                        SelectedAreaId: -1,
+                        IsMultiCell: false,
+                        SelectedZoneId: -1,
+                        SelectedThingIds: Array.Empty<int>()));
+                }
+                else
+                {
+                    if (!cellGroups.TryGetValue(item.DesignatorTypeName, out var list))
+                    {
+                        list = new List<GridCell>();
+                        cellGroups[item.DesignatorTypeName] = list;
+                    }
+                    list.Add(item.Cell);
+                }
+            }
+
+            foreach (var kv in cellGroups)
+            {
+                var all = kv.Value;
+                for (int offset = 0; offset < all.Count; offset += maxCells)
+                {
+                    int take = Math.Min(maxCells, all.Count - offset);
+                    var chunk = new GridCell[take];
+                    all.CopyTo(offset, chunk, 0, take);
+                    result.Add(new DesignatorInvokePayload(
+                        epoch,
+                        mapId,
+                        nextSeq(),
+                        kv.Key,
+                        BuildDefName: string.Empty,
+                        StuffDefName: string.Empty,
                         Rotation: 0,
                         TargetThingId: -1,
                         chunk,

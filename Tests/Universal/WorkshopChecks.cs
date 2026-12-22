@@ -1,5 +1,5 @@
 using System.Text.Json;
-using RimStream.Net;
+using RimCoop.Net;
 using static OfflineSession;
 
 internal static class WorkshopChecks

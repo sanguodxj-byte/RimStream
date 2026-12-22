@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Xml;
 
-namespace RimStream.Sync;
+namespace RimCoop.Sync;
 
 public readonly record struct TickSyncMessage(
     long HostEpoch,
@@ -18,7 +18,11 @@ public enum PawnPoseFlags : byte
     Moving = 1 << 0,
     Drafted = 1 << 1,
     Downed = 1 << 2,
-    Dead = 1 << 3
+    Dead = 1 << 3,
+    DownedBodyAngle = 1 << 4, // Reserved pre-v12 bit. HeadingDeg always means movement now.
+    LayingPosture = 1 << 5,
+    LayingInBed = 1 << 6,
+    LayingFaceUp = 1 << 7
 }
 
 public readonly record struct PawnPoseEntry(
@@ -32,7 +36,41 @@ public readonly record struct PawnPoseEntry(
     float DrawZ,
     float HeadingDeg,
     float MoveProgress,
-    PawnPoseFlags Flags);
+    PawnPoseFlags Flags)
+{
+    internal PawnRenderInputs Visual { get; init; }
+}
+
+internal readonly record struct PawnRenderInputs(
+    float MoveCost, bool Blocked, string? Animation, int StartTick, VisualChannel? Channels,
+    float? FacingAngle = null, float? DownedAngle = null);
+
+// Immutable, content-comparable snapshots keep unchanged poses out of delta batches.
+// Channels form a short, strictly increasing list of locally registered identifiers.
+internal sealed class VisualChannel : IEquatable<VisualChannel>
+{
+    internal const int MaxCount = 8, MaxBytes = 512;
+    internal readonly ushort Id;
+    internal readonly byte Version;
+    internal readonly VisualChannel? Next;
+    private readonly byte[] data;
+    internal ReadOnlySpan<byte> Data => data;
+
+    internal VisualChannel(ushort id, byte version, ReadOnlySpan<byte> payload, VisualChannel? next = null)
+    {
+        if (id == 0 || version == 0 || payload.Length is 0 or > MaxBytes || (next != null && next.Id <= id))
+            throw new InvalidDataException("Invalid visual channel");
+        Id = id;
+        Version = version;
+        data = payload.ToArray();
+        Next = next;
+    }
+
+    public bool Equals(VisualChannel? other) => other != null && Id == other.Id && Version == other.Version &&
+        Data.SequenceEqual(other.Data) && Equals(Next, other.Next);
+    public override bool Equals(object? obj) => Equals(obj as VisualChannel);
+    public override int GetHashCode() => HashCode.Combine(Id, Version, data.Length, Next);
+}
 
 public sealed record PawnPoseBatchMessage(
     long HostEpoch,
@@ -61,7 +99,15 @@ public enum GridDeltaKind : byte
     Roof = 2,
     Fog = 3,
     Snow = 4,
-    Foundation = 5
+    Foundation = 5,
+    TerrainRemoveTopLayer = 6,
+    TempTerrain = 7,
+    TempTerrainRemove = 8,
+    TerrainColor = 9,
+    Pollution = 10,
+    Sand = 11,
+    UnderTerrain = 12,
+    DeepResource = 13
 }
 
 public readonly record struct GridDeltaEntry(
@@ -100,7 +146,10 @@ public enum VisualEventKind : byte
     ProjectileLaunch = 6,
     WorkProgress = 7,
     FeedbackMote = 8,
-    PawnPathDest = 9
+    PawnPathDest = 9,
+    FloatingText = 10,
+    Particle = 11,
+    PawnAimStance = 12
 }
 
 public readonly record struct VisualEventEntry(
@@ -109,7 +158,13 @@ public readonly record struct VisualEventEntry(
     float PosX,
     float PosZ,
     float Scale,
-    byte MessageTypeId);
+    byte MessageTypeId)
+{
+    public ParticleStyle Style { get; init; }
+}
+
+public readonly record struct ParticleStyle(uint? Color, float Rotation = 0, float Spin = 0,
+    float Angle = 0, float Speed = 0);
 
 public sealed record VisualEventBatchMessage(
     long HostEpoch,
@@ -136,7 +191,18 @@ public enum MapSubstateKind : byte
     ModComponents = 11,
     Lords = 12,
     PassingShips = 13,
-    Ideos = 14
+    Ideos = 14,
+    WorkReservations = 15,
+    WorldReferences = 16,
+    StorageGroups = 17,
+    Plans = 18,
+    EntityCodex = 19,
+    Analysis = 20,
+    GasGrid = 21,
+    RoomTemperatures = 22,
+    WaterBodies = 23,
+    HiddenItems = 24,
+    HistoryStats = 25
 }
 
 public sealed record MapSubstateScribeMessage(
@@ -171,7 +237,10 @@ public sealed record PawnInspectSyncMessage(
     string AbilitiesXml = "",
     string PsychicEntropyXml = "",
     IReadOnlyList<PawnCustomCompEntry>? CustomComps = null,
-    int? HealthOnlyCarrierId = null);
+    int? HealthOnlyCarrierId = null,
+    string SkillsXml = "",
+    string MemoriesXml = "",
+    string ImmunityXml = "");
 
 public static class SyncWireCodec
 {
@@ -182,8 +251,9 @@ public static class SyncWireCodec
     public const int MaxXmlBytes = 16 * 1024 * 1024;
     public const int MaxDefNameBytes = 128;
     public const int MaxMessageTextBytes = 512;
+    public const int MaxProjectileLaunchPayloadBytes = 16 * 1024;
     public const int MaxSubstateBytes = 128 * 1024 * 1024;
-    public const int MaxPawnCustomComps = 64;
+    public const int MaxPawnCustomComps = 256;
     public const int MaxModComponentsPerBundle = 256;
 
     public static byte[] EncodeTickSync(TickSyncMessage msg)
@@ -217,7 +287,31 @@ public static class SyncWireCodec
             throw new ArgumentException("Invalid PawnPoseBatchMessage.", nameof(msg));
 
         int count = msg.Poses.Count;
-        byte[] buf = new byte[18 + count * 30];
+        int baseSize = 18 + count * 30;
+        int extra = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var v = msg.Poses[i].Visual;
+            if (v == default) continue;
+            if (extra == 0) extra = count; // one flags byte for every entry
+            if (v.MoveCost > 0) extra += 4;
+            if (v.FacingAngle.HasValue) extra += 4;
+            if (v.DownedAngle.HasValue) extra += 4;
+            if (v.Animation != null)
+            {
+                int bytes = Encoding.UTF8.GetByteCount(v.Animation);
+                if (bytes > MaxDefNameBytes) throw new InvalidDataException("Animation name too long");
+                extra += 6 + bytes;
+            }
+            if (v.Channels != null) extra++;
+            int channels = 0;
+            for (var c = v.Channels; c != null; c = c.Next)
+            {
+                if (++channels > VisualChannel.MaxCount) throw new InvalidDataException("Too many visual channels");
+                extra += 5 + c.Data.Length;
+            }
+        }
+        byte[] buf = new byte[baseSize + extra];
         BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(0, 8), msg.HostEpoch);
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(8, 4), msg.MapId);
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(12, 4), msg.HostTick);
@@ -240,7 +334,122 @@ public static class SyncWireCodec
             buf[off + 29] = (byte)p.Flags;
             off += 30;
         }
+        // High bit of count announces a parallel stream in the same order. The
+        // default case still costs 30 bytes per entry and needs no extra buffer.
+        if (extra == 0) return buf;
+        buf[17] |= 0x80;
+        using var stream = new MemoryStream(buf);
+        stream.Position = baseSize;
+        using var w = new BinaryWriter(stream);
+        foreach (var pose in msg.Poses)
+        {
+            var v = pose.Visual;
+            w.Write((byte)((v.MoveCost > 0 ? 1 : 0) | (v.Blocked ? 2 : 0) |
+                (v.Animation != null ? 4 : 0) | (v.Channels != null ? 8 : 0) |
+                (v.FacingAngle.HasValue ? 16 : 0) | (v.DownedAngle.HasValue ? 32 : 0)));
+            if (v.MoveCost > 0) w.Write(v.MoveCost);
+            if (v.Animation != null)
+            {
+                WriteString(w, v.Animation, MaxDefNameBytes);
+                w.Write(v.StartTick);
+            }
+            if (v.FacingAngle is float facing) w.Write(facing);
+            if (v.DownedAngle is float downed) w.Write(downed);
+            if (v.Channels == null) continue;
+            int channelCount = 0;
+            for (var c = v.Channels; c != null; c = c.Next) channelCount++;
+            if (channelCount > VisualChannel.MaxCount) throw new InvalidDataException("Too many visual channels");
+            w.Write((byte)channelCount);
+            for (var c = v.Channels; c != null; c = c.Next)
+            {
+                w.Write(c.Id);
+                w.Write(c.Version);
+                w.Write((ushort)c.Data.Length);
+                w.Write(c.Data);
+            }
+        }
+        if (stream.Position != buf.Length) throw new InvalidDataException("Invalid visual payload size");
         return buf;
+    }
+
+    private ref struct PoseReader(ReadOnlySpan<byte> source)
+    {
+        private ReadOnlySpan<byte> remaining = source;
+        internal bool Empty => remaining.IsEmpty;
+
+        private ReadOnlySpan<byte> Take(int length)
+        {
+            if (length > remaining.Length) throw new EndOfStreamException();
+            var part = remaining[..length];
+            remaining = remaining[length..];
+            return part;
+        }
+
+        internal byte ReadByte() => Take(1)[0];
+        internal int ReadInt32() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
+        private ushort ReadUInt16() => BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
+
+        internal float ReadFinite()
+        {
+            float value = BinaryPrimitives.ReadSingleLittleEndian(Take(4));
+            return float.IsFinite(value) ? value : throw new InvalidDataException();
+        }
+
+        internal string ReadAnimation()
+        {
+            int size = ReadUInt16();
+            if (size is 0 or > MaxDefNameBytes) throw new InvalidDataException();
+            return Encoding.UTF8.GetString(Take(size));
+        }
+
+        internal VisualChannel ReadChannel(int count)
+        {
+            ushort id = ReadUInt16();
+            byte version = ReadByte();
+            int size = ReadUInt16();
+            if (size is 0 or > VisualChannel.MaxBytes) throw new InvalidDataException();
+            var payload = Take(size);
+            return new VisualChannel(id, version, payload, count == 1 ? null : ReadChannel(count - 1));
+        }
+    }
+
+    private static bool TryReadRenderInputs(ReadOnlySpan<byte> data, List<PawnPoseEntry> poses)
+    {
+        const int maxEntryBytes = MaxDefNameBytes + 20 + VisualChannel.MaxCount * (5 + VisualChannel.MaxBytes);
+        if (data.Length < poses.Count || data.Length > poses.Count * maxEntryBytes) return false;
+        var r = new PoseReader(data);
+        try
+        {
+            for (int i = 0; i < poses.Count; i++)
+            {
+                byte mask = r.ReadByte();
+                if (mask > 63 || ((mask & 3) != 0 && (poses[i].Flags & PawnPoseFlags.Moving) == 0)) return false;
+                float cost = (mask & 1) != 0 ? r.ReadFinite() : 0;
+                if ((mask & 1) != 0 && cost <= 0) return false;
+                string? animation = null;
+                int start = 0;
+                if ((mask & 4) != 0)
+                {
+                    animation = r.ReadAnimation();
+                    start = r.ReadInt32();
+                }
+                float? facing = (mask & 16) != 0 ? r.ReadFinite() : null;
+                float? downed = (mask & 32) != 0 ? r.ReadFinite() : null;
+                if (downed.HasValue && (poses[i].Flags & (PawnPoseFlags.Downed | PawnPoseFlags.Moving)) != PawnPoseFlags.Downed)
+                    return false;
+                VisualChannel? channels = null;
+                if ((mask & 8) != 0)
+                {
+                    byte n = r.ReadByte();
+                    if (n is 0 or > VisualChannel.MaxCount) return false;
+                    channels = r.ReadChannel(n);
+                }
+                poses[i] = poses[i] with { Visual = new(cost, (mask & 2) != 0, animation, start, channels, facing, downed) };
+            }
+            return r.Empty;
+        }
+        catch (EndOfStreamException) { return false; }
+        catch (InvalidDataException) { return false; }
     }
 
     public static bool TryDecodePawnPoseBatch(ReadOnlySpan<byte> data, out PawnPoseBatchMessage? msg)
@@ -251,7 +460,9 @@ public static class SyncWireCodec
         int mapId = BinaryPrimitives.ReadInt32LittleEndian(data[8..12]);
         int hostTick = BinaryPrimitives.ReadInt32LittleEndian(data[12..16]);
         ushort count = BinaryPrimitives.ReadUInt16LittleEndian(data[16..18]);
-        if (epoch <= 0 || count > MaxPosesPerBatch || data.Length != 18 + count * 30) return false;
+        bool extended = (count & 0x8000) != 0;
+        count &= 0x7fff;
+        if (epoch <= 0 || count > MaxPosesPerBatch || data.Length < 18 + count * 30) return false;
 
         var list = new List<PawnPoseEntry>(count);
         int off = 18;
@@ -275,6 +486,7 @@ public static class SyncWireCodec
             list.Add(new PawnPoseEntry(thingId, cx, cz, nx, nz, rot, drawX, drawZ, headingDeg, Math.Clamp(progress, 0f, 1f), flags));
             off += 30;
         }
+        if (extended ? count == 0 || !TryReadRenderInputs(data[off..], list) : off != data.Length) return false;
         msg = new PawnPoseBatchMessage(epoch, mapId, hostTick, list);
         return true;
     }
@@ -283,19 +495,19 @@ public static class SyncWireCodec
     {
         if (msg.HostEpoch <= 0 || msg.Rot4 > 3 || string.IsNullOrEmpty(msg.XmlPayload))
             throw new ArgumentException("Invalid ThingScribeMessage.", nameof(msg));
-        byte[] xmlBytes = Encoding.UTF8.GetBytes(msg.XmlPayload);
-        if (xmlBytes.Length > MaxXmlBytes)
-            throw new InvalidDataException($"Thing XML exceeds limit ({xmlBytes.Length} > {MaxXmlBytes}).");
+        int xmlLength = Encoding.UTF8.GetByteCount(msg.XmlPayload);
+        if (xmlLength > MaxXmlBytes)
+            throw new InvalidDataException($"Thing XML exceeds limit ({xmlLength} > {MaxXmlBytes}).");
 
-        byte[] buf = new byte[25 + xmlBytes.Length];
+        byte[] buf = new byte[25 + xmlLength];
         BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(0, 8), msg.HostEpoch);
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(8, 4), msg.MapId);
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(12, 4), msg.ThingId);
         BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(16, 2), msg.PosX);
         BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(18, 2), msg.PosZ);
         buf[20] = msg.Rot4;
-        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(21, 4), xmlBytes.Length);
-        Buffer.BlockCopy(xmlBytes, 0, buf, 25, xmlBytes.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(21, 4), xmlLength);
+        Encoding.UTF8.GetBytes(msg.XmlPayload, buf.AsSpan(25));
         return buf;
     }
 
@@ -449,25 +661,41 @@ public static class SyncWireCodec
         catch { return false; }
     }
 
-    public static string PackProjectileLaunch(string defName, float destX, float destZ)
+    public static string PackProjectileLaunch(string defName, float destX, float destZ, string? serializedXml = null)
     {
-        return $"{defName}|{destX.ToString("R", CultureInfo.InvariantCulture)}|{destZ.ToString("R", CultureInfo.InvariantCulture)}";
+        string prefix = $"{defName}|{destX.ToString("R", CultureInfo.InvariantCulture)}|{destZ.ToString("R", CultureInfo.InvariantCulture)}";
+        return string.IsNullOrEmpty(serializedXml) ? prefix : $"{prefix}|{serializedXml}";
     }
 
     public static bool TryUnpackProjectileLaunch(string? payload, out string defName, out float destX, out float destZ)
     {
+        return TryUnpackProjectileLaunch(payload, out defName, out destX, out destZ, out _);
+    }
+
+    public static bool TryUnpackProjectileLaunch(
+        string? payload,
+        out string defName,
+        out float destX,
+        out float destZ,
+        out string? serializedXml)
+    {
         defName = string.Empty;
         destX = 0f;
         destZ = 0f;
+        serializedXml = null;
         if (string.IsNullOrEmpty(payload)) return false;
         int first = payload.IndexOf('|');
         if (first <= 0) return false;
         int second = payload.IndexOf('|', first + 1);
         if (second <= first + 1 || second >= payload.Length - 1) return false;
+        int third = payload.IndexOf('|', second + 1);
+        var destZSpan = third > second ? payload.AsSpan(second + 1, third - second - 1) : payload.AsSpan(second + 1);
         if (!float.TryParse(payload.AsSpan(first + 1, second - first - 1), NumberStyles.Float, CultureInfo.InvariantCulture, out destX)) return false;
-        if (!float.TryParse(payload.AsSpan(second + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out destZ)) return false;
+        if (!float.TryParse(destZSpan, NumberStyles.Float, CultureInfo.InvariantCulture, out destZ)) return false;
         if (float.IsNaN(destX) || float.IsInfinity(destX) || float.IsNaN(destZ) || float.IsInfinity(destZ)) return false;
         defName = payload[..first];
+        if (third > second && third + 1 < payload.Length)
+            serializedXml = payload[(third + 1)..];
         return !string.IsNullOrEmpty(defName);
     }
 
@@ -500,11 +728,21 @@ public static class SyncWireCodec
         foreach (var e in msg.Events)
         {
             w.Write((byte)e.Kind);
-            WriteString(w, e.DefOrText ?? string.Empty, MaxMessageTextBytes);
+            int maxBytes = e.Kind == VisualEventKind.ProjectileLaunch ? MaxProjectileLaunchPayloadBytes : MaxMessageTextBytes;
+            WriteString(w, e.DefOrText ?? string.Empty, maxBytes);
             w.Write(e.PosX);
             w.Write(e.PosZ);
             w.Write(e.Scale);
             w.Write(e.MessageTypeId);
+            if (e.Kind is VisualEventKind.Particle or VisualEventKind.FloatingText)
+            {
+                w.Write(e.Style.Color.HasValue);
+                if (e.Style.Color.HasValue) w.Write(e.Style.Color.Value);
+                w.Write(e.Style.Rotation);
+                w.Write(e.Style.Spin);
+                w.Write(e.Style.Angle);
+                w.Write(e.Style.Speed);
+            }
         }
         w.Flush();
         return ms.ToArray();
@@ -528,13 +766,25 @@ public static class SyncWireCodec
             {
                 byte kindByte = r.ReadByte();
                 if (!Enum.IsDefined(typeof(VisualEventKind), kindByte)) return false;
-                if (!TryReadString(r, MaxMessageTextBytes, out string defOrText) || string.IsNullOrEmpty(defOrText)) return false;
+                var kind = (VisualEventKind)kindByte;
+                int maxBytes = kind == VisualEventKind.ProjectileLaunch ? MaxProjectileLaunchPayloadBytes : MaxMessageTextBytes;
+                if (!TryReadString(r, maxBytes, out string defOrText) || string.IsNullOrEmpty(defOrText)) return false;
                 float px = r.ReadSingle();
                 float pz = r.ReadSingle();
                 float scale = r.ReadSingle();
                 byte msgType = r.ReadByte();
-                if (float.IsNaN(px) || float.IsNaN(pz) || float.IsNaN(scale)) return false;
-                list.Add(new VisualEventEntry((VisualEventKind)kindByte, defOrText, px, pz, scale, msgType));
+                if (!float.IsFinite(px) || !float.IsFinite(pz) || !float.IsFinite(scale)) return false;
+                var entry = new VisualEventEntry((VisualEventKind)kindByte, defOrText, px, pz, scale, msgType);
+                if (entry.Kind is VisualEventKind.Particle or VisualEventKind.FloatingText)
+                {
+                    uint? rgba = r.ReadBoolean() ? r.ReadUInt32() : null;
+                    var style = new ParticleStyle(rgba, r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+                    if (!(scale >= -1 && scale <= 4096 && Math.Abs(style.Rotation) <= 100000 &&
+                        Math.Abs(style.Spin) <= 100000 && Math.Abs(style.Angle) <= 100000 && Math.Abs(style.Speed) <= 10000))
+                        return false;
+                    entry = entry with { Style = style };
+                }
+                list.Add(entry);
             }
             if (ms.Position != ms.Length) return false;
             msg = new VisualEventBatchMessage(epoch, mapId, list);
@@ -569,16 +819,16 @@ public static class SyncWireCodec
     {
         if (msg.HostEpoch <= 0 || string.IsNullOrEmpty(msg.XmlPayload))
             throw new ArgumentException("Invalid MapSubstateScribeMessage.", nameof(msg));
-        byte[] xmlBytes = Encoding.UTF8.GetBytes(msg.XmlPayload);
-        if (xmlBytes.Length > MaxSubstateBytes)
-            throw new InvalidDataException($"MapSubstate XML exceeds limit ({xmlBytes.Length} > {MaxSubstateBytes}).");
+        int xmlLength = Encoding.UTF8.GetByteCount(msg.XmlPayload);
+        if (xmlLength > MaxSubstateBytes)
+            throw new InvalidDataException($"MapSubstate XML exceeds limit ({xmlLength} > {MaxSubstateBytes}).");
 
-        byte[] buf = new byte[17 + xmlBytes.Length];
+        byte[] buf = new byte[17 + xmlLength];
         BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(0, 8), msg.HostEpoch);
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(8, 4), msg.MapId);
         buf[12] = (byte)msg.Kind;
-        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(13, 4), xmlBytes.Length);
-        Buffer.BlockCopy(xmlBytes, 0, buf, 17, xmlBytes.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(13, 4), xmlLength);
+        Encoding.UTF8.GetBytes(msg.XmlPayload, buf.AsSpan(17));
         return buf;
     }
 
@@ -616,11 +866,14 @@ public static class SyncWireCodec
                 msg.Needs.Count != 0 || !string.IsNullOrEmpty(msg.JobReport) ||
                 !string.IsNullOrEmpty(msg.EquipmentXml) || !string.IsNullOrEmpty(msg.ApparelXml) ||
                 !string.IsNullOrEmpty(msg.AbilitiesXml) || !string.IsNullOrEmpty(msg.PsychicEntropyXml) ||
+                !string.IsNullOrEmpty(msg.SkillsXml) || !string.IsNullOrEmpty(msg.MemoriesXml) ||
                 msg.CustomComps is { Count: > 0 })
                 throw new ArgumentException("Invalid health-only inspection.", nameof(msg));
             w.Write(ushort.MaxValue);
             w.Write(carrier);
             WriteLongString(w, msg.HediffSetXml, MaxXmlBytes);
+            if (!string.IsNullOrEmpty(msg.ImmunityXml))
+                WriteLongString(w, msg.ImmunityXml, MaxXmlBytes);
             w.Flush();
             return ms.ToArray();
         }
@@ -639,9 +892,14 @@ public static class SyncWireCodec
         if (customCount > MaxPawnCustomComps)
             throw new ArgumentException("Too many custom Pawn comps.", nameof(msg));
 
+        bool hasImmunity = !string.IsNullOrEmpty(msg.ImmunityXml);
+        bool hasSkillsOrMemories = !string.IsNullOrEmpty(msg.SkillsXml) ||
+                                   !string.IsNullOrEmpty(msg.MemoriesXml) ||
+                                   hasImmunity;
         bool hasExtended = !string.IsNullOrEmpty(msg.AbilitiesXml) ||
                            !string.IsNullOrEmpty(msg.PsychicEntropyXml) ||
-                           customCount > 0;
+                           customCount > 0 ||
+                           hasSkillsOrMemories;
         if (hasExtended)
         {
             WriteLongString(w, msg.AbilitiesXml ?? string.Empty, MaxXmlBytes);
@@ -658,6 +916,13 @@ public static class SyncWireCodec
                     WriteString(w, cc.CompTypeFullName, MaxMessageTextBytes);
                     WriteLongString(w, cc.Xml ?? string.Empty, MaxXmlBytes);
                 }
+            }
+            if (hasSkillsOrMemories)
+            {
+                WriteLongString(w, msg.SkillsXml ?? string.Empty, MaxXmlBytes);
+                WriteLongString(w, msg.MemoriesXml ?? string.Empty, MaxXmlBytes);
+                if (hasImmunity)
+                    WriteLongString(w, msg.ImmunityXml ?? string.Empty, MaxXmlBytes);
             }
         }
         w.Flush();
@@ -682,10 +947,15 @@ public static class SyncWireCodec
             {
                 int carrier = r.ReadInt32();
                 if (carrier < -1 || carrier == pawnId || jobReport.Length != 0 ||
-                    !TryReadLongString(r, MaxXmlBytes, out string health) || health.Length == 0 ||
-                    ms.Position != ms.Length) return false;
+                    !TryReadLongString(r, MaxXmlBytes, out string health) || health.Length == 0) return false;
+                string patientImmunity = string.Empty;
+                if (ms.Position < ms.Length)
+                {
+                    if (!TryReadLongString(r, MaxXmlBytes, out patientImmunity)) return false;
+                }
+                if (ms.Position != ms.Length) return false;
                 msg = new PawnInspectSyncMessage(epoch, mapId, pawnId, "", Array.Empty<PawnNeedEntry>(),
-                    health, "", "", HealthOnlyCarrierId: carrier);
+                    health, "", "", HealthOnlyCarrierId: carrier, ImmunityXml: patientImmunity);
                 return true;
             }
             if (needCount > 64) return false;
@@ -704,6 +974,9 @@ public static class SyncWireCodec
             string abilitiesXml = string.Empty;
             string entropyXml = string.Empty;
             IReadOnlyList<PawnCustomCompEntry>? customComps = null;
+            string skillsXml = string.Empty;
+            string memoriesXml = string.Empty;
+            string immunityXml = string.Empty;
             if (ms.Position < ms.Length)
             {
                 if (!TryReadLongString(r, MaxXmlBytes, out abilitiesXml)) return false;
@@ -725,12 +998,22 @@ public static class SyncWireCodec
                     }
                     customComps = list;
                 }
+                if (ms.Position < ms.Length)
+                {
+                    if (!TryReadLongString(r, MaxXmlBytes, out skillsXml)) return false;
+                    if (!TryReadLongString(r, MaxXmlBytes, out memoriesXml)) return false;
+                    if (ms.Position < ms.Length)
+                    {
+                        if (!TryReadLongString(r, MaxXmlBytes, out immunityXml)) return false;
+                    }
+                }
             }
 
             if (ms.Position != ms.Length) return false;
             msg = new PawnInspectSyncMessage(
                 epoch, mapId, pawnId, jobReport, needs, hediffXml, equipXml, apparelXml,
-                abilitiesXml, entropyXml, customComps);
+                abilitiesXml, entropyXml, customComps,
+                SkillsXml: skillsXml, MemoriesXml: memoriesXml, ImmunityXml: immunityXml);
             return true;
         }
         catch { return false; }
@@ -749,7 +1032,7 @@ public static class SyncWireCodec
             OmitXmlDeclaration = true,
             NewLineHandling = NewLineHandling.None
         });
-        xw.WriteStartElement("RimStreamModComponents");
+        xw.WriteStartElement("RimCoopModComponents");
         for (int i = 0; i < entries.Count; i++)
         {
             var e = entries[i];
@@ -779,7 +1062,7 @@ public static class SyncWireCodec
             using var xr = XmlReader.Create(sr, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
             doc.Load(xr);
             var root = doc.DocumentElement;
-            if (root == null || !string.Equals(root.Name, "RimStreamModComponents", StringComparison.Ordinal))
+            if (root == null || !string.Equals(root.Name, "RimCoopModComponents", StringComparison.Ordinal))
                 return false;
 
             foreach (XmlNode node in root.ChildNodes)

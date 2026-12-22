@@ -1,13 +1,13 @@
 using System.Reflection;
 using System.Xml;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Mirror;
+namespace RimCoop.Mirror;
 
 /// <summary>
 /// Harmony guards enabling mod-tolerant Scribe deserialization, cross-mod shortHash recovery,
@@ -18,7 +18,40 @@ namespace RimStream.Mirror;
 public static class TolerantMirrorScribePatches
 {
     private static int _scopeDepth;
-    private static long _lastDegradedWarnMs;
+
+    [ThreadStatic]
+    private static (int MapId, SanitizeHolderKind HolderKind, int HolderId, string HolderDefName) _incrementalSanitizeScope;
+
+    [ThreadStatic]
+    private static SanitizeReport? _lastIncrementalSanitizeReport;
+
+    public readonly struct IncrementalSanitizeScope : IDisposable
+    {
+        private readonly (int MapId, SanitizeHolderKind HolderKind, int HolderId, string HolderDefName) _prev;
+
+        public IncrementalSanitizeScope(
+            int mapId,
+            SanitizeHolderKind holderKind = SanitizeHolderKind.Unknown,
+            int holderId = -1,
+            string? holderDefName = null)
+        {
+            _prev = _incrementalSanitizeScope;
+            _incrementalSanitizeScope = (mapId, holderKind, holderId, holderDefName ?? string.Empty);
+            _lastIncrementalSanitizeReport = null;
+        }
+
+        public void Dispose()
+        {
+            _incrementalSanitizeScope = _prev;
+        }
+    }
+
+    public static SanitizeReport? ConsumeLastIncrementalSanitizeReport()
+    {
+        var report = _lastIncrementalSanitizeReport;
+        _lastIncrementalSanitizeReport = null;
+        return report;
+    }
 
     private static readonly FieldInfo? MapLoadedFullThingsField = AccessTools.Field(typeof(Map), "loadedFullThings");
     private static readonly FieldInfo? IdeoPreceptsField = AccessTools.Field(typeof(Ideo), "precepts");
@@ -27,14 +60,6 @@ public static class TolerantMirrorScribePatches
     private static readonly FieldInfo? QuestHistoricalField = AccessTools.Field(typeof(QuestManager), "historicalQuests");
     private static readonly FieldInfo? ScenarioPartsField = AccessTools.Field(typeof(Scenario), "parts");
     private static readonly FieldInfo? DesignationSaveListField = AccessTools.Field(typeof(DesignationManager), "saveDesignations");
-    private static readonly FieldInfo? CrossRefDirField = AccessTools.Field(typeof(CrossRefHandler), "loadedObjectDirectory");
-    private static readonly FieldInfo? DirByLoadIdField = AccessTools.Field(typeof(LoadedObjectDirectory), "allObjectsByLoadID");
-    private static readonly FieldInfo? WantedIdsReadField = AccessTools.Field(typeof(LoadIDsWantedBank), "idsRead");
-    private static readonly FieldInfo? WantedIdListsReadField = AccessTools.Field(typeof(LoadIDsWantedBank), "idListsRead");
-    private static readonly Type? IdRecordType = typeof(LoadIDsWantedBank).GetNestedType("IdRecord", BindingFlags.NonPublic);
-    private static readonly FieldInfo? IdRecordTargetLoadIdField = IdRecordType?.GetField("targetLoadID", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-    private static readonly Type? IdListRecordType = typeof(LoadIDsWantedBank).GetNestedType("IdListRecord", BindingFlags.NonPublic);
-    private static readonly FieldInfo? IdListRecordTargetLoadIdsField = IdListRecordType?.GetField("targetLoadIDs", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
     private static readonly FieldInfo? SaveablesToPostLoadField = AccessTools.Field(typeof(PostLoadIniter), "saveablesToPostLoad");
 
     public static bool IsTolerantMirrorScribeActive =>
@@ -61,9 +86,20 @@ public static class TolerantMirrorScribePatches
         // Wire pure-.NET hooks into ThingScribeSerializer so SyncChecks stays decoupled from Mirror/Harmony.
         ThingScribeSerializer.ClientXmlSanitizerHook = static xml =>
         {
-            if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorSurrogateDefRegistry.HasActiveCatalog)
+            if (!MirrorWorldBootstrap.IsCurrentGameMirror ||
+                (!MirrorSurrogateDefRegistry.HasActiveCatalog && !MirrorCompatibilityRegistry.IsClientCompatibilityActive))
+            {
                 return xml;
-            return MirrorXmlSanitizer.SanitizeXmlString(xml, MirrorSurrogateDefRegistry.CreateSanitizerContext(), out _);
+            }
+            var scope = _incrementalSanitizeScope;
+            var ctx = MirrorSurrogateDefRegistry.CreateSanitizerContext(
+                scope.MapId,
+                scope.HolderKind,
+                scope.HolderId,
+                scope.HolderDefName);
+            string sanitized = MirrorXmlSanitizer.SanitizeXmlStringWithReport(xml, ctx, out var report);
+            _lastIncrementalSanitizeReport = report;
+            return sanitized;
         };
         ThingScribeSerializer.ClientScribeScopeHook = static () =>
             MirrorWorldBootstrap.IsCurrentGameMirror ? EnterMirrorScribeScope() : null;
@@ -112,7 +148,9 @@ public static class TolerantMirrorScribePatches
         // (Game.FinalizeInit Prefix is dispatched via MirrorClientPatches's single Game.FinalizeInit patch)
         var mapFinalizeLoading = AccessTools.Method(typeof(Map), nameof(Map.FinalizeLoading));
         if (mapFinalizeLoading != null)
-            harmony.Patch(mapFinalizeLoading, prefix: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(Map_FinalizeLoading_Prefix)));
+            harmony.Patch(mapFinalizeLoading,
+                prefix: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(Map_FinalizeLoading_Prefix)),
+                postfix: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(Map_FinalizeLoading_Postfix)));
 
         // 7. Clean up surrogate Defs when leaving back to Main Menu
         var goToMainMenu = AccessTools.Method(typeof(GenScene), nameof(GenScene.GoToMainMenu));
@@ -129,21 +167,14 @@ public static class TolerantMirrorScribePatches
         if (doTabs != null)
             harmony.Patch(doTabs, finalizer: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(SuppressMirrorRenderException_Finalizer)));
 
-        // PLAY-16: Scrub null gizmos yielded by third-party Mods BEFORE GizmoGridDrawer.DrawGizmoGrid's
-        // SortStable(SortByOrder) runs (DrawGizmoGridFor swallows the NRE internally and aborts the gizmo bar),
-        // while keeping the degraded surrogate render Finalizer on the same single patch site.
-        var drawGizmoGrid = AccessTools.DeclaredMethod(typeof(GizmoGridDrawer), nameof(GizmoGridDrawer.DrawGizmoGrid));
-        if (drawGizmoGrid != null)
-        {
-            harmony.Patch(
-                drawGizmoGrid,
-                prefix: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(GizmoGridDrawer_DrawGizmoGrid_Prefix)) { priority = Priority.First },
-                finalizer: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(SuppressMirrorRenderException_Finalizer)));
-        }
-
         var renderPawnAt = AccessTools.Method(typeof(PawnRenderer), nameof(PawnRenderer.RenderPawnAt));
         if (renderPawnAt != null)
-            harmony.Patch(renderPawnAt, finalizer: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(SuppressMirrorRenderException_Finalizer)));
+        {
+            harmony.Patch(
+                renderPawnAt,
+                postfix: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(PawnRenderer_RenderPawnAt_EnsureSilhouette_Postfix)),
+                finalizer: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(SuppressMirrorRenderException_Finalizer)));
+        }
 
         // 10. Scrub unresolvable Scribe cross-references and isolate PostLoadInit exceptions in tolerant mode
         var resolveRefs = AccessTools.Method(typeof(CrossRefHandler), nameof(CrossRefHandler.ResolveAllCrossReferences));
@@ -203,8 +234,18 @@ public static class TolerantMirrorScribePatches
         if (!IsTolerantMirrorScribeActive || string.IsNullOrEmpty(providedClassName))
             return true;
 
-        if (GenTypes.GetTypeInAnyAssembly(providedClassName) != null)
+        if (GenTypes.GetTypeInAnyAssembly(providedClassName) is { } resolvedType)
+        {
+            if ((baseType == typeof(GameComponent) || baseType == typeof(WorldComponent) || baseType == typeof(MapComponent)) &&
+                MirrorWorldBootstrap.IsMirrorWorldLoading &&
+                node is XmlElement component && ThingScribeSerializer.IsNonCoreModType(resolvedType))
+            {
+                int removed = SnapshotPawnCollections.Prune(resolvedType, component, Current.Game);
+                if (removed > 0)
+                    Log.Message($"[RimCoop.ModCompat] Snapshot {providedClassName}: skipped {removed} orphan pawn cache entries.");
+            }
             return true;
+        }
 
         string? resolvedName = MirrorSurrogateDefRegistry.ResolveMissingClassForXml(
             providedClassName,
@@ -289,10 +330,36 @@ public static class TolerantMirrorScribePatches
         return false;
     }
 
-    private static void Map_FinalizeLoading_Prefix(Map __instance)
+    private static void Map_FinalizeLoading_Prefix(Map __instance, out List<Filth>? __state)
     {
+        __state = null;
         if (!MirrorWorldBootstrap.IsMirrorWorldLoading || __instance == null) return;
-        PruneMapBeforeFinalize(__instance);
+        __state = PruneMapBeforeFinalize(__instance);
+    }
+
+    private static void Map_FinalizeLoading_Postfix(Map __instance, List<Filth>? __state)
+    {
+        if (__state == null) return;
+        // FinalizeInit already ran PostMapInit and rebuilt the home-area list.
+        // SpawnSetup only updates that list itself during Playing.
+        foreach (var detail in __state)
+        {
+            try
+            {
+                if (detail.Spawned || detail.Destroyed) continue;
+                if (BackCompatibility.CheckSpawnBackCompatibleThingAfterLoading(detail, __instance)) continue;
+                GenSpawn.Spawn(detail, detail.Position, __instance, detail.Rotation,
+                    WipeMode.FullRefund, respawningAfterLoad: true);
+                if (!detail.Spawned) continue;
+                detail.PostMapInit();
+                if (Current.ProgramState != ProgramState.Playing && detail.Spawned)
+                    __instance.listerFilthInHomeArea.Notify_FilthSpawned(detail);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"[RimCoop.Mirror] Failed to restore surface detail {detail.thingIDNumber}: {ex.Message}");
+            }
+        }
     }
 
     internal static void OnBeforeGameFinalizeInit(Game __instance)
@@ -323,17 +390,14 @@ public static class TolerantMirrorScribePatches
             return removed;
         }
 
-        bool hasNull = false;
-        foreach (var g in gizmos)
+        // Preserve indexed inputs when clean. A lazy provider can return a different
+        // instance on each enumeration, so share one snapshot with observation and draw.
+        if (gizmos is IList<Gizmo> indexed)
         {
-            if (g == null)
-            {
-                hasNull = true;
-                break;
-            }
+            int i = 0;
+            while (i < indexed.Count && indexed[i] != null) i++;
+            if (i == indexed.Count) return 0;
         }
-        if (!hasNull)
-            return 0;
 
         var cleaned = new List<Gizmo>();
         int dropped = 0;
@@ -346,49 +410,208 @@ public static class TolerantMirrorScribePatches
         return dropped;
     }
 
-    private static void GizmoGridDrawer_DrawGizmoGrid_Prefix(ref IEnumerable<Gizmo>? gizmos)
-    {
-        ScrubNullGizmosInPlace(ref gizmos);
-    }
-
     private static void GenScene_GoToMainMenu_Prefix()
     {
         if (MirrorWorldBootstrap.IsMirrorWorldLoading || MirrorWorldBootstrap.IsCurrentGameMirror ||
             MirrorSurrogateDefRegistry.ActiveSurrogateCount > 0 ||
             MirrorSurrogateDefRegistry.HasActiveCatalog ||
-            RimStreamSession.IsMirrorClient)
+            MirrorCompatibilityRegistry.IsClientCompatibilityActive ||
+            RimCoopSession.IsMirrorClient)
         {
             MirrorWorldBootstrap.ClearMirrorGameBinding();
             MirrorSurrogateDefRegistry.ClearAll();
-            if (RimStreamSession.IsMirrorClient)
-                RimStreamSession.StopAll();
+            MirrorCompatibilityRegistry.ClearClientState();
+            UI.MirrorPlaceholderRenderer.ClearAll();
+            Commands.MirrorPartialStateGuard.ResetClientState();
+            Commands.MirrorInteractionGuard.ResetClientState();
+            if (RimCoopSession.IsMirrorClient)
+                RimCoopSession.StopAll();
             else if (MirrorWorldBootstrap.IsMirrorWorldLoading)
                 MirrorWorldBootstrap.ResetSession();
         }
     }
 
+    public static void TryEmitOneTimeCompatJoinSummary()
+    {
+        if (!UnityData.IsInMainThread || Current.ProgramState != ProgramState.Playing)
+            return;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorCompatibilityRegistry.TryConsumeClientSummaryNoticeGate())
+            return;
+
+        var metrics = MirrorCompatibilityRegistry.GetSessionMetricsSnapshot(isHost: false);
+        string msg = Commands.MirrorInteractionGuard.SafeTranslateFormat(
+            "RimCoop_CompatDialogSummary",
+            "Compat mode: missing={0}, versionDiff={1}, readOnly={2}, markers={3}, pruned={4}",
+            metrics.MissingModCount,
+            metrics.VersionMismatchModCount,
+            metrics.ReadOnlyEntityCount,
+            metrics.VisualPlaceholderCount,
+            metrics.SanitizedPrunedItemCount);
+        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+            Messages.Message(msg, MessageTypeDefOf.CautionInput, historical: false));
+    }
+
     private static void Thing_GetInspectString_Postfix(Thing __instance, ref string __result)
     {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || __instance?.def == null) return;
-        if (!MirrorSurrogateDefRegistry.IsSurrogate(__instance.def)) return;
-        string badge = "RimStream_MissingModPlaceholder".Translate();
-        __result = string.IsNullOrEmpty(__result) ? badge : __result + "\n" + badge;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || __instance?.def == null)
+            return;
+        if (!MirrorCompatibilityRegistry.IsClientCompatibilityActive && !MirrorSurrogateDefRegistry.IsSurrogate(__instance.def))
+            return;
+
+        List<string>? badges = null;
+        bool hasEntityBadge = false;
+
+        if (MirrorSurrogateDefRegistry.IsDegradedOrSurrogate(__instance.def, out var defInfo))
+        {
+            badges ??= new List<string>(2);
+            badges.Add(UI.MirrorPlaceholderRenderer.FormatReasonText(defInfo.Reason, defInfo.SourcePackageName));
+            hasEntityBadge = true;
+        }
+        else
+        {
+            int mapId = __instance.MapHeld?.uniqueID ?? -1;
+            var mode = MirrorCompatibilityRegistry.GetClientEntityDisplayMode(mapId, __instance.thingIDNumber, __instance.def.defName);
+            if (mode != MirrorDisplayMode.FullNative)
+            {
+                badges ??= new List<string>(2);
+                var reason = mode == MirrorDisplayMode.PendingCatalog
+                    ? DefDegradationReason.CatalogPending
+                    : DefDegradationReason.MissingPackage;
+                badges.Add(UI.MirrorPlaceholderRenderer.FormatReasonText(reason, null));
+                hasEntityBadge = true;
+            }
+        }
+
+        if (__instance is IBillGiver billGiver &&
+            Commands.MirrorPartialStateGuard.IsClientBillStackReadOnly(__instance, billGiver.BillStack, out var billStatus, out string billSummary))
+        {
+            if (!hasEntityBadge || billStatus.PrunedItemCount > 0)
+            {
+                badges ??= new List<string>(2);
+                badges.Add(billSummary);
+            }
+        }
+
+        if (!hasEntityBadge && __instance is IStoreSettingsParent storeParent)
+        {
+            var storeSettings = storeParent.GetStoreSettings();
+            if (storeSettings != null)
+            {
+                int mapId = __instance.MapHeld?.uniqueID ?? -1;
+                var storeStatus = MirrorCompatibilityRegistry.EvaluateClientHolderDomain(
+                    mapId,
+                    SanitizeHolderKind.Thing,
+                    __instance.thingIDNumber,
+                    __instance.def.defName,
+                    MirrorDataDomain.StorageFilter);
+                if (storeStatus.IsReadOnly)
+                {
+                    badges ??= new List<string>(2);
+                    badges.Add("RimCoop_CompatPartialDomainReadOnly".Translate("TabStorage".Translate()));
+                }
+            }
+        }
+
+        if (badges == null || badges.Count == 0)
+            return;
+
+        string suffix = string.Join("\n", badges);
+        __result = string.IsNullOrEmpty(__result) ? suffix : __result + "\n" + suffix;
     }
 
-    private static Exception? SuppressMirrorRenderException_Finalizer(Exception? __exception)
+    private static readonly FieldInfo? PawnRendererPawnField =
+        typeof(PawnRenderer).GetField("pawn", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PawnRendererSilhouetteGraphicField =
+        typeof(PawnRenderer).GetField("silhouetteGraphic", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PawnRendererSilhouettePosField =
+        typeof(PawnRenderer).GetField("silhouettePos", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    /// <summary>
+    /// Ensures <see cref="PawnRenderer.SilhouetteGraphic"/> is populated whenever a rendered pawn
+    /// finishes <see cref="PawnRenderer.RenderPawnAt"/> (including when a mod's animation prefix
+    /// short-circuits the vanilla body before <c>SetSilhouetteData</c> runs). Without this,
+    /// <see cref="DynamicDrawManager.DrawSilhouettes"/> dereferences <c>SilhouetteGraphic.drawSize</c>
+    /// on every zoomed-out frame and throws a per-frame <see cref="NullReferenceException"/>.
+    /// </summary>
+    internal static bool EnsurePawnSilhouetteDataPopulated(PawnRenderer? renderer, Pawn? pawn, UnityEngine.Vector3 fallbackPos)
+    {
+        if (renderer == null || PawnRendererSilhouetteGraphicField == null)
+            return false;
+        if (renderer.SilhouetteGraphic != null)
+            return true;
+
+        pawn ??= PawnRendererPawnField?.GetValue(renderer) as Pawn;
+        if (pawn == null || pawn.def?.race == null)
+            return false;
+
+        Graphic? graphic = null;
+        try
+        {
+            if (pawn.RaceProps.Humanlike)
+            {
+                graphic = pawn.ageTracker?.CurLifeStage?.silhouetteGraphicData?.Graphic;
+            }
+            else
+            {
+                var kindLifeStage = pawn.ageTracker?.CurKindLifeStage;
+                graphic = kindLifeStage?.silhouetteGraphicData?.Graphic
+                    ?? renderer.BodyGraphic
+                    ?? kindLifeStage?.bodyGraphicData?.Graphic;
+            }
+        }
+        catch
+        {
+            graphic = null;
+        }
+
+        if (graphic == null)
+            return false;
+
+        PawnRendererSilhouetteGraphicField.SetValue(renderer, graphic);
+        PawnRendererSilhouettePosField?.SetValue(renderer, fallbackPos);
+        return true;
+    }
+
+    private static void PawnRenderer_RenderPawnAt_EnsureSilhouette_Postfix(PawnRenderer __instance, UnityEngine.Vector3 drawLoc)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || __instance == null || __instance.SilhouetteGraphic != null)
+            return;
+
+        EnsurePawnSilhouetteDataPopulated(__instance, null, drawLoc);
+    }
+
+    internal static Exception? SuppressMirrorRenderException_Finalizer(Exception? __exception)
     {
         if (__exception == null) return null;
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorSurrogateDefRegistry.HasActiveCatalog)
-            return __exception;
-
-        long now = Environment.TickCount64;
-        if (now - Volatile.Read(ref _lastDegradedWarnMs) > 5000)
+        bool faultIsolationEnabled = UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true;
+        bool compatActive = MirrorSurrogateDefRegistry.HasActiveCatalog || MirrorCompatibilityRegistry.IsClientCompatibilityActive;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || (!compatActive && !faultIsolationEnabled))
         {
-            Volatile.Write(ref _lastDegradedWarnMs, now);
-            Log.Warning($"[RimStream.Mirror] Contained degraded placeholder UI/render exception: {__exception.GetType().Name}: {__exception.Message}");
+            return __exception;
         }
+
+        if (faultIsolationEnabled)
+        {
+            var siteType = __exception.TargetSite?.DeclaringType;
+            string pkg = SanitizeFaultDelimiter(siteType?.Assembly.GetName().Name, "unknown");
+            string typeName = SanitizeFaultDelimiter(siteType?.FullName ?? siteType?.Name, "MirrorRender");
+            string session = Math.Max(1L, RimCoopSession.HostEpoch).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            FeatureFaultRegistry.Shared.ReportFailure(
+                new FeatureFaultKey(session, FeatureFaultRole.Client, pkg, typeName, "MirrorRenderOrInspect", "mirror-ui"),
+                __exception.GetType().Name + ": " + __exception.Message,
+                Math.Max(0L, Environment.TickCount64),
+                FeatureFaultOperation.ReadOnlyOrLocal);
+        }
+
+        SyncFaultTracker.RecordRecoverable(
+            SyncFaultCategory.VisualFallback,
+            "TolerantMirrorScribePatches.DegradedUiRender",
+            __exception);
         return null;
     }
+
+    private static string SanitizeFaultDelimiter(string? raw, string fallback) =>
+        string.IsNullOrWhiteSpace(raw) ? fallback : raw.Replace('|', '_');
 
     private static bool CrossRefHandler_ResolveAllCrossReferences_Prefix(CrossRefHandler __instance)
     {
@@ -396,83 +619,8 @@ public static class TolerantMirrorScribePatches
             return true;
 
         ThingScribeSerializer.PrepareCrossReferencingExposablesBeforeFinalize(__instance);
-        if (!MirrorSurrogateDefRegistry.HasActiveCatalog)
-            return true;
-
-        try
-        {
-            var knownIds = new HashSet<string>(StringComparer.Ordinal) { "null" };
-            var dir = CrossRefDirField?.GetValue(__instance);
-            if (dir != null && DirByLoadIdField?.GetValue(dir) is System.Collections.IDictionary existingById)
-            {
-                foreach (var k in existingById.Keys)
-                {
-                    if (k is string s && !string.IsNullOrEmpty(s))
-                        knownIds.Add(s);
-                }
-            }
-
-            var exposables = __instance.crossReferencingExposables;
-            for (int i = 0; i < exposables.Count; i++)
-            {
-                if (exposables[i] is ILoadReferenceable lr)
-                {
-                    try
-                    {
-                        string id = lr.GetUniqueLoadID();
-                        if (!string.IsNullOrEmpty(id)) knownIds.Add(id);
-                    }
-                    catch { }
-                }
-            }
-
-            var bank = __instance.loadIDs;
-            if (bank == null) return true;
-
-            if (IdRecordTargetLoadIdField != null &&
-                WantedIdsReadField?.GetValue(bank) is System.Collections.IDictionary idsRead &&
-                idsRead.Count > 0)
-            {
-                var keysToFix = new List<object>();
-                foreach (System.Collections.DictionaryEntry entry in idsRead)
-                {
-                    if (entry.Value == null) continue;
-                    string? targetId = IdRecordTargetLoadIdField.GetValue(entry.Value) as string;
-                    if (!string.IsNullOrEmpty(targetId) && !knownIds.Contains(targetId))
-                        keysToFix.Add(entry.Key);
-                }
-                for (int i = 0; i < keysToFix.Count; i++)
-                {
-                    object key = keysToFix[i];
-                    object? boxed = idsRead[key];
-                    if (boxed == null) continue;
-                    IdRecordTargetLoadIdField.SetValue(boxed, "null");
-                    idsRead[key] = boxed;
-                }
-            }
-
-            if (IdListRecordTargetLoadIdsField != null &&
-                WantedIdListsReadField?.GetValue(bank) is System.Collections.IDictionary idListsRead &&
-                idListsRead.Count > 0)
-            {
-                foreach (System.Collections.DictionaryEntry entry in idListsRead)
-                {
-                    if (entry.Value == null) continue;
-                    if (IdListRecordTargetLoadIdsField.GetValue(entry.Value) is not List<string> targetList)
-                        continue;
-                    for (int i = 0; i < targetList.Count; i++)
-                    {
-                        string id = targetList[i];
-                        if (!string.IsNullOrEmpty(id) && !knownIds.Contains(id))
-                            targetList[i] = "null";
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warning($"[RimStream.Mirror] Tolerant CrossRef scrub warning: {ex.Message}");
-        }
+        ThingScribeSerializer.SanitizeUnresolvedDirectRelationsBeforeFinalize(__instance);
+        ThingScribeSerializer.SanitizeUnresolvedCrossRefsBeforeFinalize(__instance);
         return true;
     }
 
@@ -495,12 +643,24 @@ public static class TolerantMirrorScribePatches
             }
             catch (Exception ex)
             {
-                long now = Environment.TickCount64;
-                if (now - Volatile.Read(ref _lastDegradedWarnMs) > 5000)
+                var itemType = item.GetType();
+                if (ThingScribeSerializer.IsNonCoreModType(itemType) &&
+                    (UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true))
                 {
-                    Volatile.Write(ref _lastDegradedWarnMs, now);
-                    Log.Warning($"[RimStream.Mirror] Tolerant PostLoadInit skip on {item.GetType().Name}: {ex.Message}");
+                    string pkg = SanitizeFaultDelimiter(itemType.Assembly.GetName().Name, "unknown");
+                    string typeName = SanitizeFaultDelimiter(itemType.FullName ?? itemType.Name, "Exposable");
+                    string session = Math.Max(1L, RimCoopSession.HostEpoch).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    FeatureFaultRegistry.Shared.ReportFailure(
+                        new FeatureFaultKey(session, FeatureFaultRole.Client, pkg, typeName, "PostLoadInit", "mirror-load"),
+                        ex.GetType().Name + ": " + ex.Message,
+                        Math.Max(0L, Environment.TickCount64),
+                        FeatureFaultOperation.ReadOnlyOrLocal);
                 }
+                SyncFaultTracker.RecordRecoverable(
+                    SyncFaultCategory.RemoteApply,
+                    "TolerantMirrorScribePatches.PostLoadInitSkip",
+                    ex,
+                    itemType.Name);
             }
         }
         __instance.Clear();
@@ -510,7 +670,39 @@ public static class TolerantMirrorScribePatches
         return false;
     }
 
-    internal static void PruneMapBeforeFinalize(Map map)
+    // GenSpawn wipes existing filth when a non-standable item is loaded on top of it.
+    // Map.FinalizeLoading has a second, independent building pass. Defer only
+    // details inside blocking footprints past that pass, retaining their IDs.
+    internal static List<Filth>? LoadSurfaceDetailsLast(List<Thing> loaded)
+    {
+        int first = loaded.FindIndex(static t => t is Filth);
+        if (first < 0) return null;
+        var footprints = new HashSet<IntVec3>();
+        foreach (var thing in loaded)
+        {
+            if (thing is not Building || thing.def.passability == Traversability.Standable) continue;
+            foreach (var cell in thing.OccupiedRect()) footprints.Add(cell);
+        }
+        List<Filth>? deferred = null;
+        var details = new List<Filth>();
+        int write = first;
+        for (int read = first; read < loaded.Count; read++)
+        {
+            var thing = loaded[read];
+            if (thing is Filth detail)
+            {
+                if (detail.def.destroyable && footprints.Contains(detail.Position))
+                    (deferred ??= new List<Filth>()).Add(detail);
+                else details.Add(detail);
+            }
+            else loaded[write++] = thing;
+        }
+        for (int i = 0; i < details.Count; i++) loaded[write++] = details[i];
+        loaded.RemoveRange(write, loaded.Count - write);
+        return deferred;
+    }
+
+    internal static List<Filth>? PruneMapBeforeFinalize(Map map)
     {
         try
         {
@@ -526,12 +718,14 @@ public static class TolerantMirrorScribePatches
                     if (loaded[i] is Pawn pawn)
                         SanitizePawn(pawn);
                 }
+                return LoadSurfaceDetailsLast(loaded);
             }
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Mirror] Map pre-finalize cleanup warning: {ex.Message}");
+            Log.Warning($"[RimCoop.Mirror] Map pre-finalize cleanup warning: {ex.Message}");
         }
+        return null;
     }
 
     internal static void PruneGameAfterLoad(Game game)
@@ -593,7 +787,7 @@ public static class TolerantMirrorScribePatches
         }
         catch (Exception ex)
         {
-            Log.Warning($"[RimStream.Mirror] Game post-load cleanup warning: {ex.Message}");
+            Log.Warning($"[RimCoop.Mirror] Game post-load cleanup warning: {ex.Message}");
         }
     }
 
@@ -610,7 +804,7 @@ public static class TolerantMirrorScribePatches
         pawn.health?.hediffSet?.hediffs?.RemoveAll(static h => h == null || h.def == null);
         pawn.abilities?.abilities?.RemoveAll(static a => a == null || a.def == null);
         pawn.story?.traits?.allTraits?.RemoveAll(static t => t == null || t.def == null);
-        RimStream.Sync.ClientSyncApplier.EnsurePlayerPawnWorkSettingsInitialized(pawn);
+        RimCoop.Sync.ClientSyncApplier.EnsurePlayerPawnWorkSettingsInitialized(pawn);
     }
 
     /// <summary>
@@ -619,8 +813,8 @@ public static class TolerantMirrorScribePatches
     /// ArgumentOutOfRangeException on Client mirror ColonistBar / World Caravan rendering.
     /// </summary>
     public static void NormalizeFactionRandomKey(Faction? faction) =>
-        RimStream.Sync.ThingScribeSerializer.NormalizeFactionRandomKey(faction);
+        RimCoop.Sync.ThingScribeSerializer.NormalizeFactionRandomKey(faction);
 
     public static void NormalizeFactionRandomKeys(FactionManager? factionManager = null) =>
-        RimStream.Sync.ThingScribeSerializer.NormalizeFactionRandomKeys(factionManager);
+        RimCoop.Sync.ThingScribeSerializer.NormalizeFactionRandomKeys(factionManager);
 }

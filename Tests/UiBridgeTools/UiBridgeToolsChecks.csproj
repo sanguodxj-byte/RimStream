@@ -12,7 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\Tools\RimUiAutomation.BridgeTools\RimUiAutomation.BridgeTools.csproj" />
+    <ProjectReference Include="..\..\..\rimdevtools\bridge-tools\RimUiAutomation.BridgeTools\RimUiAutomation.BridgeTools.csproj" />
   </ItemGroup>
 
   <ItemGroup>

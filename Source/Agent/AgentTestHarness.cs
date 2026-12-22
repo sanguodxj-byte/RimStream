@@ -1,0 +1,851 @@
+using System.Reflection;
+using System.Text.Json.Nodes;
+using RimCoop.Commands;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
+using RimCoop.UI;
+using RimWorld;
+using Verse;
+
+namespace RimCoop.Agent;
+
+/// <summary>
+/// R2-ENV-01 / R2-ENV-03: Strictly isolated runtime fault, drift, and RTT simulation harness.
+/// Hidden and hard-rejected unless RimWorld was launched with -rimcoop-agent-test
+/// (<see cref="AgentPolicy.TestDiagnosticsEnabled"/> == true). Zero hooks or state active in normal gameplay.
+/// </summary>
+internal static class AgentTestHarness
+{
+    private sealed class ArmedComponentFault
+    {
+        public string TargetTypeName = string.Empty;
+        public string Capability = "ComponentOnGUI";
+        public int RemainingThrows;
+        public bool Persistent;
+        public int TriggeredCount;
+    }
+
+    private static readonly object FaultGate = new();
+    private static readonly Dictionary<string, ArmedComponentFault> ArmedFaults = new(StringComparer.Ordinal);
+
+    private static readonly FieldInfo? FlickableSwitchField =
+        typeof(CompFlickable).GetField("switchOnInt", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo? RefuelableFuelField =
+        typeof(CompRefuelable).GetField("fuel", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo? BatteryStoredEnergyField =
+        typeof(CompPowerBattery).GetField("storedEnergy", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo? BreakdownableBrokenField =
+        typeof(CompBreakdownable).GetField("brokenDown", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo? AssignablePawnsField =
+        typeof(CompAssignableToPawn).GetField("assignedPawns", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo? AffectedFacilitiesField =
+        typeof(CompAffectedByFacilities).GetField("linkedFacilities", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+    public static JsonObject Handle(JsonObject args, AgentPolicy policy)
+    {
+        if (!policy.TestDiagnosticsEnabled)
+        {
+            return AgentHttpMcpServer.ErrorJson(
+                "test_fault_harness is disabled unless RimWorld is launched with -rimcoop-agent-test.");
+        }
+
+        string action = AgentPerception.ReadString(args, "action", "status").Trim().ToLowerInvariant();
+        return action switch
+        {
+            "status" => CaptureStatusJson(),
+            "reset" => ResetAll(args),
+            "configure" => Configure(args),
+            "inject_client_drift" => InjectClientDrift(args),
+            "inject_feature_fault" => InjectFeatureFault(args),
+            "clear_feature_fault" => ClearFeatureFault(args),
+            "drop_client_socket" => DropClientSocket(),
+            "slider_candidates" => ScanSliderGizmoCandidates(args),
+            _ => AgentHttpMcpServer.ErrorJson(
+                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates.")
+        };
+    }
+
+    public static JsonObject CaptureStatusJson()
+    {
+        var armedArr = new JsonArray();
+        lock (FaultGate)
+        {
+            foreach (var f in ArmedFaults.Values)
+            {
+                armedArr.Add(new JsonObject
+                {
+                    ["targetTypeName"] = f.TargetTypeName,
+                    ["capability"] = f.Capability,
+                    ["remainingThrows"] = f.RemainingThrows,
+                    ["persistent"] = f.Persistent,
+                    ["triggeredCount"] = f.TriggeredCount
+                });
+            }
+        }
+
+        long nowMs = Environment.TickCount64;
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["simulatedRttMs"] = RimCoopSession.TestSimulatedClientRttMs,
+            ["enableActionPrediction"] = RimCoopMod.Settings?.EnableActionPrediction ?? true,
+            ["enableFeatureFaultIsolation"] = RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true,
+            ["enableOperationTracer"] = ModOperationTracer.Shared.Enabled,
+            ["activePredictionCount"] = PredictionLedger.Shared.Count,
+            ["activeIsolatedFaultCount"] = FeatureFaultRegistry.Shared.ActiveIsolatedCount(nowMs),
+            ["totalTrackedFaultCount"] = FeatureFaultRegistry.Shared.Count,
+            ["armedFaultHooks"] = armedArr
+        };
+    }
+
+    private static JsonObject ResetAll(JsonObject args)
+    {
+        RimCoopSession.SetTestSimulatedClientRttMs(0);
+        lock (FaultGate)
+        {
+            ArmedFaults.Clear();
+            MirrorClientPatches.TestModeComponentFaultHook = null;
+        }
+
+        if (AgentPerception.ReadBool(args, "resetFaultRegistry", false))
+        {
+            FeatureFaultRegistry.Shared.Reset();
+            FeatureFaultOverlay.Clear();
+        }
+        if (AgentPerception.ReadBool(args, "resetTracer", false))
+        {
+            ModOperationTracer.Shared.Reset();
+        }
+        if (RimCoopMod.Settings != null && AgentPerception.ReadBool(args, "restoreDefaultSettings", false))
+        {
+            RimCoopMod.Settings.EnableActionPrediction = true;
+            RimCoopMod.Settings.EnableFeatureFaultIsolation = true;
+        }
+
+        var status = CaptureStatusJson();
+        status["reset"] = true;
+        return status;
+    }
+
+    private static JsonObject Configure(JsonObject args)
+    {
+        if (args.ContainsKey("simulatedRttMs") && args["simulatedRttMs"] != null)
+        {
+            int rtt = Math.Clamp(AgentPerception.ReadInt(args, "simulatedRttMs", 0), 0, 1_000);
+            RimCoopSession.SetTestSimulatedClientRttMs(rtt);
+        }
+        if (RimCoopMod.Settings != null)
+        {
+            if (args.ContainsKey("enableActionPrediction") && args["enableActionPrediction"] != null)
+                RimCoopMod.Settings.EnableActionPrediction = AgentPerception.ReadBool(args, "enableActionPrediction", true);
+            if (args.ContainsKey("enableFeatureFaultIsolation") && args["enableFeatureFaultIsolation"] != null)
+                RimCoopMod.Settings.EnableFeatureFaultIsolation = AgentPerception.ReadBool(args, "enableFeatureFaultIsolation", true);
+        }
+        if (args.ContainsKey("enableOperationTracer") && args["enableOperationTracer"] != null)
+        {
+            ModOperationTracer.Shared.Enabled = AgentPerception.ReadBool(args, "enableOperationTracer", false);
+        }
+        if (AgentPerception.ReadBool(args, "clearTracer", false))
+        {
+            ModOperationTracer.Shared.Reset();
+        }
+
+        return CaptureStatusJson();
+    }
+
+    private static JsonObject DropClientSocket()
+    {
+        if (!RimCoopSession.IsMirrorClient || RimCoopSession.ClientConnection == null)
+            return AgentHttpMcpServer.ErrorJson("drop_client_socket requires an active Mirror Client connection.");
+        int prevGen = RimCoopSession.ClientConnection.ActiveGeneration;
+        RimCoopSession.ClientConnection.Reconnect();
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["droppedGeneration"] = prevGen,
+            ["resumeKey"] = RimCoopSession.CurrentClientResumeKey.ToString("N")
+        };
+    }
+
+    private static JsonObject InjectClientDrift(JsonObject args)
+    {
+        if (!RimCoopSession.IsMirrorClient || !MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorWorldBootstrap.IsMirrorWorldReady)
+        {
+            return AgentHttpMcpServer.ErrorJson(
+                "inject_client_drift is restricted to a ready Mirror Client so Host authoritative state is never mutated.");
+        }
+
+        var map = AgentPerception.ResolveMap(args);
+        if (map == null)
+            return AgentHttpMcpServer.ErrorJson("No active map.");
+
+        string driftKind = AgentPerception.ReadString(args, "driftKind", "comp_value").Trim().ToLowerInvariant();
+        int requestedId = AgentPerception.ReadEntityId(args, "thingId", "pawnId");
+
+        // Ensure current selection does not suppress T2-01 / T2-02 repair on the target
+        if (AgentPerception.ReadBool(args, "clearSelection", true))
+            Find.Selector?.ClearSelection();
+
+        var beforeMap = SectorIntegrityReconciler.Shared
+            .CaptureSectorDigests(map, SectorIntegrityReconciler.AllSectorsIndex)
+            .ToDictionary(static d => d.ThingId);
+
+        Thing? mutatedThing = null;
+        string detail = string.Empty;
+
+        MirrorSyncRuntime.RunAsRemoteApply(() =>
+        {
+            switch (driftKind)
+            {
+                case "pawn_inventory":
+                    (mutatedThing, detail) = TryInjectPawnInventoryDrift(map, requestedId);
+                    break;
+                case "pawn_health":
+                    (mutatedThing, detail) = TryInjectPawnHealthDrift(map, requestedId);
+                    break;
+                case "comp_value":
+                    (mutatedThing, detail) = TryInjectCompValueDrift(map, requestedId, beforeMap);
+                    break;
+                case "comp_ref":
+                    (mutatedThing, detail) = TryInjectCompReferenceDrift(map, requestedId, beforeMap);
+                    break;
+                case "missing_thing":
+                    (mutatedThing, detail) = TryInjectMissingThingDrift(map, requestedId);
+                    break;
+            }
+        });
+
+        if (mutatedThing == null)
+        {
+            return AgentHttpMcpServer.ErrorJson(
+                string.IsNullOrEmpty(detail)
+                    ? $"Could not find a suitable spawned target on map {map.uniqueID} for driftKind='{driftKind}'."
+                    : detail);
+        }
+
+        var afterMap = SectorIntegrityReconciler.Shared
+            .CaptureSectorDigests(map, SectorIntegrityReconciler.AllSectorsIndex)
+            .ToDictionary(static d => d.ThingId);
+
+        beforeMap.TryGetValue(mutatedThing.thingIDNumber, out var beforeDigest);
+        bool existsAfter = afterMap.TryGetValue(mutatedThing.thingIDNumber, out var afterDigest);
+        bool digestChanged = !existsAfter ||
+                             beforeDigest.HoldingHash != afterDigest.HoldingHash ||
+                             beforeDigest.HealthHash != afterDigest.HealthHash ||
+                             beforeDigest.CompValueHash != afterDigest.CompValueHash ||
+                             beforeDigest.ReferenceHash != afterDigest.ReferenceHash;
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["driftKind"] = driftKind,
+            ["mapId"] = map.uniqueID,
+            ["thingId"] = mutatedThing.thingIDNumber,
+            ["defName"] = mutatedThing.def?.defName ?? string.Empty,
+            ["detail"] = detail,
+            ["digestChangedOnClient"] = digestChanged,
+            ["existsAfterOnClient"] = existsAfter,
+            ["probesSentBaseline"] = SectorIntegrityReconciler.Shared.ProbesSent,
+            ["mismatchesDetectedBaseline"] = SectorIntegrityReconciler.Shared.MismatchesDetected,
+            ["repairOpsAppliedBaseline"] = TargetedIntegrityRepairer.Shared.RepairOpsApplied
+        };
+    }
+
+    private static (Thing? Target, string Detail) TryInjectPawnInventoryDrift(Map map, int requestedId)
+    {
+        var candidates = new List<Pawn>();
+        if (requestedId > 0 && AgentPerception.FindPawn(map, requestedId) is { Spawned: true } explicitPawn)
+        {
+            candidates.Add(explicitPawn);
+        }
+        else if (map.mapPawns?.FreeColonistsSpawned != null)
+        {
+            candidates.AddRange(map.mapPawns.FreeColonistsSpawned);
+        }
+
+        foreach (var pawn in candidates)
+        {
+            var inv = pawn.inventory?.innerContainer;
+            if (inv == null) continue;
+            if (inv.Count > 0 && inv[0] != null)
+            {
+                var item = inv[0];
+                if (item.stackCount > 1)
+                {
+                    int before = item.stackCount;
+                    item.stackCount = before - 1;
+                    return (pawn, $"Decremented client-local inventory item '{item.def?.defName}' ({item.thingIDNumber}) stackCount {before}->{item.stackCount}.");
+                }
+                inv.Remove(item);
+                return (pawn, $"Removed client-local inventory item '{item.def?.defName}' ({item.thingIDNumber}) from pawn {pawn.thingIDNumber}.");
+            }
+
+            var silverDef = ThingDefOf.Silver ?? DefDatabase<ThingDef>.GetNamedSilentFail("WoodLog");
+            if (silverDef != null)
+            {
+                var ghostItem = ThingMaker.MakeThing(silverDef);
+                ghostItem.thingIDNumber = 1_900_000_000 + (pawn.thingIDNumber % 100_000);
+                ghostItem.stackCount = 1;
+                if (inv.TryAdd(ghostItem, canMergeWithExistingStacks: false))
+                    return (pawn, $"Inserted client-local phantom inventory item '{silverDef.defName}' ({ghostItem.thingIDNumber}) into pawn {pawn.thingIDNumber}.");
+            }
+        }
+        return (null, "No spawned colonist with accessible inventory container found.");
+    }
+
+    private static (Thing? Target, string Detail) TryInjectPawnHealthDrift(Map map, int requestedId)
+    {
+        var candidates = new List<Pawn>();
+        if (requestedId > 0 && AgentPerception.FindPawn(map, requestedId) is { Spawned: true, Dead: false } explicitPawn)
+        {
+            candidates.Add(explicitPawn);
+        }
+        else if (map.mapPawns?.FreeColonistsSpawned != null)
+        {
+            candidates.AddRange(map.mapPawns.FreeColonistsSpawned.Where(static p => !p.Dead));
+        }
+
+        var bruiseDef = DefDatabase<HediffDef>.GetNamedSilentFail("Bruise")
+                        ?? DefDatabase<HediffDef>.GetNamedSilentFail("Cut")
+                        ?? HediffDefOf.Anesthetic;
+        foreach (var pawn in candidates)
+        {
+            if (pawn.health?.hediffSet == null || bruiseDef == null) continue;
+            var part = pawn.RaceProps?.body?.corePart;
+            var hediff = HediffMaker.MakeHediff(bruiseDef, pawn, part);
+            hediff.Severity = 1.5f;
+            pawn.health.hediffSet.hediffs.Add(hediff);
+            pawn.health.hediffSet.DirtyCache();
+            return (pawn, $"Added client-local benign hediff '{bruiseDef.defName}' (severity=1.5) to pawn {pawn.thingIDNumber} without Host mutation.");
+        }
+        return (null, "No spawned living colonist found for pawn_health drift.");
+    }
+
+    private static (Thing? Target, string Detail) TryInjectCompValueDrift(
+        Map map,
+        int requestedId,
+        Dictionary<int, EntityIntegrityDigest> beforeDigests)
+    {
+        var all = map.listerThings?.AllThings;
+        if (all == null) return (null, "Map listerThings unavailable.");
+
+        IEnumerable<Thing> pool = requestedId > 0
+            ? all.Where(t => t != null && t.Spawned && t.thingIDNumber == requestedId)
+            : all.Where(static t => t is Building { Spawned: true }).Concat(all.Where(static t => t is ThingWithComps { Spawned: true } and not Pawn));
+
+        foreach (var thing in pool)
+        {
+            if (thing is not ThingWithComps twc || twc.AllComps == null) continue;
+
+            if (twc.GetComp<CompFlickable>() is { } flick && FlickableSwitchField != null)
+            {
+                bool cur = (bool)(FlickableSwitchField.GetValue(flick) ?? true);
+                FlickableSwitchField.SetValue(flick, !cur);
+                if (DidCompDigestChange(map, twc.thingIDNumber, beforeDigests))
+                    return (twc, $"Flipped client-local CompFlickable.switchOnInt {cur}->{!cur} on {twc.def?.defName} ({twc.thingIDNumber}).");
+                FlickableSwitchField.SetValue(flick, cur);
+            }
+            if (twc.GetComp<CompBreakdownable>() is { } bd && BreakdownableBrokenField != null)
+            {
+                bool cur = (bool)(BreakdownableBrokenField.GetValue(bd) ?? false);
+                BreakdownableBrokenField.SetValue(bd, !cur);
+                if (DidCompDigestChange(map, twc.thingIDNumber, beforeDigests))
+                    return (twc, $"Flipped client-local CompBreakdownable.brokenDown {cur}->{!cur} on {twc.def?.defName} ({twc.thingIDNumber}).");
+                BreakdownableBrokenField.SetValue(bd, cur);
+            }
+            if (twc.GetComp<CompRefuelable>() is { } refuel && RefuelableFuelField != null)
+            {
+                float cur = (float)(RefuelableFuelField.GetValue(refuel) ?? 0f);
+                float next = cur > 5f ? Math.Max(0f, cur - 5f) : cur + 5f;
+                RefuelableFuelField.SetValue(refuel, next);
+                if (DidCompDigestChange(map, twc.thingIDNumber, beforeDigests))
+                    return (twc, $"Perturbed client-local CompRefuelable.fuel {cur:F2}->{next:F2} on {twc.def?.defName} ({twc.thingIDNumber}).");
+                RefuelableFuelField.SetValue(refuel, cur);
+            }
+            if (twc.GetComp<CompPowerBattery>() is { } bat && BatteryStoredEnergyField != null)
+            {
+                float cur = (float)(BatteryStoredEnergyField.GetValue(bat) ?? 0f);
+                float next = cur > 20f ? cur - 20f : cur + 20f;
+                BatteryStoredEnergyField.SetValue(bat, next);
+                if (DidCompDigestChange(map, twc.thingIDNumber, beforeDigests))
+                    return (twc, $"Perturbed client-local CompPowerBattery.storedEnergy {cur:F2}->{next:F2} on {twc.def?.defName} ({twc.thingIDNumber}).");
+                BatteryStoredEnergyField.SetValue(bat, cur);
+            }
+
+            // Universal fallback: reflect directly over SectorIntegrityReconciler's Scribe-persisted FieldInfo[] for any mod/vanilla ThingComp
+            for (int ci = 0; ci < twc.AllComps.Count; ci++)
+            {
+                var comp = twc.AllComps[ci];
+                if (comp == null) continue;
+                var persistedFields = SectorIntegrityReconciler.GetPersistedDigestFields(comp.GetType());
+                for (int fi = 0; fi < persistedFields.Length; fi++)
+                {
+                    var field = persistedFields[fi];
+                    if (TryPerturbPersistedValueField(comp, field, out object? prevVal, out string changeDesc))
+                    {
+                        if (DidCompDigestChange(map, twc.thingIDNumber, beforeDigests))
+                            return (twc, $"Perturbed client-local {comp.GetType().Name}.{field.Name} ({changeDesc}) on {twc.def?.defName} ({twc.thingIDNumber}).");
+                        field.SetValue(comp, prevVal);
+                    }
+                }
+            }
+        }
+        return (null, "No spawned ThingWithComps with a mutable Scribe-persisted value field found.");
+    }
+
+    private static bool TryPerturbPersistedValueField(ThingComp comp, FieldInfo field, out object? previousValue, out string changeDesc)
+    {
+        previousValue = null;
+        changeDesc = string.Empty;
+        Type ft = field.FieldType;
+        if (typeof(Thing).IsAssignableFrom(ft) ||
+            (typeof(ILoadReferenceable).IsAssignableFrom(ft) && !typeof(Def).IsAssignableFrom(ft)))
+        {
+            return false;
+        }
+        try
+        {
+            previousValue = field.GetValue(comp);
+            switch (previousValue)
+            {
+                case bool b:
+                    field.SetValue(comp, !b);
+                    changeDesc = $"{b}->{!b}";
+                    return true;
+                case int iv:
+                    int nextI = iv == 0 ? 7 : iv + 7;
+                    field.SetValue(comp, nextI);
+                    changeDesc = $"{iv}->{nextI}";
+                    return true;
+                case long lv:
+                    long nextL = lv == 0 ? 7L : lv + 7L;
+                    field.SetValue(comp, nextL);
+                    changeDesc = $"{lv}->{nextL}";
+                    return true;
+                case float fv:
+                    float nextF = fv > 10f ? fv - 5.5f : fv + 5.5f;
+                    field.SetValue(comp, nextF);
+                    changeDesc = $"{fv:F2}->{nextF:F2}";
+                    return true;
+                case string sv:
+                    string nextS = sv + "_drift";
+                    field.SetValue(comp, nextS);
+                    changeDesc = $"'{sv}'->'{nextS}'";
+                    return true;
+                case Enum ev:
+                    var values = Enum.GetValues(ft);
+                    if (values.Length > 1)
+                    {
+                        for (int i = 0; i < values.Length; i++)
+                        {
+                            object? candidate = values.GetValue(i);
+                            if (candidate != null && !Equals(candidate, ev))
+                            {
+                                field.SetValue(comp, candidate);
+                                changeDesc = $"{ev}->{candidate}";
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                default:
+                    if (ft == typeof(string) && previousValue == null)
+                    {
+                        field.SetValue(comp, "drift");
+                        changeDesc = "null->'drift'";
+                        return true;
+                    }
+                    return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static (Thing? Target, string Detail) TryInjectCompReferenceDrift(
+        Map map,
+        int requestedId,
+        Dictionary<int, EntityIntegrityDigest> beforeDigests)
+    {
+        var all = map.listerThings?.AllThings;
+        if (all == null) return (null, "Map listerThings unavailable.");
+        var anyColonist = map.mapPawns?.FreeColonistsSpawned?.FirstOrDefault();
+
+        IEnumerable<Thing> pool = requestedId > 0
+            ? all.Where(t => t != null && t.Spawned && t.thingIDNumber == requestedId)
+            : all.Where(static t => t is Building { Spawned: true });
+
+        foreach (var thing in pool)
+        {
+            if (thing is not ThingWithComps twc || twc.AllComps == null) continue;
+
+            if (twc.GetComp<CompAssignableToPawn>() is { } assignable &&
+                AssignablePawnsField?.GetValue(assignable) is List<Pawn> assigned)
+            {
+                if (assigned.Count > 0)
+                {
+                    var removed = assigned[0];
+                    assigned.Clear();
+                    if (DidRefDigestChange(map, twc.thingIDNumber, beforeDigests))
+                        return (twc, $"Cleared client-local CompAssignableToPawn reference (was pawn {removed?.thingIDNumber}) on {twc.def?.defName} ({twc.thingIDNumber}).");
+                    if (removed != null) assigned.Add(removed);
+                }
+                else if (anyColonist != null)
+                {
+                    assigned.Add(anyColonist);
+                    if (DidRefDigestChange(map, twc.thingIDNumber, beforeDigests))
+                        return (twc, $"Added client-local CompAssignableToPawn bogus reference to pawn {anyColonist.thingIDNumber} on {twc.def?.defName} ({twc.thingIDNumber}).");
+                    assigned.Clear();
+                }
+            }
+
+            if (twc.GetComp<CompAffectedByFacilities>() is { } fac &&
+                AffectedFacilitiesField?.GetValue(fac) is List<Thing> linked &&
+                linked.Count > 0)
+            {
+                var snapshot = linked.ToList();
+                linked.Clear();
+                if (DidRefDigestChange(map, twc.thingIDNumber, beforeDigests))
+                    return (twc, $"Cleared {snapshot.Count} client-local CompAffectedByFacilities reference(s) on {twc.def?.defName} ({twc.thingIDNumber}).");
+                linked.AddRange(snapshot);
+            }
+
+            // Universal fallback: reflect over any Scribe-persisted Thing / List<Thing> reference field on any mod/vanilla ThingComp
+            for (int ci = 0; ci < twc.AllComps.Count; ci++)
+            {
+                var comp = twc.AllComps[ci];
+                if (comp == null) continue;
+                var persistedFields = SectorIntegrityReconciler.GetPersistedDigestFields(comp.GetType());
+                for (int fi = 0; fi < persistedFields.Length; fi++)
+                {
+                    var field = persistedFields[fi];
+                    if (typeof(Thing).IsAssignableFrom(field.FieldType))
+                    {
+                        object? prevRef = field.GetValue(comp);
+                        if (prevRef is Thing oldThing)
+                        {
+                            field.SetValue(comp, null);
+                            if (DidRefDigestChange(map, twc.thingIDNumber, beforeDigests))
+                                return (twc, $"Cleared client-local {comp.GetType().Name}.{field.Name} Thing reference (was {oldThing.thingIDNumber}) on {twc.def?.defName} ({twc.thingIDNumber}).");
+                            field.SetValue(comp, prevRef);
+                        }
+                        else
+                        {
+                            var match = all.FirstOrDefault(t => t != null && t.Spawned && t != twc && field.FieldType.IsInstanceOfType(t));
+                            if (match != null)
+                            {
+                                field.SetValue(comp, match);
+                                if (DidRefDigestChange(map, twc.thingIDNumber, beforeDigests))
+                                    return (twc, $"Assigned bogus client-local {comp.GetType().Name}.{field.Name} reference to {match.thingIDNumber} on {twc.def?.defName} ({twc.thingIDNumber}).");
+                                field.SetValue(comp, null);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (null, "No spawned building with a mutable Scribe-persisted Thing reference found.");
+    }
+
+    private static (Thing? Target, string Detail) TryInjectMissingThingDrift(Map map, int requestedId)
+    {
+        var all = map.listerThings?.AllThings;
+        if (all == null) return (null, "Map listerThings unavailable.");
+
+        Thing? candidate = null;
+        if (requestedId > 0)
+        {
+            candidate = all.FirstOrDefault(t => t != null && t.Spawned && t is not Pawn && t.thingIDNumber == requestedId);
+        }
+        else
+        {
+            candidate = all.FirstOrDefault(static t =>
+                t != null && t.Spawned && t is not Pawn &&
+                t.def?.category == ThingCategory.Item)
+                ?? all.FirstOrDefault(static t =>
+                    t != null && t.Spawned && t is Building && t is not Building_Door);
+        }
+
+        if (candidate == null)
+            return (null, "No suitable non-pawn spawned item/building found to locally despawn.");
+
+        IntVec3 pos = candidate.Position;
+        candidate.DeSpawn(DestroyMode.Vanish);
+        return (candidate, $"DeSpawned '{candidate.def?.defName}' ({candidate.thingIDNumber}) locally on Client at [{pos.x},{pos.z}] without notifying Host.");
+    }
+
+    private static bool DidCompDigestChange(Map map, int thingId, Dictionary<int, EntityIntegrityDigest> before)
+    {
+        if (!before.TryGetValue(thingId, out var prev)) return false;
+        var cur = SectorIntegrityReconciler.Shared
+            .CaptureSectorDigests(map, SectorIntegrityReconciler.AllSectorsIndex)
+            .FirstOrDefault(d => d.ThingId == thingId);
+        return cur.ThingId == thingId && cur.CompValueHash != prev.CompValueHash;
+    }
+
+    private static bool DidRefDigestChange(Map map, int thingId, Dictionary<int, EntityIntegrityDigest> before)
+    {
+        if (!before.TryGetValue(thingId, out var prev)) return false;
+        var cur = SectorIntegrityReconciler.Shared
+            .CaptureSectorDigests(map, SectorIntegrityReconciler.AllSectorsIndex)
+            .FirstOrDefault(d => d.ThingId == thingId);
+        return cur.ThingId == thingId && cur.ReferenceHash != prev.ReferenceHash;
+    }
+
+    private static JsonObject InjectFeatureFault(JsonObject args)
+    {
+        string mode = AgentPerception.ReadString(args, "mode", "component_ongui").Trim().ToLowerInvariant();
+        int throwCount = Math.Clamp(AgentPerception.ReadInt(args, "throwCount", 3), 1, 20);
+        bool persistent = AgentPerception.ReadBool(args, "persistent", false);
+
+        if (mode == "side_effect_guard")
+        {
+            long nowMs = Environment.TickCount64;
+            string session = Math.Max(1L, RimCoopSession.HostEpoch).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var key = new FeatureFaultKey(
+                session,
+                RimCoopSession.IsHost ? FeatureFaultRole.Host : FeatureFaultRole.Client,
+                "rimcoop.agent.test",
+                "RimCoop.Agent.SyntheticSideEffectFeature",
+                "MutatingOrder",
+                "command-apply");
+
+            int executions = 0;
+            bool firstOk = FeatureFaultRegistry.Shared.Execute(
+                key,
+                FeatureFaultOperation.MayHaveExecuted,
+                nowMs,
+                () =>
+                {
+                    executions++;
+                    throw new InvalidOperationException("[RimCoop.AgentTest] Simulated mid-mutation failure");
+                },
+                out string? firstRejection);
+
+            bool secondAttempted = false;
+            bool secondOk = FeatureFaultRegistry.Shared.Execute(
+                key,
+                FeatureFaultOperation.MayHaveExecuted,
+                nowMs + 5_000,
+                () => { secondAttempted = true; executions++; },
+                out string? secondRejection);
+
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["mode"] = mode,
+                ["executions"] = executions,
+                ["firstOk"] = firstOk,
+                ["firstRejection"] = firstRejection ?? string.Empty,
+                ["replayedOnSecondCallAfterCooldown"] = secondAttempted,
+                ["secondOk"] = secondOk,
+                ["secondRejection"] = secondRejection ?? string.Empty,
+                ["activeIsolatedFaultCount"] = FeatureFaultRegistry.Shared.ActiveIsolatedCount(nowMs)
+            };
+        }
+
+        string capability = mode == "component_update" ? "ComponentUpdate" : "ComponentOnGUI";
+        string targetTypeName = AgentPerception.ReadString(args, "targetTypeName", "").Trim();
+        if (string.IsNullOrEmpty(targetTypeName))
+        {
+            targetTypeName = ResolveLiveComponentTypeName(capability == "ComponentUpdate");
+        }
+        if (string.IsNullOrEmpty(targetTypeName))
+        {
+            return AgentHttpMcpServer.ErrorJson(
+                $"No active component found for capability='{capability}'. Pass targetTypeName explicitly or use mode='component_ongui'.");
+        }
+
+        string hookKey = $"{targetTypeName}|{capability}";
+        lock (FaultGate)
+        {
+            ArmedFaults[hookKey] = new ArmedComponentFault
+            {
+                TargetTypeName = targetTypeName,
+                Capability = capability,
+                RemainingThrows = throwCount,
+                Persistent = persistent,
+                TriggeredCount = 0
+            };
+            MirrorClientPatches.TestModeComponentFaultHook = OnMirrorComponentHook;
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["mode"] = mode,
+            ["targetTypeName"] = targetTypeName,
+            ["capability"] = capability,
+            ["throwCount"] = throwCount,
+            ["persistent"] = persistent
+        };
+    }
+
+    private static JsonObject ClearFeatureFault(JsonObject args)
+    {
+        string targetTypeName = AgentPerception.ReadString(args, "targetTypeName", "").Trim();
+        int removed = 0;
+        lock (FaultGate)
+        {
+            if (string.IsNullOrEmpty(targetTypeName))
+            {
+                removed = ArmedFaults.Count;
+                ArmedFaults.Clear();
+            }
+            else
+            {
+                foreach (string k in ArmedFaults.Keys.Where(k => k.StartsWith(targetTypeName + "|", StringComparison.Ordinal)).ToArray())
+                {
+                    if (ArmedFaults.Remove(k)) removed++;
+                }
+            }
+            if (ArmedFaults.Count == 0)
+                MirrorClientPatches.TestModeComponentFaultHook = null;
+        }
+
+        if (AgentPerception.ReadBool(args, "resetRegistry", false))
+        {
+            FeatureFaultRegistry.Shared.Reset();
+            FeatureFaultOverlay.Clear();
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["disarmedCount"] = removed,
+            ["activeIsolatedFaultCount"] = FeatureFaultRegistry.Shared.ActiveIsolatedCount(Environment.TickCount64)
+        };
+    }
+
+    private static void OnMirrorComponentHook(Type compType, string capability)
+    {
+        string typeName = compType.FullName ?? compType.Name;
+        string hookKey = $"{typeName}|{capability}";
+        bool shouldThrow = false;
+        lock (FaultGate)
+        {
+            if (ArmedFaults.TryGetValue(hookKey, out var armed))
+            {
+                if (armed.Persistent || armed.RemainingThrows > 0)
+                {
+                    if (!armed.Persistent)
+                        armed.RemainingThrows--;
+                    armed.TriggeredCount++;
+                    shouldThrow = true;
+                }
+                if (!armed.Persistent && armed.RemainingThrows <= 0)
+                {
+                    ArmedFaults.Remove(hookKey);
+                    if (ArmedFaults.Count == 0)
+                        MirrorClientPatches.TestModeComponentFaultHook = null;
+                }
+            }
+        }
+
+        if (shouldThrow)
+        {
+            throw new InvalidOperationException($"[RimCoop.AgentTest] Injected {capability} fault on {typeName}");
+        }
+    }
+
+    private static string ResolveLiveComponentTypeName(bool requireNonCoreModType)
+    {
+        var mapComps = Find.CurrentMap?.components;
+        if (mapComps != null)
+        {
+            for (int i = 0; i < mapComps.Count; i++)
+            {
+                var c = mapComps[i];
+                if (c == null) continue;
+                var ct = c.GetType();
+                if (!requireNonCoreModType || ThingScribeSerializer.IsNonCoreModType(ct))
+                    return ct.FullName ?? ct.Name;
+            }
+        }
+
+        var gameComps = Current.Game?.components;
+        if (gameComps != null)
+        {
+            for (int i = 0; i < gameComps.Count; i++)
+            {
+                var c = gameComps[i];
+                if (c == null) continue;
+                var ct = c.GetType();
+                if (!requireNonCoreModType || ThingScribeSerializer.IsNonCoreModType(ct))
+                    return ct.FullName ?? ct.Name;
+            }
+        }
+        return string.Empty;
+    }
+
+    public static JsonObject ScanSliderGizmoCandidates(JsonObject args)
+    {
+        var map = AgentPerception.ResolveMap(args);
+        if (map == null)
+            return AgentHttpMcpServer.ErrorJson("No active map.");
+
+        int limit = Math.Clamp(AgentPerception.ReadInt(args, "limit", 16), 1, 64);
+        var items = new JsonArray();
+
+        if (map.mapPawns?.AllPawnsSpawned != null)
+        {
+            foreach (var p in map.mapPawns.AllPawnsSpawned)
+            {
+                if (items.Count >= limit) break;
+                if (p == null || !p.Spawned || p.Faction != Faction.OfPlayer) continue;
+                AppendIfHasSliderGizmo(p, "pawn", items);
+            }
+        }
+
+        if (items.Count < limit && map.listerBuildings?.allBuildingsColonist != null)
+        {
+            foreach (var b in map.listerBuildings.allBuildingsColonist)
+            {
+                if (items.Count >= limit) break;
+                if (b == null || !b.Spawned) continue;
+                AppendIfHasSliderGizmo(b, "building", items);
+            }
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["mapId"] = map.uniqueID,
+            ["count"] = items.Count,
+            ["candidates"] = items
+        };
+    }
+
+    private static void AppendIfHasSliderGizmo(Thing thing, string kind, JsonArray output)
+    {
+        try
+        {
+            foreach (var g in thing.GetGizmos())
+            {
+                if (g is Gizmo_Slider ||
+                    (g != null && (g.GetType().Name.Contains("Slider", StringComparison.OrdinalIgnoreCase) ||
+                                   g.GetType().Name.Contains("Entropy", StringComparison.OrdinalIgnoreCase) ||
+                                   g.GetType().Name.Contains("Carrier", StringComparison.OrdinalIgnoreCase))))
+                {
+                    output.Add(new JsonObject
+                    {
+                        ["kind"] = kind,
+                        ["thingId"] = thing.thingIDNumber,
+                        ["defName"] = thing.def?.defName ?? string.Empty,
+                        ["label"] = thing.LabelShortCap,
+                        ["gizmoType"] = g.GetType().FullName ?? g.GetType().Name,
+                        ["isGizmoSlider"] = g is Gizmo_Slider
+                    });
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore third-party GetGizmos faults during read-only scan
+        }
+    }
+}

@@ -1,5 +1,268 @@
 # RimStream 待修复项与实机补跑任务清单
 
+<a id="round4-deployed-test-plan-20261222"></a>
+## Round 4 已部署通用层修复包与待执行实机验收任务（2026-12-22，Steam Mods 已同步 `8E4312ACB39E1449118BA4E84B403C28AA3F92315FA2A826C9066D356FB24B9B`）
+
+- **当前已部署待测基线**：`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 与 `D:\Steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll` 均已通过 `rimdeploy.py apply`（`state: committed`，令牌 `965b95a36a2e5023ff06b0609e61d7eade65e4b1ccdf873d45f7670d9ed15c7c`）更新并校验一致（**`2,942,976 B`**，SHA-256 **`8E4312ACB39E1449118BA4E84B403C28AA3F92315FA2A826C9066D356FB24B9B`**，静态 `.Patch(` = **`235`**，10/10 工程 `0W/0E`，`SyncChecks 259/259 PASS`）。旧 `.verify` 进程已干净退出（`0` 残留）。
+- **本版已通用层闭环并部署待实机划勾项**：
+  1. **`R2-BUG-01`（`DEPLOYED_TO_STEAM_MODS`）**：`TargetedIntegrityRepairer` 多轮 `<=192 KiB` 分块修复（单超大实体 `<=2 MiB`）+ `SectorIntegrityReconciler` 非 `def.comps` 懒注入组件跳过（`RK_Crossbow3013`）+ `hasVal`/`hasRef` 严格分离 + `CompRefuelable` 整数桶对齐 + `CompTick*` CIL 连续数值累加器自动排除。
+  2. **`R2-BUG-02`（`DEPLOYED_TO_STEAM_MODS`）**：`ShortDisconnectReplayService` 扩容至 `32 MiB / 8,192 帧` + `StateSeqWatermark` 可靠下发（`dropIfFull: false`）+ 1 轮原位追赶补修扩容至 `64 实体 / 4 MiB`。
+  3. **`R2-BUG-03` / `R2-BUG-04`（`Catch88`）/ `R2-BUG-05`（`Catch87`）/ `[RimIris]`（`DEPLOYED_TO_STEAM_MODS`）**：`WindowLifecycleHub` 未就绪/空地图 `MainTabWindow` 门控 + `WarmUpDeserializedPawnLifeStages` 内置 `ProgramState.MapInitializing` 及无副作用预填 `cachedLifeStageIndex < 0`（避开未入图 `pawn.Drawer == null` NRE 与 HAR `AlienComp.UpdateColors()` 刷屏）+ `InvokeCompUpdateOverlaysIfPresent` `CompAutoPowered.Flickable` 空保护与 `Spawned`/`overlayDrawer`/`props` 前置门控 + `SuppressMirrorSignals_Prefix` 全加载期信号抑制与单参 `Game_FinalizeInit_Postfix`。
+- **执行入口**：请测试会话按 [Docs/task.md · R3-QA-01..08](../task.md#r3-deployed-verification-tasks) 逐项启动双端实机与 `RimCompatBatchRunner` UI 回归并在此回填结果。
+
+<a id="round2-live-issues-20261222"></a>
+## Round 2 实机验收问题跟踪（2026-12-22，基线 `F147AB287BA21E1C02ABB5DDB7CDD73C6B878FACEA72BDF505BE6963635376D1`）
+
+> 离线门禁：`_Work/offline/20261222-074718-255953Z/report.json`（8/8 PASS，`1,301 passed / 0 failed`）。双端实机：`.verify` 570 Mod，`coop_safe_latest.rws`，全程 `1x (Normal)`。以下条目均为独立可追踪 `OPEN` 问题与待补测试能力/环境项。
+
+| 编号 | 类别 / 严重级 | 状态 | 影响用例 | 复现步骤与实测证据 | 初步定位方向 |
+| :---: | :---: | :---: | :---: | :--- | :--- |
+| **`R2-BUG-01`** | 缺陷 / `P1` | `DEPLOYED_TO_STEAM_MODS`（已部署 `2,942,976 B`，SHA-256 `8E4312AC...`，待 `R3-QA-02` 复验） | `T3-02`、`node4`、`v14_deep_host` | **现象**：客机执行 `place_blueprint`（`Wall` `[124,116]`）或 `undraft`（`881`）后短暂触发镜像世界重载窗（`isMirrorWorldLoading=true` / `node4_client.jpg` 显示 `加载地图 00:02`），紧随指令返回 `No active game.` / `No active map.`。<br>**证据**：① `15:58:03` -> `15:58:43` -> `16:01:00` 恰按 `MinSnapshotFallbackIntervalMs = 30s` 周期重入重载；② `RimCompatBatchRunner` `v14_deep_host` 直接抓获现场日志 `[RimCoop.Mirror] Peer 1 falling back to full world snapshot (EntityRetryExhausted(thingId=52504,flags=PawnHealthDrift,attempts=2))` 及 `Corpse_Human`/`GlowPod`/`Human` 的 `non-converging ComponentValueDrift`。 | **已定位并完成通用兼容层根治（写窗已释放）**：① `SectorIntegrityReconciler` 升级为 `OpCodes` 扫描 `PostExposeData` 字节码精确提取 Scribe 持久化字段（自动排除所有未标 `[Unsaved]` 的第三方运行期临时字段与未持久化 `Thing` 缓存指针，并移除 `typeof(CompLifespan)` 原版类名特判）；② 后台非殖民地 `Pawn` 按结构健康 + `CurStageIndex` 对账，非结构 `ComponentValueDrift \| PawnHealthDrift` 统一有界抑制；③ `Game.FinalizeInit` 前置绑定镜像身份并抑制加载期信号派发、修复 `Task3Session` 快照预测作用域误清空并将同模组/非对称渲染异常统一接入 `FeatureFaultRegistry`。终版 `10/10` 工程 `-warnaserror` `0W/0E` 编译通过（`RimCoop.dll` `2,906,112 B`，SHA-256 `B95C634C32D101038CF782C59E599DD78E46CD7C899AAC0C8E630801A3DC9733`），待独立测试会话部署复验。 |
+| **`R2-BUG-02`** | 缺陷 / `P1` | `DEPLOYED_TO_STEAM_MODS`（已部署 `2,942,976 B`，SHA-256 `8E4312AC...`，待 `R3-QA-03` 复验） | `T2-03`、`node3` | **现象**：客机短断线重连仍执行全量地图重载，未实现无重载纯增量补帧。<br>**复现与证据**：客机执行 `stop_session` 后等待 2s 再调用 `join_room`（`127.0.0.1:27480`）；约 19s 后恢复 `isMirrorWorldReady=true` 且双端 `ticksGame=3506483`、`colonists=5`、`hostiles=10` 1:1 一致，重连后 `send_chat`、`ping_map` 与 `presence` 均同步成功；但 `node3_client.jpg` 明确捕获客机处于 `加载游戏 / 重新生成渲染器... / 重绘地图 (第 142 块，共 225 块)`。 | **已定位并完成代码修复（`dev-r2-bug02-env01`，写窗已释放）**：① `ClientHandshakeCoordinator` 每次 `StartClient` 重新生成随机 `_resumeKey` 导致主机 `HasResumeApproval` 失配；② `RimCoopSession.StopAllLocked()` 主动断开及 `StartClient` 重入时未先捕获断线票据且调用 `ResetAll()` 清空了客机 `ShortDisconnectReplayService` 基线、`ClientApplier`、`MirrorCompatibilityRegistry` 与 `Task3Session` 快照作用域；③ 主机 `HandleReplayResumeOnHost` 现补齐恢复前脏态刷盘与 1 轮有界非结构原位补修 + 二次 `0` 差异全图对账门禁，并修正 `MirrorWorldBootstrap.TryGetPredictionScope` `Revision`/`HostEpoch` 校验与 `ResumeKey` 继承。合拢编译 `RimCoop.dll` SHA-256 `B95C634C32D101038CF782C59E599DD78E46CD7C899AAC0C8E630801A3DC9733`，待独立测试会话部署复验。 |
+| **`R2-ENV-01`** | 测试能力 / `P2` | `FIXED_IN_WORKSPACE`（已升级纯反射通用注入，SHA-256 `B95C634C...`） | `T3-01`、`T3-03`、`T2-01`/`T2-02`/`T2-04`/`T2-05` | **缺口**：当前 `.verify` Agent MCP 仅暴露正常游玩操作，缺少安全的运行时故障/异常注入入口，实机无法构造客机持有物缺失、组件/引用偏移及连续渲染异常以验证自愈与熔断试恢复。 | **已在 `-rimcoop-agent-test` 严格隔离落地并完成纯反射通用化（写窗已释放）**：`test_fault_harness`（`RequiresTestMode = true`，正式游玩 31 项工具完全隐藏且硬拒绝调用）直接复用 `SectorIntegrityReconciler.GetPersistedDigestFields` 反射任意模组/原版 `ThingComp` 持久化数值与 `Thing` 引用字段注入 `comp_value` / `comp_ref` / `pawn_inventory` / `pawn_health` / `missing_thing`，并支持 `inject_feature_fault`、`clear_feature_fault`、`drop_client_socket` 及 `get_diagnostics` 全量指标输出。 |
+| **`R2-ENV-02`** | 测试环境 / `P2` | `OPEN` | `T4-08` | **缺口**：当前 `.verify` 双端均为同模组 570 Mod 环境，未搭建非对称缺包客机，实机暂无法验证缺包只读实体与 `PlaceholderMarkerSync`。 | 另建独立 `.verify` 非对称缺包 `ModsConfig.xml` 测试档进行双端/多客机验收。 |
+| **`R2-ENV-03`** | 测试场景 / `P2` | `TOOLING_READY_IN_WORKSPACE`（待实机补跑） | `T3-02`、`ARCH-QA-01` | **缺口**：`T3-02` 待补低延迟 vs 150ms RTT 对照、双人抢格竞争及 `Gizmo_Slider` 拖动预测与松手权威收敛（当前 5 名殖民者 `use_gizmo list` 均无滑条 gizmo）；`ARCH-QA-01` 待补跨帧拖动与双端 `RimCoop -> Log status` 指标采集。 | **工具侧已就绪（`dev-r2-bug02-env01`）**：`test_fault_harness` 已支持 `configure(simulatedRttMs=150)` 与 `slider_candidates` 扫描，`get_diagnostics` 已直接输出 `relayRegistered`/`relayMismatches`/`relayFailedAttempts` 等 `ARCH-QA-01` 指标；待独立测试会话部署最新工作区 DLL（`070EA49E...`）后执行双端实机复测。 |
+
+### 持续测试排查第 1 轮实测证据（2026-12-22，未改源码，未杀进程供下轮复用）
+
+- **实测 DLL 基线差异（按测试职责未自行覆盖）**：
+  - Steam 实际加载：`D:\Steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll` | `2,814,976 B` | `2026-12-22 15:49:32` | SHA-256 `F147AB287BA21E1C02ABB5DDB7CDD73C6B878FACEA72BDF505BE6963635376D1`（仍为修复前版本）。
+  - 工作区最新产物：`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` | `2,815,488 B` | `2026-12-22 16:14:15` | SHA-256 `763416E22F4EC19BCDAD2F7D8EE410CFFA5B3D964C9B08E7CEF50041F0920846`（含 `R2-BUG-01` 修复，尚未部署到 Steam Mods）。
+  - 测试桥：`D:\Steam\steamapps\common\RimWorld\BridgeTools\RimCompatBatchRunner\RimCompatBatchRunner.dll` | `261,632 B` | `2026-12-22 16:11:56` | SHA-256 `5D3BB96127089EB0F58B102E79D1A62DFCB609FBFA861C44E4EF5D711428F9FC`。
+  - 环境说明：双端 `coop_safe_latest.rws`（570 Mod，`fp=A145396BC7CFDB15...`，`epoch=1797928085102`，`1x (Normal)`，Host PID `71944` / Client PID `75888`，Agent MCP `27481`/`27482`）；注意 GABS 当前启动参数未挂 `-logfile`，`launch_stdout.log` 仍为旧会话（`17:52`，`fp=896C8130267F`），实时异常已通过 Agent MCP 与 `RimCompatBatchRunner` 进程内监听抓获。
+- **A. `R2-BUG-01` 定向复现（基线 `F147AB28...`，已 100% 复现并抓到新 Drift 实体）**：
+  - `16:29:08.767` 客机执行 `place_blueprint Wall (124,116)` -> `ok=true, placedCells=1`；
+  - `16:29:13.653`（`+3.0s`）仍为 `Playing` -> `16:29:14.165`（`+3.5s`）突入 `MapInitializing` -> 持续至 `16:29:21.465`（`+7.0s`）-> `16:29:22.020`（`+7.5s`）恢复 `Playing`（约 **7.8s** 瞬时镜像重载窗）；
+  - 随后的 `v14_ui_host`（`peer 2`）进程内日志直接抓获 **18 次 `deltaSyncFaults`**（`rc_749A1080D187A76B`，`ComponentValueDrift` 600s 抑制）：
+    - `Campfire` (`thingId=41645`)
+    - `Stone_Campfire` (`thingId=304950`, `268986`)
+    - `Corpse_Human` (`thingId=287436`, `740349`, `740675`)
+    - 注：待开发侧/部署侧将 `763416E2...` 同步至 Steam Mods 后，需重点复验上述 `Campfire`/`Stone_Campfire`/`Corpse_Human` 与 `place_blueprint` 是否不再触发重载。
+- **B. `R2-BUG-02` 定向复现（`stop_session` + `2s` + `join_room`，已抓获关键根因证据）**：
+  - `16:29:39.048` 客机 `stop_session` -> `{"ok":true,"role":"Off"}`；
+  - `16:29:41.112`（`+2.06s`）客机状态 **`hostEpoch=0`、`localPeerId=0`、`isConnectedToRoom=false`、`clientHandshakePhase="Disconnected"`**（**`stop_session` 直接清空了客机 `hostEpoch` 与 `localPeerId` 基线，导致后续 `join_room` 无法凭旧代次命中 `ReplayResumeSync (48)` 增量补帧**）；
+  - `16:29:41.156` 客机 `join_room 127.0.0.1:27480` -> `16:29:42.234`（`+1.0s`）`isMirrorWorldLoading=true` -> `16:29:42.745`（`+1.5s`）进入 `MapInitializing` 全量重载 -> `16:29:49.942`（`+8.8s`）回 `Playing (ready=false)` -> `16:29:57.238`（`+16.1s`）`isMirrorWorldReady=true`。
+- **C. UI 探索与台账状态（`v14_ui_host` / `v14_ui_client`）**：
+  - `v14_ui_host` 完成：`146 steps`，`37.55s`（`mainTabs=32, windows=64, itabs=19, gizmos=29, floatMenus=2, fieldDrift=35, delayedDiff=72, syncFaultsFound=18, harnessGapFaults=2`）。
+  - `v14_ui_client` 在 `step_0` 命中 `world_resync_reset(gameChanged=False, prevMapId=0, newMapId=-1)`（客机恰好处于重载窗 `MapInitializing`），随后打开 `Work` 标签页触发 `RimWorld.MainTabWindow.PostOpen()` NRE（`ui|maintab|ludeon.rimworld|Work|uisig_A67E65881E1DBBE2`）。
+  - `ui_compare_snapshots`：`symmetric=false`，`hostOnlyButtons=["与 吊兰 聊天","发布通告"]`，`clientOnlyButtons=["Command_VerbTarget"]`。
+  - 台账（`compat_ledger_summary.md` `2026-12-22T08:31:37Z`）：总计 **`24,633`** | `defEntries=24,488`（Host/Client/Dual-End **100% 对齐**）| **`uiEntries=142`** | `desyncEntries=3` | Host `24,630` / Client `24,491` / Dual-End `24,488` | `pass=23,831` / `skip=634` / `fail=109` / `error=55` / `sync_fault=3` / `world_resync_reset=1`。
+- **新发现待跟进**：
+  - **`R2-BUG-03`（`P2`）**：`ui_explore_client` 在 `isMirrorWorldLoading=true` / `newMapId=-1` 期间执行 `MainTabWindow_Work.PostOpen()` 抛 `NullReferenceException`（`[Ref 9D39FB44]`）；另 `HOST diag` 在 `coop_safe_latest` 读档期出现第三方 `ManaOdyssey.Grimoires.GrimoireBook.Recolour()` `PostLoadInit` NRE（`MO_Grimoire247396`，`[Ref 419F1D9C]`），双端各 1 条 `Attempted to load a graphic off the main thread: Things/Item/Special/MO_Grimoire_Vertical`。
+  - **`R2-ENV-04`（`P2`）**：GABS 拉起 `rimstream-host`/`rimstream-client` 时未传 `-logfile`，导致无法从实时日志文件抓取 `launch_stdout.log` 增量（建议在 GABS 启动配置追加 `-logfile`）。
+
+### 持续测试排查第 2 轮实测证据（2026-12-22，未改源码，未覆盖 Steam DLL，未杀进程）
+
+- **活体与 DLL 状态（只读校验）**：
+  - Host `PID 71944`（`5.30 GB`）/ Client `PID 75888`（`6.75 GB`），启动测试前双端 `Playing`、`connected=True`、客机 `isMirrorWorldReady=True`、`isMirrorWorldLoading=False`。
+  - Steam Mods 实际加载仍为 `F147AB287BA21E1C02ABB5DDB7CDD73C6B878FACEA72BDF505BE6963635376D1`（`2,814,976 B`）；工作区最新产物仍为 `763416E22F4EC19BCDAD2F7D8EE410CFFA5B3D964C9B08E7CEF50041F0920846`（`2,815,488 B`），尚未部署。
+- **干净客机 UI 探索（`v14r2_ui_client`）**：
+  - 执行 **`110 steps`**（`13.38s`）：`mainTabs=32`、`windows=41`、`itabs=19`、`gizmos=15`、`floatMenus=3`、`fieldDrift=53`、`tier0=62`、`tier1=24`、`tier2=24`、`syncFaultsFound=6`、`harnessGapFaults=2`、`worldResyncResets=1`。
+  - `step_108`（`window:Assembly-CSharp:LudeonTK.EditWindow_Log`）再次命中 `world_resync_reset(gameChanged=False, prevMapId=0, newMapId=-1)` 并触发 fatal NRE 终止；跑完后客机暂回 `Playing (ready=false)`。
+  - `ui_compare_snapshots`（`v14_ui_host` vs `v14r2_ui_client`）：`clientOnlyButtons=[]`（**R1 中的 `Command_VerbTarget` 差异已消除**，确认属 R1 客机未就绪假差异）；仅剩 `hostOnlyButtons=["gizmo:Command_Action:与 吊兰 聊天", "gizmo:Command_Action:发布通告"]`（均为 `RimTalk` 社交/通告 Gizmo）。
+- **台账与错误聚类（`compat_ledger_summary.md` `2026-12-22T08:33:39Z`）**：
+  - 总计 **`24,746`** | `defEntries=24,488`（100% 双端对齐）| **`uiEntries=252`**（R1 `142` -> **`252`**）| `desyncEntries=6` | Host `24,630` / Client `24,604` / Dual-End `24,488`。
+  - 状态分布：`pass=23,941` | `skip=634` | `fail=109` | `error=55` | `sync_fault=5` | `world_resync_reset=2`。
+  - `failingEntries=171` 分类分布：`hediffs=120`、`buildings=40`、`ui:harness_gap=4`、`items=2`、`ui:world_resync_reset=2`、`apparel=1`、`ui:gizmo=1`、`ui:maintab=1`。
+- **新发现关键 RimCoop 缺陷**：
+  - **`R2-BUG-04`（`P1` · `[RimCoop.Fault/Serialization/RECOVERABLE]`）**：客机 `v14r2_ui_client` 期间捕获 **`rc_E721F8D2ED593954`**（已累计触发 **`#56`、`#57`**，至少 57 次）：
+    - 报错：`ThingScribeSerializer.Things.Catch88 (#56/#57): NullReferenceException: Object reference not set to an instance of an object.`
+    - 堆栈：`RimCoop.Sync.ThingScribeSerializer.<WarmUpDeserializedPawnLifeStages>g__WarmSingle|270_0(Pawn pawn) [0x3B]` -> `WarmUpDeserializedPawnLifeStages(Object root) [0xE]` -> `TryRefreshPawnAllegianceInPlace(Pawn existingPawn, String xml, Map targetMap) [0x1152]` -> `ClientSyncApplier.ApplyThingRefreshImmediate` -> `MirrorSyncRuntime.RunWithoutRelay` -> `ClientSyncApplier.ApplyThingRefresh`。
+    - 定位方向：建议开发侧在 `WarmUpDeserializedPawnLifeStages` 局部函数 `WarmSingle`（`[0x3B]`）检查 `pawn?.ageTracker` / `CurLifeStageIndex` 前置空引用保护，避免每次 `TryRefreshPawnAllegianceInPlace` 高频抛异常走 `Catch88` 兜底。
+
+### 持续测试排查第 3 轮实测证据（2026-12-22，未改源码，未覆盖 Steam DLL，未杀进程）
+
+- **活体恢复与 DLL 状态**：
+  - 本轮初查发现客机 `PID 75888` 停留在 `Playing, isMirrorWorldReady=False, loading=False, conn=True, rtt=141ms`（源于 R2 尾端 `world_resync_reset`）；执行 `stop_session` + `2s` + `join_room` 后 **`+7s` 恢复 `isMirrorWorldReady=True, rtt=16ms`**。
+  - Steam Mods 仍加载 `F147AB28...`（`2,814,976 B`），仓库最新 `763416E2...`（`2,815,488 B`）仍待部署。
+- **`RimTalk` 两个 `hostOnlyButtons` 差异彻底结案（假差异，双端完全一致）**：
+  - 对比 `吊兰`（`thingId=889`，双端 `pos=[138,167]`, `drafted=True`, `healthPct=100`, `moodPct=30`, `foodPct=52.5`, `restPct=66.5`）：
+    - **Host `use_gizmo list`（共 `11` 项）**：含 `'与 吊兰 聊天' (disabled=False)`、`'发布通告' (disabled=False)`、`'征召狩猎' (disabled=False)`；
+    - **Client `use_gizmo list`（共 `11` 项）**：同样含 **`'与 吊兰 聊天' (disabled=False)`**、**`'发布通告' (disabled=False)`**、**`'征召狩猎' (disabled=False)`**。
+  - **结论**：非 `RimStream` 同步缺口，亦非 `RimTalk` Host-only 门控；R2 差异仅因 `v14r2_ui_client` 在 `step_108` 遭遇 `world_resync_reset` 中断（仅探索 `15` 个 Gizmo vs 主机 `29` 个），尚未扫到 `吊兰`。
+- **`hediffs`（120）与 `buildings`（40）失败聚类 Top 5（零 RimStream 缺陷）**：
+  - `hediffs`（120 条，Top 5 占 99 条）：① `rc_A6C5CB25664E67FA`（`59`，`Axolotl`/`VPE`/`VWE`/`MythicAges` `TickList.Tick` NRE）；② `rc_9068891ECF84CB1D`（`19`，`MythicAges`/`OberoniaAurea`/`AncientThreat` `DankPyon_Plant_PoppyWild` NRE）；③ `rc_AA1E7460B4CB086E`（`9`，`VPE_Hurricane` `TaleFactory.MakeRawTale` 空参数）；④ `rc_E34B12C894148B57`（`7`，`PsychicAmplifier` `Hediff_Level.PostAdd` `null Part`）；⑤ `rc_9214DAB5D7FB4C63`（`5`，`VFEI_ToBeCocooned` `Pawn_HealthTracker.HealthTick`）。
+  - `buildings`（40 条，Top 5 占 38 条）：① `rc_56D00100215A088C`（`16`，`HaulExplicitly.GetManager` NRE）；② `rc_EFB97E13EFDDD4A8`（`14`，`VFEProps.Building_SubstractsSilver.GetSilverCost` 空序列）；③ `rc_F00052A35A3C45D7`（`5`，`MedievalOverhaul.Building_Lootable.LootGeneration` NRE）；④ `rc_A5E316BD62CCB133`（`1`，`RatkinUnderground.RKU_DrillingVehicleInEnemyMap.GetGizmos` NRE）；⑤ `rc_EB0ABE64B339BF16`（`1`，`CompMechhiveAssembler.PostSpawnSetup` 缺 Site 前置）。
+- **客机诊断增量（`R2-BUG-04` 与新增）**：
+  - `CLIENT diag` 当前 `verseErrors=2`（`MO_Grimoire_Vertical` 主线程外贴图加载 + **`[RimIris] scenario signal refresh failed: ArgumentOutOfRangeException`**），`verseWarnings=227`；重连后尚未观测到新的 `Catch88` 报错上浮至 `recentErrors`（因 `[RimCoop.Fault/` 仅在 `RimCompatBatchRunner` 进程内监听中记录 `verse-sync`/`engine-sync`，未开启 `-logfile` 无法在会话外直接计次）。
+
+### 持续测试排查第 4 轮（活体巡检哨兵提前唤醒，2026-12-22 16:36:43–16:41:47）
+
+- **提前唤醒触发**：第 5 分钟采样（`16:41:47`）检测到**仓库 `RimCoop.dll` 更新**（按只测原则未自行覆盖 Steam Mods）：
+  - 新仓库包：`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` | **`2,867,200 B`** | `2026-12-22 16:41:26` | SHA-256 **`0D7F2E6AF94F2B7C9E7F473D6D09F164C2B7DB4E7161FFE8BA47119175D50A46`**（较 `763416E2...` 增长 `+51,712 B`）。
+  - Steam Mods 仍为旧基线：`2,814,976 B` | `F147AB287BA21E1C02ABB5DDB7CDD73C6B878FACEA72BDF505BE6963635376D1`。
+- **5 分钟稳态采样汇总（全程 0 新增红错，0 重载）**：
+  - Host `PID 71944`：WS `5,328 -> 4,790 MB`，PM `10,285 -> 10,295 MB`（`+10 MB` 极稳），CPU `1138.4s -> 1415.0s`，`verseErrors=4 -> 4`，`verseWarnings=251 -> 271`。
+  - Client `PID 75888`：WS `7,548 -> 6,758 MB`，**PM `11,207 -> 11,513 MB`（5 分钟净增 `+306 MB`，需在后续长局持续观察是否泄漏）**，CPU `1051.6s -> 1367.0s`，`verseErrors=2 -> 2`，`verseWarnings=230 -> 156`，`isMirrorWorldReady` 全程 `True`、`rtt=15~93ms`、`prog=Playing`。
+
+### 持续测试排查第 5 轮部署与复测回执（2026-12-22，新包 `0D7F2E6A...`，未改源码、双端保持在线）
+
+- **部署与校验（`rimdeploy.py` 退出码 `0`，`state: committed`）**：
+  - `D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 与 `D:\Steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll` 均已校验为 **`2,867,200 B`** | `2026-12-22 16:41:26` | SHA-256 **`0D7F2E6AF94F2B7C9E7F473D6D09F164C2B7DB4E7161FFE8BA47119175D50A46`**（确认令牌 `32eb52ef5e4a6d047e6d033cf60a681450ea18fa9dca785eb98c29ae235e665e`，12 个文件）。
+  - 测试桥：`RimCompatBatchRunner.dll` `261,632 B` | `5D3BB96127089EB0F58B102E79D1A62DFCB609FBFA861C44E4EF5D711428F9FC`。
+  - 重启双端 `PID 85856`（Host，`27481`，GABP `59440`）/ `PID 88168`（Client，`27482`，GABP `64797`），加载 `coop_safe_latest.rws`（`570` Mod，`epoch=1797929340427`，`fp=F42DB47D35A19293...`，`1x (Normal)`），`+48s` 双端就绪。
+- **4 项 `OPEN` 缺陷逐项复测结论**：
+  - **`R2-BUG-01` -> `PASS`（本轮无重载复现）**：客机执行 `place_blueprint`（`Wall`, `placedCells=1`）及 `draft`/`undraft`（`pawnId=889`），全程 **`bp_reloads=0, ud_reloads=0`**，未再触发 `MapInitializing` 重载窗或 `No active game.`/`No active map.`。（注：客机 `draft`/`undraft` 返回 `requestedDrafted:true/false, drafted:false, relayed:true`，系中继回包瞬时态。）
+  - **`R2-BUG-02` -> `FAIL`（仍复现，未合并 `070EA49E...` 或未根治）**：客机 `stop_session` 后 `+2.06s` 仍清空为 **`role=Off, epoch=0, peerId=0`**；随后 `join_room` 在 `+0.53s` 鉴权为 `peerId=2`，`+8.37s` 置 `isMirrorWorldLoading=True`，**`+8.88s` 进入 `MapInitializing` 全量重载**，`+14.91s` 回 `Playing`（`isMirrorWorldReady` 在 `+39s` 时仍为 `False`，至 `17:01:18` 才稳态恢复 `ready=True, rtt=16ms`）。
+  - **`R2-BUG-03` -> `PASS（UI 探索无重载）`**：干净双端 UI 探索 `v14r5_ui_host`（`steps=1, skippedDedup=62, 0.84s`）与 `v14r5_ui_client`（**`steps=142, 17.63s, mainTabs=32, itabs=19, gizmos=64, floatMenus=3`**）均 **`worldResyncResets=0`**、`errorsFound=0/4`（无 `MainTabWindow_Work.PostOpen` 重载 NRE）。另 `ui_compare_snapshots` 为 **`symmetric=true`**（`hostOnlyButtonCount=0, clientOnlyButtonCount=0, oracleMismatchCount=0, defCountDiffs=[]`）。
+  - **`R2-BUG-04` -> `FAIL`（仍高频复现）**：`v14r5_ui_client.ui.failures.jsonl` 再次抓获 **`rc_E721F8D2ED593954`**（**已飙升至 `#161`、`#162` `[+1 suppressed]`**，较 R2 的 `#56/#57` 翻了近 3 倍）：`ThingScribeSerializer.Things.Catch88` -> `WarmUpDeserializedPawnLifeStages(Object root) [0xE]`（`NullReferenceException`，触发于 `ui|gizmo|Assembly-CSharp|Command_Toggle` 与 `before_step_64`）。
+- **新增捕获 `RimCoop` 高频缺陷（`R2-BUG-05`）与台账进度**：
+  - **`R2-BUG-05`（`P1` · `[RimCoop.Fault/Serialization/RECOVERABLE]`）**：`v14r5_ui_client.ui.failures.jsonl` 抓获 **`rc_66016E19B13FC6C9`**（**已累计触发 `#572`、`#573` `[+6 suppressed]`**）：`ThingScribeSerializer.Things.Catch87` -> `RimCoop.Sync.ThingScribeSerializer+CompLifecycleRefreshHook.AfterLoad(Thing existing, Map spawnedMap, Boolean keepComps) [0x599]`（`NullReferenceException`，触发于 `ui|maintab|nals.facialanimation|NLFaceSelectTab|uisig_A8420BB423E0A7B5` 与 `before_step_15`）。
+  - **GABS 阻塞事件记录（已 ack 放行）**：Host `attn_47`（`PawnGenerator.GeneratePawn` NRE，10 条）、Client `attn_49`（`[RimIris] scenario signal refresh failed: ArgumentOutOfRangeException`，2 条）。
+  - **台账（`compat_ledger_summary.md` `2026-12-22T09:03:13Z`）**：总计 **`24,885`** | `defEntries=24,488`（100% 双端对齐）| **`uiEntries=389`**（R2 `252` -> `389`, **`+137`**）| `desyncEntries=8`（R2 `6` -> `8`）| `failingEntries=175`（`sync_fault=9`, `world_resync_reset=2`）。
+- **内存走势观察（承接 R4 旧基线客机 `+306 MB / 5min`）**：
+  - 新包 `0D7F2E6A...` 约 13 分钟内（含 `R2-BUG-01`/`02` 重连与 `142` 步 UI 探索）：
+    - Client `PID 88168` PM：`10,470 MB` (`16:50:17`) -> `10,284 MB` (`16:51:25`) -> `10,301 MB` (`17:01:17`) -> `10,561 MB` (`17:02:15`) -> `10,671 MB` (`17:03:23`)（净增 `+201 MB / 13min`，较旧基线 `306 MB / 5min` 明显放缓，建议后续长局继续哨兵观察）。
+    - Host `PID 85856` PM：`10,737 MB` (`16:50:17`) -> `10,752 MB` (`16:51:25`) -> `11,120 MB` (`17:01:29`) -> `11,139 MB` (`17:02:15`) -> `11,294 MB` (`17:03:23`)（净增 `+557 MB / 13min`）。
+
+### 持续测试排查第 6 轮（15 分钟活体巡检哨兵 · T=0 提前唤醒，2026-12-22 17:06:13–17:06:54）
+
+- **唤醒原因（命中提前唤醒条件）**：检测到仓库 `D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 已更新为新构建，且与 Steam Mods 在跑包 SHA-256 不一致（按测试纪律只测不改、不覆盖 Steam Mods DLL，立即记录并提前唤醒）。
+- **DLL SHA-256 对比**：
+  - **仓库最新包**（`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll`）：**`2,880,000 B`**（`+12,800 B`）| `2026-12-22 16:46:25` | SHA-256 **`070EA49E4C0E19535895D298151DCB5FB8FC75BF0D539A27C2E4F52DA4CEFF42`**（对应 `R2-BUG-02` `dev-r2-bug02-env01` `FIXED_IN_WORKSPACE` 修复包）。
+  - **Steam Mods 在跑包**（`D:\steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll`）：**`2,867,200 B`** | `2026-12-22 16:44:02` | SHA-256 **`0D7F2E6AF94F2B7C9E7F473D6D09F164C2B7DB4E7161FFE8BA47119175D50A46`**（未覆盖）。
+- **双端活体进程与内存快照（GC 回落）**：
+  - `PID 85856`（监听 `127.0.0.1:27482` / `64797`）：存活，PM **`11,132.8 MB`** (`17:06:13`) -> **`11,174.7 MB`** (`17:06:54`)（较 R5 `17:03:23` 的 `11,294 MB` 回落 **`-119.3 ~ -161.2 MB`**），WS `5,413.6 -> 5,319.8 MB`，CPU `1,411.48s -> 1,445.89s`。
+  - `PID 88168`（监听 `0.0.0.0:27480` / `127.0.0.1:27481` / `59440`）：存活，PM **`10,313.5 MB`** (`17:06:13`) -> **`10,320.6 MB`** (`17:06:54`)（较 R5 `17:03:23` 的 `10,671 MB` 回落 **`-350.4 ~ -357.5 MB`**），WS `4,329.3 -> 4,181.8 MB`，CPU `1,239.25s -> 1,258.28s`。
+  - **注（桥接端口核对）**：直接 HTTP `GET /status` 与 `POST /rpc` 到 `27481/27482` 均返回 `404`（GABP 端口 `59440/64797` 非 HTTP），本轮提前唤醒未取得 `isMirrorWorldReady` / `rtt` / `verseErrors` / `verseWarnings` RPC 字段；下轮部署复测 `070EA49E...` 时请改用 `GABP` / `RimCompatBatchRunner` 对应通道读取。
+- **建议下一步**：经 `rimdeploy.py` 部署并双端重启验证 **`070EA49E...`**（重点复验 `R2-BUG-02` 无重载短断线重连，并继续观测 `R2-BUG-04` / `R2-BUG-05` 是否已修复或仍复现）。
+
+### 持续测试排查第 7 轮部署与复测回执（2026-12-22，实际部署开发侧最新包 `B95C634C...`，双端保持在线）
+
+- **部署说明（开发侧在 `plan` 前已滚动超越 `070EA49E...`）**：
+  - `rimdeploy.py plan` 退出码 `0`（确认令牌 `3a88f8e1e8ee1956ad8b152d700912f4f04d999becd4066675095797ce5ca8e1`，`changed`: `1.7/Assemblies/RimCoop.dll`、`Languages/{ChineseSimplified,English}/Keyed/RimCoop.xml`）。
+  - `rimdeploy.py apply` 退出码 `0`（`state: committed`，`12` 个文件，`candidateSHA256: f70fe237a5dba135e941f55659e1e1d98e3c0ec2ffd36c5b8546bf0e39023087`）。
+  - **两处 DLL SHA-256 校验一致**：`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 与 `D:\Steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll` 均为 **`2,906,112 B`** | `2026-12-22 17:06:25` | SHA-256 **`B95C634C32D101038CF782C59E599DD78E46CD7C899AAC0C8E630801A3DC9733`**（较 `070EA49E...` 再增 `+26,112 B`）。
+  - GABS 重启双端（`coop_safe_latest.rws`，`570` Mod，`epoch=1797931006071`，`fp=EF72341A84AC1293...`，`1x (Normal)`）：Host `PID 87820`（`27480/27481`）/ Client `PID 83684`（`27482`），冷加入 `23.07s` 就绪（`rtt=16ms`）。
+- **逐项复测结论**：
+  - **`R2-BUG-02` -> `PARTIAL / FAIL`（重大进展：票据已保留，但命中 4 MiB 日志环形缓冲缺口导致回退全量重载）**：
+    - 客机 `stop_session` 后 `+2.0s`：**`hasResumableClientTicket=true`**、`isMirrorWorld=true`、`clientLastContiguousStateSeq=1911`（虽 `role=Off, localPeerId=0, hostEpoch=0`）。
+    - 客机 `join_room` 后：**Host 确实评估了恢复提议**（`resumeOffersEvaluated=1, resumeSucceededCount=0, resumeFallbackCount=1`），但 **`lastFallbackReason="HistoryGapOrBaselineInvalid"`**：断线前 Host `currentHostStateSeq=2576`、`bufferedJournalFrames=664`、`peakBufferedBytes=4,194,301`（触及 `4 MiB` 缓冲上限），刚好把 `seq=1911` 挤出（`2576-1911=665` 差 1 帧）！
+    - 结果 `+1.57s` 仍进入 `MapInitializing`（`isMirrorWorldLoading=true`），**`+13.4s`** 恢复 `isMirrorWorldReady=true, rtt=31ms`；恢复后 `ticksGame`（Host `3,509,902` / Client `3,509,900`）、`send_chat`（`R7_B95C_RESUME_OK` 主机收到 `seq=1`）与 `ping_map`（`R7_PING`）均正常。
+  - **`R2-BUG-01` -> `FAIL（回归：触发 RepairBytesExceeded 重载）`**：
+    - `place_blueprint` 返回 `{"ok": false, "error": "No active map."}`（0 重载）；`draft` (`pawnId=889`) `0` 重载；**`undraft` (`pawnId=889`) 后 `+4.5s` 触发 `MapInitializing` 全量重载（`4` 个采样点）**。
+    - Host `integrity` 直接抓获现场：`probesSent=91, reportsEvaluated=102, mismatchesDetected=106, repairBatchesSent=12, repairsConverged=0, snapshotFallbacksTriggered=3, snapshotFallbacksThrottled=3, lastFallbackReason="RepairBytesExceeded(231591>196608)"`（更早一次为 **`327778>196608`**，单批修复超 `192 KiB` 上限）。
+  - **`R2-BUG-03` -> `PASS（UI 探索 0 重载）`**：`v14r7_ui_host`（`steps=146, 22.43s, errorsFound=1, syncFaultsFound=3`）与 `v14r7_ui_client`（`steps=144, 26.65s, errorsFound=9, syncFaultsFound=27`）均 **`worldResyncResets=0`**。`ui_compare_snapshots` 为 `symmetric=false`（`clientOnlyButtonCount=0`, **`hostOnlyButtonCount=2`**：`gizmo:Command_Action:与 吊兰 聊天`、`gizmo:Command_Action:发布通告`；`oracleMismatchCount=0`, `defCountDiffs=[]`）。
+  - **`R2-BUG-04` -> `FAIL`（仍高频复现）**：`v14r7_ui_client.ui.failures.jsonl` `9` 条失败中 **`4` 条**为 `Catch88` → `WarmUpDeserializedPawnLifeStages(Object root) [0xE]`（`#3 before_step_23`, `#4 UAT_MainButton`, `#8 before_step_109`, `#9 MainTabWindow_Mechs`）。
+  - **`R2-BUG-05` -> `FAIL`（仍高频复现）**：`v14r7_ui_client.ui.failures.jsonl` `9` 条失败中 **`5` 条**为 `Catch87` → `CompLifecycleRefreshHook.AfterLoad(...) [0x599]`（`#1 before_step_17`, `#2 before_step_22`, `#5 before_step_30`, `#6 before_step_105`, `#7 before_step_106`）。
+  - **额外发现（Host 侧）**：`v14r7_ui_host.ui.failures.jsonl` 1 条 `rc_749A1080D187A76B`：`Suppressing repeated full-snapshot fallback for peer 4 on non-converging ComponentValueDrift (thingId=41654, def=TorchLamp, comps=CompStoreFuelThing,...)`（触发于 `SimpleSidearms|Gizmo_SidearmsList:取出`）。
+- **台账与在线状态（`2026-12-22T09:20:56Z`）**：
+  - `totalEntries=25,029`（R5 `24,885` -> `+144`）| `defEntries=24,488` | `uiEntries=526`（R5 `389` -> **`+137`**）| `desyncEntries=15`（R5 `8` -> **`+7`**）| `failingEntries=184`（R5 `175` -> `+9`）。
+  - **双端保持在线**：Host `PID 87820`（PM `10,818.4 MB`, WS `6,615.7 MB`, CPU `1,050.61s`）/ Client `PID 83684`（PM `10,139.4 MB`, WS `4,766.7 MB`, CPU `1,057.36s`）；`verseErrors` Host `4` / Client `5`。
+
+### Round 3 全量独立部署与双端实机验收回执（2026-12-22，`B95C634C...`，只测不改源码）
+
+- **1. 构建产物与部署基线核验**：`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 与 `D:\Steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll` 一致，均为 `2,906,112 B`、SHA-256 `B95C634C32D101038CF782C59E599DD78E46CD7C899AAC0C8E630801A3DC9733`，静态 `.Patch(` = `235`。
+- **2. 离线回归门禁（`MO-QA-07` & 8 组套件）**：
+  - `python Tests/run_offline.py`（`_Work/offline/20261222-092851-048263Z/report.json`）：**7/8 PASS，`Universal` FAIL（`382 passed / 2 failed`；总计 `1,308 passed / 2 failed`）**。
+    - 失败 1：`Review_AbortedLoadCannotFreezeSinglePlayer` — `TargetParameterCountException`（`ReviewChecks.cs:18`）
+    - 失败 2：`T201_UniversalScribeIlExtraction_And_SymmetricMirrorRenderFaultContainment` — `Persisted PostExposeData fields must remain 100% protected by T2-01`（`Task2ConsistencyAndReplayChecks.cs:1299`）
+  - `--interaction-six`（工坊 `AManaOdyssey.dll`）：**`PASS`（20/20，`Mana scan: 929 types, Registered=9, Candidate=25, Review=60`）**。
+- **3. 实机环境与测试模式隔离门禁（`R2-ENV-04`）**：已清理旧 `.verify` 进程（`83684`/`87820`）并用 WMI 分离重启双端（Host PID `90536` / Client PID `47444`，携带 `-rimcoop-agent-test` 与显式 `-logfile`）；工具列表确认暴露 `33` 项（含 `get_diagnostics` 与 `test_fault_harness`）。注：当前 RimWorld/Unity 参数下磁盘 `-logfile` 文件未自动生成（需进一步核对 Unity `-logFile` 大小写或重定向方式），异常数据通过 Agent MCP `get_diagnostics` 实时采集。全局玩家 `ModsConfig.xml` SHA-256 保持 `C5AE714171843FD38D89B74F2E89D27F27290B9167D32B327DFF5F432424CA89` 未改动。
+- **4. `R2-BUG-01` & CIL 持久化字段提取**：`unpersistedRuntimeFieldsExcluded = 167`（双端均 `> 0`，已生效）；但 **`R2-BUG-01` 仍为 `FAIL`**：冷启动不久及运行期即触发 `snapshotFallbacksTriggered=6, snapshotFallbacksThrottled=12`，主因 `RepairBytesExceeded(220492~392305 > 196608)`，且旧长局运行期捕获 `EntityRetryExhausted(thingId=3013,flags=ComponentValueDrift, ReferenceDrift,attempts=2)`（`fb=21, throttled=80`）。另客机冷启动仍出现 1 条 `[RimIris] scenario signal refresh failed: ArgumentOutOfRangeException`。
+- **5. `R2-BUG-02`（`T2-03` 短断线零重载补帧）**：**`FAIL`**（两路均实测复现重载）：
+  - 路径 1（`stop_session` + 3s + `join_room`）：`hasResumableClientTicket=True` 已保留，但 Host 报 `HistoryGapOrBaselineInvalid`（`4 MiB` 日志缓冲淘汰旧帧），触发 `MapInitializing` 全量重载（`40s` 恢复）。
+  - 路径 2（`test_fault_harness drop_client_socket`）：**成功进入补帧但未通过二次 0 差异门禁**，Host 报 `PostCatchupIntegrityMismatch`（`Detected: 873/877/881/885/889:ComponentValueDrift, 280947/287220/287436:ComponentValueDrift`），触发 `MapInitializing` 全量重载（`14s` 恢复）。
+- **6. `T3-01` / `T3-02` / `T3-03` / `T2-04` / `ARCH-QA-01`**：
+  - `T3-01`（5 类客机偏差注入）：**5/5 均完成注入与检测**——`comp_value`（`VoidMonolith 39501`）实现 `mismatches+=3, repairs+=1, converged+=1, fb+=0` 原位收敛；其余 4 类（`pawn_inventory`/`pawn_health`/`comp_ref`/`missing_thing`）均被及时检出，但受当前全局 `RepairBytesExceeded` 干扰伴随全量回退。
+  - `T3-02` / `T2-04` / `ARCH-QA-01`：`RTT=0ms`（`2.37s`）与 `RTT=150ms`（`1.27s`）下 `work_and_policy`、`draft`、`move`（含 `queue=True`）、`undraft` 全部成功；`tracer` 正常记录（`count=3`）；`slider_candidates` 当前地图 `0` 项；旁观者权限拦截实测通过（`Denied by host room permissions`）；双端 `relay` 指标均为 `relayRegistered=187, relayMismatchCount=0, relayFailedAttempts=0`。
+  - `T3-03`：`side_effect_guard` 实测 **PASS**（单次执行不重放、`activeIsolatedFaultCount=1`、`clear_feature_fault` 恢复）；`component_ongui`/`component_update` 钩子可安全布防与解除。
+- **7. `MO-QA-01..06` / `UL-QA-01..03` / `R2-ENV-02`（`T4-08`）**：当前 `coop_safe_latest.rws` 核心区域无 `MO_` 魔法奥德赛功能建筑（仅 `Isekai_*ManaCore` 物品），故 `MO-QA-01..06` 实机交互项标记 **`BLOCKED`**；`R2-ENV-02`（非对称缺包客机 `T4-08`）待单独切换隔离 `ModsConfig.xml` 轮次补测（本轮未改全局及默认 `.verify` 配置）。
+- **8. 视觉抽检、内存与收尾**：双端截图已完成 `inspect_image` 目视核验（5 殖民者 `达尔茜/坚果/青草茶/欧石楠/吊兰`、`雾雨 16C` 一致、无严重 UI 崩溃），临时截图目录 `_Work\r3_shots` 已物理删除。结束态 Host 已暂停（`ticksGame=3524292` vs Client `3524293`），`Host`: `PM=10,335.8 MB, verseErrors=7, verseWarnings=243`；`Client`: `PM=10,826.9 MB, verseErrors=4, verseWarnings=240`（注：重启前长局 Client 曾累计 `481` 条 `AlienComp.UpdateColors()` `Nullable object must have a value` 异常）。
+
+### 持续测试排查第 8 轮（15 分钟活体巡检哨兵 · S1 `+75s` 提前唤醒，2026-12-22 17:25:51–17:27:07）
+
+- **唤醒原因（3 项同时命中）**：
+  1. **`CLIENT_RELOAD(loading=True, prog=Playing)`**：`isMirrorWorldReady` 从 `True` 跌落为 `False`。
+  2. **`SNAPSHOT_FALLBACK_JUMP(12 -> 15)`（`+3 / 75s`，`R2-BUG-01` 持续重载风暴）**：Host `integrity` 累计 **`probesSent=1,220`、`mismatchesDetected=1,259`、`repairBatchesSent=55`（`2,108,989 B`）、`repairsConverged=14`、`snapshotFallbacksTriggered=15`、`snapshotFallbacksThrottled=55`**；当前主因：**`EntityRetryExhausted(thingId=3013, flags=ComponentValueDrift, ReferenceDrift, attempts=2)`**（较 R7 末 `fb=3` 飙升 `+12`，约每 `25–30s` 触发一次全量快照回退）。
+  3. **`CLIENT_ERR_JUMP(5 -> 6)`**：新增 `[RimIris] map uniform update skipped: System.NullReferenceException [Ref 5A319E60] at RimIris.DarknessData.Update(Map map, Boolean enabled, Boolean glowTexNeeded)`（伴随客机重载期触发）。
+- **采样明细与版本核对**：
+  - `S0 (17:25:51)`：Host `PID 87820`（PM `10,635.0 MB`, WS `6,116.6 MB`, CPU `1,120.58s`, `Err=4`, `Warn=248`, `fb=12`）/ Client `PID 83684`（PM `10,155.2 MB`, WS `4,373.9 MB`, CPU `1,102.66s`, `Err=5`, `Warn=246`, `ready=True`, `rtt=16ms`）。
+  - `S1 (17:27:07)`：Host `PID 87820`（PM `10,717.7 MB`, WS `5,573.3 MB`, CPU `1,179.34s`, `Err=4`, `Warn=251`, `fb=15`）/ Client `PID 83684`（PM `10,156.5 MB`, WS `4,170.2 MB`, CPU `1,142.88s`, `Err=6`, `Warn=207`, `ready=False`, `load=True`, `rtt=15ms`）。
+  - **DLL 一致未更新**：仓库与 Steam Mods 均保持 **`B95C634C...`（`2,906,112 B`）**。
+- **建议开发优先级**：优先修复 **`B95C634C...` 上新爆发的 `snapshotFallbacksTriggered=15` 重载风暴**（`thingId=3013` 的 `ComponentValueDrift | ReferenceDrift` 与 `RepairBytesExceeded > 192 KiB`），并收口 `R2-BUG-02`（`4 MiB` 日志缓冲缺口 `HistoryGapOrBaselineInvalid`）、`R2-BUG-04`（`Catch88`）与 `R2-BUG-05`（`Catch87`）。
+
+### 持续测试排查第 9 轮（15 分钟活体巡检哨兵 · S7 `18:02:11` 提前唤醒，2026-12-22 17:53:08–18:02:11）
+
+- **提前唤醒原因**：第 8 个采样点（`S7`，距 `S0` 约 **`9m 03s`**）检测到仓库 **`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 消失（`MISSING`）**——目录内当前仅余旧 `RimCoop.pdb`（`821,024 B`, `2026-12-20 20:13:23`），且无活跃 `dotnet`/`MSBuild`/`VBCSCompiler` 进程（疑似开发侧刚执行清理/重编前删除，按只测原则未干预）。
+- **Steam Mods 在跑包未受影响**：`D:\Steam\steamapps\common\RimWorld\Mods\RimCoop\1.7\Assemblies\RimCoop.dll` 仍保持 **`2,906,112 B`** | `2026-12-22 17:08:57` | SHA-256 **`B95C634C32D101038CF782C59E599DD78E46CD7C899AAC0C8E630801A3DC9733`**。
+- **活体双端 9 分钟稳态采样汇总（全程双端存活、无崩溃/重启、PM 无爬升超 1,000 MB）**：
+  - `S0 (17:53:08)`：Host `PID 90536` PM `10,332.9 MB` (`Δ-2.9`) / WS `5,093.9 MB` / CPU `1,067.5s` | Client `PID 47444` PM `10,646.1 MB` (`Δ-180.8`) / WS `5,103.5 MB` / CPU `1,074.22s` | RepoDLL `B95C634C`。
+  - `S6 (18:00:38)`：Host `PID 90536` PM `10,332.9 MB` (`Δ-2.9`) / WS `4,263.3 MB` / CPU `1,232.41s` | Client `PID 47444` PM `10,648.7 MB` (`Δ-178.2`) / WS `4,862.0 MB` / CPU `1,245.25s` | RepoDLL `B95C634C`。
+  - `S7 (18:02:11)`：Host `PID 90536` PM `10,332.9 MB` (`Δ-2.9`) / WS `4,383.5 MB` / CPU `1,268.83s` | Client `PID 47444` PM `10,648.7 MB` (`Δ-178.2`) / WS `5,029.1 MB` / CPU `1,281.03s` | **RepoDLL `MISSING`**。
+  - **结论**：9 分钟内 Host PM 波动 `±0.1 MB`（极稳）、Client PM 净增 `+2.6 MB`（较基准 `-178.2 MB`）；待仓库重新产出新 `RimCoop.dll` 后即可开展下一轮部署与复测。
+
+### 持续测试排查第 10 轮（15 分钟活体巡检哨兵 · S8 `18:13:50` 新构建落地提前唤醒，2026-12-22 18:03:36–18:13:50）
+
+- **提前唤醒原因（命中 `REPO_DLL_NEW_BUILD`）**：第 9 个采样点（`S8 [18:13:50]`，距 `S0` 约 **`10m 14s`**）检测到仓库 **`D:\rimmod\RimStream\1.7\Assemblies\RimCoop.dll` 已重新生成落地**（按只测原则未覆盖 Steam Mods DLL）：
+  - **仓库新构建**：**`2,940,928 B`**（较 `B95C634C...` 增长 **`+34,816 B`**）| `2026-12-22 18:13:40` | SHA-256 **`E11CE5A3A586C796D68E14D1D71998C64AD708F0B522BA77D4FDCFF68B762EC7`**。
+  - **Steam Mods 在跑包**：仍保持 **`B95C634C32D101038CF782C59E599DD78E46CD7C899AAC0C8E630801A3DC9733`**（`2,906,112 B`，未覆盖）。
+- **活体双端 10 分钟稳态采样汇总（全程双端存活、无崩溃/重启、PM 均未超 `+1,000 MB` 阈值）**：
+  - `S0 (18:03:36)`：Host `PID 90536` PM `10,332.9 MB` (`Δ0`) / WS `3,951.1 MB` / CPU `1,301.33s` | Client `PID 47444` PM `10,648.8 MB` (`Δ+0.1`) / WS `4,606.4 MB` / CPU `1,314.83s` | RepoDLL `MISSING`。
+  - `S6 (18:11:06)`：Host `PID 90536` PM `9,616.8 MB` (`Δ-716.1`) / WS `3,792.1 MB` / CPU `1,467.42s` | Client `PID 47444` PM `10,195.5 MB` (`Δ-453.2`) / WS `3,963.3 MB` / CPU `1,661.72s` | RepoDLL `MISSING`。
+  - `S7 (18:12:35)`：Host `PID 90536` PM `10,824.0 MB` (`Δ+491.1`) / WS `3,944.3 MB` / CPU `1,540.72s` | Client `PID 47444` PM `10,407.9 MB` (`Δ-240.8`) / WS `3,898.2 MB` / CPU `1,756.75s` | RepoDLL `MISSING`。
+  - `S8 (18:13:50)`：Host `PID 90536` PM `10,220.6 MB` (`Δ-112.3`) / WS `3,366.3 MB` / CPU `1,624.44s` | Client `PID 47444` PM `10,392.0 MB` (`Δ-256.7`) / WS `3,986.1 MB` / CPU `1,838.23s` | **RepoDLL `E11CE5A3` (`2,940,928 B`)**。
+- **建议下一步**：经 `rimdeploy.py` 核对计划、部署 **`E11CE5A3...`** 并重启 `.verify` 双端，开展 Round 4 全量回归复测（重点验证离线 2 项 `UniversalChecks` 失败、`R2-BUG-01` `RepairBytesExceeded`、`R2-BUG-02` `HistoryGapOrBaselineInvalid` / `PostCatchupIntegrityMismatch`、`R2-BUG-04`/`05` 及 `[RimIris]` / `AlienComp.UpdateColors()`）。
+
+---
+
+<a id="edge-audit-backlog-20261222"></a>
+## Phase 55–63 深度边缘排查待修复清单（2026-12-22，共 22 项；EDGE-17～22 已实现并通过专项回归）
+
+[主任务板](../task.md#edge-audit-backlog-20261222) · [协同写窗分配板](round3-allocation.md)
+
+- **基线说明**：
+  - 当前实机已部署基线：Phase 1–53 已完成双端 3/3 验收（`Mods\RimCoop\1.7\Assemblies\RimCoop.dll` SHA-256 `84F6461AFA43FF6238AD1CFC7DC739AB277C9BFBF2D83F78DDBB6185319FC6CD`）。
+  - **Round 2 独立测试与部署回执（2026-12-22，基线 `F147AB287BA21E1C02ABB5DDB7CDD73C6B878FACEA72BDF505BE6963635376D1`）**：`rimdeploy.py apply` 成功部署并清理 3 份旧备份（Steam 侧 SHA-256 一致）；`_Work/offline/20261222-074718-255953Z/report.json` **8/8 套件 PASS（`1,301 passed / 0 failed`）**；570 Mod 双端实机（`1x`）：`T3-02` `PARTIAL`（建蓝图/建储存区/改工作优先级/征召移动+Shift 排队与旁观者拒绝生效，但捕获 `place_blueprint`/`undraft` 后短暂触发镜像重载导致紧随指令报 `No active game.`）、`T2-03` `PARTIAL / FAIL`（19s 恢复且 tick 1:1，但仍执行完整重载地图 `142/225`）、`T3-01`/`T3-03`/`T4-08` `BLOCKED`、`ARCH-QA-01` `PARTIAL`；5 节点截图已核验并清空（`QA_TMP_EXISTS=False`）；Host `verseErrors` `4->4`，Client `verseErrors` `0->2`（新增 `[RimIris] scenario signal refresh failed`）；`.verify` 已停、`ModsConfig.xml` SHA-256 未变。
+  - **独立测试回执（Round 1 历史，2026-12-22，`FAIL / BLOCKED`）**：针对 `RimCoop.dll`（`2,814,976 B`，SHA-256 `5145D24348C93DAEAB14F7EC3BBA86F52709A76B0E485CE6FB86C58ED8828646`）运行 `Tests/run_offline.py`（`_Work/offline/20261222-073515-568178Z/report.json`）：7/8 套件 PASS，`Universal` **FAIL（`369/375`）**，失败项为 `Play06`、`M5_ComponentOnGuiCircuitBreaker`、`T202_EdgeGuards`、`EDGE19`（`SliderGuiState` ctor 缺失）、`EDGE05`（前置条件失败）、`EDGE02_11`（`NRE`）。`rimdeploy.py plan` 因 Steam `Mods\RimCoop\1.7\Assemblies\` 3 份旧 `.bak_pre_*` 备份阻断（exit `3`），故实机部署与双端验收 **`BLOCKED`**。
+  - **已入工作区、待统一部署（8 项，Phase 54–55）**：`#545-U1`（拦截镜像客机修改类 LudeonTK 调试窗并清 `DebugSettings.devPalette`）、`#545-U2`（`UniversalIntentPatches` 与 `TradeDeal_TryExecute_Prefix` 客机观察者前置早退）、`#545-R1`（`Stance_Warmup.drawAimPie` `is int` -> `is true` 修复瞄准扇形位恒假）、`#545-R2`（穿戴服装 `CompColorable` 哈希）、`#545-R3`（`Fire.fireSize` 与 `CompFireOverlayBase.startedGrowingAtTick` 哈希）、`#556-U1`（`Dialog_FormCaravan` / `Dialog_SplitCaravan` / `Dialog_LoadTransporters` 校验发送成功再关窗）、`#556-U2`（`MainTabWindow_Quests` 隐藏/忽略按钮在观察者或发送失败时回滚）、`#556-R2`（`WorkReservationSync` `WORK4:` 镜像 `Pawn_JobTracker.jobQueue`）。
+  - **写窗协调提醒**：下表各项均要求**零新增 Harmony 钩子、通用层修复**；由于当前 `dev-task2-p0` 与 `dev-task4` 仍在部分分片文件上施工，认领下表项前须先在 [round3-allocation.md](round3-allocation.md) 核对文件写窗后再合入。
+  - **已核实无需重复处理**：`#580-R1`（`GasGrid` 刷新补 `MapMeshFlagDefOf.Gas`）已在 `Source/Sync/ClientSyncApplier.SubstatesAndReconcile.cs:278` 落地。
+
+| 编号 | 优先级 | 来源 ID | 涉及文件与行号 | 缺陷现象与根因 | 零新增钩子通用修复方案 | 状态 |
+| :---: | :---: | :---: | :--- | :--- | :--- | :---: |
+| **`EDGE-01`** | `P1` | `#574-R1` | `Source/Sync/HostSyncPublisher.EntitiesAndGrids.cs:680,714-725` | **主机自动推进的 `Bill_Production` 状态（`repeatCount--`、`paused` 自动暂停/恢复）永不同步客机**：现有仅钩 `BillStack` 结构增删改与 UI 关窗，主机 `Notify_IterationCompleted` / `ShouldDoNow` 自动变更无脏标，客机工作台清单次数与暂停态永久陈旧。 | 在 `HostSyncPublisher.EntitiesAndGrids.cs` 脏扫与签名中纳入 `IBillGiver.BillStack`（`Count`、`loadID`、`suspended`，及 `Bill_Production` 的 `repeatCount`/`paused`），变化时复用既有 `BillStackScribe` / `NotifyBillStackMutated` 或触发 `IBillGiver` 刷新。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-02`** | `P1` | `#576-U1` | `Source/Commands/GlobalAndDlcDialogSync.cs:328-336,362-370`、`Source/Commands/RitualAndLaunchSync.cs:286-293,310-325,598-607` | **4 类 DLC/仪式确认弹窗忽略 `SendClientStateAction` 返回值并无条件关闭**：`Dialog_CreateXenogerm`、`Dialog_ChangeDryadCaste`、`Dialog_BeginRitual` / `Dialog_BeginGravshipLaunch` / 授勋仪式、`Dialog_BeginPsychicRitual` 在观察者或发包失败时仍执行 `postStartConfirm()` 并关窗，静默丢弃玩家配置。 | 捕获 `bool sent = ColonyStateSync.SendClientStateAction(...)`；仅 `sent == true` 时执行 `postStartConfirm()` 与 `Close()`，否则保持弹窗打开并弹出既有本地化 `RimCoop_SendFailed`。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-03`** | `P2` | `#571-R1` | `Source/Sync/HostSyncPublisher.EntitiesAndGrids.cs:680,845-1062` | **`CompFlickable` 与 `CompPowerTrader` 缺失主机脏扫哈希**：停电、太阳耀斑、电池耗尽、重新连网或小人完成拉闸（`DoFlick` 翻转 `SwitchIsOn`）不会触发刷包，客机 `_Off` 贴图、断电覆盖层与通电音效持续失步。 | 将 `CompFlickable`（`SwitchIsOn`、`wantSwitchOn`）与 `CompPowerTrader`（`PowerOn`、量化 `powerOutputInt`）纳入 `:680` 脏扫门控及 `MixCoreStatefulBuildingAndCompSignature`（`:845-1062`）。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-04`** | `P2` | `#564-R1` | `Source/Sync/HostSyncPublisher.PosesAndVitals.cs:1262-1270` | **`Pawn_GuestTracker` 签名遗漏非 UI 变更字段**：仅哈希了 `resistance`/`will`/`recruitable`/`GuestStatus`，遗漏 `ExclusiveInteractionMode`、`slaveInteractionMode`、`ideoForConversion`、`Released`、`HostFaction`、`SlaveFaction` 与 `enabledNonExclusiveInteractions`，主机事件/脚本变更后客机访客页签失步。 | 在 `p.guest` 哈希段混入上述全部字段（`enabledNonExclusiveInteractions` 沿用私有缓存 `FieldInfo`）。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-05`** | `P2` | `#564-R2` | `Source/Sync/ClientSyncApplier.EntitiesAndVisuals.cs:272,610,917-923` | **物体移除/替换后针对 `Thing` 的 `Designation` 删除包被静默丢弃**：`FlushDesignationDeltas` 晚于 `Despawn` 执行，客机先 `DeSpawn` 后 `FindThingById` 返回 `null` 直接 `continue`，导致 `map.designationManager` 永久残留已销毁实体引用。 | 在 `ApplyThingDespawn`（`:610`）与 `ApplyThingSpawn` 替换分支（`:272`）调用 `map.designationManager?.RemoveAllDesignationsOn(existing)`（并可在 `!d.IsAdd && t == null` 时按 `thingIDNumber` 兜底清理）。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-06`** | `P2` | `#556-R1` | `Source/Sync/HostSyncPublisher.SubstatesAndWorld.cs:974-1038` | **`ComputeLordsSignature` 遗漏 `lord.ownedCorpses` 与 `lord.ticksInToil`**：客机 `Lord` 尸体归属及围攻/仪式/袭击阶段计时读数陈旧。 | 在 `ComputeLordsSignature` 混入 `lord.ownedCorpses` 计数及 `thingIDNumber`，并按粗粒度混入 `lord.ticksInToil / 250`。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-07`** | `P2` | `#571-R2` | `Source/Sync/HostSyncPublisher.PosesAndVitals.cs:669,967`、`Source/Sync/ClientSyncApplier.EntitiesAndVisuals.cs:1385-1399` | **`Pawn_HealthTracker.immunity` 参与脏哈希却未序列化与回放**：`immunityList` 独立于 `HediffSet`，导致主机每次免疫度推进都白白重发未变的 `HediffSetXml`，而客机疾病免疫进度条停留在初始快照值。 | 在现有 `PawnInspectSyncMessage`（或健康增量刷新）携带 `pawn.health.immunity` XML，客机通过 `TryRefreshExposableInPlace(pawn.health.immunity, xml, map)` 原位应用。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-08`** | `P2` | `#574-R2` | `Source/Sync/HostSyncPublisher.PosesAndVitals.cs:1208-1237,1501-1545` | **装备/服装哈希遗漏尸污、锁定、风格与非 UI 强制穿戴**：`WornByCorpse`、`p.apparel.IsLocked`、`StyleDef` 及非 UI `OutfitForcedHandler.SetForced` 变化不会触发刷新。 | 在 `:1208-1237` 混入 `item.StyleDef?.shortHash ?? 0`、`apparel.WornByCorpse`、`p.apparel.IsLocked(apparel)` 及 `p.outfits?.forcedHandler?.ForcedApparel` 计数与 ID。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-09`** | `P2` | `#578-R1` | `Source/Sync/HostSyncPublisher.EntitiesAndGrids.cs:680,845-1062` | **`CompGlower` 非 UI 改色/改半径缺少主机脏扫**：现有钩子仅监听 `Glows` 布尔翻转，主机脚本或模组变更 `GlowColor`/`GlowRadius` 时客机灯光不变（客机 `ReconcileSpawnedCompGlower` 已就绪）。 | 在 `MixCoreStatefulBuildingAndCompSignature` 中连同 `EDGE-03` 混入 `CompGlower`（`Glows`、`GlowColor`、量化 `GlowRadius`）。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-10`** | `P2` | `#578-R2` | `Source/Sync/HostSyncPublisher.EntitiesAndGrids.cs:680,689-1112` | **`Building_PlantGrower.GetPlantDefToGrow()` 未参与主机脏扫**：水培槽/花盆经非 UI 途径切换作物时客机失步。 | 在 `:680` 与 `MixCoreStatefulBuildingAndCompSignature` 混入 `grower.GetPlantDefToGrow()?.shortHash ?? 0`。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-11`** | `P2` | `#571-U1` | `Source/Commands/ContainerFishingPortalSync.cs:504-526` | **`Dialog_EnterPortal.TryAccept` 忽略发送结果并直接关闭**：观察者或发包失败时仍返回 `__result = true`，静默丢弃入界选择。 | 校验 `!CoopPresenceManager.IsLocalSpectator` 且捕获 `SendClientStateAction` 返回值；仅成功时 `__result = true`，否则保留窗口并提示 `RimCoop_SendFailed`。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-12`** | `P2` | `#574-U1` | `Source/Commands/ColonyStateSync.Registration.cs:1383-1399` | **`PawnColumnWorker_AutoRepair` 观察者点击本地改写无回滚**：Postfix 直接发出 `EmitStateAction`，观察者被拦截后本地 `comp.autoRepair` 保持错乱状态。 | 在 `AutoRepairColumn_DoCell_Postfix`（`:1395`）检测到 `isClient && CoopPresenceManager.IsLocalSpectator` 时还原 `comp.autoRepair = __state == 1;` 并早退。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-13`** | `P2` | `#576-U2` | `Source/Commands/ColonyStateSync.Registration.cs:620-641,875-884,1164-1180,1285-1329,1360-1381`、`Source/Commands/ExposableDiffSession.cs:201-210,263-272,295-304` | **5 类 Postfix/捕获型 UI 变更缺少观察者/发包失败回滚**：涵盖 `ITab_Entity`（收容/抽生物铁）、`PlaySettings`（自动家园区/重建/手动优先级）、`ITab_Pawn_Visitor`（含转化信仰与奴隶模式弹窗）、`ITab_Bills` 页签编辑，以及 `ExposableDiffSession`（覆盖 `UniversalPawnTableSync` 全部模组列表列）。 | 对齐既有 `EndStudyNotesCapture` / `ApplyOverviewTabCarePostfix` 模式：观察者或 `EmitStateAction` 返回 `false` 时立即还原捕获前状态/`BeforeXml`。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-14`** | `P2` | `#582-U1` | `Source/Commands/RemotePromptBridge.cs:1766-1874` | **客机远端提示回包缺少观察者守卫且忽略 `TrySendToHost` 返回值**：`ShowClientMessageBox`、`SendFloatMenuSelect`、`SendSliderConfirm`、`SendMapTargetConfirm`、`SendWorldTargetConfirm` 无条件置 `responded = true` / 清选中抑制并吞掉发送失败。 | 入口对 `IsLocalSpectator` 早退；仅在 `TrySendToHost(...) == true` 时置 `responded = true` 与清抑制，失败则提示 `RimCoop_SendFailed`。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-15`** | `P2` | `#582-U2` | `Source/Commands/UniversalIntentPatches.cs:1226-1412`、`Source/Commands/RitualAndLaunchSync.cs:780-790` | **4 处 `Designator` Prefix 缺少观察者守卫并无条件取消选工具**：`Designator_DesignateSingleCell/MultiCell/Thing` 与 `MoveGravship_DesignateSingleCell` 在观察者或发包失败时仍执行蓝图展开/颜色捕获/`Deselect()` 及修改 `deselectedRotation`。 | 4 处 Prefix 顶部增加 `IsLocalSpectator` 返回 `false` 早退；仅在发送成功时调用 `Deselect()`。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-16`** | `P3` | `#582-U3`、`#584-R1` | `Source/Commands/VanillaExpandedCompatBridge.cs:51-56,91-96`、`Source/Sync/ClientSyncApplier.EntitiesAndVisuals.cs:990` | **两项低危边缘打磨**：① VEF 技能/管道桥在 `submit()` 前无条件清空 `currentTargetingIndex` 或提前推进窗口基线，未守卫观察者/发包失败；② `VisualEventKind.Sound` 越界回落 `SoundInfo.OnCamera()` 未校验 `Find.CurrentMap == map`，多地图时可能跨图播音。 | ① 仅在 `!IsLocalSpectator` 且发送成功时推进基线/重置状态；② `:990` 回落播音增加 `Find.CurrentMap == map` 判断。 | 已完成离线修复与单测（待双端实机合验） |
+| **`EDGE-17`** | `P1` | `#589-R1` | `Source/Sync/HostSyncPublisher.EntitiesAndGrids.cs:680,845-1062`、`Source/Sync/MirrorSyncPatches.cs:585-591` | **`CompBreakdownable.DoBreakdown()` 主机故障从未检测同步**：仅钩了 `Notify_Repaired()`，主机机器/空调/发电机/炮塔故障时不发刷包，客机无故障覆盖层且供电/故障态失步（客机 `ThingScribeSerializer.ThingsAndComps.cs:244-257` 已就绪）。 | 将 `CompBreakdownable`（`BrokenDown`）纳入 `:680` 脏扫门控及 `MixCoreStatefulBuildingAndCompSignature`（`:845-1062`）。 | ✅ 离线已实现及专项回归通过（dev-edge17-22） |
+| **`EDGE-18`** | `P2` | `#592-R1` | `Source/Sync/HostSyncPublisher.EntitiesAndGrids.cs:680,845-1062` | **7 类原版/DLC 有状态 `ThingComp` 缺失主机脏扫哈希**：`CompMaintainable`（`ticksSinceMaintain`）、`CompPollutionPump`（`ticksUntilPump`/`currentIntervalPumps`/`disabledByArtificialBuildings`）、`CompDissolution`（`dissolveTicks`）、`CompStudyUnlocks`（`nextIndex`/`studyProgress`）、`CompDryadHolder`（`tickComplete`/`tree`）、`CompVoidStructure`（`activated`）、`CompFleshmassHeart`（`threatPoints`/`fleshbeastPoints`/`nextFleshbeast`/`lastGrowthCycle`/`nerveBundlesThisGrowthCycle`/`spittersThisGrowthCycle`）。 | 连同 `EDGE-03`/`EDGE-09`/`EDGE-10`/`EDGE-17` 一并纳入 `:680` 门控与 `MixCoreStatefulBuildingAndCompSignature`（或抽统一量化哈希辅助）。 | ✅ 离线已实现及专项回归通过（dev-edge17-22） |
+| **`EDGE-19`** | `P2` | `#589-U1` | `Source/Commands/UniversalGizmoSliderSync.cs:303-311,625-627,676-682` | **非 `Command` 自定义 Gizmo 缺少发包失败回滚**：`PsychicEntropyGizmo`、`MechCarrierGizmo`、`Gizmo_Slider` 及其表头开关仅对观察者回滚，普通客机发包失败时忽略 `EmitStateAction`/`SendClientStateAction` 返回值导致本地值飘移。 | `EmitSliderChange` 与 `EmitSliderHeaderToggleChange` 改返回 `bool`；`isClient && !sent` 时还原 `before` 值（`limitEntropyAmount`/`maxToFill`/`TrySetTarget`/`RestoreSliderHeaderToggle`）并提示 `RimCoop_SendFailed`。 | ✅ 离线已实现及专项回归通过（dev-edge17-22） |
+| **`EDGE-20`** | `P2` | `#593-U1` | `Source/Commands/UniversalActionRelay.cs:625-668` | **`AsyncRpc` 客机入口缺少 `IsLocalSpectator` 守卫致 60 秒假死**：观察者调用异步主机服务（如 `RimTalk` 智能生成）时 Host 按 `CanControl` 静默丢弃，客机调用方 `Task` 一直阻塞 60s 到 `AsyncRpcTimeoutMs` 才超时。 | 在 `AsyncExchange.Begin` 前判断 `if (CoopPresenceManager.IsLocalSpectator)` 并立即 `CompleteAsyncTcs(entry, tcs, entry.DefaultResult)`。 | ✅ 离线已实现及专项回归通过（dev-edge17-22） |
+| **`EDGE-21`** | `P2` | `#593-U2` | `Source/Commands/GenericITabCompSync.cs:570-590,605-617,630-647,665-677,703-719` | **5 处 `ITab` 捕获辅助缺少发包失败回滚**：`EndForcedApparelCapture`、`EndStudyNotesCapture`、`EndTrainingFlagsCapture`、`EndCharacterGuiltCapture`、`EndCaravanHealthCapture` 仅回滚观察者，忽略普通客机 `EmitStateAction` 返回 `false`。 | 捕获 `bool sent = ColonyStateSync.EmitStateAction(...)`；`state.IsClient && !sent` 时复用既有回滚分支。 | ✅ 离线已实现及专项回归通过（dev-edge17-22） |
+| **`EDGE-22`** | `P3` | `#593-U3`、`#589-R2` | `Source/Commands/UniversalGizmoInteractionObserver.cs:881-889`、`Source/Commands/GenericITabCompSync.cs:942,959,982`、`Source/Sync/WorldReferenceBatch.cs:34-51,91` | **两项低危打磨**：① `UniversalGizmoInteractionObserver` 与 `GenericITabCompSync`（`ZoneScribe`/`ModGlobalComponentScribe`/`WorldObject`）忽略 `EmitStateAction` 返回值并无条件置 `anyEmitted = true`；② `ComputeFactionRelationsSignature` 遗漏 `Faction.Name` 与 `Faction.color`（非 UI/任务触发的 NPC 派系改名/改色不同步）。 | ① 仅在 `EmitStateAction` 返回 `true` 时标记 `anyEmitted`；② 在 `ComputeFactionRelationsSignature` 混入 `f.Name` 与 `f.color`。 | ✅ 离线已实现及专项回归通过（dev-edge17-22） |
+
+- **`EDGE-01～22` 与 `Task 2 / Task 3 / Task 4` 合拢编译回执（2026-12-22，全部写窗已释放）**：`Source/RimCoop.csproj` 及 `Tests/` 下全部 9 个测试工程（含 `UniversalChecks.csproj`）执行 `dotnet build -c Release -warnaserror --disable-build-servers` 已全部 **`0W / 0E`** 通过；工作区 `1.7\Assemblies\RimCoop.dll`（`2,814,976 B`）终版 SHA-256 为 `5145D24348C93DAEAB14F7EC3BBA86F52709A76B0E485CE6FB86C58ED8828646`，本轮零新增 Harmony 钩子、零第三方内容模组 DLL 硬引用。遵循开发与测试分离规范，本轮未执行测试、未部署、未启动游戏；全套 8 组离线套件运行（`python Tests/run_offline.py`）与隔离双端实机验收（`T3-01..03`、`T2-01..05`、`T4-08`、`ARCH-QA-01`、`EDGE-01..22`）已移交独立测试 Agent 会话统一执行。
+
+
+---
+
+<a id="architecture-followup-20261221"></a>
+## ARCH-QA-01 · 通用层优化双端回归（2026-12-21，P1，待验收）
+
+[主任务板](../task.md#architecture-followup-20261221) · [中继诊断说明](../mod-sdk.md#注册与排查)。可并入现有测试流程，须核实所测 DLL 包含本轮修改。
+
+- [ ] **部署与隔离**　按 [AGENTS.md](../../AGENTS.md) 构建最新主程序集与测试桥，用 `rimdeploy` 核对计划、执行授权部署并校验文件集与 SHA-256。仅使用两端隔离配置，记录实测版本、模组档和哈希。
+- [ ] **中继与权限**　双端执行 `RimCoop → Log status`，记录 `relayRegistered`、`relayMismatches`、`relayFailedAttempts` 并解释异常。核对观察者、发送被拒、其他前缀取消原方法时无误报或错误回显，恢复后有效操作只执行一次。
+- [ ] **交互与视觉**　在角色移动和特效持续播放时拖动，松手只提交一次最终值。主机同期修改不能被旧值覆盖。核对灵能熵限制、机械体补充上限、观察者回滚及双点目标预览，检查重连后无残留交互。
+- [ ] **证据与清理**　随机抽取 5 个节点同步截图，逐对视觉核验后立即清理。记录双端 VerseErrors、VerseWarnings、引擎及 Waylith WARN 重复次数、`launch.log` 增量与 RimCoop.Status、RimCoop.ModCompat 日志，确认无卡死、断链或刷屏。恢复两端原始配置并清理临时文件。
+
+回填实测日期、版本与哈希、各场景结果、未覆盖项和证据位置。下方旧版检查点仅作历史记录。
+
+### 2026-12-11 历史检查点
+
 - **最近检查点**：`2026-12-11 19:22 +08:00`（已完成第六轮 200-Mod 整局战役与“星际飞船”通关结局实机闭环——静态 `.Patch(` 严格维持 **`160`** 零膨胀、`D:\rimmod\GiantCreatureFramework` 全程只读零改动、全 8 套离线单测 **`837 / 837` 全绿**，并在最新 DLL `21B4077F23C1AA3F934FC7C93728509C3E27A87DA0C96B3D5A89B2D74C3B4099` 捕获并零补丁根治异族容器原位刷新崩溃 **`PLAY-21`**（客机红错 `148 -> 0`）与全结局 `GameVictoryUtility.ShowCredits` / `ShipCountdown` / `CompHibernatable.Startup` 同步闭环：主客协同完成 **开局农田科研 -> 中期科技竣工与 GCF 机械巨蝎驻防 -> 8 组件星际飞船拼装 -> 客机点击“启动飞船”并完成反应堆预热 -> 客机右键指派 `Dusty` 进入低温休眠舱自动解锁“发射飞船” -> 客机点击“发射飞船”历经 7.2s 升空同步进入 `RimWorld.Screen_Credits` 通关结局（双端截图 `fullMad=0.00/255` 像素级一致）-> 客机跳过演职员表联动主机恢复游玩**，**整局 `Host=(0, []), Client=(0, [])` 零红错**）
 - **当前编译与单测基线**：[1.7/Assemblies/RimStream.dll](../../1.7/Assemblies/RimStream.dll)（Release `-warnaserror` `0W / 0E`，SHA-256 `21B4077F23C1AA3F934FC7C93728509C3E27A87DA0C96B3D5A89B2D74C3B4099`，静态 `.Patch(` = `160`；`RimUiAutomation.BridgeTools.dll` SHA-256 `D947428A9C3EDE4B8AE72EFBDE68519F1DDD0D9DFD1D62458F1974D211CC8FCA`；全 8 套离线单测 **`837 / 837` 全绿**：`SyncChecks 226/226`、`UniversalChecks 57/57`、`CommandChecks 36/36`、`NetChecks 464/464`、`GameplayChecks 31/31`、`MirrorChecks 11/11`、`NativeChecks 6/6`、`UiBridgeToolsChecks 6/6`）
 - **运行态清理确认**：`.verify` / `8095` 进程 `verify_procs_remaining == []`；`_Work\m4-live-verify\_round6_ending_shots` 临时截图 10/10 视觉核验后已 100% 删除（`shot_dir_exists=False`）；`.r6bak` 配置备份 `r6bak_remaining == []`；双端 `.verify` `ModsConfig.xml` 已完整复原。

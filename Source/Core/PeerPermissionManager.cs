@@ -1,4 +1,4 @@
-namespace RimStream.Core;
+namespace RimCoop.Core;
 
 [Flags]
 public enum PeerPermissions : byte

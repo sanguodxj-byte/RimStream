@@ -1,6 +1,6 @@
 using static OfflineSession;
-using RimStream.Commands;
-using RimStream.Sync;
+using RimCoop.Commands;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;

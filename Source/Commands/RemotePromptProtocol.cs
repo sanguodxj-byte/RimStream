@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 public enum RemotePromptKind : byte
 {
@@ -14,8 +14,24 @@ public enum RemotePromptKind : byte
     WorldTargetOpen = 7,
     WorldTargetConfirm = 8,
     LocalGizmoReplay = 9,
-    LocalFloatMenuReplay = 10
+    LocalFloatMenuReplay = 10,
+    MessageBoxOpen = 11,
+    MessageBoxResponse = 12,
+    CameraJump = 13
 }
+
+public readonly record struct RemoteCameraJump(
+    long HostEpoch,
+    byte TargetKind,
+    int MapId,
+    int ThingId,
+    int CellX,
+    int CellZ,
+    int WorldObjectId,
+    int TileId,
+    int LayerId,
+    bool IsSelect,
+    byte MovementMode);
 
 public readonly record struct RemoteMenuOptionDto(
     string Label,
@@ -69,7 +85,10 @@ public sealed record RemoteMapTargetOpen(
     long PromptSessionId,
     int MapId,
     int[] TargetThingIds,
-    RemoteTargetingParamsDto Params);
+    RemoteTargetingParamsDto Params,
+    TargetVisualHint? Visual = null);
+
+public sealed record TargetVisualHint(ushort Channel, string Definition, int StartX = -1, int StartZ = -1);
 
 public readonly record struct RemoteMapTargetConfirm(
     long HostEpoch,
@@ -119,7 +138,32 @@ public sealed record RemoteLocalFloatMenuReplay(
     string OptionLabel,
     int OptionIndex,
     long OptionKey = 0,
-    long LanguageKey = 0);
+    long LanguageKey = 0,
+    int TargetThingId = -1,
+    float ClickX = float.NaN,
+    float ClickZ = float.NaN,
+    int ChainedOptionIndex = -1,
+    string ChainedOptionLabel = "",
+    long ChainedOptionKey = 0,
+    long ChainedLanguageKey = 0);
+
+public sealed record RemoteMessageBoxOpen(
+    long HostEpoch,
+    long PromptSessionId,
+    int MapId,
+    int[] TargetThingIds,
+    string Text,
+    string Title,
+    string ButtonAText,
+    string ButtonBText,
+    bool ButtonADestructive,
+    bool HasButtonB,
+    bool HasCancelAction);
+
+public readonly record struct RemoteMessageBoxResponse(
+    long HostEpoch,
+    long PromptSessionId,
+    byte Choice);
 
 /// <summary>
 /// Bounded binary wire codec for G2 remote prompt bridging (RemotePromptSync = 43):
@@ -134,6 +178,7 @@ public static class RemotePromptProtocol
     public const int MaxTitleBytes = 512;
     public const int MaxLabelBytes = 512;
     public const int MaxTooltipBytes = 2048;
+    public const int MaxMessageTextBytes = 4096;
     public const int MaxTemplateBytes = 512;
     public const int MaxSliderSamples = 257;
     public const int MaxTargetFactions = 16;
@@ -151,7 +196,7 @@ public static class RemotePromptProtocol
     public static byte[] EncodeFloatMenuOpen(RemoteFloatMenuOpen msg)
     {
         ArgumentNullException.ThrowIfNull(msg);
-        if (msg.HostEpoch <= 0 || msg.PromptSessionId <= 0 || msg.MapId < 0)
+        if (msg.HostEpoch <= 0 || msg.PromptSessionId <= 0 || msg.MapId < -1)
             throw new ArgumentOutOfRangeException(nameof(msg));
         var targetIds = msg.TargetThingIds ?? Array.Empty<int>();
         var options = msg.Options ?? Array.Empty<RemoteMenuOptionDto>();
@@ -196,7 +241,7 @@ public static class RemotePromptProtocol
             long epoch = r.ReadInt64();
             long sessionId = r.ReadInt64();
             int mapId = r.ReadInt32();
-            if (epoch <= 0 || sessionId <= 0 || mapId < 0) return false;
+            if (epoch <= 0 || sessionId <= 0 || mapId < -1) return false;
 
             ushort targetCount = r.ReadUInt16();
             if (targetCount > MaxTargetIds) return false;
@@ -269,7 +314,7 @@ public static class RemotePromptProtocol
     public static byte[] EncodeSliderOpen(RemoteSliderOpen msg)
     {
         ArgumentNullException.ThrowIfNull(msg);
-        if (msg.HostEpoch <= 0 || msg.PromptSessionId <= 0 || msg.MapId < 0)
+        if (msg.HostEpoch <= 0 || msg.PromptSessionId <= 0 || msg.MapId < -1)
             throw new ArgumentOutOfRangeException(nameof(msg));
         var targetIds = msg.TargetThingIds ?? Array.Empty<int>();
         var sampleVals = msg.SampleValues ?? Array.Empty<int>();
@@ -317,7 +362,7 @@ public static class RemotePromptProtocol
             long epoch = r.ReadInt64();
             long sessionId = r.ReadInt64();
             int mapId = r.ReadInt32();
-            if (epoch <= 0 || sessionId <= 0 || mapId < 0) return false;
+            if (epoch <= 0 || sessionId <= 0 || mapId < -1) return false;
 
             ushort targetCount = r.ReadUInt16();
             if (targetCount > MaxTargetIds) return false;
@@ -415,6 +460,15 @@ public static class RemotePromptProtocol
         w.Write((ushort)factionIds.Length);
         for (int i = 0; i < factionIds.Length; i++)
             w.Write(factionIds[i]);
+        if (msg.Visual is { } hint)
+        {
+            if (hint.Channel == 0 || string.IsNullOrEmpty(hint.Definition) || Encoding.UTF8.GetByteCount(hint.Definition) > 128)
+                throw new ArgumentException("Invalid target preview");
+            w.Write(hint.Channel);
+            WriteBoundedUtf8(w, hint.Definition, 128);
+            w.Write(hint.StartX);
+            w.Write(hint.StartZ);
+        }
         w.Flush();
         return ms.ToArray();
     }
@@ -457,9 +511,18 @@ public static class RemotePromptProtocol
             for (int i = 0; i < factionCount; i++)
                 factionIds[i] = r.ReadInt32();
 
+            TargetVisualHint? hint = null;
+            if (ms.Position < ms.Length)
+            {
+                ushort channel = r.ReadUInt16();
+                if (channel == 0 || !TryReadBoundedUtf8(r, 128, out var name) || name.Length == 0) return false;
+                int x = r.ReadInt32(), z = r.ReadInt32();
+                if (x < -1 || z < -1 || (x == -1) != (z == -1)) return false;
+                hint = new(channel, name, x, z);
+            }
             if (ms.Position != ms.Length) return false;
             var dto = new RemoteTargetingParamsDto(flags, thingCategory, mapBoundsContractedBy, specificThingId, casterPawnId, factionIds);
-            msg = new RemoteMapTargetOpen(epoch, sessionId, mapId, targetIds, dto);
+            msg = new RemoteMapTargetOpen(epoch, sessionId, mapId, targetIds, dto, hint);
             return true;
         }
         catch
@@ -737,7 +800,7 @@ public static class RemotePromptProtocol
     public static byte[] EncodeLocalGizmoReplay(RemoteLocalGizmoReplay msg)
     {
         ArgumentNullException.ThrowIfNull(msg);
-        if (msg.HostEpoch <= 0 || msg.MapId < 0)
+        if (msg.HostEpoch <= 0 || msg.MapId < -1)
             throw new ArgumentOutOfRangeException(nameof(msg));
         var selectedIds = msg.SelectedThingIds ?? Array.Empty<int>();
         if (selectedIds.Length == 0 || selectedIds.Length > MaxTargetIds)
@@ -781,7 +844,7 @@ public static class RemotePromptProtocol
             long epoch = r.ReadInt64();
             int mapId = r.ReadInt32();
             ushort idCount = r.ReadUInt16();
-            if (epoch <= 0 || mapId < 0 || idCount == 0 || idCount > MaxTargetIds)
+            if (epoch <= 0 || mapId < -1 || idCount == 0 || idCount > MaxTargetIds)
                 return false;
             var ids = new int[idCount];
             for (int i = 0; i < idCount; i++) ids[i] = r.ReadInt32();
@@ -829,10 +892,26 @@ public static class RemotePromptProtocol
         for (int i = 0; i < pawnIds.Length; i++) w.Write(pawnIds[i]);
         WriteBoundedUtf8(w, msg.OptionLabel, MaxLabelBytes);
         w.Write(msg.OptionIndex);
-        if (msg.OptionKey != 0 || msg.LanguageKey != 0)
+        bool hasExtended = msg.TargetThingId >= 0 ||
+            (float.IsFinite(msg.ClickX) && float.IsFinite(msg.ClickZ)) ||
+            msg.ChainedOptionIndex >= 0 ||
+            !string.IsNullOrEmpty(msg.ChainedOptionLabel) ||
+            msg.ChainedOptionKey != 0 ||
+            msg.ChainedLanguageKey != 0;
+        if (hasExtended || msg.OptionKey != 0 || msg.LanguageKey != 0)
         {
             w.Write(msg.OptionKey);
             w.Write(msg.LanguageKey);
+        }
+        if (hasExtended)
+        {
+            w.Write(msg.TargetThingId);
+            w.Write(float.IsFinite(msg.ClickX) ? msg.ClickX : float.NaN);
+            w.Write(float.IsFinite(msg.ClickZ) ? msg.ClickZ : float.NaN);
+            w.Write(msg.ChainedOptionIndex);
+            WriteBoundedUtf8(w, msg.ChainedOptionLabel, MaxLabelBytes);
+            w.Write(msg.ChainedOptionKey);
+            w.Write(msg.ChainedLanguageKey);
         }
         w.Flush();
         return ms.ToArray();
@@ -870,14 +949,168 @@ public static class RemotePromptProtocol
                 optionKey = r.ReadInt64();
                 languageKey = r.ReadInt64();
             }
+            int targetThingId = -1;
+            float clickX = float.NaN, clickZ = float.NaN;
+            int chainedOptIdx = -1;
+            string chainedOptLabel = string.Empty;
+            long chainedOptKey = 0, chainedLangKey = 0;
+            if (ms.Position < ms.Length)
+            {
+                targetThingId = r.ReadInt32();
+                if (targetThingId < -1) return false;
+                clickX = r.ReadSingle();
+                clickZ = r.ReadSingle();
+                chainedOptIdx = r.ReadInt32();
+                if (chainedOptIdx < -1) return false;
+                if (!TryReadBoundedUtf8(r, MaxLabelBytes, out chainedOptLabel)) return false;
+                chainedOptKey = r.ReadInt64();
+                chainedLangKey = r.ReadInt64();
+            }
             if (optIdx < 0 || ms.Position != ms.Length) return false;
-            msg = new RemoteLocalFloatMenuReplay(epoch, mapId, cx, cz, pawnIds, label, optIdx, optionKey, languageKey);
+            msg = new RemoteLocalFloatMenuReplay(
+                epoch, mapId, cx, cz, pawnIds, label, optIdx, optionKey, languageKey,
+                targetThingId, clickX, clickZ, chainedOptIdx, chainedOptLabel, chainedOptKey, chainedLangKey);
             return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    public static byte[] EncodeMessageBoxOpen(RemoteMessageBoxOpen msg)
+    {
+        ArgumentNullException.ThrowIfNull(msg);
+        if (msg.HostEpoch <= 0 || msg.PromptSessionId <= 0 || msg.MapId < -1)
+            throw new ArgumentOutOfRangeException(nameof(msg));
+        var targetIds = msg.TargetThingIds ?? Array.Empty<int>();
+        if (targetIds.Length > MaxTargetIds)
+            throw new ArgumentOutOfRangeException(nameof(msg));
+
+        using var ms = new MemoryStream(256);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write(WireVersion);
+        w.Write((byte)RemotePromptKind.MessageBoxOpen);
+        w.Write(msg.HostEpoch);
+        w.Write(msg.PromptSessionId);
+        w.Write(msg.MapId);
+        w.Write((ushort)targetIds.Length);
+        for (int i = 0; i < targetIds.Length; i++) w.Write(targetIds[i]);
+        WriteBoundedUtf8(w, msg.Text, MaxMessageTextBytes);
+        WriteBoundedUtf8(w, msg.Title, MaxTitleBytes);
+        WriteBoundedUtf8(w, msg.ButtonAText, MaxLabelBytes);
+        WriteBoundedUtf8(w, msg.ButtonBText, MaxLabelBytes);
+        w.Write(msg.ButtonADestructive);
+        w.Write(msg.HasButtonB);
+        w.Write(msg.HasCancelAction);
+        w.Flush();
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeMessageBoxOpen(ReadOnlySpan<byte> data, out RemoteMessageBoxOpen? msg)
+    {
+        msg = null;
+        if (!TryPeekKind(data, out var kind) || kind != RemotePromptKind.MessageBoxOpen)
+            return false;
+        try
+        {
+            using var ms = new MemoryStream(data.ToArray(), writable: false);
+            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false);
+            r.ReadByte();
+            r.ReadByte();
+            long epoch = r.ReadInt64();
+            long sessionId = r.ReadInt64();
+            int mapId = r.ReadInt32();
+            ushort idCount = r.ReadUInt16();
+            if (epoch <= 0 || sessionId <= 0 || mapId < -1 || idCount > MaxTargetIds)
+                return false;
+            var ids = new int[idCount];
+            for (int i = 0; i < idCount; i++) ids[i] = r.ReadInt32();
+            if (!TryReadBoundedUtf8(r, MaxMessageTextBytes, out string text)) return false;
+            if (!TryReadBoundedUtf8(r, MaxTitleBytes, out string title)) return false;
+            if (!TryReadBoundedUtf8(r, MaxLabelBytes, out string btnAText)) return false;
+            if (!TryReadBoundedUtf8(r, MaxLabelBytes, out string btnBText)) return false;
+            bool destructive = r.ReadBoolean();
+            bool hasBtnB = r.ReadBoolean();
+            bool hasCancel = r.ReadBoolean();
+            if (ms.Position != ms.Length) return false;
+            msg = new RemoteMessageBoxOpen(epoch, sessionId, mapId, ids, text, title, btnAText, btnBText, destructive, hasBtnB, hasCancel);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static byte[] EncodeMessageBoxResponse(in RemoteMessageBoxResponse msg)
+    {
+        if (msg.HostEpoch <= 0 || msg.PromptSessionId <= 0 || msg.Choice > 2)
+            throw new ArgumentOutOfRangeException(nameof(msg));
+        byte[] buf = new byte[1 + 1 + 8 + 8 + 1];
+        buf[0] = WireVersion;
+        buf[1] = (byte)RemotePromptKind.MessageBoxResponse;
+        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(2, 8), msg.HostEpoch);
+        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(10, 8), msg.PromptSessionId);
+        buf[18] = msg.Choice;
+        return buf;
+    }
+
+    public static bool TryDecodeMessageBoxResponse(ReadOnlySpan<byte> data, out RemoteMessageBoxResponse msg)
+    {
+        msg = default;
+        if (data.Length != 19 || !TryPeekKind(data, out var kind) || kind != RemotePromptKind.MessageBoxResponse)
+            return false;
+        long epoch = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(2, 8));
+        long sessionId = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(10, 8));
+        byte choice = data[18];
+        if (epoch <= 0 || sessionId <= 0 || choice > 2)
+            return false;
+        msg = new RemoteMessageBoxResponse(epoch, sessionId, choice);
+        return true;
+    }
+
+    public static byte[] EncodeCameraJump(in RemoteCameraJump msg)
+    {
+        if (msg.HostEpoch <= 0 || msg.TargetKind > 3 || msg.MovementMode > 1)
+            throw new ArgumentOutOfRangeException(nameof(msg));
+        byte[] buf = new byte[41];
+        buf[0] = WireVersion;
+        buf[1] = (byte)RemotePromptKind.CameraJump;
+        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(2, 8), msg.HostEpoch);
+        buf[10] = msg.TargetKind;
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(11, 4), msg.MapId);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(15, 4), msg.ThingId);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(19, 4), msg.CellX);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(23, 4), msg.CellZ);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(27, 4), msg.WorldObjectId);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(31, 4), msg.TileId);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(35, 4), msg.LayerId);
+        buf[39] = msg.IsSelect ? (byte)1 : (byte)0;
+        buf[40] = msg.MovementMode;
+        return buf;
+    }
+
+    public static bool TryDecodeCameraJump(ReadOnlySpan<byte> data, out RemoteCameraJump msg)
+    {
+        msg = default;
+        if (data.Length != 41 || !TryPeekKind(data, out var kind) || kind != RemotePromptKind.CameraJump)
+            return false;
+        long epoch = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(2, 8));
+        byte targetKind = data[10];
+        int mapId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(11, 4));
+        int thingId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(15, 4));
+        int cellX = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(19, 4));
+        int cellZ = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(23, 4));
+        int worldObjectId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(27, 4));
+        int tileId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(31, 4));
+        int layerId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(35, 4));
+        byte isSelectByte = data[39];
+        byte moveMode = data[40];
+        if (epoch <= 0 || targetKind > 3 || isSelectByte > 1 || moveMode > 1)
+            return false;
+        msg = new RemoteCameraJump(epoch, targetKind, mapId, thingId, cellX, cellZ, worldObjectId, tileId, layerId, isSelectByte == 1, moveMode);
+        return true;
     }
 
     private static void WriteBoundedUtf8(BinaryWriter w, string? value, int maxBytes)

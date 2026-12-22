@@ -2,13 +2,14 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Universal TransferableOneWay wire serializer &amp; Host-side map reconstructor.
@@ -23,9 +24,12 @@ public static class UniversalTransferableRelay
         public required Type WindowType;
         public required IReadOnlyList<MethodInfo> CommitMethods;
         public required FieldInfo TransferablesField;
-        public required FieldInfo OwnerField;
-        public required bool OwnerIsComp;
+        public FieldInfo? OwnerField;
+        public bool OwnerIsComp;
+        public FieldInfo[] WorldOwnerFields = Array.Empty<FieldInfo>();
+        public bool[] WorldOwnerIsComp = Array.Empty<bool>();
         public MethodInfo? RecacheCountMethod;
+        public bool IsWorldObjectBinding => WorldOwnerFields.Length > 0;
     }
 
     private static readonly HashSet<MethodBase> PatchedCargoMethods = new();
@@ -86,6 +90,7 @@ public static class UniversalTransferableRelay
         FieldInfo? trField = null;
         FieldInfo? ownerField = null;
         int ownerCount = 0;
+        var worldOwnerFields = new List<FieldInfo>(2);
 
         for (Type? t = winType; t != null && t != typeof(Window) && t != typeof(object); t = t.BaseType)
         {
@@ -102,28 +107,36 @@ public static class UniversalTransferableRelay
                     ownerField = fields[i];
                     ownerCount++;
                 }
-                else if (typeof(WorldObject).IsAssignableFrom(ft))
+                else if (typeof(WorldObject).IsAssignableFrom(ft) || typeof(WorldObjectComp).IsAssignableFrom(ft))
                 {
-                    // Multi-party world-object dialogs (e.g. Outposts Caravan + Outpost) are not single-map Thing loaders.
-                    return false;
+                    worldOwnerFields.Add(fields[i]);
                 }
             }
         }
 
-        if (trField == null || ownerField == null || ownerCount != 1)
+        bool isSingleThingBinding = ownerCount == 1 && worldOwnerFields.Count == 0 && ownerField != null;
+        bool isWorldObjectBinding = ownerCount == 0 && worldOwnerFields.Count is 1 or 2;
+        if (trField == null || (!isSingleThingBinding && !isWorldObjectBinding))
             return false;
 
         var commitMethods = FindZeroArgCommitMethods(winType);
         if (commitMethods.Count == 0)
             return false;
 
+        var woFieldArr = isWorldObjectBinding ? worldOwnerFields.ToArray() : Array.Empty<FieldInfo>();
+        var woIsCompArr = isWorldObjectBinding
+            ? woFieldArr.Select(f => typeof(WorldObjectComp).IsAssignableFrom(f.FieldType)).ToArray()
+            : Array.Empty<bool>();
+
         var binding = new CargoWindowBinding
         {
             WindowType = winType,
             CommitMethods = commitMethods,
             TransferablesField = trField,
-            OwnerField = ownerField,
-            OwnerIsComp = typeof(ThingComp).IsAssignableFrom(ownerField.FieldType),
+            OwnerField = isSingleThingBinding ? ownerField : null,
+            OwnerIsComp = isSingleThingBinding && typeof(ThingComp).IsAssignableFrom(ownerField!.FieldType),
+            WorldOwnerFields = woFieldArr,
+            WorldOwnerIsComp = woIsCompArr,
             RecacheCountMethod = AccessTools.Method(winType, "CountToTransferChanged", Type.EmptyTypes)
         };
 
@@ -142,7 +155,7 @@ public static class UniversalTransferableRelay
                 catch (Exception ex)
                 {
                     PatchedCargoMethods.Remove(m);
-                    Log.Warning($"[RimStream.Transferable] Skip cargo window patch {key}.{m.Name}: {ex.Message}");
+                    Log.Warning($"[RimCoop.Transferable] Skip cargo window patch {key}.{m.Name}: {ex.Message}");
                     if (i == 0)
                     {
                         CargoBindingsByKey.Remove(key);
@@ -157,7 +170,7 @@ public static class UniversalTransferableRelay
     private static List<MethodInfo> FindZeroArgCommitMethods(Type winType)
     {
         var result = new List<MethodInfo>(2);
-        string[] primaryNames = ["Accept", "TryAccept", "TryDispatchLoadJobs", "Confirm", "TryConfirm"];
+        string[] primaryNames = ["Accept", "TryAccept", "TryDispatchLoadJobs", "Confirm", "TryConfirm", "TryTransfer", "DoTransfer"];
         for (int i = 0; i < primaryNames.Length; i++)
         {
             var m = AccessTools.Method(winType, primaryNames[i], Type.EmptyTypes)?.GetDeclaredMember();
@@ -194,12 +207,72 @@ public static class UniversalTransferableRelay
         if (!CargoBindingsByKey.TryGetValue(key, out var binding))
             return true;
 
-        object? rawOwner = binding.OwnerField.GetValue(__instance);
-        Thing? ownerThing = binding.OwnerIsComp ? (rawOwner as ThingComp)?.parent : rawOwner as Thing;
-        if (ownerThing == null || !ownerThing.Spawned || ownerThing.Map == null)
+        if (binding.TransferablesField.GetValue(__instance) is not List<TransferableOneWay> list)
             return false;
 
-        if (binding.TransferablesField.GetValue(__instance) is not List<TransferableOneWay> list)
+        if (binding.IsWorldObjectBinding)
+        {
+            int count = binding.WorldOwnerFields.Length;
+            var woIds = new int[count];
+            var compKeys = new string[count];
+            bool hasAnyLiveOwner = false;
+            for (int i = 0; i < count; i++)
+            {
+                object? rawOwner = binding.WorldOwnerFields[i].GetValue(__instance);
+                if (rawOwner == null)
+                {
+                    woIds[i] = -1;
+                    compKeys[i] = string.Empty;
+                    continue;
+                }
+
+                if (binding.WorldOwnerIsComp[i])
+                {
+                    if (rawOwner is not WorldObjectComp woc ||
+                        woc.parent == null ||
+                        woc.parent.Destroyed ||
+                        woc.parent.ID < 0 ||
+                        !ReferenceEquals(EntityLookup.FindUniqueWorldObject(woc.parent.ID), woc.parent))
+                    {
+                        return false;
+                    }
+                    string ck = ComponentIdentity.Key(woc);
+                    if (!ReferenceEquals(ComponentIdentity.Resolve(woc.parent.AllComps, ck), woc))
+                        return false;
+                    woIds[i] = woc.parent.ID;
+                    compKeys[i] = ck;
+                    hasAnyLiveOwner = true;
+                }
+                else
+                {
+                    if (rawOwner is not WorldObject wo ||
+                        wo.Destroyed ||
+                        wo.ID < 0 ||
+                        !ReferenceEquals(EntityLookup.FindUniqueWorldObject(wo.ID), wo))
+                    {
+                        return false;
+                    }
+                    woIds[i] = wo.ID;
+                    compKeys[i] = string.Empty;
+                    hasAnyLiveOwner = true;
+                }
+            }
+
+            if (!hasAnyLiveOwner)
+                return false;
+
+            string woPacked = PackTransferables(list);
+            ExecuteWorldCargoWindowAccept(key, __originalMethod.Name, woIds, compKeys, woPacked);
+            __instance.Close();
+            return false;
+        }
+
+        if (binding.OwnerField == null)
+            return false;
+
+        object? rawThingOwner = binding.OwnerField.GetValue(__instance);
+        Thing? ownerThing = binding.OwnerIsComp ? (rawThingOwner as ThingComp)?.parent : rawThingOwner as Thing;
+        if (ownerThing == null || !ownerThing.Spawned || ownerThing.Map == null)
             return false;
 
         string packed = PackTransferables(list);
@@ -207,31 +280,22 @@ public static class UniversalTransferableRelay
             key,
             __originalMethod.Name,
             ownerThing,
-            binding.OwnerIsComp ? (rawOwner?.GetType().FullName ?? string.Empty) : string.Empty,
+            binding.OwnerIsComp ? (rawThingOwner?.GetType().FullName ?? string.Empty) : string.Empty,
             packed);
 
         __instance.Close();
         return false;
     }
 
-    [RimStreamSync(RelayMode.HostOnly)]
+    [RimCoopSync(RelayMode.HostOnly)]
     public static void ExecuteCargoWindowAccept(string windowTypeFullName, string commitMethodName, Thing ownerThing, string ownerCompTypeName, string packedEntries)
     {
         if (ownerThing == null || !ownerThing.Spawned || ownerThing.Map == null)
             return;
-        if (!CargoBindingsByKey.TryGetValue(windowTypeFullName, out var binding))
+        if (!CargoBindingsByKey.TryGetValue(windowTypeFullName, out var binding) || binding.OwnerField == null)
             return;
 
-        MethodInfo? commitMethod = null;
-        for (int i = 0; i < binding.CommitMethods.Count; i++)
-        {
-            if (string.Equals(binding.CommitMethods[i].Name, commitMethodName, StringComparison.Ordinal))
-            {
-                commitMethod = binding.CommitMethods[i];
-                break;
-            }
-        }
-        commitMethod ??= binding.CommitMethods[0];
+        MethodInfo commitMethod = ResolveCommitMethod(binding, commitMethodName);
 
         object? resolvedOwner = ownerThing;
         if (binding.OwnerIsComp)
@@ -257,6 +321,109 @@ public static class UniversalTransferableRelay
         binding.TransferablesField.SetValue(stub, reconstructed);
         try { binding.RecacheCountMethod?.Invoke(stub, Array.Empty<object>()); } catch { }
         commitMethod.Invoke(stub, Array.Empty<object>());
+    }
+
+    [RimCoopSync(RelayMode.HostOnly)]
+    public static void ExecuteWorldCargoWindowAccept(
+        string windowTypeFullName,
+        string commitMethodName,
+        int[] worldObjectIds,
+        string[] ownerCompKeys,
+        string packedEntries)
+    {
+        TryExecuteWorldCargoWindowAccept(windowTypeFullName, commitMethodName, worldObjectIds, ownerCompKeys, packedEntries);
+    }
+
+    internal static bool TryExecuteWorldCargoWindowAccept(
+        string windowTypeFullName,
+        string commitMethodName,
+        int[]? worldObjectIds,
+        string[]? ownerCompKeys,
+        string packedEntries)
+    {
+        if (string.IsNullOrEmpty(windowTypeFullName) ||
+            worldObjectIds == null ||
+            ownerCompKeys == null ||
+            worldObjectIds.Length != ownerCompKeys.Length)
+        {
+            return false;
+        }
+        if (!CargoBindingsByKey.TryGetValue(windowTypeFullName, out var binding) ||
+            !binding.IsWorldObjectBinding ||
+            binding.WorldOwnerFields.Length != worldObjectIds.Length)
+        {
+            return false;
+        }
+
+        var resolvedOwners = new object?[worldObjectIds.Length];
+        var involvedWorldObjects = new List<WorldObject>(worldObjectIds.Length);
+        for (int i = 0; i < worldObjectIds.Length; i++)
+        {
+            int woId = worldObjectIds[i];
+            if (woId < 0)
+            {
+                resolvedOwners[i] = null;
+                continue;
+            }
+
+            var wo = EntityLookup.FindUniqueWorldObject(woId);
+            if (wo == null || wo.Destroyed)
+                return false;
+
+            if (!involvedWorldObjects.Contains(wo))
+                involvedWorldObjects.Add(wo);
+
+            if (binding.WorldOwnerIsComp[i])
+            {
+                var comp = ComponentIdentity.Resolve(wo.AllComps, ownerCompKeys[i]);
+                if (comp == null || comp.parent != wo || !binding.WorldOwnerFields[i].FieldType.IsInstanceOfType(comp))
+                    return false;
+                resolvedOwners[i] = comp;
+            }
+            else
+            {
+                if (!binding.WorldOwnerFields[i].FieldType.IsInstanceOfType(wo))
+                    return false;
+                resolvedOwners[i] = wo;
+            }
+        }
+
+        if (involvedWorldObjects.Count == 0)
+            return false;
+
+        ReconstructWorldObjectTransferables(involvedWorldObjects, packedEntries, out var reconstructed, out _);
+
+        MethodInfo commitMethod = ResolveCommitMethod(binding, commitMethodName);
+        var stub = (Window)RuntimeHelpers.GetUninitializedObject(binding.WindowType);
+        for (int i = 0; i < resolvedOwners.Length; i++)
+            binding.WorldOwnerFields[i].SetValue(stub, resolvedOwners[i]);
+        binding.TransferablesField.SetValue(stub, reconstructed);
+        try { binding.RecacheCountMethod?.Invoke(stub, Array.Empty<object>()); } catch { }
+        try
+        {
+            commitMethod.Invoke(stub, Array.Empty<object>());
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RimCoop.Transferable] WorldObject cargo commit failed for {windowTypeFullName}.{commitMethod.Name}: {ex.InnerException?.Message ?? ex.Message}");
+            return false;
+        }
+
+        if (RimCoopSession.IsHost)
+        {
+            MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+        }
+        return true;
+    }
+
+    private static MethodInfo ResolveCommitMethod(CargoWindowBinding binding, string commitMethodName)
+    {
+        for (int i = 0; i < binding.CommitMethods.Count; i++)
+        {
+            if (string.Equals(binding.CommitMethods[i].Name, commitMethodName, StringComparison.Ordinal))
+                return binding.CommitMethods[i];
+        }
+        return binding.CommitMethods[0];
     }
 
     public static bool TryExtractWindowTransferables(Window? window, out List<TransferableOneWay>? transferables)
@@ -358,8 +525,169 @@ public static class UniversalTransferableRelay
         for (int i = 0; i < entries.Count; i++)
         {
             var (thingId, count) = entries[i];
-            var thing = ColonyStateSync.FindThingOnMap(map, thingId);
+            var thing = ColonyStateSync.FindThingOnMap(map, thingId) ?? FindHeldThingOnMapPawns(map, thingId);
             if (thing == null) continue;
+
+            var tow = new TransferableOneWay();
+            tow.things.Add(thing);
+            tow.AdjustTo(Math.Min(count, thing.stackCount));
+            transferables.Add(tow);
+            if (thing is Pawn p) pawns.Add(p);
+        }
+    }
+
+    internal static Thing? FindHeldThingOnMapPawns(Map? map, int thingId)
+    {
+        var allPawns = map?.mapPawns?.AllPawnsSpawned;
+        if (allPawns != null)
+        {
+            for (int i = 0; i < allPawns.Count; i++)
+            {
+                var p = allPawns[i];
+                if (p == null) continue;
+                var carried = p.carryTracker?.CarriedThing;
+                if (carried != null && carried.thingIDNumber == thingId)
+                    return carried;
+                var inv = p.inventory?.innerContainer;
+                if (inv == null) continue;
+                for (int j = 0; j < inv.Count; j++)
+                {
+                    if (inv[j]?.thingIDNumber == thingId)
+                        return inv[j];
+                }
+            }
+        }
+
+        // #179-R1: Dialog_FormCaravan (Reform) also lists gear/inventory held by spawned Corpses.
+        var corpses = map?.listerThings?.ThingsInGroup(ThingRequestGroup.Corpse);
+        if (corpses != null)
+        {
+            for (int i = 0; i < corpses.Count; i++)
+            {
+                if (corpses[i] is not Corpse { InnerPawn: { } innerPawn })
+                    continue;
+                var inv = innerPawn.inventory?.innerContainer;
+                if (inv != null)
+                {
+                    for (int j = 0; j < inv.Count; j++)
+                    {
+                        if (inv[j]?.thingIDNumber == thingId)
+                            return inv[j];
+                    }
+                }
+                var worn = innerPawn.apparel?.WornApparel;
+                if (worn != null)
+                {
+                    for (int j = 0; j < worn.Count; j++)
+                    {
+                        if (worn[j]?.thingIDNumber == thingId)
+                            return worn[j];
+                    }
+                }
+                var equip = innerPawn.equipment?.AllEquipmentListForReading;
+                if (equip != null)
+                {
+                    for (int j = 0; j < equip.Count; j++)
+                    {
+                        if (equip[j]?.thingIDNumber == thingId)
+                            return equip[j];
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    public static void ReconstructWorldObjectTransferables(
+        IReadOnlyList<WorldObject> worldObjects,
+        string entriesSegment,
+        out List<TransferableOneWay> transferables,
+        out List<Pawn> pawns)
+    {
+        transferables = new List<TransferableOneWay>();
+        pawns = new List<Pawn>();
+        if (worldObjects == null || worldObjects.Count == 0 || string.IsNullOrEmpty(entriesSegment))
+            return;
+
+        var thingsById = new Dictionary<int, Thing>();
+        var queue = new Queue<IThingHolder>();
+        var seen = new HashSet<IThingHolder>(ReferenceEqualityComparer.Instance);
+
+        void EnqueueHolder(IThingHolder? holder)
+        {
+            if (holder != null && seen.Add(holder))
+                queue.Enqueue(holder);
+        }
+
+        void IndexThing(Thing? t)
+        {
+            if (t == null || t.Destroyed || t.stackCount <= 0) return;
+            if (t.thingIDNumber >= 0 && !thingsById.ContainsKey(t.thingIDNumber))
+                thingsById[t.thingIDNumber] = t;
+            EnqueueHolder(t as IThingHolder);
+            if (t is Pawn p)
+            {
+                EnqueueHolder(p.inventory);
+                EnqueueHolder(p.equipment);
+                EnqueueHolder(p.apparel);
+            }
+            if (t is ThingWithComps twc && twc.AllComps != null)
+            {
+                for (int i = 0; i < twc.AllComps.Count; i++)
+                    EnqueueHolder(twc.AllComps[i] as IThingHolder);
+            }
+        }
+
+        for (int i = 0; i < worldObjects.Count; i++)
+        {
+            var wo = worldObjects[i];
+            if (wo == null || wo.Destroyed) continue;
+            EnqueueHolder(wo as IThingHolder);
+            if (wo.AllComps != null)
+            {
+                for (int c = 0; c < wo.AllComps.Count; c++)
+                    EnqueueHolder(wo.AllComps[c] as IThingHolder);
+            }
+            if (wo is Caravan caravan && caravan.pawns != null)
+            {
+                var caravanPawns = caravan.PawnsListForReading;
+                if (caravanPawns != null)
+                {
+                    for (int p = 0; p < caravanPawns.Count; p++)
+                        IndexThing(caravanPawns[p]);
+                }
+            }
+        }
+
+        var children = new List<IThingHolder>();
+        while (queue.TryDequeue(out var holder))
+        {
+            if (seen.Count > 4096) break;
+            children.Clear();
+            try
+            {
+                var held = holder.GetDirectlyHeldThings();
+                if (held != null)
+                {
+                    for (int i = 0; i < held.Count; i++)
+                        IndexThing(held[i]);
+                }
+                holder.GetChildHolders(children);
+            }
+            catch
+            {
+                continue;
+            }
+            for (int i = 0; i < children.Count; i++)
+                EnqueueHolder(children[i]);
+        }
+
+        var entries = ParseEntries(entriesSegment);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (thingId, count) = entries[i];
+            if (!thingsById.TryGetValue(thingId, out var thing) || thing.Destroyed || thing.stackCount <= 0)
+                continue;
 
             var tow = new TransferableOneWay();
             tow.things.Add(thing);

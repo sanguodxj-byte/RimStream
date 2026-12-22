@@ -1,13 +1,13 @@
 using System.Reflection;
 using HarmonyLib;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Sync;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using Verse;
 
-namespace RimStream.Commands;
+namespace RimCoop.Commands;
 
 /// <summary>
 /// Item 29 (Royalty Psycasts, Farskip, Permits, Shuttle Launch) & Universal Ability Sync,
@@ -21,6 +21,8 @@ namespace RimStream.Commands;
 /// </summary>
 public static class RoyaltyAndAbilityRelaySync
 {
+    private static readonly FieldInfo? AbilityNeedToRecacheWarmupMotesField =
+        typeof(Ability).GetField("needToRecacheWarmupMotes", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? PermitCallerField =
         typeof(RoyalTitlePermitWorker_Targeted).GetField("caller", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? PermitMapField =
@@ -46,17 +48,25 @@ public static class RoyaltyAndAbilityRelaySync
 
         // 1. Declarative registration of RimWorld's universal Ability casting entry points
         //    (Royalty Wallraise/Waterskip/Skip/Neuroquake/Farskip + Biotech/Ideology/Anomaly/VPE/Mod abilities).
-        UniversalActionRelay.Register(
-            AccessTools.Method(typeof(Ability), nameof(Ability.QueueCastingJob),
-                new[] { typeof(LocalTargetInfo), typeof(LocalTargetInfo) }),
-            RelayMode.HostOnly);
+        var queueLocalMethod = AccessTools.Method(typeof(Ability), nameof(Ability.QueueCastingJob),
+            new[] { typeof(LocalTargetInfo), typeof(LocalTargetInfo) });
+        if (queueLocalMethod != null)
+        {
+            UniversalActionRelay.Register(queueLocalMethod, RelayMode.HostOnly);
+            UniversalActionRelay.RegisterClientIntercept(queueLocalMethod, HandleClientLocalAbilityConfirmation);
+            UniversalActionRelay.RegisterDispatchOverride(queueLocalMethod, DispatchHostLocalAbilityCast);
+        }
 
-        UniversalActionRelay.Register(
-            AccessTools.Method(typeof(Ability), nameof(Ability.QueueCastingJob),
-                new[] { typeof(GlobalTargetInfo) }),
-            RelayMode.HostOnly);
+        var queueGlobalMethod = AccessTools.Method(typeof(Ability), nameof(Ability.QueueCastingJob),
+            new[] { typeof(GlobalTargetInfo) });
+        if (queueGlobalMethod != null)
+        {
+            UniversalActionRelay.Register(queueGlobalMethod, RelayMode.HostOnly);
+            UniversalActionRelay.RegisterClientIntercept(queueGlobalMethod, HandleClientGlobalAbilityConfirmation);
+            UniversalActionRelay.RegisterDispatchOverride(queueGlobalMethod, DispatchHostGlobalAbilityCast);
+        }
 
-        // 2. Auto-register [RimStreamSync] methods in RimStream assembly (validates attribute scanner end-to-end).
+        // 2. Auto-register [RimCoopSync] methods in RimCoop assembly (validates attribute scanner end-to-end).
         UniversalActionRelay.RegisterAssemblyAttributes(typeof(RoyaltyAndAbilityRelaySync).Assembly);
 
         // 3. Allow Royalty "Call royal aid" FloatMenu and permit shuttle "Launch" WorldTargeter to open locally on Client.
@@ -90,6 +100,80 @@ public static class RoyaltyAndAbilityRelaySync
         }
     }
 
+    internal static bool HandleClientLocalAbilityConfirmation(object? targetObj, object?[]? args, Action relayConfirmed)
+    {
+        if (targetObj is not Ability ability || args is not [LocalTargetInfo target, LocalTargetInfo])
+            return true;
+        if (!ability.CanQueueCast || !ability.CanApplyOn(target))
+            return false;
+        if (ability.verb?.verbProps?.nonInterruptingSelfCast == true)
+            return true;
+
+        Window? confirmWin = ability.ConfirmationDialog(target, relayConfirmed);
+        if (confirmWin == null)
+            return true;
+
+        if (confirmWin is Dialog_BeginRitual ritualDlg)
+            RitualAndLaunchSync.AttachPostStartCallback(ritualDlg, relayConfirmed);
+        Find.WindowStack?.Add(confirmWin);
+        return false;
+    }
+
+    internal static bool HandleClientGlobalAbilityConfirmation(object? targetObj, object?[]? args, Action relayConfirmed)
+    {
+        if (targetObj is not Ability ability || args is not [GlobalTargetInfo target])
+            return true;
+        if (!ability.CanQueueCast || !ability.CanApplyOn(target))
+            return false;
+
+        Window? confirmWin = ability.ConfirmationDialog(target, relayConfirmed);
+        if (confirmWin == null)
+            return true;
+
+        if (confirmWin is Dialog_BeginRitual ritualDlg)
+            RitualAndLaunchSync.AttachPostStartCallback(ritualDlg, relayConfirmed);
+        Find.WindowStack?.Add(confirmWin);
+        return false;
+    }
+
+    internal static bool DispatchHostLocalAbilityCast(object? targetObj, object?[]? args)
+    {
+        if (targetObj is not Ability ability || args is not [LocalTargetInfo target, LocalTargetInfo destination])
+            return false;
+        if (!ability.CanQueueCast || !ability.CanApplyOn(target))
+            return true;
+        if (ability.verb?.verbProps?.nonInterruptingSelfCast == true)
+        {
+            ability.verb.TryStartCastOn(ability.verb.Caster);
+            return true;
+        }
+        AbilityNeedToRecacheWarmupMotesField?.SetValue(ability, true);
+        ability.pawn?.jobs?.TryTakeOrderedJob(ability.GetJob(target, destination), Verse.AI.JobTag.Misc);
+        return true;
+    }
+
+    internal static bool DispatchHostGlobalAbilityCast(object? targetObj, object?[]? args)
+    {
+        if (targetObj is not Ability ability || args is not [GlobalTargetInfo target])
+            return false;
+        if (!ability.CanQueueCast || !ability.CanApplyOn(target) || ability.pawn == null)
+            return true;
+        if (!ability.pawn.IsCaravanMember())
+        {
+            var job = JobMaker.MakeJob(ability.def.jobDef ?? JobDefOf.CastAbilityOnWorldTile);
+            job.verbToUse = ability.verb;
+            job.globalTarget = target;
+            job.ability = ability;
+            AbilityNeedToRecacheWarmupMotesField?.SetValue(ability, true);
+            ability.pawn.jobs?.TryTakeOrderedJob(job, Verse.AI.JobTag.Misc);
+        }
+        else
+        {
+            ability.Activate(target);
+        }
+        return true;
+    }
+
     private static bool IsLocalRoyaltyOrShuttleGizmo(Command cmd)
     {
         if (cmd is not Command_Action) return false;
@@ -111,7 +195,8 @@ public static class RoyaltyAndAbilityRelaySync
         if (selected == null) return false;
         for (int i = 0; i < selected.Count; i++)
         {
-            if (selected[i] is ThingWithComps twc && twc.GetComp<CompShuttle>() != null)
+            if (selected[i] is ThingWithComps twc &&
+                (twc.GetComp<CompShuttle>() != null || twc.GetComp<CompLaunchable>() != null))
                 return true;
         }
         return false;
@@ -145,7 +230,77 @@ public static class RoyaltyAndAbilityRelaySync
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote)
             return true;
 
-        if (caller == null || __instance.def == null) return false;
+        if (CoopPresenceManager.IsLocalSpectator)
+            return false;
+
+        if (caller == null || __instance.def == null || faction == null)
+            return false;
+
+        if (__instance is RoyalTitlePermitWorker_CallShuttle)
+        {
+            Caravan? caravan = caller.GetCaravan();
+            if (caravan == null || caravan.Destroyed)
+                return false;
+
+            int maxLaunchDistance = TransportShipDefOf.Ship_Shuttle.maxLaunchDistance;
+            CameraJumper.TryJump(CameraJumper.GetWorldTarget(caravan));
+            Find.WorldSelector?.ClearSelection();
+            PlanetTile caravanTile = caravan.Tile;
+            var permitDef = __instance.def;
+
+            void RelayLaunch(PlanetTile tile, TransportersArrivalAction arrivalAction)
+            {
+                Find.WorldTargeter?.StopTargeting();
+                if (CoopPresenceManager.IsLocalSpectator)
+                    return;
+                ExecuteCaravanShuttleLaunch(caller, permitDef, faction, free, tile, arrivalAction);
+            }
+
+            bool ChoseWorldTarget(GlobalTargetInfo target)
+            {
+                var liveCaravan = caller.GetCaravan();
+                if (liveCaravan == null || liveCaravan.Destroyed)
+                    return false;
+                return CompLaunchable.ChoseWorldTarget(
+                    target,
+                    liveCaravan.Tile,
+                    Gen.YieldSingle<IThingHolder>(liveCaravan),
+                    maxLaunchDistance,
+                    RelayLaunch,
+                    null);
+            }
+
+            Find.WorldTargeter?.BeginTargeting(
+                ChoseWorldTarget,
+                canTargetTiles: true,
+                CompLaunchable.TargeterMouseAttachment,
+                closeWorldTabWhenFinished: false,
+                delegate
+                {
+                    if (maxLaunchDistance > 0 && Find.WorldSelector != null)
+                    {
+                        PlanetTile center = caravanTile;
+                        if (caravanTile.Layer != Find.WorldSelector.SelectedLayer)
+                            center = Find.WorldSelector.SelectedLayer.GetClosestTile_NewTemp(caravanTile);
+                        GenDraw.DrawWorldRadiusRing(center, maxLaunchDistance);
+                    }
+                },
+                (GlobalTargetInfo target) =>
+                {
+                    var liveCaravan = caller.GetCaravan();
+                    if (liveCaravan == null || liveCaravan.Destroyed)
+                        return string.Empty;
+                    return CompLaunchable.TargetingLabelGetter(
+                        target,
+                        caravanTile,
+                        maxLaunchDistance,
+                        Gen.YieldSingle<IThingHolder>(liveCaravan),
+                        RelayLaunch,
+                        null);
+                });
+            return false;
+        }
+
         ExecuteCaravanPermit(caller, __instance.def, faction, free);
         return false;
     }
@@ -169,7 +324,7 @@ public static class RoyaltyAndAbilityRelaySync
     /// <summary>
     /// Relayed via <see cref="UniversalActionRelay"/> from Client to Host for all targeted Royalty permits.
     /// </summary>
-    [RimStreamSync(RelayMode.HostOnly)]
+    [RimCoopSync(RelayMode.HostOnly)]
     public static void ExecuteTargetedPermit(
         Pawn caller,
         RoyalTitlePermitDef permitDef,
@@ -191,9 +346,9 @@ public static class RoyaltyAndAbilityRelaySync
     }
 
     /// <summary>
-    /// Relayed via <see cref="UniversalActionRelay"/> from Client to Host for caravan Royalty permits.
+    /// Relayed via <see cref="UniversalActionRelay"/> from Client to Host for non-targeting caravan Royalty permits.
     /// </summary>
-    [RimStreamSync(RelayMode.HostOnly)]
+    [RimCoopSync(RelayMode.HostOnly)]
     public static void ExecuteCaravanPermit(
         Pawn caller,
         RoyalTitlePermitDef permitDef,
@@ -202,16 +357,63 @@ public static class RoyaltyAndAbilityRelaySync
     {
         if (caller == null || permitDef == null || faction == null) return;
         var worker = permitDef.Worker;
-        if (worker is RoyalTitlePermitWorker_CallShuttle)
-            CallShuttleToCaravanMethod?.Invoke(worker, new object[] { caller, faction, free });
-        else if (worker is RoyalTitlePermitWorker_DropResources)
+        if (worker is RoyalTitlePermitWorker_DropResources)
             CallResourcesToCaravanMethod?.Invoke(worker, new object[] { caller, faction, free });
+    }
+
+    /// <summary>
+    /// Relayed via <see cref="UniversalActionRelay"/> from Client to Host after the Client picks
+    /// a destination tile &amp; arrival action in its local <see cref="WorldTargeter"/> for Caravan "Call transport shuttle".
+    /// </summary>
+    [RimCoopSync(RelayMode.HostOnly)]
+    public static void ExecuteCaravanShuttleLaunch(
+        Pawn caller,
+        RoyalTitlePermitDef permitDef,
+        Faction? faction,
+        bool free,
+        PlanetTile destinationTile,
+        TransportersArrivalAction? arrivalAction)
+    {
+        if (caller == null || caller.Destroyed || permitDef?.Worker is not RoyalTitlePermitWorker_CallShuttle || faction == null)
+            return;
+
+        Caravan? caravan = caller.GetCaravan();
+        if (caravan == null || caravan.Destroyed)
+            return;
+
+        var permit = caller.royalty?.GetPermit(permitDef, faction);
+        if (permit == null)
+            return;
+        if (free && permit.OnCooldown)
+            return;
+        if (!free && permitDef.royalAid != null && caller.royalty!.GetFavor(faction) < permitDef.royalAid.favorCost)
+            return;
+
+        var activeTransporterInfo = new ActiveTransporterInfo();
+        activeTransporterInfo.innerContainer.TryAddRangeOrTransfer(CaravanInventoryUtility.AllInventoryItems(caravan));
+        activeTransporterInfo.innerContainer.TryAddRangeOrTransfer(caravan.GetDirectlyHeldThings());
+        PlanetTile originTile = caravan.Tile;
+        caravan.Destroy();
+
+        var travellingTransporters = (TravellingTransporters)WorldObjectMaker.MakeWorldObject(WorldObjectDefOf.TravelingShuttle);
+        travellingTransporters.Tile = originTile;
+        travellingTransporters.SetFaction(Faction.OfPlayer);
+        travellingTransporters.destinationTile = destinationTile;
+        travellingTransporters.arrivalAction = arrivalAction;
+        travellingTransporters.AddTransporter(activeTransporterInfo, justLeftTheMap: true);
+        Find.WorldObjects?.Add(travellingTransporters);
+
+        permit.Notify_Used();
+        if (!free && permitDef.royalAid != null)
+            caller.royalty!.TryRemoveFavor(faction, permitDef.royalAid.favorCost);
+
+        MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
     }
 
     /// <summary>
     /// Relayed via <see cref="UniversalActionRelay"/> from Client to Host for Royalty permit shuttle launch.
     /// </summary>
-    [RimStreamSync(RelayMode.HostOnly)]
+    [RimCoopSync(RelayMode.HostOnly)]
     public static void ExecuteShuttleLaunch(
         Thing shipThing,
         PlanetTile destinationTile,

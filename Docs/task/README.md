@@ -7,6 +7,7 @@
 - **架构设计**：[RimStream v2 架构文档](../01_Engine_Research_And_Architecture.md)
 - **标准 200-Mod 持久化排序档**：[mods_200_profile.xml](../profiles/mods_200_profile.xml)（原生排序 XML）｜[mods_200_order.txt](../profiles/mods_200_order.txt)（可读序号清单）｜[mods_200_manifest.json](../profiles/mods_200_manifest.json)
 - **里程碑总表**：[v2 主任务表](../task.md)
+- **Task 5 · 通用层架构与编码任务**：[八项开发任务与依赖](../task.md#task5) · [源码入口和验收矩阵](task5.md)
 - **Round 2 讨论与分配**：[Round 2 协同讨论与任务分配板](round2-allocation.md)（M1–M5、U1–U6 与二期通用层 P0–P2 已全部完成并留档）
 - **Round 3 工坊全量收口分配板（当前活跃开发板）**：[Round 3 协同开发分配板：创意工坊全量收口](round3-allocation.md)（零文件交集双泳道 `W3-A` = `ARCH-U19` + 工坊 `RimTalkCompatBridge` `RT-01..03`；`W3-B` = `ARCH-U20a/b` 派系快照与积分商店/空投终端桥）
 - **架构审查与通用层/Mod 边界任务单**：[架构审查、字节码静态分析与通用层/实机任务单](arch-review-and-universal-backlog.md)（含 U1-U6 验收矩阵 `UL-09..14`、已合入二期通用层 `ARCH-U9..U18b` 状态及最后两项工坊通用补口 `ARCH-U19..U20`）

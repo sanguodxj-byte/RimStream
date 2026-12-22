@@ -1,0 +1,2781 @@
+#nullable disable warnings
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
+using RimWorld;
+using RimWorld.Planet;
+using RimWorld.Utility;
+using UnityEngine;
+using Verse;
+using Verse.AI;
+using Verse.AI.Group;
+
+namespace RimCoop.Sync;
+
+/// <summary>
+/// HostSyncPublisher map/world substates, WorldObject movement deltas, Research deltas, stateful ModComponent bundles, passive Mod HUDs, and reference/quest sync.
+/// </summary>
+public sealed partial class HostSyncPublisher
+{
+
+	internal sealed class CustomWorldPatherMeta
+	{
+		public required FieldInfo PatherField { get; init; }
+
+		public PropertyInfo? MovingProp { get; init; }
+
+		public FieldInfo? MovingField { get; init; }
+
+		public FieldInfo? PausedField { get; init; }
+
+		public FieldInfo? DestTileField { get; init; }
+
+		public FieldInfo? NextTileField { get; init; }
+
+		public FieldInfo? CostLeftField { get; init; }
+
+		public FieldInfo? CostTotalField { get; init; }
+	}
+
+	internal void NotifyWorldMovementChanged()
+	{
+		if (ShouldPublish)
+		{
+			_pendingMapSubstates.Add((-1, MapSubstateKind.WorldObjects));
+		}
+	}
+
+	public void NotifyMapSubstateDirty(Map? map, MapSubstateKind kind)
+	{
+		if (ShouldPublish)
+		{
+			int item = map?.uniqueID ?? (-1);
+			if (kind == MapSubstateKind.WorldObjects)
+			{
+				_worldObjectsFullSyncPending = true;
+				_pendingMapSubstates.Add((-1, MapSubstateKind.WorldPawns));
+			}
+			_pendingMapSubstates.Add((item, kind));
+		}
+	}
+
+	private bool PublishReferences(IReadOnlyList<AuthenticatedPeer> peers, long epoch)
+	{
+		Game game = Current.Game;
+		if (game?.World?.factionManager == null || game.World.worldPawns == null)
+		{
+			return true;
+		}
+		(ulong, ulong, ulong, ulong, ulong, ulong)? referenceBaseline = _referenceBaseline;
+		ulong num = WorldReferenceBatch.Signature(game.World.factionManager.AllFactionsListForReading.Select((Faction f) => f.loadID));
+		ulong num2 = WorldReferenceBatch.Signature(game.battleLog.Battles.Select((Battle b) => HashCode.Combine(b.GetUniqueLoadID(), b.Entries.Count, b.LastEntryTimestamp)));
+		ulong num3 = WorldReferenceBatch.Signature(game.relationshipRecords.Records.Keys);
+		ulong num4 = ComputeWorldPawnsSignature(game.World.worldPawns);
+		ulong num5 = ((game.World.ideoManager != null) ? WorldReferenceBatch.Signature(game.World.ideoManager.IdeosListForReading.Select((Ideo i) => i.id)) : 0);
+		ulong num6 = WorldReferenceBatch.ComputeFactionRelationsSignature(game.World.factionManager);
+		WorldReferenceBatch worldReferenceBatch = new WorldReferenceBatch
+		{
+			Ideos = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item5 != num5),
+			Factions = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item1 != num),
+			FactionRelations = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item6 != num6),
+			Battles = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item2 != num2),
+			Relations = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item3 != num3),
+			World = (referenceBaseline.HasValue && referenceBaseline.Value.Item4 != num4)
+		};
+		foreach (var (num7, thing) in _pendingSpawns)
+		{
+			if (thing is Pawn pawn && thing.Spawned && pawn.Map.uniqueID == num7 && !_stagedArrivals.Contains(pawn.thingIDNumber) && !worldReferenceBatch.Arrivals.Contains(pawn))
+			{
+				worldReferenceBatch.Arrivals.Add(pawn);
+			}
+		}
+		if (!referenceBaseline.HasValue && worldReferenceBatch.Arrivals.Count > 0)
+		{
+			worldReferenceBatch.World = true;
+		}
+		if (!worldReferenceBatch.Ideos && !worldReferenceBatch.Factions && !worldReferenceBatch.FactionRelations && !worldReferenceBatch.Battles && !worldReferenceBatch.Relations && !worldReferenceBatch.World && worldReferenceBatch.Arrivals.Count == 0)
+		{
+			return true;
+		}
+		if (!ThingScribeSerializer.TrySerializeExposable(worldReferenceBatch, out string xml))
+		{
+			return false;
+		}
+		foreach (Pawn arrival in worldReferenceBatch.Arrivals)
+		{
+			SendIncrementalCatalogForThing(peers, arrival, epoch);
+		}
+		MapSubstateScribeMessage msg = new MapSubstateScribeMessage(epoch, -1, MapSubstateKind.WorldReferences, xml);
+		if (SendSubstate(peers, SyncWireCodec.EncodeMapSubstateScribe(msg)) == 0)
+		{
+			return false;
+		}
+		ReferenceBatchesSent++;
+		_referenceBaseline = (num, num2, num3, num4, num5, num6);
+		foreach (Pawn arrival2 in worldReferenceBatch.Arrivals)
+		{
+			_stagedArrivals.Add(arrival2.thingIDNumber);
+		}
+		if (worldReferenceBatch.World)
+		{
+			(int, MapSubstateKind) tuple2 = (-1, MapSubstateKind.WorldPawns);
+			_lastPolledCoreSubstateSig[tuple2] = num4;
+			_pendingMapSubstates.Remove(tuple2);
+		}
+		return true;
+	}
+
+	private void CheckMovingWorldObjects(long nowMs)
+	{
+		if (nowMs - _lastWorldObjectsCheckMs < 1000)
+		{
+			return;
+		}
+		_lastWorldObjectsCheckMs = nowMs;
+		WorldObjectMoveChecks++;
+		WorldObjectsHolder worldObjectsHolder = Find.World?.worldObjects;
+		if (worldObjectsHolder == null)
+		{
+			return;
+		}
+		List<TravellingTransporters> travellingTransporters = worldObjectsHolder.TravellingTransporters;
+		bool flag = travellingTransporters != null && travellingTransporters.Count > 0;
+		if (!flag && worldObjectsHolder.AllWorldObjects != null)
+		{
+			List<WorldObject> allWorldObjects = worldObjectsHolder.AllWorldObjects;
+			for (int i = 0; i < allWorldObjects.Count; i++)
+			{
+				if (IsWorldObjectMoving(allWorldObjects[i]))
+				{
+					flag = true;
+					break;
+				}
+			}
+		}
+		if (flag)
+		{
+			_lastWorldObjectsPulseMs = nowMs;
+			if (ShouldPublish)
+			{
+				_pendingMapSubstates.Add((-1, MapSubstateKind.WorldObjects));
+			}
+		}
+		else if (_hadMovingWorldObjectsLastPulse)
+		{
+			_lastWorldObjectsPulseMs = nowMs;
+			NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+		}
+		_hadMovingWorldObjectsLastPulse = flag;
+	}
+
+	public static bool IsWorldObjectMoving(WorldObject? worldObj)
+	{
+		if (worldObj == null)
+		{
+			return false;
+		}
+		Type type = worldObj.GetType();
+		if (type.Assembly != typeof(WorldObject).Assembly)
+		{
+			if (!CustomWorldPatherCache.TryGetValue(type, out (FieldInfo, PropertyInfo)? value))
+			{
+				value = ResolveCustomWorldPather(type);
+				CustomWorldPatherCache[type] = value;
+			}
+			if (value.HasValue)
+			{
+				var (fieldInfo, propertyInfo) = value.GetValueOrDefault();
+				try
+				{
+					object value2 = fieldInfo.GetValue(worldObj);
+					int num;
+					if (value2 != null)
+					{
+						object value3 = propertyInfo.GetValue(value2);
+						num = ((value3 is bool && (bool)value3) ? 1 : 0);
+					}
+					else
+					{
+						num = 0;
+					}
+					return (byte)num != 0;
+				}
+				catch (Exception ex)
+				{
+				    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch1", ex);
+					return false;
+				}
+			}
+			if (!CustomWorldTraveledPctCache.TryGetValue(type, out FieldInfo value4))
+			{
+				value4 = ResolveCustomTraveledPctField(type);
+				CustomWorldTraveledPctCache[type] = value4;
+			}
+			if (value4 != null)
+			{
+				try
+				{
+					if (value4.GetValue(worldObj) is float num2 && num2 > 0f && num2 < 1f)
+					{
+						return true;
+					}
+				}
+				catch (Exception ex)
+				{
+				    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch2", ex);
+				}
+			}
+		}
+		if (worldObj is Caravan { pather: not null } caravan)
+		{
+			try
+			{
+				if (caravan.pather.Moving)
+				{
+					return true;
+				}
+			}
+			catch (Exception ex)
+			{
+			    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch3", ex);
+				object obj4 = CaravanPatherMovingField?.GetValue(caravan.pather);
+				if (obj4 is bool && (bool)obj4)
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	internal static bool TryGetCustomWorldPather(WorldObject? worldObj, out object? patherObj, out CustomWorldPatherMeta? meta)
+	{
+		patherObj = null;
+		meta = null;
+		if (worldObj == null || worldObj is Caravan)
+		{
+			return false;
+		}
+		Type type = worldObj.GetType();
+		if (type.Assembly == typeof(WorldObject).Assembly)
+		{
+			return false;
+		}
+		if (!CustomWorldPatherMetaCache.TryGetValue(type, out meta))
+		{
+			meta = ResolveCustomWorldPatherMeta(type);
+			CustomWorldPatherMetaCache[type] = meta;
+		}
+		if (meta == null)
+		{
+			return false;
+		}
+		try
+		{
+			patherObj = meta.PatherField.GetValue(worldObj);
+			return patherObj != null;
+		}
+		catch (Exception ex)
+		{
+		    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch4", ex);
+			patherObj = null;
+			return false;
+		}
+	}
+
+	private static CustomWorldPatherMeta? ResolveCustomWorldPatherMeta(Type worldObjType)
+	{
+		(FieldInfo, PropertyInfo)? tuple = ResolveCustomWorldPather(worldObjType);
+		if (!tuple.HasValue)
+		{
+			return null;
+		}
+		FieldInfo item = tuple.Value.Item1;
+		Type fieldType = item.FieldType;
+		return new CustomWorldPatherMeta
+		{
+			PatherField = item,
+			MovingProp = tuple.Value.Item2,
+			MovingField = FindFieldInHierarchy(fieldType, "moving", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+			PausedField = FindFieldInHierarchy(fieldType, "paused", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+			DestTileField = FindFieldInHierarchy(fieldType, "destTile", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+			NextTileField = FindFieldInHierarchy(fieldType, "nextTile", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+			CostLeftField = FindFieldInHierarchy(fieldType, "nextTileCostLeft", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+			CostTotalField = FindFieldInHierarchy(fieldType, "nextTileCostTotal", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+		};
+	}
+
+	private static FieldInfo? FindFieldInHierarchy(Type? type, string fieldName, BindingFlags flags)
+	{
+		Type type2 = type;
+		while (type2 != null && type2 != typeof(object))
+		{
+			FieldInfo field = type2.GetField(fieldName, flags | BindingFlags.DeclaredOnly);
+			if (field != null)
+			{
+				return field;
+			}
+			type2 = type2.BaseType;
+		}
+		return null;
+	}
+
+	internal static bool TryReadTileField(object target, FieldInfo? field, out (int TileId, int LayerId) tile)
+	{
+		tile = (TileId: -1, LayerId: 0);
+		if (field == null)
+		{
+			return false;
+		}
+		try
+		{
+			object value = field.GetValue(target);
+			if (value is PlanetTile pt)
+			{
+				tile = ExtractPlanetTile(pt);
+				return true;
+			}
+			if (value is int item)
+			{
+				tile = (TileId: item, LayerId: 0);
+				return true;
+			}
+		}
+		catch (Exception ex)
+		{
+		    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch5", ex);
+		}
+		return false;
+	}
+
+	internal static bool TryReadFloatField(object target, FieldInfo? field, out float value)
+	{
+		value = 0f;
+		if (field == null)
+		{
+			return false;
+		}
+		try
+		{
+			object value2 = field.GetValue(target);
+			if (value2 is float num)
+			{
+				value = num;
+				return true;
+			}
+			if (value2 is int num2)
+			{
+				value = num2;
+				return true;
+			}
+		}
+		catch (Exception ex)
+		{
+		    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch6", ex);
+		}
+		return false;
+	}
+
+	private static (FieldInfo PatherField, PropertyInfo MovingProp)? ResolveCustomWorldPather(Type worldObjType)
+	{
+		Type type = worldObjType;
+		while (type != null && type != typeof(WorldObject) && type != typeof(object))
+		{
+			FieldInfo[] fields = type.GetFields(BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			foreach (FieldInfo fieldInfo in fields)
+			{
+				if (!(fieldInfo.FieldType == typeof(Caravan_PathFollower)) && (fieldInfo.Name.Contains("pather", StringComparison.OrdinalIgnoreCase) || fieldInfo.FieldType.Name.Contains("PathFollower", StringComparison.OrdinalIgnoreCase)))
+				{
+					PropertyInfo property = fieldInfo.FieldType.GetProperty("Moving", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+					if (property != null && property.PropertyType == typeof(bool) && property.CanRead)
+					{
+						return (fieldInfo, property);
+					}
+				}
+			}
+			type = type.BaseType;
+		}
+		return null;
+	}
+
+	private static FieldInfo? ResolveCustomTraveledPctField(Type worldObjType)
+	{
+		Type type = worldObjType;
+		while (type != null && type != typeof(WorldObject) && type != typeof(object))
+		{
+			FieldInfo field = type.GetField("traveledPct", BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			if (field != null && field.FieldType == typeof(float))
+			{
+				return field;
+			}
+			type = type.BaseType;
+		}
+		return null;
+	}
+
+	private void PollCoreSubstateVersions(long nowMs, IReadOnlyList<AuthenticatedPeer> peers, bool force)
+	{
+		if (!force && nowMs - _lastCoreSubstatePollMs < 150)
+		{
+			return;
+		}
+		_lastCoreSubstatePollMs = nowMs;
+		if (Find.ResearchManager != null)
+		{
+			CheckKey(-1, MapSubstateKind.Research, ComputeResearchSignature(Find.ResearchManager));
+		}
+		if (Find.World != null && Find.WorldObjects != null)
+		{
+			CheckKey(-1, MapSubstateKind.WorldObjects, ComputeWorldObjectsStructureSignature(Find.WorldObjects));
+			ulong num = ComputeWorldObjectsMovementSignature(Find.WorldObjects);
+			if (!_hasWorldObjectsMoveSig)
+			{
+				_lastWorldObjectsMoveSig = num;
+				_hasWorldObjectsMoveSig = true;
+			}
+			else if (_lastWorldObjectsMoveSig != num)
+			{
+				_lastWorldObjectsMoveSig = num;
+				if (ShouldPublish)
+				{
+					_pendingMapSubstates.Add((-1, MapSubstateKind.WorldObjects));
+				}
+			}
+		}
+		if (Find.World != null && Find.WorldPawns != null)
+		{
+			CheckKey(-1, MapSubstateKind.WorldPawns, ComputeWorldPawnsSignature(Find.WorldPawns));
+		}
+		if (Find.World != null && Find.IdeoManager != null)
+		{
+			CheckKey(-1, MapSubstateKind.Ideos, ComputeIdeosSignature(Find.IdeoManager));
+		}
+		if (Find.EntityCodex != null)
+		{
+			CheckKey(-1, MapSubstateKind.EntityCodex, ComputeEntityCodexSignature(Find.EntityCodex));
+		}
+		if (Find.AnalysisManager != null)
+		{
+			CheckKey(-1, MapSubstateKind.Analysis, ComputeAnalysisSignature(Find.AnalysisManager));
+		}
+		if (Find.HiddenItemsManager != null)
+		{
+			CheckKey(-1, MapSubstateKind.HiddenItems, ComputeHiddenItemsSignature(Find.HiddenItemsManager));
+		}
+		if (Find.History != null || Find.StoryWatcher?.statsRecord != null)
+		{
+			CheckKey(-1, MapSubstateKind.HistoryStats, ComputeHistoryStatsSignature(Find.History, Find.StoryWatcher?.statsRecord));
+		}
+		if (Find.World?.gameConditionManager != null)
+		{
+			CheckKey(-1, MapSubstateKind.WorldConditions, ComputeConditionsSignature(Find.World.gameConditionManager));
+		}
+		_latestPolledPassiveModHuds = CollectActivePassiveModHudPayload(Find.WindowStack?.Windows);
+		if (!string.Equals(_latestPolledPassiveModHuds, _lastPublishedPassiveModHuds ?? string.Empty, StringComparison.Ordinal))
+		{
+			_pendingMapSubstates.Add((-1, MapSubstateKind.ModComponents));
+		}
+		List<Map> list = Current.Game?.Maps;
+		if (list == null)
+		{
+			return;
+		}
+		_observedPatients.Clear();
+		for (int i = 0; i < list.Count; i++)
+		{
+			Map map = list[i];
+			if (map == null)
+			{
+				continue;
+			}
+			int uniqueID = map.uniqueID;
+			if (map.zoneManager != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.Zones, ComputeZonesSignature(map.zoneManager));
+			}
+			if (map.areaManager != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.Areas, ComputeAreasSignature(map.areaManager));
+			}
+			if (map.storageGroups != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.StorageGroups, ComputeStorageGroupsSignature(map.storageGroups));
+			}
+			if (map.planManager != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.Plans, ComputePlansSignature(map.planManager));
+			}
+			if (map.weatherManager != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.Weather, ComputeWeatherSignature(map.weatherManager));
+			}
+			if (map.gameConditionManager != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.GameConditions, ComputeConditionsSignature(map.gameConditionManager));
+			}
+			if (map.lordManager != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.Lords, ComputeLordsSignature(map.lordManager));
+			}
+			if (map.passingShipManager != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.PassingShips, ComputePassingShipsSignature(map.passingShipManager));
+			}
+			if (map.gasGrid != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.GasGrid, ComputeGasGridSignature(map.gasGrid));
+			}
+			if (map.regionGrid != null)
+			{
+				CheckKey(uniqueID, MapSubstateKind.RoomTemperatures, ComputeRoomTemperaturesSignature(map));
+			}
+			if (ModsConfig.OdysseyActive)
+			{
+				List<WaterBody> list2 = map.waterBodyTracker?.Bodies;
+				if (list2 != null && list2.Count > 0)
+				{
+					CheckKey(uniqueID, MapSubstateKind.WaterBodies, ComputeWaterBodiesSignature(map.waterBodyTracker));
+				}
+			}
+			string text = WorkReservationSync.Capture(map);
+			if (text.Length != 0)
+			{
+				(int, MapSubstateKind) tuple = (uniqueID, MapSubstateKind.WorkReservations);
+				ulong num2 = ComputeFnv1a64(text);
+				if (!_lastSubstateHash.TryGetValue(tuple, out var value) || num2 != value)
+				{
+					_pendingWorkReservations[uniqueID] = text;
+					_pendingMapSubstates.Add(tuple);
+				}
+				else
+				{
+					_pendingWorkReservations.Remove(uniqueID);
+					_pendingMapSubstates.Remove(tuple);
+				}
+			}
+			PollSpawnedPawnTradeAndInventory(map, peers);
+			PollColonistCustomComps(map, peers, nowMs);
+		}
+		foreach (var key2 in _patients.Keys)
+		{
+			if (!_observedPatients.Contains(key2))
+			{
+				_patients.Remove(key2);
+			}
+		}
+		void CheckKey(int mapId, MapSubstateKind kind, ulong sig)
+		{
+			(int, MapSubstateKind) key = (mapId, kind);
+			if (!_lastPolledCoreSubstateSig.TryGetValue(key, out var value2))
+			{
+				_lastPolledCoreSubstateSig[key] = sig;
+			}
+			else if (value2 != sig)
+			{
+				_lastPolledCoreSubstateSig[key] = sig;
+				NotifyMapSubstateDirty((mapId >= 0) ? FindMapById(mapId) : null, kind);
+			}
+		}
+	}
+
+	internal static ulong ComputeHistoryStatsSignature(History? history, StatsRecord? stats)
+	{
+		if (history == null && stats == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		if (history != null)
+		{
+			List<HistoryAutoRecorderGroup> list = history.Groups();
+			if (list != null)
+			{
+				Mix(ref reference, (ulong)list.Count);
+				for (int i = 0; i < list.Count; i++)
+				{
+					HistoryAutoRecorderGroup historyAutoRecorderGroup = list[i];
+					if (historyAutoRecorderGroup?.recorders == null)
+					{
+						continue;
+					}
+					Mix(ref reference, (ulong)historyAutoRecorderGroup.recorders.Count);
+					for (int j = 0; j < historyAutoRecorderGroup.recorders.Count; j++)
+					{
+						HistoryAutoRecorder historyAutoRecorder = historyAutoRecorderGroup.recorders[j];
+						if (historyAutoRecorder?.records != null)
+						{
+							int count = historyAutoRecorder.records.Count;
+							Mix(ref reference, (uint)count);
+							if (count > 0)
+							{
+								Mix(ref reference, (uint)(int)Mathf.Round(historyAutoRecorder.records[count - 1] * 10f));
+							}
+						}
+					}
+				}
+			}
+			HistoryEventsManager historyEventsManager = history.historyEventsManager;
+			if (historyEventsManager != null)
+			{
+				List<HistoryEventDef> allDefsListForReading = DefDatabase<HistoryEventDef>.AllDefsListForReading;
+				if (allDefsListForReading != null)
+				{
+					for (int k = 0; k < allDefsListForReading.Count; k++)
+					{
+						HistoryEventDef historyEventDef = allDefsListForReading[k];
+						if (historyEventDef != null && historyEventsManager.Any(historyEventDef))
+						{
+							Mix(ref reference, historyEventDef.shortHash);
+							Mix(ref reference, (uint)historyEventsManager.GetLastTicksGame(historyEventDef));
+						}
+					}
+				}
+				if (HistoryEventsAffectingFactionField?.GetValue(historyEventsManager) is IDictionary dictionary)
+				{
+					ulong num = 0uL;
+					ulong num2 = 0uL;
+					ulong num3 = 0uL;
+					foreach (object key in dictionary.Keys)
+					{
+						if (!(key is Faction faction))
+						{
+							continue;
+						}
+						num++;
+						ulong num4 = (uint)faction.loadID;
+						if (allDefsListForReading != null)
+						{
+							for (int l = 0; l < allDefsListForReading.Count; l++)
+							{
+								HistoryEventDef historyEventDef2 = allDefsListForReading[l];
+								if (historyEventDef2 != null && historyEventsManager.Any(historyEventDef2, faction))
+								{
+									num4 = (num4 ^ historyEventDef2.shortHash) * 1099511628211L;
+									num4 = (num4 ^ (uint)historyEventsManager.GetLastTicksGame(historyEventDef2, faction)) * 1099511628211L;
+								}
+							}
+						}
+						num2 += num4;
+						num3 ^= num4;
+					}
+					Mix(ref reference, num);
+					Mix(ref reference, num2);
+					Mix(ref reference, num3);
+				}
+			}
+			Mix(ref reference, (uint)history.lastPsylinkAvailable);
+			Mix(ref reference, (uint)history.lastTickPlayerRaidedSomeone);
+			uint num5 = (history.mechanitorEverDied ? 1u : 0u) | (uint)(history.mechlinkEverAvailable ? 2 : 0) | (uint)(history.mechanoidDatacoreOpportunityAvailable ? 4 : 0) | (uint)(history.mechanoidDatacoreReadOrLost ? 8 : 0) | (uint)(history.everThirdTrimesterPregnancy ? 16 : 0) | (uint)(history.everCapturedUnrecruitablePawn ? 32 : 0) | (uint)(history.duplicateSicknessDiscovered ? 64 : 0);
+			Mix(ref reference, num5);
+		}
+		if (stats != null)
+		{
+			Mix(ref reference, (uint)stats.numRaidsEnemy);
+			Mix(ref reference, (uint)stats.numThreatBigs);
+			Mix(ref reference, (uint)stats.colonistsKilled);
+			Mix(ref reference, (uint)stats.colonistsLaunched);
+			Mix(ref reference, (uint)stats.greatestPopulation);
+		}
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	internal static ulong ComputeHiddenItemsSignature(HiddenItemsManager? mgr)
+	{
+		if (mgr == null)
+		{
+			return 0uL;
+		}
+		if (!(HiddenItemsDefsField?.GetValue(mgr) is Dictionary<ThingDef, bool> dictionary))
+		{
+			return 0uL;
+		}
+		ulong num = 0uL;
+		ulong num2 = 0uL;
+		ulong num3 = 0uL;
+		foreach (KeyValuePair<ThingDef, bool> item in dictionary)
+		{
+			if (item.Key != null && !item.Value)
+			{
+				ulong num4 = (ulong)((long)item.Key.shortHash * 2654435761L) ^ ComputeFnv1a64(item.Key.defName ?? string.Empty);
+				num++;
+				num2 += num4;
+				num3 ^= num4;
+			}
+		}
+		return (((((0xCBF29CE484222325uL ^ num) * 1099511628211L) ^ num2) * 1099511628211L) ^ num3) * 1099511628211L;
+	}
+
+	internal static ulong ComputeEntityCodexSignature(EntityCodex? codex)
+	{
+		if (codex == null)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		num ^= (ulong)(codex.debug_UnhideAllResearch ? 1 : 0);
+		num *= 1099511628211L;
+		if (EntityCodexDiscoveredEntitiesField?.GetValue(codex) is HashSet<ThingDef> hashSet)
+		{
+			ulong num2 = 0uL;
+			ulong num3 = 0uL;
+			foreach (ThingDef item in hashSet)
+			{
+				if (item != null)
+				{
+					ulong num4 = ComputeFnv1a64(item.defName ?? string.Empty);
+					num2 += num4;
+					num3 ^= num4;
+				}
+			}
+			num ^= (ulong)hashSet.Count;
+			num *= 1099511628211L;
+			num ^= num2;
+			num *= 1099511628211L;
+			num ^= num3;
+			num *= 1099511628211L;
+		}
+		if (EntityCodexHiddenEntriesField?.GetValue(codex) is Dictionary<EntityCodexEntryDef, bool> dictionary)
+		{
+			ulong num5 = 0uL;
+			ulong num6 = 0uL;
+			foreach (KeyValuePair<EntityCodexEntryDef, bool> item2 in dictionary)
+			{
+				if (item2.Key != null)
+				{
+					ulong num7 = ComputeFnv1a64(item2.Key.defName ?? string.Empty) ^ (ulong)(item2.Value ? (-7046029254386353131L) : 0);
+					num5 += num7;
+					num6 ^= num7;
+				}
+			}
+			num ^= (ulong)dictionary.Count;
+			num *= 1099511628211L;
+			num ^= num5;
+			num *= 1099511628211L;
+			num ^= num6;
+			num *= 1099511628211L;
+		}
+		if (EntityCodexHiddenCategoriesField?.GetValue(codex) is Dictionary<EntityCategoryDef, bool> dictionary2)
+		{
+			ulong num8 = 0uL;
+			ulong num9 = 0uL;
+			foreach (KeyValuePair<EntityCategoryDef, bool> item3 in dictionary2)
+			{
+				if (item3.Key != null)
+				{
+					ulong num10 = ComputeFnv1a64(item3.Key.defName ?? string.Empty) ^ (ulong)(item3.Value ? (-7046029254386353131L) : 0);
+					num8 += num10;
+					num9 ^= num10;
+				}
+			}
+			num ^= (ulong)dictionary2.Count;
+			num *= 1099511628211L;
+			num ^= num8;
+			num *= 1099511628211L;
+			num ^= num9;
+			num *= 1099511628211L;
+		}
+		return num;
+	}
+
+	internal static ulong ComputeRoomTemperaturesSignature(Map? map)
+	{
+		IReadOnlyList<Room> readOnlyList = map?.regionGrid?.AllRooms;
+		if (readOnlyList == null || readOnlyList.Count == 0)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		int num2 = 0;
+		for (int i = 0; i < readOnlyList.Count; i++)
+		{
+			Room room = readOnlyList[i];
+			if (room != null && !room.UsesOutdoorTemperature && room.CellCount > 0)
+			{
+				num2++;
+				int num3 = Mathf.RoundToInt(room.Temperature * 10f);
+				int num4 = Mathf.RoundToInt(((RoomVacuumField?.GetValue(room) is float num5) ? num5 : 0f) * 50f);
+				num ^= (uint)room.ID;
+				num *= 1099511628211L;
+				num ^= (uint)num3;
+				num *= 1099511628211L;
+				num ^= (uint)num4;
+				num *= 1099511628211L;
+			}
+		}
+		if (num2 != 0)
+		{
+			return num ^ (uint)num2;
+		}
+		return 0uL;
+	}
+
+	internal static string BuildRoomTemperaturesPayload(Map? map)
+	{
+		IReadOnlyList<Room> readOnlyList = map?.regionGrid?.AllRooms;
+		if (readOnlyList == null || readOnlyList.Count == 0)
+		{
+			return string.Empty;
+		}
+		StringBuilder stringBuilder = new StringBuilder(128);
+		for (int i = 0; i < readOnlyList.Count; i++)
+		{
+			Room room = readOnlyList[i];
+			if (room == null || room.UsesOutdoorTemperature || room.CellCount <= 0)
+			{
+				continue;
+			}
+			IntVec3 intVec = IntVec3.Invalid;
+			using (IEnumerator<IntVec3> enumerator = room.Cells.GetEnumerator())
+			{
+				if (enumerator.MoveNext())
+				{
+					intVec = enumerator.Current;
+				}
+			}
+			if (intVec.IsValid)
+			{
+				float num = Mathf.Round(room.Temperature * 10f) * 0.1f;
+				float num2 = Mathf.Round(((RoomVacuumField?.GetValue(room) is float num3) ? num3 : 0f) * 50f) * 0.02f;
+				stringBuilder.Append(intVec.x.ToString(CultureInfo.InvariantCulture)).Append(',').Append(intVec.z.ToString(CultureInfo.InvariantCulture))
+					.Append(',')
+					.Append(num.ToString("0.#", CultureInfo.InvariantCulture))
+					.Append(',')
+					.Append(num2.ToString("0.##", CultureInfo.InvariantCulture))
+					.Append(';');
+			}
+		}
+		return stringBuilder.ToString();
+	}
+
+	internal static ulong ComputeWaterBodiesSignature(WaterBodyTracker? tracker)
+	{
+		List<WaterBody> list = tracker?.Bodies;
+		if (list == null || list.Count == 0)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		int num2 = 0;
+		for (int i = 0; i < list.Count; i++)
+		{
+			WaterBody waterBody = list[i];
+			if (waterBody != null)
+			{
+				num2++;
+				int num3 = Mathf.RoundToInt(waterBody.Population * 10f);
+				num ^= (uint)waterBody.rootCell.x;
+				num *= 1099511628211L;
+				num ^= (uint)waterBody.rootCell.z;
+				num *= 1099511628211L;
+				num ^= (uint)num3;
+				num *= 1099511628211L;
+			}
+		}
+		if (num2 != 0)
+		{
+			return num ^ (uint)num2;
+		}
+		return 0uL;
+	}
+
+	internal static string BuildWaterBodiesPayload(WaterBodyTracker? tracker)
+	{
+		List<WaterBody> list = tracker?.Bodies;
+		if (list == null || list.Count == 0)
+		{
+			return string.Empty;
+		}
+		StringBuilder stringBuilder = new StringBuilder(64);
+		for (int i = 0; i < list.Count; i++)
+		{
+			WaterBody waterBody = list[i];
+			if (waterBody != null)
+			{
+				float num = Mathf.Round(waterBody.Population * 10f) * 0.1f;
+				stringBuilder.Append(waterBody.rootCell.x.ToString(CultureInfo.InvariantCulture)).Append(',').Append(waterBody.rootCell.z.ToString(CultureInfo.InvariantCulture))
+					.Append(',')
+					.Append(num.ToString("0.#", CultureInfo.InvariantCulture))
+					.Append(';');
+			}
+		}
+		return stringBuilder.ToString();
+	}
+
+	internal static ulong ComputeGasGridSignature(GasGrid? gas)
+	{
+		if (gas == null || !gas.CalculateGasEffects)
+		{
+			return 0uL;
+		}
+		if (!(GasGridDensityField?.GetValue(gas) is uint[] array) || array.Length == 0)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		int num2 = 0;
+		for (int i = 0; i < array.Length; i++)
+		{
+			uint num3 = array[i];
+			if (num3 != 0)
+			{
+				num2++;
+				num ^= ((ulong)(uint)i << 32) | num3;
+				num *= 1099511628211L;
+			}
+		}
+		if (num2 != 0)
+		{
+			return num ^ (uint)num2;
+		}
+		return 0uL;
+	}
+
+	internal static ulong ComputeAnalysisSignature(AnalysisManager? am)
+	{
+		if (am == null)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		int num2 = 0;
+		ulong num3 = 0uL;
+		ulong num4 = 0uL;
+		IEnumerable<AnalysisDetails> analysisDetailsForReading = am.AnalysisDetailsForReading;
+		if (analysisDetailsForReading != null)
+		{
+			foreach (AnalysisDetails item in analysisDetailsForReading)
+			{
+				if (item != null)
+				{
+					num2++;
+					ulong num5 = (ulong)((long)(uint)item.id * 1099511628211L) ^ ((ulong)(uint)item.timesDone << 17) ^ ((ulong)(uint)item.required << 37);
+					num3 += num5;
+					num4 ^= num5;
+				}
+			}
+		}
+		num ^= (ulong)num2;
+		num *= 1099511628211L;
+		num ^= num3;
+		num *= 1099511628211L;
+		num ^= num4;
+		return num * 1099511628211L;
+	}
+
+	internal static ulong ComputeLordsSignature(LordManager? lm)
+	{
+		List<Lord> list = lm?.lords;
+		if (list == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		Mix(ref reference, (ulong)list.Count);
+		for (int i = 0; i < list.Count; i++)
+		{
+			Lord lord = list[i];
+			if (lord == null)
+			{
+				continue;
+			}
+			Mix(ref reference, (uint)lord.loadID);
+			Mix(ref reference, (uint)(lord.faction?.loadID ?? (-1)));
+			Mix(ref reference, ComputeFnv1a64(lord.LordJob?.GetType().FullName ?? string.Empty));
+			Mix(ref reference, ComputeFnv1a64(lord.CurLordToil?.GetType().FullName ?? string.Empty));
+			Mix(ref reference, (uint)(Math.Max(0, lord.ticksInToil) / 250));
+			if (lord.ownedPawns != null)
+			{
+			Mix(ref reference, (ulong)lord.ownedPawns.Count);
+			for (int j = 0; j < lord.ownedPawns.Count; j++)
+			{
+			Pawn pawn = lord.ownedPawns[j];
+			if (pawn != null)
+			{
+			 Mix(ref reference, (uint)pawn.thingIDNumber);
+			 }
+			 }
+			}
+			if (lord.ownedBuildings != null)
+			{
+			Mix(ref reference, (ulong)lord.ownedBuildings.Count);
+			for (int k = 0; k < lord.ownedBuildings.Count; k++)
+			{
+			Building building = lord.ownedBuildings[k];
+			if (building != null)
+			{
+			 Mix(ref reference, (uint)building.thingIDNumber);
+			 }
+			 }
+				}
+				if (lord.ownedCorpses != null)
+				{
+					Mix(ref reference, (ulong)lord.ownedCorpses.Count);
+					for (int c = 0; c < lord.ownedCorpses.Count; c++)
+					{
+						Corpse corpse = lord.ownedCorpses[c];
+						if (corpse != null)
+						{
+							Mix(ref reference, (uint)corpse.thingIDNumber);
+						}
+					}
+				}
+			if (lord.extraForbiddenThings == null)
+			{
+				continue;
+			}
+			Mix(ref reference, (ulong)lord.extraForbiddenThings.Count);
+			for (int l = 0; l < lord.extraForbiddenThings.Count; l++)
+			{
+				Thing thing = lord.extraForbiddenThings[l];
+				if (thing != null)
+				{
+					Mix(ref reference, (uint)thing.thingIDNumber);
+				}
+			}
+		}
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	internal static ulong ComputePassingShipsSignature(PassingShipManager? psm)
+	{
+		List<PassingShip> list = psm?.passingShips;
+		if (list == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		Mix(ref reference, (ulong)list.Count);
+		for (int i = 0; i < list.Count; i++)
+		{
+			PassingShip passingShip = list[i];
+			if (passingShip == null)
+			{
+				continue;
+			}
+			string text = string.Empty;
+			try
+			{
+				text = passingShip.GetUniqueLoadID();
+			}
+			catch (Exception ex)
+			{
+			    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch7", ex);
+			}
+			Mix(ref reference, ComputeFnv1a64(text));
+			Mix(ref reference, (ulong)(passingShip.Departed ? 1 : 0));
+			if (!(passingShip is IThingHolder thingHolder))
+			{
+				continue;
+			}
+			ThingOwner thingOwner = null;
+			try
+			{
+				thingOwner = thingHolder.GetDirectlyHeldThings();
+			}
+			catch (Exception ex)
+			{
+			    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "HostSyncPublisher.Substates.Catch8", ex);
+			}
+			if (thingOwner == null)
+			{
+				continue;
+			}
+			Mix(ref reference, (ulong)thingOwner.Count);
+			for (int j = 0; j < thingOwner.Count; j++)
+			{
+				Thing thing = thingOwner[j];
+				if (thing != null)
+				{
+					Mix(ref reference, (uint)thing.thingIDNumber);
+					Mix(ref reference, (uint)thing.stackCount);
+				}
+			}
+		}
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	internal static ulong ComputeIdeosSignature(IdeoManager? im)
+	{
+		List<Ideo> list = im?.IdeosListForReading;
+		if (im == null || list == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		Mix(ref reference, (ulong)(im.classicMode ? 1 : 0));
+		List<StyleCategoryDef> selectedStyleCategories = im.selectedStyleCategories;
+		Mix(ref reference, (ulong)(selectedStyleCategories?.Count ?? 0));
+		if (selectedStyleCategories != null)
+		{
+			for (int i = 0; i < selectedStyleCategories.Count; i++)
+			{
+				Mix(ref reference, ComputeFnv1a64(selectedStyleCategories[i]?.defName ?? string.Empty));
+			}
+		}
+		Mix(ref reference, (ulong)list.Count);
+		for (int j = 0; j < list.Count; j++)
+		{
+			Ideo ideo = list[j];
+			if (ideo == null)
+			{
+				continue;
+			}
+			Mix(ref reference, (uint)ideo.id);
+			Mix(ref reference, ComputeFnv1a64(ideo.name ?? string.Empty));
+			Mix(ref reference, ComputeFnv1a64(ideo.description ?? string.Empty));
+			Mix(ref reference, ComputeFnv1a64(ideo.iconDef?.defName ?? string.Empty));
+			Mix(ref reference, ComputeFnv1a64(ideo.colorDef?.defName ?? string.Empty));
+			Mix(ref reference, (ulong)(ideo.Fluid ? 1 : 0));
+			if (ideo.development != null)
+			{
+				Mix(ref reference, (uint)ideo.development.points);
+				Mix(ref reference, (uint)ideo.development.reformCount);
+				Mix(ref reference, (uint)ideo.development.lastTickRaidingApproved);
+			}
+			if (ideo.memes != null)
+			{
+				Mix(ref reference, (ulong)ideo.memes.Count);
+				for (int k = 0; k < ideo.memes.Count; k++)
+				{
+					Mix(ref reference, ComputeFnv1a64(ideo.memes[k]?.defName ?? string.Empty));
+				}
+			}
+			if (ideo.thingStyleCategories != null)
+			{
+				Mix(ref reference, (ulong)ideo.thingStyleCategories.Count);
+				for (int l = 0; l < ideo.thingStyleCategories.Count; l++)
+				{
+					ThingStyleCategoryWithPriority thingStyleCategoryWithPriority = ideo.thingStyleCategories[l];
+					if (thingStyleCategoryWithPriority != null)
+					{
+						Mix(ref reference, ComputeFnv1a64(thingStyleCategoryWithPriority.category?.defName ?? string.Empty));
+						Mix(ref reference, (uint)thingStyleCategoryWithPriority.priority);
+					}
+				}
+			}
+			if (ideo.style != null && IdeoStyleForThingDefField?.GetValue(ideo.style) is Dictionary<ThingDef, StyleCategoryPair> dictionary)
+			{
+				Mix(ref reference, (ulong)dictionary.Count);
+				ulong num = 0uL;
+				foreach (KeyValuePair<ThingDef, StyleCategoryPair> item in dictionary)
+				{
+					ulong num2 = ComputeFnv1a64(item.Key?.defName ?? string.Empty);
+					num2 = (num2 ^ ComputeFnv1a64(item.Value?.category?.defName ?? string.Empty)) * 1099511628211L;
+					num2 = (num2 ^ ComputeFnv1a64(item.Value?.styleDef?.defName ?? string.Empty)) * 1099511628211L;
+					num ^= num2;
+				}
+				Mix(ref reference, num);
+			}
+			List<Precept> preceptsListForReading = ideo.PreceptsListForReading;
+			if (preceptsListForReading == null)
+			{
+				continue;
+			}
+			Mix(ref reference, (ulong)preceptsListForReading.Count);
+			for (int m = 0; m < preceptsListForReading.Count; m++)
+			{
+				Precept precept = preceptsListForReading[m];
+				if (precept == null)
+				{
+					continue;
+				}
+				Mix(ref reference, (uint)precept.Id);
+				Mix(ref reference, ComputeFnv1a64(precept.def?.defName ?? string.Empty));
+				if (precept is Precept_Ritual precept_Ritual)
+				{
+					Mix(ref reference, (uint)precept_Ritual.lastFinishedTick);
+					List<RitualObligation> activeObligations = precept_Ritual.activeObligations;
+					Mix(ref reference, (ulong)(activeObligations?.Count ?? 0));
+					if (activeObligations != null)
+					{
+						for (int n = 0; n < activeObligations.Count; n++)
+						{
+							RitualObligation ritualObligation = activeObligations[n];
+							if (ritualObligation != null)
+							{
+								Mix(ref reference, (uint)ritualObligation.ID);
+								if (ritualObligation.targetA.HasThing && ritualObligation.targetA.Thing != null)
+								{
+									Mix(ref reference, (uint)ritualObligation.targetA.Thing.thingIDNumber);
+								}
+							}
+						}
+					}
+					Mix(ref reference, (ulong)(precept_Ritual.completedObligations?.Count ?? 0));
+				}
+				else
+				{
+					if (!(precept is Precept_Role precept_Role))
+					{
+						continue;
+					}
+					foreach (Pawn item2 in precept_Role.ChosenPawns())
+					{
+						if (item2 != null)
+						{
+							Mix(ref reference, (uint)item2.thingIDNumber);
+						}
+					}
+				}
+			}
+		}
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	internal static ulong ComputeResearchSignature(ResearchManager? rm)
+	{
+		if (rm == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		ResearchProjectDef researchProjectDef = ResearchCurrentProjField?.GetValue(rm) as ResearchProjectDef;
+		Mix(ref reference, (uint)((researchProjectDef != null) ? ComputeFnv1a64(researchProjectDef.defName ?? string.Empty) : 0u));
+		Mix(ref reference, (ulong)(rm.gravEngineInspected ? 1 : 0));
+		if (ResearchProgressField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary)
+		{
+			Mix(ref reference, (ulong)dictionary.Count);
+			ulong num = 0uL;
+			ulong num2 = 0uL;
+			foreach (KeyValuePair<ResearchProjectDef, float> item in dictionary)
+			{
+				if (item.Key != null)
+				{
+					ulong num3 = ComputeFnv1a64(item.Key.defName ?? string.Empty) ^ (ulong)((long)(uint)BitConverter.SingleToInt32Bits(item.Value) * 2654435761L);
+					num ^= num3;
+					num2 += num3;
+				}
+			}
+			Mix(ref reference, num);
+			Mix(ref reference, num2);
+		}
+		if (ResearchTechprintsField?.GetValue(rm) is Dictionary<ResearchProjectDef, int> dictionary2)
+		{
+			Mix(ref reference, (ulong)dictionary2.Count);
+			ulong num4 = 0uL;
+			ulong num5 = 0uL;
+			foreach (KeyValuePair<ResearchProjectDef, int> item2 in dictionary2)
+			{
+				if (item2.Key != null)
+				{
+					ulong num6 = ComputeFnv1a64(item2.Key.defName ?? string.Empty) ^ (ulong)((long)(uint)item2.Value * 2246822519L);
+					num4 ^= num6;
+					num5 += num6;
+				}
+			}
+			Mix(ref reference, num4);
+			Mix(ref reference, num5);
+		}
+		if (ResearchAnomalyKnowledgeField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary3)
+		{
+			Mix(ref reference, (ulong)dictionary3.Count);
+			ulong num7 = 0uL;
+			foreach (KeyValuePair<ResearchProjectDef, float> item3 in dictionary3)
+			{
+				if (item3.Key != null)
+				{
+					num7 ^= ComputeFnv1a64(item3.Key.defName ?? string.Empty) ^ (ulong)((long)(uint)BitConverter.SingleToInt32Bits(item3.Value) * 3266489917L);
+				}
+			}
+			Mix(ref reference, num7);
+		}
+		MixResearchAnomalyProjectsAndTabs(rm, ref reference);
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	internal static ulong ComputeResearchStructuralSignature(ResearchManager? rm)
+	{
+		if (rm == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		Mix(ref reference, (ulong)(rm.gravEngineInspected ? 1 : 0));
+		if (ResearchProgressField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary)
+		{
+			ulong num = 0uL;
+			ulong num2 = 0uL;
+			foreach (KeyValuePair<ResearchProjectDef, float> item in dictionary)
+			{
+				ResearchProjectDef key = item.Key;
+				if (key != null && key.baseCost > 0f && item.Value >= key.baseCost)
+				{
+					num++;
+					num2 ^= ComputeFnv1a64(key.defName ?? string.Empty);
+				}
+			}
+			Mix(ref reference, num);
+			Mix(ref reference, num2);
+		}
+		if (ResearchTechprintsField?.GetValue(rm) is Dictionary<ResearchProjectDef, int> dictionary2)
+		{
+			Mix(ref reference, (ulong)dictionary2.Count);
+			ulong num3 = 0uL;
+			ulong num4 = 0uL;
+			foreach (KeyValuePair<ResearchProjectDef, int> item2 in dictionary2)
+			{
+				if (item2.Key != null)
+				{
+					ulong num5 = ComputeFnv1a64(item2.Key.defName ?? string.Empty) ^ (ulong)((long)(uint)item2.Value * 2246822519L);
+					num3 ^= num5;
+					num4 += num5;
+				}
+			}
+			Mix(ref reference, num3);
+			Mix(ref reference, num4);
+		}
+		if (ResearchAnomalyKnowledgeField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary3)
+		{
+			Mix(ref reference, (ulong)dictionary3.Count);
+			ulong num6 = 0uL;
+			foreach (KeyValuePair<ResearchProjectDef, float> item3 in dictionary3)
+			{
+				if (item3.Key != null)
+				{
+					num6 ^= ComputeFnv1a64(item3.Key.defName ?? string.Empty) ^ (ulong)((long)(uint)BitConverter.SingleToInt32Bits(item3.Value) * 3266489917L);
+				}
+			}
+			Mix(ref reference, num6);
+		}
+		MixResearchAnomalyProjectsAndTabs(rm, ref reference);
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	private static void MixResearchAnomalyProjectsAndTabs(ResearchManager rm, ref ulong hash)
+	{
+		if (ResearchCurrentAnomalyKnowledgeProjectsField?.GetValue(rm) is List<ResearchManager.KnowledgeCategoryProject> list)
+		{
+			hash ^= (ulong)list.Count;
+			hash *= 1099511628211uL;
+			for (int i = 0; i < list.Count; i++)
+			{
+				ResearchManager.KnowledgeCategoryProject knowledgeCategoryProject = list[i];
+				if (knowledgeCategoryProject != null)
+				{
+					hash ^= ((knowledgeCategoryProject.category != null) ? ComputeFnv1a64(knowledgeCategoryProject.category.defName ?? string.Empty) : 0);
+					hash *= 1099511628211uL;
+					hash ^= ((knowledgeCategoryProject.project != null) ? ComputeFnv1a64(knowledgeCategoryProject.project.defName ?? string.Empty) : 0);
+					hash *= 1099511628211uL;
+				}
+			}
+		}
+		if (!(ResearchTabInfoVisibilityField?.GetValue(rm) is DefMap<ResearchTabDef, bool> defMap))
+		{
+			return;
+		}
+		ulong num = 0uL;
+		ulong num2 = 0uL;
+		foreach (KeyValuePair<ResearchTabDef, bool> item in defMap)
+		{
+			if (item.Key != null)
+			{
+				ulong num3 = ComputeFnv1a64(item.Key.defName ?? string.Empty) ^ (ulong)(item.Value ? (-7046029254386353131L) : 0);
+				num ^= num3;
+				num2 += num3;
+			}
+		}
+		hash ^= num;
+		hash *= 1099511628211uL;
+		hash ^= num2;
+		hash *= 1099511628211uL;
+	}
+
+	internal static bool TryBuildResearchDeltaPayload(ResearchManager? rm, string? prevCurProjDefName, IReadOnlyDictionary<string, int> prevProgressBits, out string payload, out bool hasChange)
+	{
+		payload = string.Empty;
+		hasChange = false;
+		if (rm == null)
+		{
+			return false;
+		}
+		string text = (ResearchCurrentProjField?.GetValue(rm) as ResearchProjectDef)?.defName ?? string.Empty;
+		bool flag = !string.Equals(text, prevCurProjDefName ?? string.Empty, StringComparison.Ordinal);
+		StringBuilder stringBuilder = new StringBuilder(128);
+		stringBuilder.Append("RESDELTA:");
+		stringBuilder.Append(text);
+		int num = 0;
+		if (ResearchProgressField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary)
+		{
+			foreach (KeyValuePair<ResearchProjectDef, float> item in dictionary)
+			{
+				string text2 = item.Key?.defName;
+				if (!string.IsNullOrEmpty(text2))
+				{
+					int num2 = BitConverter.SingleToInt32Bits(item.Value);
+					if (!prevProgressBits.TryGetValue(text2, out var value) || value != num2)
+					{
+						stringBuilder.Append('\n');
+						stringBuilder.Append(text2);
+						stringBuilder.Append('=');
+						stringBuilder.Append(num2.ToString(CultureInfo.InvariantCulture));
+						num++;
+					}
+				}
+			}
+			if (prevProgressBits.Count > dictionary.Count)
+			{
+				return false;
+			}
+		}
+		hasChange = flag || num > 0;
+		if (hasChange)
+		{
+			payload = stringBuilder.ToString();
+		}
+		return true;
+	}
+
+	private void SnapshotResearchBaseline(ResearchManager rm, ulong structSig, long nowMs)
+	{
+		_lastResearchStructuralSig = structSig;
+		_lastResearchCurProjDefName = (ResearchCurrentProjField?.GetValue(rm) as ResearchProjectDef)?.defName ?? string.Empty;
+		_lastResearchProgressBits.Clear();
+		if (ResearchProgressField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary)
+		{
+			foreach (KeyValuePair<ResearchProjectDef, float> item in dictionary)
+			{
+				string text = item.Key?.defName;
+				if (!string.IsNullOrEmpty(text))
+				{
+					_lastResearchProgressBits[text] = BitConverter.SingleToInt32Bits(item.Value);
+				}
+			}
+		}
+		_hasResearchBaseline = true;
+		_lastFullResearchSyncMs = nowMs;
+	}
+
+	internal static ulong ComputeWorldPawnsSignature(WorldPawns? wp)
+	{
+		List<Pawn> list = wp?.AllPawnsAliveOrDead;
+		if (list == null)
+		{
+			return 0uL;
+		}
+		ulong num = 0uL;
+		ulong num2 = 0uL;
+		ulong num3 = 0uL;
+		for (int i = 0; i < list.Count; i++)
+		{
+			Pawn pawn = list[i];
+			if (pawn != null)
+			{
+				num++;
+				ulong num4 = (ulong)(uint)pawn.thingIDNumber * 2654435761uL;
+				num2 ^= num4;
+				num3 += num4;
+			}
+		}
+		return (((((0xCBF29CE484222325uL ^ num) * 1099511628211L) ^ num2) * 1099511628211L) ^ num3) * 1099511628211L;
+	}
+
+	internal static ulong ComputeWorldObjectsStructureSignature(WorldObjectsHolder? wo)
+	{
+		List<WorldObject> list = wo?.AllWorldObjects;
+		if (list == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		Mix(ref reference, (ulong)list.Count);
+		for (int i = 0; i < list.Count; i++)
+		{
+			WorldObject worldObject = list[i];
+			if (worldObject == null)
+			{
+				continue;
+			}
+			Mix(ref reference, (uint)worldObject.ID);
+			Mix(ref reference, ComputeFnv1a64(worldObject.def?.defName ?? string.Empty));
+			Mix(ref reference, (uint)(worldObject.Faction?.loadID ?? (-1)));
+			if (!(worldObject is Caravan { pawns: not null, PawnsListForReading: var pawnsListForReading }))
+			{
+				continue;
+			}
+			Mix(ref reference, (ulong)pawnsListForReading.Count);
+			for (int j = 0; j < pawnsListForReading.Count; j++)
+			{
+				Pawn pawn = pawnsListForReading[j];
+				if (pawn != null)
+				{
+					Mix(ref reference, (uint)pawn.thingIDNumber);
+				}
+			}
+		}
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	internal static ulong ComputeWorldObjectsMovementSignature(WorldObjectsHolder? wo)
+	{
+		List<WorldObject> list = wo?.AllWorldObjects;
+		if (list == null)
+		{
+			return 0uL;
+		}
+		ulong reference = 14695981039346656037uL;
+		for (int i = 0; i < list.Count; i++)
+		{
+			WorldObject worldObject = list[i];
+			if (worldObject == null)
+			{
+				continue;
+			}
+			Mix(ref reference, (uint)worldObject.ID);
+			Mix(ref reference, worldObject.Tile.Valid ? ((uint)worldObject.Tile.tileId) : uint.MaxValue);
+			bool flag = IsWorldObjectMoving(worldObject);
+			Mix(ref reference, (ulong)(flag ? 1 : 0));
+			object patherObj;
+			CustomWorldPatherMeta meta;
+			float pct;
+			if (worldObject is Caravan { pather: not null } caravan)
+			{
+				object obj = CaravanPatherPausedField?.GetValue(caravan.pather);
+				Mix(ref reference, (ulong)(int)((obj is bool && (bool)obj) ? 1u : 0u));
+				if (CaravanPatherDestTileField?.GetValue(caravan.pather) is PlanetTile planetTile)
+				{
+					Mix(ref reference, planetTile.Valid ? ((uint)planetTile.tileId) : uint.MaxValue);
+				}
+				if (CaravanPatherNextTileField?.GetValue(caravan.pather) is PlanetTile planetTile2)
+				{
+					Mix(ref reference, planetTile2.Valid ? ((uint)planetTile2.tileId) : uint.MaxValue);
+				}
+				if (CaravanPatherCostLeftField?.GetValue(caravan.pather) is float value)
+				{
+					Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(value));
+				}
+				if (CaravanPatherCostTotalField?.GetValue(caravan.pather) is float value2)
+				{
+					Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(value2));
+				}
+				if (caravan.tweener != null)
+				{
+					Vector3 tweenedPos = caravan.tweener.TweenedPos;
+					Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(tweenedPos.x));
+					Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(tweenedPos.y));
+					Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(tweenedPos.z));
+				}
+			}
+			else if (TryGetCustomWorldPather(worldObject, out patherObj, out meta) && patherObj != null && meta != null)
+			{
+				if (meta.PausedField?.GetValue(patherObj) is bool flag2)
+				{
+					Mix(ref reference, (ulong)(flag2 ? 1 : 0));
+				}
+				if (TryReadTileField(patherObj, meta.DestTileField, out (int, int) tile))
+				{
+					Mix(ref reference, (uint)tile.Item1);
+				}
+				if (TryReadTileField(patherObj, meta.NextTileField, out (int, int) tile2))
+				{
+					Mix(ref reference, (uint)tile2.Item1);
+				}
+				if (TryReadFloatField(patherObj, meta.CostLeftField, out var value3))
+				{
+					Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(value3));
+				}
+				if (TryReadFloatField(patherObj, meta.CostTotalField, out var value4))
+				{
+					Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(value4));
+				}
+			}
+			else if (TryReadWorldObjectTraveledPct(worldObject, out pct))
+			{
+				Mix(ref reference, (uint)BitConverter.SingleToInt32Bits(pct));
+			}
+		}
+		return reference;
+		static void Mix(ref ulong reference2, ulong v)
+		{
+			reference2 ^= v;
+			reference2 *= 1099511628211uL;
+		}
+	}
+
+	private static bool TryReadWorldObjectTraveledPct(WorldObject wo, out float pct)
+	{
+		pct = 0f;
+		if (wo is TravellingTransporters && TransporterTraveledPctField?.GetValue(wo) is float num)
+		{
+			pct = num;
+			return true;
+		}
+		Type type = wo.GetType();
+		if (type.Assembly != typeof(WorldObject).Assembly)
+		{
+			if (!CustomWorldTraveledPctCache.TryGetValue(type, out FieldInfo value))
+			{
+				value = ResolveCustomTraveledPctField(type);
+				CustomWorldTraveledPctCache[type] = value;
+			}
+			if (value != null && value.GetValue(wo) is float num2)
+			{
+				pct = num2;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static (int TileId, int LayerId) ExtractPlanetTile(PlanetTile pt)
+	{
+		if (!pt.Valid)
+		{
+			return (TileId: -1, LayerId: 0);
+		}
+		int item = ((Find.World?.grid != null) ? (pt.Layer?.LayerID ?? 0) : 0);
+		return (TileId: pt.tileId, LayerId: item);
+	}
+
+	internal static bool TryBuildWorldObjectMovePayload(WorldObjectsHolder? wo, out string payload, bool caravansOnly = false)
+	{
+		payload = string.Empty;
+		List<WorldObject> list = wo?.AllWorldObjects;
+		if (list == null)
+		{
+			return false;
+		}
+		StringBuilder stringBuilder = new StringBuilder(160);
+		stringBuilder.Append("WORLDMOVE:");
+		int num = 0;
+		for (int i = 0; i < list.Count; i++)
+		{
+			WorldObject worldObject = list[i];
+			if (worldObject == null)
+			{
+				continue;
+			}
+			bool flag = worldObject is Caravan caravan && caravan.pather != null;
+			if (caravansOnly && !flag)
+			{
+				continue;
+			}
+			bool flag2 = worldObject is TravellingTransporters;
+			object patherObj = null;
+			CustomWorldPatherMeta meta = null;
+			bool flag3 = !flag && TryGetCustomWorldPather(worldObject, out patherObj, out meta) && patherObj != null && meta != null;
+			int num2;
+			if (!flag || !(worldObject is Caravan { pather: not null } caravan2))
+			{
+				num2 = (IsWorldObjectMoving(worldObject) ? 1 : 0);
+			}
+			else
+			{
+				object obj = CaravanPatherMovingField?.GetValue(caravan2.pather);
+				num2 = ((obj is bool && (bool)obj) ? 1 : 0);
+			}
+			bool flag4 = (byte)num2 != 0;
+			if (flag4 && !flag && !flag2 && !flag3 && !TryReadWorldObjectTraveledPct(worldObject, out var _))
+			{
+				return false;
+			}
+			if (!flag4 && !flag && !flag2 && !flag3)
+			{
+				continue;
+			}
+			(int TileId, int LayerId) tuple = ExtractPlanetTile(worldObject.Tile);
+			int item = tuple.TileId;
+			int item2 = tuple.LayerId;
+			int num3 = -1;
+			int num4 = 0;
+			int num5 = -1;
+			int num6 = 0;
+			int num7 = 0;
+			int num8 = 0;
+			int num9 = BitConverter.SingleToInt32Bits(float.NaN);
+			float pct2;
+			if (flag && worldObject is Caravan { pather: not null } caravan3)
+			{
+				if (CaravanPatherDestTileField?.GetValue(caravan3.pather) is PlanetTile pt)
+				{
+					(num3, num4) = ExtractPlanetTile(pt);
+				}
+				if (CaravanPatherNextTileField?.GetValue(caravan3.pather) is PlanetTile pt2)
+				{
+					(num5, num6) = ExtractPlanetTile(pt2);
+				}
+				if (CaravanPatherCostLeftField?.GetValue(caravan3.pather) is float value)
+				{
+					num7 = BitConverter.SingleToInt32Bits(value);
+				}
+				if (CaravanPatherCostTotalField?.GetValue(caravan3.pather) is float value2)
+				{
+					num8 = BitConverter.SingleToInt32Bits(value2);
+				}
+			}
+			else if (flag3 && patherObj != null && meta != null)
+			{
+				if (TryReadTileField(patherObj, meta.DestTileField, out (int, int) tile))
+				{
+					(num3, num4) = tile;
+				}
+				if (TryReadTileField(patherObj, meta.NextTileField, out (int, int) tile2))
+				{
+					(num5, num6) = tile2;
+				}
+				if (TryReadFloatField(patherObj, meta.CostLeftField, out var value3))
+				{
+					num7 = BitConverter.SingleToInt32Bits(value3);
+				}
+				if (TryReadFloatField(patherObj, meta.CostTotalField, out var value4))
+				{
+					num8 = BitConverter.SingleToInt32Bits(value4);
+				}
+			}
+			else if (TryReadWorldObjectTraveledPct(worldObject, out pct2))
+			{
+				num9 = BitConverter.SingleToInt32Bits(pct2);
+			}
+			stringBuilder.Append('\n');
+			StringBuilder stringBuilder2 = stringBuilder.Append(worldObject.ID.ToString(CultureInfo.InvariantCulture)).Append('|').Append(item.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(item2.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(flag4 ? '1' : '0')
+				.Append('|')
+				.Append(num3.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(num4.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(num5.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(num6.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(num7.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(num8.ToString(CultureInfo.InvariantCulture))
+				.Append('|')
+				.Append(num9.ToString(CultureInfo.InvariantCulture))
+				.Append('|');
+			int num10;
+			if (flag4 && worldObject is Caravan caravan4)
+			{
+				object obj2 = CaravanPatherPausedField?.GetValue(caravan4.pather);
+				if (obj2 is bool && (bool)obj2)
+				{
+					num10 = 49;
+					goto IL_04c5;
+				}
+			}
+			else if (flag4 && flag3 && patherObj != null)
+			{
+				object obj3 = meta?.PausedField?.GetValue(patherObj);
+				if (obj3 is bool && (bool)obj3)
+				{
+					num10 = 49;
+					goto IL_04c5;
+				}
+			}
+			num10 = 48;
+			goto IL_04c5;
+			IL_04c5:
+			stringBuilder2.Append((char)num10);
+			if (flag && worldObject is Caravan { tweener: { TweenedPos: var tweenedPos } } && float.IsFinite(tweenedPos.x) && float.IsFinite(tweenedPos.y) && float.IsFinite(tweenedPos.z))
+			{
+				stringBuilder.Append('|').Append(BitConverter.SingleToInt32Bits(tweenedPos.x).ToString(CultureInfo.InvariantCulture)).Append('|')
+					.Append(BitConverter.SingleToInt32Bits(tweenedPos.y).ToString(CultureInfo.InvariantCulture))
+					.Append('|')
+					.Append(BitConverter.SingleToInt32Bits(tweenedPos.z).ToString(CultureInfo.InvariantCulture));
+			}
+			num++;
+		}
+		if (num == 0)
+		{
+			return false;
+		}
+		payload = stringBuilder.ToString();
+		return true;
+	}
+
+	private static ulong ComputeWorldObjectsSignature(WorldObjectsHolder wo)
+	{
+		return ComputeWorldObjectsStructureSignature(wo);
+	}
+
+	private static ulong ComputeZonesSignature(ZoneManager zm)
+	{
+		List<Zone> allZones = zm.AllZones;
+		if (allZones == null)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		num ^= (ulong)allZones.Count;
+		num *= 1099511628211L;
+		for (int i = 0; i < allZones.Count; i++)
+		{
+			Zone zone = allZones[i];
+			if (zone != null)
+			{
+				num ^= (uint)zone.ID;
+				num *= 1099511628211L;
+				num ^= (uint)zone.CellCount;
+				num *= 1099511628211L;
+				ulong num2 = num;
+				object obj = ZoneHiddenField?.GetValue(zone);
+				num = num2 ^ (ulong)((obj is bool && (bool)obj) ? 1 : 0);
+				num *= 1099511628211L;
+				if (!string.IsNullOrEmpty(zone.label))
+				{
+					num ^= ComputeFnv1a64(zone.label);
+					num *= 1099511628211L;
+				}
+				if (zone is IPlantToGrowSettable plantToGrowSettable)
+				{
+					string text = plantToGrowSettable.GetPlantDefToGrow()?.defName ?? string.Empty;
+					num ^= ComputeFnv1a64(text);
+					num *= 1099511628211L;
+				}
+				if (zone is Zone_Growing zone_Growing)
+				{
+					num ^= (uint)((zone_Growing.allowSow ? 1 : 0) | (zone_Growing.allowCut ? 2 : 0));
+					num *= 1099511628211L;
+				}
+				if (zone is Zone_Fishing zone_Fishing)
+				{
+					num ^= (uint)zone_Fishing.repeatMode;
+					num *= 1099511628211L;
+					num ^= (uint)zone_Fishing.repeatCount;
+					num *= 1099511628211L;
+					num ^= (uint)zone_Fishing.targetCount;
+					num *= 1099511628211L;
+					num ^= (uint)BitConverter.SingleToInt32Bits(zone_Fishing.targetPopulationPct);
+					num *= 1099511628211L;
+					num ^= (uint)((zone_Fishing.pauseWhenSatisfied ? 1 : 0) | (zone_Fishing.Allowed ? 2 : 0));
+					num *= 1099511628211L;
+					num ^= (uint)zone_Fishing.unpauseAtCount;
+					num *= 1099511628211L;
+				}
+			}
+		}
+		return num;
+	}
+
+	internal static ulong ComputePlansSignature(PlanManager? pm)
+	{
+		List<Plan> list = pm?.AllPlans;
+		if (list == null)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		num ^= (ulong)list.Count;
+		num *= 1099511628211L;
+		for (int i = 0; i < list.Count; i++)
+		{
+			Plan plan = list[i];
+			if (plan == null)
+			{
+				continue;
+			}
+			num ^= ComputeFnv1a64(plan.GetUniqueLoadID());
+			num *= 1099511628211L;
+			if (!string.IsNullOrEmpty(plan.label))
+			{
+				num ^= ComputeFnv1a64(plan.label);
+				num *= 1099511628211L;
+			}
+			num ^= (ulong)(plan.Hidden ? 1 : 0);
+			num *= 1099511628211L;
+			string text = plan.Color?.defName;
+			if (text != null && text.Length > 0)
+			{
+				num ^= ComputeFnv1a64(text);
+				num *= 1099511628211L;
+			}
+			num ^= (uint)plan.CellCount;
+			num *= 1099511628211L;
+			ulong num2 = 0uL;
+			ulong num3 = 0uL;
+			foreach (IntVec3 item in plan)
+			{
+				ulong num4 = (ulong)(((long)(uint)item.x * 2654435761L) ^ ((long)(uint)item.z * 2246822519L));
+				num2 ^= num4;
+				num3 += num4;
+			}
+			num ^= num2;
+			num *= 1099511628211L;
+			num ^= num3;
+			num *= 1099511628211L;
+		}
+		return num;
+	}
+
+	internal static ulong ComputeStorageGroupsSignature(StorageGroupManager? sgm)
+	{
+		List<StorageGroup> list = sgm?.StorageGroupsForReading;
+		if (list == null)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		num ^= (ulong)list.Count;
+		num *= 1099511628211L;
+		for (int i = 0; i < list.Count; i++)
+		{
+			StorageGroup storageGroup = list[i];
+			if (storageGroup == null)
+			{
+				continue;
+			}
+			num ^= (uint)storageGroup.loadID;
+			num *= 1099511628211L;
+			num ^= (uint)storageGroup.MemberCount;
+			num *= 1099511628211L;
+			if (!string.IsNullOrEmpty(storageGroup.RenamableLabel))
+			{
+				num ^= ComputeFnv1a64(storageGroup.RenamableLabel);
+				num *= 1099511628211L;
+			}
+			StorageSettings storeSettings = storageGroup.GetStoreSettings();
+			if (storeSettings != null)
+			{
+				num ^= (ulong)storeSettings.Priority;
+				num *= 1099511628211L;
+				num ^= (uint)(storeSettings.filter?.AllowedDefCount ?? 0);
+				num *= 1099511628211L;
+			}
+			if (storageGroup.members != null)
+			{
+				for (int j = 0; j < storageGroup.members.Count; j++)
+				{
+					int num2 = (storageGroup.members[j] as Thing)?.thingIDNumber ?? (-1);
+					num ^= (uint)num2;
+					num *= 1099511628211L;
+				}
+			}
+		}
+		return num;
+	}
+
+	internal static ulong ComputeAreasSignature(AreaManager am)
+	{
+		List<Area> allAreas = am.AllAreas;
+		if (allAreas == null)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		num ^= (ulong)allAreas.Count;
+		num *= 1099511628211L;
+		for (int i = 0; i < allAreas.Count; i++)
+		{
+			Area area = allAreas[i];
+			if (area != null)
+			{
+				num ^= (uint)area.ID;
+				num *= 1099511628211L;
+				num ^= (uint)area.TrueCount;
+				num *= 1099511628211L;
+				num ^= ComputeFnv1a64(area.Label ?? string.Empty);
+				num *= 1099511628211L;
+				Color32 c = area.Color;
+				uint colorBits = (uint)c.r | ((uint)c.g << 8) | ((uint)c.b << 16) | ((uint)c.a << 24);
+				num ^= colorBits;
+				num *= 1099511628211L;
+				if (area.TrueCount > 0)
+				{
+					BoolGrid? inner = AreaInnerGridField?.GetValue(area) as BoolGrid;
+					if (inner != null && BoolGridArrField?.GetValue(inner) is bool[] arr)
+					{
+						ReadOnlySpan<byte> bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(arr.AsSpan());
+						ReadOnlySpan<ulong> chunks = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(bytes);
+						for (int k = 0; k < chunks.Length; k++)
+						{
+							num ^= chunks[k];
+							num *= 1099511628211L;
+						}
+						for (int t = chunks.Length * 8; t < bytes.Length; t++)
+						{
+							num ^= bytes[t];
+							num *= 1099511628211L;
+						}
+					}
+					else if (area.ActiveCells is { } activeCells)
+					{
+						foreach (IntVec3 cell in activeCells)
+						{
+							ulong ch = ((ulong)(uint)cell.x * 73856093uL) ^ ((ulong)(uint)cell.z * 83492791uL) ^ ((ulong)(uint)cell.y * 19349663uL);
+							num ^= ch * 0x9E3779B97F4A7C15uL;
+							num = (num << 13) | (num >> 51);
+							num *= 1099511628211L;
+						}
+					}
+				}
+			}
+		}
+		return num;
+	}
+
+	internal static ulong ComputeWeatherSignature(WeatherManager wm)
+	{
+		ulong num = (((0xCBF29CE484222325uL ^ ((wm.curWeather != null) ? ComputeFnv1a64(wm.curWeather.defName ?? string.Empty) : 0)) * 1099511628211L) ^ ((wm.lastWeather != null) ? ComputeFnv1a64(wm.lastWeather.defName ?? string.Empty) : 0)) * 1099511628211L;
+		int num2 = ((wm.curWeatherAge >= 0) ? Math.Min(wm.curWeatherAge / 500, 8) : 0);
+		return (num ^ (ulong)num2) * 1099511628211L;
+	}
+
+	internal static ulong ComputeConditionsSignature(GameConditionManager gcm)
+	{
+		List<GameCondition> activeConditions = gcm.ActiveConditions;
+		if (activeConditions == null)
+		{
+			return 0uL;
+		}
+		ulong num = 14695981039346656037uL;
+		if (gcm.ownerMap != null)
+		{
+			float num2 = 1f;
+			object obj = GameConditionMapBrightnessTrackerField?.GetValue(gcm);
+			if (obj != null && MapBrightnessCurBrightnessProp?.GetValue(obj) is float num3)
+			{
+				num2 = num3;
+			}
+			num ^= (uint)Mathf.RoundToInt(num2 * 20f);
+			num *= 1099511628211L;
+		}
+		num ^= (ulong)activeConditions.Count;
+		num *= 1099511628211L;
+		for (int i = 0; i < activeConditions.Count; i++)
+		{
+			GameCondition gameCondition = activeConditions[i];
+			if (gameCondition != null)
+			{
+				num ^= ((gameCondition.def != null) ? ComputeFnv1a64(gameCondition.def.defName ?? string.Empty) : 0);
+				num *= 1099511628211L;
+				num ^= (ulong)(gameCondition.Permanent ? 1 : 0);
+				num *= 1099511628211L;
+				num ^= (uint)gameCondition.uniqueID;
+				num *= 1099511628211L;
+				num ^= (uint)gameCondition.startTick;
+				num *= 1099511628211L;
+				num ^= (uint)gameCondition.Duration;
+				num *= 1099511628211L;
+			}
+		}
+		return num;
+	}
+
+	internal static bool IsPassiveModHudWindow(Window? win)
+	{
+		if (win == null)
+		{
+			return false;
+		}
+		if (win.layer != WindowLayer.GameUI)
+		{
+			return false;
+		}
+		if (win.forcePause || win.absorbInputAroundWindow || win.closeOnAccept || win.closeOnCancel || win.draggable || win.doCloseX || win.resizeable)
+		{
+			return false;
+		}
+		if (win is MainTabWindow || win is FloatMenu || win is Dialog_NodeTree || win is ImmediateWindow || win is Page)
+		{
+			return false;
+		}
+		Type type = win.GetType();
+		if (!ThingScribeSerializer.IsNonCoreModType(type) || type.Assembly == typeof(HostSyncPublisher).Assembly)
+		{
+			return false;
+		}
+		string text = type.FullName ?? type.Name;
+		if (text.IndexOf("MiniMap", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("Analyzer", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("Toolbar", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("Sidebar", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("ExpandBar", StringComparison.OrdinalIgnoreCase) >= 0)
+		{
+			return false;
+		}
+		if (!ParameterlessWindowCtorCache.TryGetValue(type, out var value))
+		{
+			value = type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) != null;
+			ParameterlessWindowCtorCache[type] = value;
+		}
+		return value;
+	}
+
+	internal static string CollectActivePassiveModHudPayload(IList<Window>? windows)
+	{
+		if (windows == null || windows.Count == 0)
+		{
+			return string.Empty;
+		}
+		List<string> list = null;
+		for (int i = 0; i < windows.Count; i++)
+		{
+			Window window = windows[i];
+			if (!IsPassiveModHudWindow(window))
+			{
+				continue;
+			}
+			string fullName = window.GetType().FullName;
+			if (!string.IsNullOrEmpty(fullName))
+			{
+				if (list == null)
+				{
+					list = new List<string>(2);
+				}
+				if (!list.Contains(fullName))
+				{
+					list.Add(fullName);
+				}
+			}
+		}
+		if (list == null || list.Count == 0)
+		{
+			return string.Empty;
+		}
+		if (list.Count > 1)
+		{
+			list.Sort(StringComparer.Ordinal);
+		}
+		return string.Join("\n", list);
+	}
+
+	private void CheckStatefulModComponents(long nowMs, bool force)
+	{
+		if (!force && nowMs - _lastModComponentsPulseMs < 1500)
+		{
+			return;
+		}
+		_lastModComponentsPulseMs = nowMs;
+		if (HasAnyStatefulModGlobalComponent() || !string.IsNullOrEmpty(_latestPolledPassiveModHuds) || !string.IsNullOrEmpty(_lastPublishedPassiveModHuds))
+		{
+			_pendingMapSubstates.Add((-1, MapSubstateKind.ModComponents));
+		}
+		List<Map> list = Current.Game?.Maps;
+		if (list == null)
+		{
+			return;
+		}
+		for (int i = 0; i < list.Count; i++)
+		{
+			Map map = list[i];
+			if (map != null && HasAnyStatefulModMapComponent(map))
+			{
+				_pendingMapSubstates.Add((map.uniqueID, MapSubstateKind.ModComponents));
+			}
+		}
+	}
+
+	internal static bool IsStatefulModComponentType(Type? compType, Type baseType)
+	{
+		if (compType == null || !ThingScribeSerializer.IsSyncableComponentType(compType))
+		{
+			return false;
+		}
+		if (StatefulModCompTypeCache.TryGetValue(compType, out var value))
+		{
+			return value;
+		}
+		Type type = compType.GetMethod("ExposeData", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.DeclaringType;
+		bool flag = (object)type != null && type != baseType && ThingScribeSerializer.IsSyncableComponentType(type);
+		StatefulModCompTypeCache[compType] = flag;
+		return flag;
+	}
+
+	private static bool HasAnyStatefulModGlobalComponent()
+	{
+		List<GameComponent> list = Current.Game?.components;
+		if (list != null)
+		{
+			for (int i = 0; i < list.Count; i++)
+			{
+				if (list[i] != null && IsStatefulModComponentType(list[i].GetType(), typeof(GameComponent)))
+				{
+					return true;
+				}
+			}
+		}
+		List<WorldComponent> list2 = Current.Game?.World?.components;
+		if (list2 != null)
+		{
+			for (int j = 0; j < list2.Count; j++)
+			{
+				if (list2[j] != null && IsStatefulModComponentType(list2[j].GetType(), typeof(WorldComponent)))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static bool HasAnyStatefulModMapComponent(Map map)
+	{
+		List<MapComponent> components = map.components;
+		if (components == null)
+		{
+			return false;
+		}
+		for (int i = 0; i < components.Count; i++)
+		{
+			if (components[i] != null && IsStatefulModComponentType(components[i].GetType(), typeof(MapComponent)))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	internal static bool TryEncodeModComponentDelta(string? previousXml, string currentXml, bool forceFull, out string wireXml)
+	{
+		if (!forceFull && string.Equals(previousXml, currentXml, StringComparison.Ordinal))
+		{
+			wireXml = string.Empty;
+			return false;
+		}
+		if (!forceFull && !string.IsNullOrEmpty(previousXml) && ThingScribeSerializer.TryBuildSnapshotDiff(previousXml, currentXml, out string diffXml) && !string.IsNullOrEmpty(diffXml) && diffXml.Length + "DIFF:".Length < currentXml.Length)
+		{
+			wireXml = "DIFF:" + diffXml;
+			return true;
+		}
+		wireXml = currentXml;
+		return true;
+	}
+
+	private bool TryBuildModComponentsPayload(int mapId, bool forceFull, ModComponentBaselines.Batch commit, out string xml, out int next)
+	{
+		xml = string.Empty;
+		List<ModComponentStateEntry> entries = commit.Entries;
+		int skip = ((!forceFull) ? _componentCursor.GetValueOrDefault(mapId) : 0);
+		int index = 0;
+		int captured = 0;
+		bool paused = false;
+		long start = Stopwatch.GetTimestamp();
+		if (mapId < 0)
+		{
+			List<GameComponent> list = Current.Game?.components;
+			if (list != null)
+			{
+				for (int i = 0; i < list.Count; i++)
+				{
+					if (paused)
+					{
+						break;
+					}
+					if (entries.Count >= 256)
+					{
+						break;
+					}
+					TryAppend<GameComponent>(0, list, list[i]);
+				}
+			}
+			List<WorldComponent> list2 = Current.Game?.World?.components;
+			if (list2 != null)
+			{
+				for (int j = 0; j < list2.Count; j++)
+				{
+					if (paused)
+					{
+						break;
+					}
+					if (entries.Count >= 256)
+					{
+						break;
+					}
+					TryAppend<WorldComponent>(1, list2, list2[j]);
+				}
+			}
+			string text = (_latestPolledPassiveModHuds = CollectActivePassiveModHudPayload(Find.WindowStack?.Windows));
+			bool flag = ((_lastPublishedPassiveModHuds == null) ? (!string.IsNullOrEmpty(text)) : (!string.Equals(_lastPublishedPassiveModHuds, text, StringComparison.Ordinal)));
+			if (entries.Count < 256 && (flag || (forceFull && !string.IsNullOrEmpty(text))))
+			{
+				commit.Huds = text;
+				string xml2 = (string.IsNullOrEmpty(text) ? "<none/>" : text);
+				entries.Add(new ModComponentStateEntry(3, "__RimCoop.PassiveModHudWindows__", xml2));
+			}
+		}
+		else
+		{
+			List<MapComponent> list3 = FindMapById(mapId)?.components;
+			if (list3 != null)
+			{
+				for (int k = 0; k < list3.Count; k++)
+				{
+					if (paused)
+					{
+						break;
+					}
+					if (entries.Count >= 256)
+					{
+						break;
+					}
+					TryAppend<MapComponent>(2, list3, list3[k]);
+				}
+			}
+		}
+		next = (paused ? index : 0);
+		commit.Finish();
+		if (entries.Count == 0)
+		{
+			return false;
+		}
+		xml = SyncWireCodec.PackModComponentsXml(entries);
+		return !string.IsNullOrEmpty(xml);
+		void TryAppend<T>(byte scope, List<T> components, T? comp) where T : class, IExposable
+		{
+			if (!paused && index++ >= skip && comp != null && IsStatefulModComponentType(comp.GetType(), typeof(T)))
+			{
+				if (!forceFull && captured > 0 && (captured >= 12 || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 1.0))
+				{
+					paused = true;
+					index--;
+				}
+				else
+				{
+					captured++;
+					if (ComponentIdentity.TryGetUniqueKey(components, comp, out string key) && ThingScribeSerializer.TrySerializeExposable(comp, out string xml3))
+					{
+						SnapshotPawnCollections.PruneHostOrphanPawnRefs(comp, ref xml3);
+						xml3 = LocalUiScribeFilter.StripLocalUiFields(xml3);
+						commit.Add(scope, key, xml3);
+					}
+				}
+			}
+		}
+	}
+
+	internal bool PublishQuests(long nowMs)
+	{
+		if (!ShouldPublish || (Find.World == null || Find.WorldPawns == null) || Find.TransportShipManager == null)
+		{
+			return false;
+		}
+		AuthenticatedPeer[] array = (from p in RimCoopSession.GetAuthenticatedPeersSnapshot()
+			where MirrorWorldBootstrap.CanPublish(p.PeerId)
+			select p).ToArray();
+		if (array.Length == 0)
+		{
+			return false;
+		}
+		FlushPendingLifecycleBeforeWorldEvent();
+		(int, MapSubstateKind) tuple = (-1, MapSubstateKind.WorldPawns);
+		ulong num = ComputeWorldPawnsSignature(Find.WorldPawns);
+		ulong value;
+		bool flag = _pendingMapSubstates.Contains(tuple) || !_lastPolledCoreSubstateSig.TryGetValue(tuple, out value) || value != num;
+		if (!ThingScribeSerializer.TrySerializeExposable(new ThingScribeSerializer.QuestSnapshot(flag), out string xml))
+		{
+			return false;
+		}
+		try
+		{
+			MapSubstateScribeMessage msg = new MapSubstateScribeMessage(RimCoopSession.HostEpoch, -1, MapSubstateKind.Quests, xml);
+			if (SendSubstate(array, SyncWireCodec.EncodeMapSubstateScribe(msg)) == 0)
+			{
+				return false;
+			}
+			SubstatesSent++;
+			if (flag)
+			{
+				_pendingMapSubstates.Remove(tuple);
+				_lastSubstateHash.Remove(tuple);
+				_lastPolledCoreSubstateSig[tuple] = num;
+				_lastSubstateSentMs[tuple] = nowMs;
+			}
+			return true;
+		}
+		catch (InvalidDataException ex)
+		{
+			SubstatesEncodeFailed++;
+			Log.Warning("[RimCoop] Quest snapshot requires full resync: " + ex.Message);
+			MirrorWorldBootstrap.ResyncAllReadyPeers();
+			return false;
+		}
+	}
+
+	private void AdvanceComponents(int mapId, int next)
+	{
+		if (next == 0)
+		{
+			_componentCursor.Remove(mapId);
+			return;
+		}
+		_componentCursor[mapId] = next;
+		_pendingMapSubstates.Add((mapId, MapSubstateKind.ModComponents));
+		ComponentYields++;
+	}
+
+	private void FlushMapSubstates(IReadOnlyList<AuthenticatedPeer> peers, long epoch, long nowMs, bool force)
+	{
+		if (_pendingMapSubstates.Count == 0)
+		{
+			return;
+		}
+		int num = int.MaxValue;
+		int num2 = int.MaxValue;
+		if (!force)
+		{
+			foreach (var pendingMapSubstate in _pendingMapSubstates)
+			{
+				if (pendingMapSubstate.Kind == MapSubstateKind.ModComponents && (_componentCursor.ContainsKey(pendingMapSubstate.MapId) || !_lastSubstateSentMs.TryGetValue(pendingMapSubstate, out var value) || nowMs - value >= 150))
+				{
+					num = Math.Min(num, pendingMapSubstate.MapId);
+					if (pendingMapSubstate.MapId > _lastSliceMap)
+					{
+						num2 = Math.Min(num2, pendingMapSubstate.MapId);
+					}
+				}
+			}
+		}
+		int num3 = ((num2 != int.MaxValue) ? num2 : num);
+		(int MapId, MapSubstateKind Kind)[] array = _pendingMapSubstates.ToArray();
+		Array.Sort(array, ((int MapId, MapSubstateKind Kind) a, (int MapId, MapSubstateKind Kind) b) => Order(a.Kind).CompareTo(Order(b.Kind)));
+		(int, MapSubstateKind)[] array2 = array;
+		foreach ((int, MapSubstateKind) tuple in array2)
+		{
+			(int, MapSubstateKind) tuple2 = tuple;
+			int item = tuple2.Item1;
+			MapSubstateKind item2 = tuple2.Item2;
+			long num5 = ((item2 == MapSubstateKind.WorldPawns) ? 8000 : 150);
+			int next = 0;
+			if ((!force && item2 == MapSubstateKind.ModComponents && item != num3) || (!force && item2 != MapSubstateKind.ModComponents && _lastSubstateSentMs.TryGetValue(tuple, out var value2) && nowMs - value2 < num5))
+			{
+				continue;
+			}
+			_pendingMapSubstates.Remove(tuple);
+			ModComponentBaselines.Batch batch = null;
+			ulong? num6 = null;
+			bool flag = false;
+			ulong lastWorldObjectsMovePayloadHash = 0uL;
+			bool flag2 = false;
+			bool flag3 = false;
+			ulong structSig = 0uL;
+			string xml;
+			string payload;
+			if (item2 == MapSubstateKind.WorkReservations)
+			{
+				if (!_pendingWorkReservations.TryGetValue(item, out string value3) || value3 == null)
+				{
+					continue;
+				}
+				xml = value3;
+				num6 = ComputeFnv1a64(xml);
+			}
+			else if (item2 == MapSubstateKind.RoomTemperatures)
+			{
+				string text = BuildRoomTemperaturesPayload(FindMapById(item));
+				if (string.IsNullOrEmpty(text))
+				{
+					continue;
+				}
+				ulong num7 = ComputeFnv1a64(text);
+				if (!force && _lastSubstateHash.TryGetValue(tuple, out var value4) && value4 == num7)
+				{
+					SubstatesDeduplicated++;
+					continue;
+				}
+				xml = text;
+				num6 = num7;
+			}
+			else if (item2 == MapSubstateKind.WaterBodies)
+			{
+				string text2 = BuildWaterBodiesPayload(FindMapById(item)?.waterBodyTracker);
+				if (string.IsNullOrEmpty(text2))
+				{
+					continue;
+				}
+				ulong num8 = ComputeFnv1a64(text2);
+				if (!force && _lastSubstateHash.TryGetValue(tuple, out var value5) && value5 == num8)
+				{
+					SubstatesDeduplicated++;
+					continue;
+				}
+				xml = text2;
+				num6 = num8;
+			}
+			else if (item2 == MapSubstateKind.ModComponents)
+			{
+				batch = new ModComponentBaselines.Batch(_componentBaselines, item, nowMs, force);
+				_lastSliceMap = item;
+				long timestamp = Stopwatch.GetTimestamp();
+				bool num9 = TryBuildModComponentsPayload(item, force, batch, out xml, out next);
+				LastComponentSliceMs = Stopwatch.GetElapsedTime(timestamp).TotalMilliseconds;
+				if (!num9)
+				{
+					AdvanceComponents(item, next);
+					SubstatesDeduplicated++;
+					continue;
+				}
+			}
+			else if (item2 == MapSubstateKind.WorldObjects && !force && !_worldObjectsFullSyncPending && Find.WorldObjects != null && TryBuildWorldObjectMovePayload(Find.WorldObjects, out payload) && payload != null)
+			{
+				ulong num10 = ComputeFnv1a64(payload);
+				if (_hasWorldObjectsMovePayloadHash && _lastWorldObjectsMovePayloadHash == num10)
+				{
+					SubstatesDeduplicated++;
+					continue;
+				}
+				xml = payload;
+				flag = true;
+				lastWorldObjectsMovePayloadHash = num10;
+			}
+			else if (item2 == MapSubstateKind.Research && Find.ResearchManager != null)
+			{
+				ResearchManager researchManager = Find.ResearchManager;
+				ulong num11 = ComputeResearchStructuralSignature(researchManager);
+				if (!force && _hasResearchBaseline && num11 == _lastResearchStructuralSig && nowMs - _lastFullResearchSyncMs < 15000 && TryBuildResearchDeltaPayload(researchManager, _lastResearchCurProjDefName, _lastResearchProgressBits, out string payload2, out bool hasChange))
+				{
+					if (!hasChange)
+					{
+						SubstatesDeduplicated++;
+						continue;
+					}
+					xml = payload2;
+					flag2 = true;
+					structSig = num11;
+				}
+				else
+				{
+					if (!ThingScribeSerializer.TrySerializeExposable(researchManager, out xml))
+					{
+						continue;
+					}
+					ulong num12 = ComputeFnv1a64(xml);
+					if (!force && _lastSubstateHash.TryGetValue(tuple, out var value6) && value6 == num12)
+					{
+						SubstatesDeduplicated++;
+						continue;
+					}
+					num6 = num12;
+					flag3 = true;
+					structSig = num11;
+				}
+			}
+			else
+			{
+				IExposable exposable = item2 switch
+				{
+					MapSubstateKind.Zones => FindMapById(item)?.zoneManager, 
+					MapSubstateKind.Areas => FindMapById(item)?.areaManager, 
+					MapSubstateKind.StorageGroups => FindMapById(item)?.storageGroups, 
+					MapSubstateKind.Plans => FindMapById(item)?.planManager, 
+					MapSubstateKind.Research => Find.ResearchManager, 
+					MapSubstateKind.Weather => FindMapById(item)?.weatherManager, 
+					MapSubstateKind.GameConditions => FindMapById(item)?.gameConditionManager, 
+					MapSubstateKind.WorldConditions => Find.World?.gameConditionManager, 
+					MapSubstateKind.WorldPawns => Find.WorldPawns, 
+					MapSubstateKind.WorldObjects => Find.WorldObjects, 
+					MapSubstateKind.Lords => FindMapById(item)?.lordManager, 
+					MapSubstateKind.PassingShips => FindMapById(item)?.passingShipManager, 
+					MapSubstateKind.GasGrid => FindMapById(item)?.gasGrid, 
+					MapSubstateKind.Ideos => Find.IdeoManager, 
+					MapSubstateKind.EntityCodex => Find.EntityCodex, 
+					MapSubstateKind.Analysis => Find.AnalysisManager, 
+					MapSubstateKind.HiddenItems => Find.HiddenItemsManager, 
+					MapSubstateKind.HistoryStats => (Find.History != null || Find.StoryWatcher != null) ? new ThingScribeSerializer.HistoryStatsSyncProxy(Find.History, Find.StoryWatcher) : null, 
+					_ => null, 
+				};
+				if (exposable == null || !ThingScribeSerializer.TrySerializeExposable(exposable, out xml))
+				{
+					continue;
+				}
+				ulong num13 = ComputeFnv1a64(xml);
+				if (!force && _lastSubstateHash.TryGetValue(tuple, out var value7) && value7 == num13)
+				{
+					if (item2 == MapSubstateKind.WorldObjects && !_caravanPoseBaselinePending)
+					{
+						FlushCaravanPoseBaseline(peers, epoch, force: false);
+					}
+					SubstatesDeduplicated++;
+					continue;
+				}
+				num6 = num13;
+			}
+			try
+			{
+				if (_failedSubstates.TryGetValue(tuple, out var value8) && value8 == ComputeFnv1a64(xml))
+				{
+					continue;
+				}
+				byte[] encoded = SyncWireCodec.EncodeMapSubstateScribe(new MapSubstateScribeMessage(epoch, item, item2, xml));
+				if (SendSubstate(peers, encoded) > 0)
+				{
+					if (batch != null)
+					{
+						batch.Commit();
+						AdvanceComponents(item, next);
+						if (batch.Huds != null)
+						{
+							_lastPublishedPassiveModHuds = batch.Huds;
+						}
+					}
+					if (num6.HasValue)
+					{
+						_lastSubstateHash[tuple] = num6.Value;
+					}
+					if (item2 == MapSubstateKind.WorkReservations)
+					{
+						_pendingWorkReservations.Remove(item);
+					}
+					switch (item2)
+					{
+					case MapSubstateKind.WorldObjects:
+						if (flag)
+						{
+							_lastWorldObjectsMovePayloadHash = lastWorldObjectsMovePayloadHash;
+							_hasWorldObjectsMovePayloadHash = true;
+							_caravanPoseBaselinePending = false;
+							WorldObjectMoveDeltasSent++;
+						}
+						else
+						{
+							_worldObjectsFullSyncPending = false;
+							_hasWorldObjectsMovePayloadHash = false;
+							_caravanPoseBaselinePending = true;
+						}
+						break;
+					case MapSubstateKind.Research:
+						if (Find.ResearchManager != null)
+						{
+							if (flag2)
+							{
+								SnapshotResearchBaseline(Find.ResearchManager, structSig, _lastFullResearchSyncMs);
+								ResearchDeltasSent++;
+							}
+							else if (flag3)
+							{
+								SnapshotResearchBaseline(Find.ResearchManager, structSig, nowMs);
+							}
+						}
+						break;
+					}
+					_lastSubstateSentMs[tuple] = nowMs;
+					_failedSubstates.Remove(tuple);
+					SubstatesSent++;
+				}
+				else if (peers.Count > 0)
+				{
+					_pendingMapSubstates.Add(tuple);
+				}
+			}
+			catch (Exception ex)
+			{
+				SubstatesEncodeFailed++;
+				ulong num14 = ComputeFnv1a64(xml);
+				if (!_failedSubstates.TryGetValue(tuple, out var value9) || value9 != num14)
+				{
+					_failedSubstates[tuple] = num14;
+					MirrorWorldBootstrap.ResyncAllReadyPeers();
+				}
+				_lastSubstateSentMs[tuple] = nowMs;
+				Log.Warning($"[RimCoop] Skipped oversized or invalid MapSubstate '{item2}' (map={item}, chars={xml.Length}): {ex.Message}");
+			}
+		}
+		static int Order(MapSubstateKind k)
+		{
+			switch (k)
+			{
+			case MapSubstateKind.WorldPawns:
+				return 0;
+			case MapSubstateKind.Quests:
+			case MapSubstateKind.Ideos:
+				return 1;
+			default:
+				return 2;
+			}
+		}
+	}
+
+	internal void FlushWorldTradeSubstatesToPeerNow(int peerId)
+	{
+		if (peerId <= 0 || !RimCoopSession.IsHost || RimCoopSession.HostEpoch <= 0 || !MirrorWorldBootstrap.CanPublish(peerId))
+		{
+			return;
+		}
+		long hostEpoch = RimCoopSession.HostEpoch;
+		IReadOnlyList<AuthenticatedPeer> authenticatedPeersSnapshot = RimCoopSession.GetAuthenticatedPeersSnapshot();
+		AuthenticatedPeer authenticatedPeer = null;
+		for (int i = 0; i < authenticatedPeersSnapshot.Count; i++)
+		{
+			if (authenticatedPeersSnapshot[i].PeerId == peerId)
+			{
+				authenticatedPeer = authenticatedPeersSnapshot[i];
+				break;
+			}
+		}
+		if (authenticatedPeer != null)
+		{
+			AuthenticatedPeer[] peers = new AuthenticatedPeer[1] { authenticatedPeer };
+			if (Find.WorldPawns != null && ThingScribeSerializer.TrySerializeExposable(Find.WorldPawns, out string xml))
+			{
+				byte[] encoded = SyncWireCodec.EncodeMapSubstateScribe(new MapSubstateScribeMessage(hostEpoch, -1, MapSubstateKind.WorldPawns, xml));
+				SendSubstate(peers, encoded);
+			}
+			if (Find.WorldObjects != null && ThingScribeSerializer.TrySerializeExposable(Find.WorldObjects, out string xml2))
+			{
+				byte[] encoded2 = SyncWireCodec.EncodeMapSubstateScribe(new MapSubstateScribeMessage(hostEpoch, -1, MapSubstateKind.WorldObjects, xml2));
+				SendSubstate(peers, encoded2);
+			}
+			NotifyMapSubstateDirty(null, MapSubstateKind.WorldPawns);
+			NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+		}
+	}
+
+	private static int SendSubstate(IReadOnlyList<AuthenticatedPeer> peers, byte[] encoded)
+	{
+		if (encoded.Length <= 16777216)
+		{
+			return BroadcastCount(peers, PacketType.MapSubstateScribe, encoded, dropIfFull: false);
+		}
+		List<AuthenticatedPeer> list = new List<AuthenticatedPeer>(peers);
+		foreach (byte[] item in SubstateTransfer.Split(encoded))
+		{
+			for (int num = list.Count - 1; num >= 0; num--)
+			{
+				int peerId = list[num].PeerId;
+				if (!RimCoopSession.TrySendToPeer(peerId, PacketType.MapSubstateChunk, item))
+				{
+					RimCoopSession.HostServer?.DisconnectPeer(peerId);
+					list.RemoveAt(num);
+				}
+			}
+			if (list.Count == 0)
+			{
+				break;
+			}
+		}
+		return list.Count;
+	}
+}

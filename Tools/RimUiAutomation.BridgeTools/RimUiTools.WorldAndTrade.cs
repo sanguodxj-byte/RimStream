@@ -47,6 +47,26 @@ public sealed partial class RimUiTools
         CancellationToken cancellationToken = default)
     {
         string mode = action?.Trim().ToLowerInvariant() ?? "status";
+        if (mode == "select_random_starting_site")
+        {
+            return await ctx.MainThread.InvokeAsync<object>(() =>
+            {
+                if (Find.World == null || Find.WorldInterface == null)
+                    return new { ok = false, error = "WorldInterface is null." };
+                PlanetTile tile = TileFinder.RandomStartingTile();
+                Find.WorldInterface.SelectedTile = tile;
+                if (Find.GameInitData != null)
+                    Find.GameInitData.startingTile = tile;
+                Find.WorldCameraDriver?.JumpTo(tile);
+                return new
+                {
+                    ok = tile.Valid,
+                    action = "select_random_starting_site",
+                    tileId = tile.tileId,
+                    layerId = tile.Layer?.LayerID ?? 0
+                };
+            }, cancellationToken).ConfigureAwait(false);
+        }
         if (mode == "execute_gizmo")
         {
             return await RunOnGuiFrameAsync(ctx, () => ExecuteWorldGuiAction(
@@ -728,6 +748,7 @@ public sealed partial class RimUiTools
                 return new { ok = false, error = $"Option '{chosen.Label}' is disabled.", options = optList };
 
             chosen.action?.Invoke();
+            PulseAutoCoopCursorMap(map.uniqueID, clickPos.x, clickPos.z, chosen.Label, isRightClick: true);
             return new
             {
                 ok = true,

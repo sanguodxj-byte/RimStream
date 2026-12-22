@@ -3,11 +3,11 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text;
 using HarmonyLib;
-using RimStream.Commands;
-using RimStream.Core;
-using RimStream.Mirror;
-using RimStream.Net;
-using RimStream.Sync;
+using RimCoop.Commands;
+using RimCoop.Core;
+using RimCoop.Mirror;
+using RimCoop.Net;
+using RimCoop.Sync;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
@@ -17,6 +17,17 @@ int passed = 0;
 int failed = 0;
 
 typeof(Prefs).GetField("data", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, new PrefsData());
+
+int interactionIndex = Array.IndexOf(args, "--interaction-six");
+if (interactionIndex >= 0)
+{
+    InteractionSixChecks.Run(RunTest);
+    if (interactionIndex + 1 < args.Length && !args[interactionIndex + 1].StartsWith('-'))
+        InteractionSixChecks.Native(args[interactionIndex + 1], RunTest);
+    Console.WriteLine($"UniversalChecks summary: {passed} passed, {failed} failed.");
+    Environment.ExitCode = failed == 0 && passed > 0 ? 0 : 1;
+    return;
+}
 
 int workshopIndex = Array.IndexOf(args, "--workshop");
 if (workshopIndex >= 0)
@@ -312,7 +323,7 @@ RunTest("ActionRelay_Register_And_AttributeDiscovery", () =>
 {
     int before = UniversalActionRelay.RegisteredCount;
     int added = UniversalActionRelay.RegisterAssemblyAttributes(typeof(SyntheticRelayTarget).Assembly);
-    Assert(added >= 2, $"Expected >=2 [RimStreamSync] methods discovered, got {added}");
+    Assert(added >= 2, $"Expected >=2 [RimCoopSync] methods discovered, got {added}");
     Assert(UniversalActionRelay.RegisteredCount == before + added, "RegisteredCount increment mismatch");
 
     // Duplicate registration returns false
@@ -345,7 +356,7 @@ RunTest("ActionRelay_ValueEncodeDecode_RoundTrip", () =>
     CheckRoundTrip(9876543210123L);
     CheckRoundTrip(3.5f, (a, b) => Math.Abs(a - b) < 0.0001f);
     CheckRoundTrip(-123.456789);
-    CheckRoundTrip("hello_rimstream");
+    CheckRoundTrip("hello_rimcoop");
     CheckRoundTrip(SyntheticMode.Omega);
     CheckRoundTrip(SyntheticMode.Omega, expectedType: typeof(Enum));
     CheckRoundTrip(new IntVec3(12, 0, -45));
@@ -439,7 +450,7 @@ RunTest("ActionRelay_TryApplyAction_HostVsClient_And_CustomTarget", () =>
 
 RunTest("ActionRelay_RealHarmonyPatch_PassthroughAndRemoteBypass", () =>
 {
-    var harmony = new Harmony("RimStream.UniversalChecks.Relay");
+    var harmony = new Harmony("RimCoop.UniversalChecks.Relay");
     UniversalActionRelay.Initialize(harmony);
     UniversalActionRelay.RegisterAssemblyAttributes(typeof(SyntheticRelayTarget).Assembly);
 
@@ -514,7 +525,7 @@ RunTest("FilterRelay_ReflectionFieldDiscovery_And_TryApplyRejections", () =>
 
 RunTest("GenericITabCompSync_PayloadCodec_And_ExclusionPolicy", () =>
 {
-    string packed = GenericITabCompSync.EncodeThingCompXmlPayload("RimWorld.CompRefuelable", "<RimStreamScribe><targetFuelLevel>35</targetFuelLevel></RimStreamScribe>");
+    string packed = GenericITabCompSync.EncodeThingCompXmlPayload("RimWorld.CompRefuelable", "<RimCoopScribe><targetFuelLevel>35</targetFuelLevel></RimCoopScribe>");
     Assert(GenericITabCompSync.TryDecodeThingCompXmlPayload(packed, out string compType, out string diffXml), "Valid payload must decode");
     Assert(compType == "RimWorld.CompRefuelable" && diffXml.Contains("<targetFuelLevel>35</targetFuelLevel>"), "Decoded ThingComp payload mismatch");
 
@@ -754,15 +765,15 @@ RunTest("ArchU9_TransferableRelay_ExtractWindowTransferables", () =>
 
 RunTest("ArchU18a_PriorityFirst_PreemptsNormalBlockingPrefix", () =>
 {
-    var harmony = new Harmony("rimstream.test.arch_u18a");
+    var harmony = new Harmony("rimcoop.test.arch_u18a");
     var target = AccessTools.Method(typeof(FakeModBlockingTarget), nameof(FakeModBlockingTarget.Invoke));
     var modBlocker = new HarmonyMethod(typeof(FakeModBlockingTarget), nameof(FakeModBlockingTarget.ThirdPartyNormalBlockerPrefix));
-    var rimStreamFirst = new HarmonyMethod(typeof(FakeModBlockingTarget), nameof(FakeModBlockingTarget.RimStreamFirstPrefix))
+    var rimCoopFirst = new HarmonyMethod(typeof(FakeModBlockingTarget), nameof(FakeModBlockingTarget.RimCoopFirstPrefix))
     {
         priority = Priority.First
     };
     harmony.Patch(target, prefix: modBlocker);
-    harmony.Patch(target, prefix: rimStreamFirst);
+    harmony.Patch(target, prefix: rimCoopFirst);
     try
     {
         FakeModBlockingTarget.FirstRan = 0;
@@ -775,7 +786,7 @@ RunTest("ArchU18a_PriorityFirst_PreemptsNormalBlockingPrefix", () =>
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.arch_u18a");
+        harmony.UnpatchAll("rimcoop.test.arch_u18a");
     }
 });
 
@@ -847,7 +858,7 @@ RunTest("GenericITabCompSync_AllowsNonCoreDerivedVisitorStorageBillsTabsWithCust
 
 RunTest("ArchU9_CargoWindowAutoDiscovery_RegistersSingleOwnerAcceptAndRejectsAmbiguous", () =>
 {
-    var harmony = new Harmony("rimstream.test.arch_u9_auto");
+    var harmony = new Harmony("rimcoop.test.arch_u9_auto");
     try
     {
         Assert(UniversalTransferableRelay.TryAutoRegisterCargoWindow(harmony, typeof(FakeVehicleCargoWindow)),
@@ -856,18 +867,18 @@ RunTest("ArchU9_CargoWindowAutoDiscovery_RegistersSingleOwnerAcceptAndRejectsAmb
             "Single-ThingComp + List<TransferableOneWay> + TryDispatchLoadJobs() window must auto-register");
         Assert(!UniversalTransferableRelay.TryAutoRegisterCargoWindow(harmony, typeof(FakeAmbiguousTwoOwnerCargoWindow)),
             "Two-owner window must be rejected");
-        Assert(!UniversalTransferableRelay.TryAutoRegisterCargoWindow(harmony, typeof(FakeWorldOutpostCargoWindow)),
-            "WorldObject multi-party window must be rejected");
+        Assert(UniversalTransferableRelay.TryAutoRegisterCargoWindow(harmony, typeof(FakeWorldOutpostCargoWindow)),
+            "Two-WorldObject (Caravan + Outpost) cargo window must auto-register under M4");
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.arch_u9_auto");
+        harmony.UnpatchAll("rimcoop.test.arch_u9_auto");
     }
 });
 
 RunTest("ArchU12_MultiplayerApiShim_AttributeFiltering_And_ExplicitBootstrapHarvest", () =>
 {
-    var harmony = new Harmony("rimstream.test.arch_u12");
+    var harmony = new Harmony("rimcoop.test.arch_u12");
     UniversalActionRelay.Initialize(harmony);
     try
     {
@@ -915,7 +926,7 @@ RunTest("ArchU12_MultiplayerApiShim_AttributeFiltering_And_ExplicitBootstrapHarv
                UniversalActionRelay.TryEncodeValue(facHolder, out var facVal, ref hMapId) && facVal.Kind == RelayArgKind.Faction,
             "Faction holder must encode via UniversalActionRelay");
         var ownerPawn = MakeFakePawn(321);
-        var trackerHolder = new Pawn_WorkSettings(ownerPawn);
+        var trackerHolder = ownerPawn.workSettings = new Pawn_WorkSettings(ownerPawn);
         Assert(UniversalActionRelay.IsWireTypeSupported(typeof(Pawn_WorkSettings), isTarget: true) &&
                UniversalActionRelay.TryEncodeValue(trackerHolder, out var trackerVal, ref hMapId) && trackerVal.Kind == RelayArgKind.PawnTracker,
             "PawnTracker holder must encode via UniversalActionRelay");
@@ -970,13 +981,13 @@ RunTest("ArchU12_MultiplayerApiShim_AttributeFiltering_And_ExplicitBootstrapHarv
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.arch_u12");
+        harmony.UnpatchAll("rimcoop.test.arch_u12");
     }
 });
 
 RunTest("ArchU13_And_ArchU18b_SelectedPawnSlotAndColorableRegistration", () =>
 {
-    var harmony = new Harmony("rimstream.test.arch_u13_u18b");
+    var harmony = new Harmony("rimcoop.test.arch_u13_u18b");
     UniversalActionRelay.Initialize(harmony);
     try
     {
@@ -987,7 +998,7 @@ RunTest("ArchU13_And_ArchU18b_SelectedPawnSlotAndColorableRegistration", () =>
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.arch_u13_u18b");
+        harmony.UnpatchAll("rimcoop.test.arch_u13_u18b");
     }
 });
 
@@ -1071,7 +1082,7 @@ RunTest("ReviewFix4_OpenWindowBaselineRebase_PreventsStaleRollbackAndPreservesLo
 
 RunTest("ReviewFix5And6_InheritedCargoWindowAndStrictBlueprintDesignator", () =>
 {
-    var harmony = new Harmony("rimstream.test.review_u9_u18b");
+    var harmony = new Harmony("rimcoop.test.review_u9_u18b");
     try
     {
         Assert(UniversalTransferableRelay.TryAutoRegisterCargoWindow(harmony, typeof(FakeDerivedCargoWindow)),
@@ -1088,16 +1099,18 @@ RunTest("ReviewFix5And6_InheritedCargoWindowAndStrictBlueprintDesignator", () =>
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.review_u9_u18b");
+        harmony.UnpatchAll("rimcoop.test.review_u9_u18b");
     }
 });
 
 RunTest("ReviewFix7_UniversalGizmoSlider_OwnerExtractionAndDirectTargetAndAutoRefuel", () =>
 {
-    var harmony = new Harmony("rimstream.test.review_u2_slider");
+    var harmony = new Harmony("rimcoop.test.review_u2_slider");
     try
     {
         UniversalGizmoSliderSync.ApplyAll(harmony);
+        Assert(!harmony.GetPatchedMethods().Any(m => m.DeclaringType == typeof(PsychicEntropyGizmo) ||
+            m.DeclaringType == typeof(MechCarrierGizmo)), "Direct controls must use the shared grid hook");
         var launcher = (ThingWithComps)RuntimeHelpers.GetUninitializedObject(typeof(Building));
         launcher.thingIDNumber = 7788;
         var compRefuel = (CompRefuelable)RuntimeHelpers.GetUninitializedObject(typeof(CompRefuelable));
@@ -1118,7 +1131,7 @@ RunTest("ReviewFix7_UniversalGizmoSlider_OwnerExtractionAndDirectTargetAndAutoRe
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.review_u2_slider");
+        harmony.UnpatchAll("rimcoop.test.review_u2_slider");
     }
 });
 
@@ -1231,8 +1244,8 @@ RunTest("ArchU20a_FactionMetaDiff_CodecAndNoOpGuard", () =>
 RunTest("ArchU20b_WindowIncidentAndDropPod_CodecAndBaselineAdvance", () =>
 {
     // 1. Scope=6 IncidentParms codec
-    var incIn = new UniversalConfigDialogRelay.IncidentParmsPayload(
-        UniversalConfigDialogRelay.IncidentTargetKind.Map,
+    var incIn = new UniversalWindowSideEffectRelay.IncidentParmsPayload(
+        UniversalWindowSideEffectRelay.IncidentTargetKind.Map,
         3,
         1450.5f,
         42,
@@ -1245,13 +1258,13 @@ RunTest("ArchU20b_WindowIncidentAndDropPod_CodecAndBaselineAdvance", () =>
         false,
         (byte)Rot4.East.AsByte,
         90);
-    string incEnc = UniversalConfigDialogRelay.EncodeIncidentParmsPayload(incIn);
-    Assert(UniversalConfigDialogRelay.TryDecodeIncidentParmsPayload(incEnc, out var incOut) &&
+    string incEnc = UniversalWindowSideEffectRelay.EncodeIncidentParmsPayload(incIn);
+    Assert(UniversalWindowSideEffectRelay.TryDecodeIncidentParmsPayload(incEnc, out var incOut) &&
            incOut == incIn,
         "Scope=6 IncidentParms codec round-trip mismatch");
 
-    Assert(!UniversalConfigDialogRelay.TryDecodeIncidentParmsPayload("", out _), "Empty IncidentParms must reject");
-    Assert(!UniversalConfigDialogRelay.TryDecodeIncidentParmsPayload("!!!bad!!!", out _), "Invalid base64 IncidentParms must reject");
+    Assert(!UniversalWindowSideEffectRelay.TryDecodeIncidentParmsPayload("", out _), "Empty IncidentParms must reject");
+    Assert(!UniversalWindowSideEffectRelay.TryDecodeIncidentParmsPayload("!!!bad!!!", out _), "Invalid base64 IncidentParms must reject");
 
     // Scope=6 client echo suppression (isHost: false returns true without executing)
     var incClientEcho = new ColonyStateActionPayload(
@@ -1260,41 +1273,41 @@ RunTest("ArchU20b_WindowIncidentAndDropPod_CodecAndBaselineAdvance", () =>
         "Scope=6 client echo must return true safely without executing");
 
     // 2. Scope=7 WindowSpawnBatch codec & bounds
-    string xmlA = "<RimStreamThing><thing Class=\"ThingWithComps\"><def>Silver</def><stackCount>250</stackCount></thing></RimStreamThing>";
-    string xmlB = "<RimStreamThing><thing Class=\"ThingWithComps\"><def>MedicineIndustrial</def><stackCount>10</stackCount><customNote>line1\nline2|pipe</customNote></thing></RimStreamThing>";
-    var batchDrop = new UniversalConfigDialogRelay.WindowSpawnBatchPayload(
+    string xmlA = "<RimCoopThing><thing Class=\"ThingWithComps\"><def>Silver</def><stackCount>250</stackCount></thing></RimCoopThing>";
+    string xmlB = "<RimCoopThing><thing Class=\"ThingWithComps\"><def>MedicineIndustrial</def><stackCount>10</stackCount><customNote>line1\nline2|pipe</customNote></thing></RimCoopThing>";
+    var batchDrop = new UniversalWindowSideEffectRelay.WindowSpawnBatchPayload(
         0, 64, 72, 2, 110, false, true, true, true, false, 7, 0, false, new[] { xmlA, xmlB });
-    Assert(UniversalConfigDialogRelay.TryEncodeWindowSpawnBatchPayload(batchDrop, out string batchEnc),
+    Assert(UniversalWindowSideEffectRelay.TryEncodeWindowSpawnBatchPayload(batchDrop, out string batchEnc),
         "Valid Scope=7 DropPod batch must encode");
-    Assert(UniversalConfigDialogRelay.TryDecodeWindowSpawnBatchPayload(batchEnc, out var batchDec) &&
+    Assert(UniversalWindowSideEffectRelay.TryDecodeWindowSpawnBatchPayload(batchEnc, out var batchDec) &&
            batchDec.Mode == 0 && batchDec.CellX == 64 && batchDec.CellZ == 72 &&
            batchDec.OpenDelay == 110 && batchDec.LeaveSlag && batchDec.CanRoofPunch && batchDec.Forbid &&
            !batchDec.AllowFogged && batchDec.FactionLoadId == 7 &&
            batchDec.ThingXmls.Count == 2 && batchDec.ThingXmls[0] == xmlA && batchDec.ThingXmls[1] == xmlB,
         "Scope=7 DropPod batch round-trip mismatch");
 
-    var batchDirect = new UniversalConfigDialogRelay.WindowSpawnBatchPayload(
+    var batchDirect = new UniversalWindowSideEffectRelay.WindowSpawnBatchPayload(
         1, 12, 34, (byte)Rot4.West.AsByte, 0, false, false, false, false, false, -1, (byte)WipeMode.VanishOrMoveAside, true, new[] { xmlA });
-    Assert(UniversalConfigDialogRelay.TryEncodeWindowSpawnBatchPayload(batchDirect, out string directEnc) &&
-           UniversalConfigDialogRelay.TryDecodeWindowSpawnBatchPayload(directEnc, out var directDec) &&
+    Assert(UniversalWindowSideEffectRelay.TryEncodeWindowSpawnBatchPayload(batchDirect, out string directEnc) &&
+           UniversalWindowSideEffectRelay.TryDecodeWindowSpawnBatchPayload(directEnc, out var directDec) &&
            directDec.Mode == 1 && directDec.RotByte == Rot4.West.AsByte &&
            directDec.WipeModeByte == (byte)WipeMode.VanishOrMoveAside && directDec.ForbidLeavings,
         "Scope=7 DirectSpawn batch round-trip mismatch");
 
     // Bounds enforcement (>64 items, >384 KiB XML, invalid Mode/WipeMode)
-    var tooMany = Enumerable.Repeat(xmlA, UniversalConfigDialogRelay.MaxDropPodThingsPerBatch + 1).ToArray();
-    Assert(!UniversalConfigDialogRelay.TryEncodeWindowSpawnBatchPayload(batchDrop with { ThingXmls = tooMany }, out _),
+    var tooMany = Enumerable.Repeat(xmlA, UniversalWindowSideEffectRelay.MaxDropPodThingsPerBatch + 1).ToArray();
+    Assert(!UniversalWindowSideEffectRelay.TryEncodeWindowSpawnBatchPayload(batchDrop with { ThingXmls = tooMany }, out _),
         "Batch exceeding 64 things must reject");
-    string hugeXml = "<RimStreamThing>" + new string('x', UniversalConfigDialogRelay.MaxDropPodBatchXmlBytes + 64) + "</RimStreamThing>";
-    Assert(!UniversalConfigDialogRelay.TryEncodeWindowSpawnBatchPayload(batchDrop with { ThingXmls = new[] { hugeXml } }, out _),
+    string hugeXml = "<RimCoopThing>" + new string('x', UniversalWindowSideEffectRelay.MaxDropPodBatchXmlBytes + 64) + "</RimCoopThing>";
+    Assert(!UniversalWindowSideEffectRelay.TryEncodeWindowSpawnBatchPayload(batchDrop with { ThingXmls = new[] { hugeXml } }, out _),
         "Batch exceeding 384 KiB XML must reject");
-    Assert(!UniversalConfigDialogRelay.TryDecodeWindowSpawnBatchPayload("WSB1|9|0|0|0|0|0|-1|0|1\n4\n<x/>\n", out _),
+    Assert(!UniversalWindowSideEffectRelay.TryDecodeWindowSpawnBatchPayload("WSB1|9|0|0|0|0|0|-1|0|1\n4\n<x/>\n", out _),
         "Invalid Mode in WSB1 header must reject");
 
     // 3. ReassignFreshHostThingIds collision guard
     int nextHostId = 5000;
     var clientThing = MakeSyntheticThing(101, 5);
-    UniversalConfigDialogRelay.ReassignFreshHostThingIds(clientThing, () => nextHostId++);
+    UniversalWindowSideEffectRelay.ReassignFreshHostThingIds(clientThing, () => nextHostId++);
     Assert(clientThing.thingIDNumber == 5000, $"Expected reassigned Host ID 5000, got {clientThing.thingIDNumber}");
 
     var clientPawn = MakeFakePawn(102);
@@ -1305,7 +1318,7 @@ RunTest("ArchU20b_WindowIncidentAndDropPod_CodecAndBaselineAdvance", () =>
     var gearTwc = (ThingWithComps)RuntimeHelpers.GetUninitializedObject(typeof(ThingWithComps));
     gearTwc.thingIDNumber = 104;
     clientPawn.equipment.AllEquipmentListForReading.Add(gearTwc);
-    UniversalConfigDialogRelay.ReassignFreshHostThingIds(clientPawn, () => nextHostId++);
+    UniversalWindowSideEffectRelay.ReassignFreshHostThingIds(clientPawn, () => nextHostId++);
     Assert(clientPawn.thingIDNumber == 5001 && gearTwc.thingIDNumber == 5002,
         "ReassignFreshHostThingIds must assign fresh Host IDs to Pawn and owned equipment");
 
@@ -1324,7 +1337,7 @@ RunTest("ArchU20b_WindowIncidentAndDropPod_CodecAndBaselineAdvance", () =>
     ((List<Thing>)innerListField.GetValue(podInfo.innerContainer)!).Add(podCargo);
     ((List<Thing>)innerListField.GetValue(skyfaller.innerContainer)!).Add(activePod);
 
-    UniversalConfigDialogRelay.ReassignFreshHostThingIds(skyfaller, () => nextHostId++);
+    UniversalWindowSideEffectRelay.ReassignFreshHostThingIds(skyfaller, () => nextHostId++);
     Assert(skyfaller.thingIDNumber == 5003 && activePod.thingIDNumber == 5004 && podCargo.thingIDNumber == 5005,
         $"Nested IThingHolder IDs must all be reassigned cleanly, got ({skyfaller.thingIDNumber}, {activePod.thingIDNumber}, {podCargo.thingIDNumber})");
 
@@ -1381,7 +1394,7 @@ RunTest("ArchU20b_WindowIncidentAndDropPod_CodecAndBaselineAdvance", () =>
     }
 
     // 5. Harmony patch resolution on RimWorld 1.7 (.NET 10 DeclaredMethod compliance)
-    var harmony = new Harmony("rimstream.test.arch_u20_patches");
+    var harmony = new Harmony("rimcoop.test.arch_u20_patches");
     try
     {
         UniversalConfigDialogRelay.EnsurePatched(harmony);
@@ -1414,7 +1427,7 @@ RunTest("ArchU20b_WindowIncidentAndDropPod_CodecAndBaselineAdvance", () =>
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.arch_u20_patches");
+        harmony.UnpatchAll("rimcoop.test.arch_u20_patches");
         typeof(UniversalConfigDialogRelay).GetField("_patched", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, false);
     }
 });
@@ -1487,7 +1500,7 @@ RunTest("UL10_GizmoSliderSync_EmptyHostSelector_UsesRemoteActionContext", () =>
 
 RunTest("Item32_ResearchAndGravEngine_MirrorSyncPatches_Coverage", () =>
 {
-    var harmony = new Harmony("rimstream.test.sync_research_patches");
+    var harmony = new Harmony("rimcoop.test.sync_research_patches");
     try
     {
         MirrorSyncPatches.ApplyAll(harmony);
@@ -1495,7 +1508,7 @@ RunTest("Item32_ResearchAndGravEngine_MirrorSyncPatches_Coverage", () =>
         // Universal Layer 2: ResearchManager no longer installs 5 separate Postfix patches;
         // HostSyncPublisher.ComputeResearchSignature detects all progress/techprint/knowledge/project mutations with 0 patches.
         var rm = new ResearchManager();
-        var p1 = new ResearchProjectDef { defName = "RimStream_TestProj_Alpha" };
+        var p1 = new ResearchProjectDef { defName = "RimCoop_TestProj_Alpha" };
         var progField = typeof(ResearchManager).GetField("progress", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var techField = typeof(ResearchManager).GetField("techprints", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var knowField = typeof(ResearchManager).GetField("anomalyKnowledge", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -1529,7 +1542,8 @@ RunTest("Item32_ResearchAndGravEngine_MirrorSyncPatches_Coverage", () =>
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.sync_research_patches");
+        ThingScribeSerializer.IsKeepCompsPatchInstalled = false;
+        harmony.UnpatchAll("rimcoop.test.sync_research_patches");
         typeof(MirrorSyncPatches).GetField("_patched", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, false);
         typeof(WorldEventSync).GetField("_patched", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, false);
     }
@@ -1545,7 +1559,7 @@ RunTest("Item30_RitualRoleAssignments_AnimalAndPreassignOverride", () =>
     string? prevModsPath = (string?)modsPathField.GetValue(null);
     string? prevOfficialModsPath = (string?)officialModsPathField.GetValue(null);
     string? prevUnityDataPath = UnityData.dataPath;
-    string tempSaveDir = Path.Combine(Path.GetTempPath(), $"rimstream_ritualcheck_{Guid.NewGuid():N}");
+    string tempSaveDir = Path.Combine(Path.GetTempPath(), $"rimcoop_ritualcheck_{Guid.NewGuid():N}");
     try
     {
         Directory.CreateDirectory(tempSaveDir);
@@ -1654,7 +1668,7 @@ RunTest("Item30_RitualRoleAssignments_AnimalAndPreassignOverride", () =>
 // ==================== 39. ARCH-P0 KeepComps In-Place Identity & PowerNet Connector Reload ====================
 RunTest("ArchP0_KeepComps_InPlaceIdentityAndPowerNetConnectorReload", () =>
 {
-    var harmony = new Harmony("rimstream.tests.keepcomps");
+    var harmony = new Harmony("rimcoop.tests.keepcomps");
     var initCompsMethod = AccessTools.DeclaredMethod(typeof(ThingWithComps), nameof(ThingWithComps.InitializeComps));
     Assert(initCompsMethod != null, "ThingWithComps.InitializeComps must resolve");
     bool prevInstalled = ThingScribeSerializer.IsKeepCompsPatchInstalled;
@@ -2038,7 +2052,7 @@ RunTest("ArchU20b_DeferredPostGenSpawnMutationAndLaunchThingsScope8", () =>
             "Deferred client flyer instance is destroyed cleanly at end of GUI frame");
         Assert(emitted.Count == 2 && emitted[0].Scope == 0 && emitted[1].Scope == 7,
             $"End-of-frame finalizer must emit Scope=0 point diff then Scope=7 direct spawn (actual={emitted.Count})");
-        Assert(UniversalConfigDialogRelay.TryDecodeWindowSpawnBatchPayload(emitted[1].Xml, out var batch) &&
+        Assert(UniversalWindowSideEffectRelay.TryDecodeWindowSpawnBatchPayload(emitted[1].Xml, out var batch) &&
                batch.Mode == 1 &&
                batch.CellX == 12 &&
                batch.CellZ == 18 &&
@@ -2151,7 +2165,7 @@ RunTest("Batch2_UniversalPrimitives_Array_Policy_WoTracker_DeepExposable_LocalFl
         var pawn = MakeFakePawn(9801);
         pawn.def = new ThingDef
         {
-            defName = "RimStream_FakeRace",
+            defName = "RimCoop_FakeRace",
             race = new RaceProperties { body = new BodyDef { corePart = new BodyPartRecord() } }
         };
         typeof(Thing).GetField("mapIndexOrState", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(pawn, (sbyte)0);
@@ -2174,9 +2188,9 @@ RunTest("Batch2_UniversalPrimitives_Array_Policy_WoTracker_DeepExposable_LocalFl
         var trackedHediffs = ExposableDiffSession.CapturePawnHediffs(pawn, nonCoreOnly: true);
         Assert(trackedHediffs.Count == 0, "Baseline hediffs initially empty");
 
-        var hediffDef = DefDatabase<HediffDef>.GetNamedSilentFail("RimStream_FakeModHediff")
-            ?? new HediffDef { defName = "RimStream_FakeModHediff", hediffClass = typeof(FakeModBatchHediff) };
-        if (DefDatabase<HediffDef>.GetNamedSilentFail("RimStream_FakeModHediff") == null)
+        var hediffDef = DefDatabase<HediffDef>.GetNamedSilentFail("RimCoop_FakeModHediff")
+            ?? new HediffDef { defName = "RimCoop_FakeModHediff", hediffClass = typeof(FakeModBatchHediff) };
+        if (DefDatabase<HediffDef>.GetNamedSilentFail("RimCoop_FakeModHediff") == null)
             DefDatabase<HediffDef>.Add(hediffDef);
 
         var addedHediff = new FakeModBatchHediff
@@ -2207,7 +2221,7 @@ RunTest("Batch2_UniversalPrimitives_Array_Policy_WoTracker_DeepExposable_LocalFl
 
         // Remove on Pawn and verify GenericITabCompSync apply recreates & adds it cleanly
         if (DefDatabase<PawnCapacityDef>.DefCount == 0)
-            DefDatabase<PawnCapacityDef>.Add(new PawnCapacityDef { defName = "RimStream_FakeCap" });
+            DefDatabase<PawnCapacityDef>.Add(new PawnCapacityDef { defName = "RimCoop_FakeCap" });
         hediffSet.hediffs.Remove(addedHediff);
         Assert(GenericITabCompSync.TryApplyAction(emittedActions[0], isHost: true),
             "GenericITabCompSync must apply FULL: Hediff creation");
@@ -2409,6 +2423,115 @@ RunTest("Play08_ProjectileLaunch_CodecAndHarmlessVisualTickerFlight", () =>
     Assert(ClientVisualTicker.StepVisualProjectile(proj, 2), "Projectile should still be in flight after 4/5 ticks");
     Assert(!ClientVisualTicker.StepVisualProjectile(proj, 1), "Projectile should finish on arrival tick");
     Assert(proj.ImpactCount == 0, $"Visual projectile must never call Impact(), got {proj.ImpactCount}");
+
+    // Custom Projectile subclasses (e.g. ExposeData/Graphic overrides) pack full Scribe XML (>512 bytes safe, '|' safe)
+    string largeXml = "<thing Class=\"CustomProj\"><headType>Female_AverageNormal</headType><note>a|b</note><pad>"
+                      + new string('x', 700) + "</pad></thing>";
+    string packedWithXml = SyncWireCodec.PackProjectileLaunch("FlyingHead", 12.5f, 34.25f, largeXml);
+    Assert(SyncWireCodec.TryUnpackProjectileLaunch(packedWithXml, out string xmlDef, out float xdx, out float xdz, out string? unpackedXml),
+        "PackProjectileLaunch with serialized XML must unpack cleanly");
+    Assert(xmlDef == "FlyingHead" && MathF.Abs(xdx - 12.5f) < 1e-4f && MathF.Abs(xdz - 34.25f) < 1e-4f && unpackedXml == largeXml,
+        "Unpacked serialized ProjectileLaunch XML mismatch");
+
+    var xmlBatch = new VisualEventBatchMessage(100, 1, new[]
+    {
+        new VisualEventEntry(VisualEventKind.ProjectileLaunch, packedWithXml, 5f, 6f, 18f, 0)
+    });
+    byte[] xmlBytes = SyncWireCodec.EncodeVisualEventBatch(xmlBatch);
+    Assert(SyncWireCodec.TryDecodeVisualEventBatch(xmlBytes, out var decodedXmlBatch) &&
+           decodedXmlBatch != null &&
+           decodedXmlBatch.Events.Count == 1 &&
+           decodedXmlBatch.Events[0].DefOrText == packedWithXml,
+        "VisualEventBatch must roundtrip >512B serialized ProjectileLaunch payload");
+
+    Assert(!ClientVisualTicker.NeedsSerializedLaunchState(typeof(Bullet)),
+        "Standard vanilla Bullet must not require serialized launch state");
+    Assert(!ClientVisualTicker.NeedsSerializedLaunchState(typeof(Projectile_Explosive)),
+        "Standard vanilla Projectile_Explosive must not require serialized launch state");
+    Assert(ClientVisualTicker.NeedsSerializedLaunchState(typeof(FakeCustomExposeProjectile)),
+        "Custom Projectile overriding ExposeData with custom instance state must require serialized launch state");
+    Assert(!ClientVisualTicker.NeedsSerializedLaunchState(typeof(FakeFieldlessExposeOnlyProjectile)),
+        "Custom Projectile overriding ExposeData with no custom visual overrides and no instance fields must use lightweight MakeThing");
+});
+
+RunTest("CrossRefSanitizer_NullifiesCrossTypeThingIdCollisions_PreservesValidRefs", () =>
+{
+    var crossRefs = new CrossRefHandler();
+    var slateDef = new ThingDef { defName = "Slate" };
+    var slate1 = (Mineable)RuntimeHelpers.GetUninitializedObject(typeof(Mineable));
+    slate1.def = slateDef;
+    slate1.thingIDNumber = 346499;
+    var slate2 = (Mineable)RuntimeHelpers.GetUninitializedObject(typeof(Mineable));
+    slate2.def = slateDef;
+    slate2.thingIDNumber = 346621;
+
+    crossRefs.crossReferencingExposables.Add(slate1);
+    crossRefs.crossReferencingExposables.Add(slate2);
+
+    var dummyParent = new DummyExposableParent();
+    // Stale mod references from a prior loaded world colliding with uncompressed FullThingSaveScope Slate IDs
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_FH_Whipspike346499", typeof(Pawn), "stalePawn", dummyParent);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Corpse_Yuran_Race_Miko346621", typeof(Corpse), "staleCorpse", dummyParent);
+    // Valid exact match and same-type back-compat fallback must be preserved
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Slate346499", typeof(Mineable), "validExact", dummyParent);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_OldSlateAlias346499", typeof(Mineable), "validSameTypeFallback", dummyParent);
+    // List reference containing one cross-def collision and one valid reference
+    crossRefs.loadIDs.RegisterLoadIDListReadFromXml(
+        new List<string> { "Thing_FH_Whipspike346499", "Thing_Slate346499" },
+        "refList",
+        dummyParent);
+
+    int cleaned = ThingScribeSerializer.SanitizeUnresolvedCrossRefsBeforeFinalize(crossRefs);
+    Assert(cleaned == 3, $"Expected exactly 3 cross-type collisions nullified, got {cleaned}");
+    Assert(crossRefs.loadIDs.Take<Pawn>("stalePawn", dummyParent) == "null",
+        "Cross-type Pawn->Mineable numeric ThingID collision must be nullified");
+    Assert(crossRefs.loadIDs.Take<Corpse>("staleCorpse", dummyParent) == "null",
+        "Cross-type Corpse->Mineable numeric ThingID collision must be nullified");
+    Assert(crossRefs.loadIDs.Take<Mineable>("validExact", dummyParent) == "Thing_Slate346499",
+        "Valid exact Thing loadID must be preserved");
+    Assert(crossRefs.loadIDs.Take<Mineable>("validSameTypeFallback", dummyParent) == "Thing_OldSlateAlias346499",
+        "Valid same-type back-compat fallback must be preserved");
+    var listOut = crossRefs.loadIDs.TakeList("refList", dummyParent);
+    Assert(listOut.Count == 2 && listOut[0] == "null" && listOut[1] == "Thing_Slate346499",
+        $"List ref collision not sanitized cleanly: [{string.Join(", ", listOut)}]");
+});
+
+RunTest("WorldReferenceBatch_MirrorReciprocalRelations_PopulatesSymmetricFactionPairs", () =>
+{
+    var relsField = typeof(Faction).GetField("relations", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    Faction MakeFaction(int id)
+    {
+        var f = (Faction)RuntimeHelpers.GetUninitializedObject(typeof(Faction));
+        f.loadID = id;
+        relsField.SetValue(f, new List<FactionRelation>());
+        return f;
+    }
+
+    var empire = MakeFaction(1);
+    var hive = MakeFaction(2);
+    var questRaiders = MakeFaction(99);
+
+    // Host serialized questRaiders with forward relations to empire & hive; Client skipped updating existing factions.
+    var qRels = (List<FactionRelation>)relsField.GetValue(questRaiders)!;
+    qRels.Add(new FactionRelation { other = empire, kind = FactionRelationKind.Hostile, baseGoodwill = -100 });
+    qRels.Add(new FactionRelation { other = hive, kind = FactionRelationKind.Hostile, baseGoodwill = -80 });
+
+    Assert(empire.RelationWith(questRaiders, allowNull: true) == null, "Precondition: empire lacks relation");
+    Assert(hive.RelationWith(questRaiders, allowNull: true) == null, "Precondition: hive lacks relation");
+
+    WorldReferenceBatch.MirrorReciprocalRelations(questRaiders, new[] { empire, hive, questRaiders });
+
+    var empRel = empire.RelationWith(questRaiders, allowNull: true);
+    var hiveRel = hive.RelationWith(questRaiders, allowNull: true);
+    Assert(empRel != null && empRel.kind == FactionRelationKind.Hostile && empRel.baseGoodwill == -100,
+        "Empire must receive reciprocal Hostile/-100 relation with newly added faction");
+    Assert(hiveRel != null && hiveRel.kind == FactionRelationKind.Hostile && hiveRel.baseGoodwill == -80,
+        "Hive must receive reciprocal Hostile/-80 relation with newly added faction");
+
+    // Idempotent second pass must not duplicate entries
+    WorldReferenceBatch.MirrorReciprocalRelations(questRaiders, new[] { empire, hive, questRaiders });
+    Assert(((List<FactionRelation>)relsField.GetValue(empire)!).Count == 1,
+        "MirrorReciprocalRelations must be idempotent without duplicating relations");
 });
 
 RunTest("Play05_FeedbackMote_PathDest_And_WorkProgress_CodecsAndPolicies", () =>
@@ -2462,7 +2585,7 @@ RunTest("Round2_UniversalLayer1_InspectTabBaseSingleClosureHub", () =>
     Assert(closureMethod != null && tabField != null && typeof(InspectTabBase).IsAssignableFrom(tabField.FieldType),
         "ResolveInspectTabGuiClosureMethod must resolve InspectTabBase.DoTabGUI ImmediateWindow delegate");
 
-    var harmony = new Harmony("rimstream.test.ul1_itab_hub");
+    var harmony = new Harmony("rimcoop.test.ul1_itab_hub");
     try
     {
         typeof(GenericITabCompSync).GetField("_patched", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, false);
@@ -2475,7 +2598,7 @@ RunTest("Round2_UniversalLayer1_InspectTabBaseSingleClosureHub", () =>
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.ul1_itab_hub");
+        harmony.UnpatchAll("rimcoop.test.ul1_itab_hub");
         typeof(GenericITabCompSync).GetField("_patched", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, false);
     }
 });
@@ -2547,9 +2670,9 @@ RunTest("Round2_Play10_Play11_Play13_Play14_Play15_Play16_Play17_Play18", () =>
     Assert(HostSyncPublisher.ComputeEffectiveSyncedTimeSpeed(TimeSpeed.Normal, isEffectivelyPaused: true) == (byte)TimeSpeed.Paused &&
            HostSyncPublisher.ComputeEffectiveSyncedTimeSpeed(TimeSpeed.Fast, isEffectivelyPaused: false) == (byte)TimeSpeed.Fast,
         "PLAY-15: Effective time speed must report Paused whenever TickManager.Paused (including forcePause modals) is true");
-    Assert(WorldEventSync.IsSyncableHostForcePauseModal(modalWin) &&
+    Assert(!WorldEventSync.IsSyncableHostForcePauseModal(modalWin) &&
            !WorldEventSync.IsSyncableHostForcePauseModal(passiveHud),
-        "PLAY-15: IsSyncableHostForcePauseModal must match forcePause Mod modals and exclude passive HUDs");
+        "A1 State-Only Policy: Host modals and passive HUDs must NOT auto-broadcast DialogOpen popups to Clients");
 
     // PLAY-16: ScrubNullGizmosInPlace removes null gizmos before SortStable
     var cmdA = new Command_Action { defaultLabel = "A", hotKey = null };
@@ -2593,7 +2716,7 @@ RunTest("Round4_Play05FeedbackFleck_CausalLetterLifecycle_InventoryIngest_ZeroAl
     MirrorSyncRuntime.HostPublisher.FlushPendingLifecycleBeforeWorldEvent();
 
     // 3. FIX-R4-3: FoodUtility.IngestFromInventoryNow is patched instead of [Obsolete] ITab_Pawn_Gear.InterfaceIngest
-    var harmony = new Harmony("rimstream.test.r4_ingest");
+    var harmony = new Harmony("rimcoop.test.r4_ingest");
     try
     {
         ColonyDialogAndCaravanSync.ApplyAll(harmony);
@@ -2607,7 +2730,7 @@ RunTest("Round4_Play05FeedbackFleck_CausalLetterLifecycle_InventoryIngest_ZeroAl
     }
     finally
     {
-        harmony.UnpatchAll("rimstream.test.r4_ingest");
+        harmony.UnpatchAll("rimcoop.test.r4_ingest");
     }
 
     // 4. FIX-R4-4 (PLAY-19): Zero-delegate generic RunMirrorModComponentUpdateSafely overload executes and enforces circuit breaker
@@ -2815,7 +2938,7 @@ RunTest("Endgame_IsDirtyScanCandidate_IncludesCoreCasketsAndCompHibernatable", (
 
 RunTest("Endgame_RelayRegistrations_CoverHibernatableStartupCustomCountdownAndShowCredits", () =>
 {
-    var harmony = new Harmony("rimstream.test.endgame.relay");
+    var harmony = new Harmony("rimcoop.test.endgame.relay");
     RitualAndLaunchSync.ApplyAll(harmony);
 
     var regField = typeof(UniversalActionRelay).GetField("RegistryByKey", BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -2853,9 +2976,9 @@ RunTest("Play21_PrepareDeepHeldPawnStubAndCoreSignature_ZeroModCompStubAndZeroXm
         "PLAY-21: PrepareDeepHeldPawnStubsInXml must map thingIDNumber=3970 to livePawn");
 
     var li = (System.Xml.XmlElement)doc.SelectSingleNode("//li")!;
-    Assert(li["def"]?.InnerText == "__RimStream_ReusedPawnStub__" && li["story"] == null,
+    Assert(li["def"]?.InnerText == "__RimCoop_ReusedPawnStub__" && li["story"] == null,
         $"PLAY-21: Reused pawn stub XML must replace modded race def with zero-comp stub def, got def={li["def"]?.InnerText}");
-    var stubDef = DefDatabase<ThingDef>.GetNamedSilentFail("__RimStream_ReusedPawnStub__");
+    var stubDef = DefDatabase<ThingDef>.GetNamedSilentFail("__RimCoop_ReusedPawnStub__");
     Assert(stubDef != null && (stubDef.comps == null || stubDef.comps.Count == 0),
         "PLAY-21: Stub ThingDef must have zero ThingComps so modded race PostExposeData never runs on uninitialized stubs");
 
@@ -2865,6 +2988,152 @@ RunTest("Play21_PrepareDeepHeldPawnStubAndCoreSignature_ZeroModCompStubAndZeroXm
     ((ThingOwner<Thing>)casket.GetDirectlyHeldThings()).InnerListForReading.Add(livePawn);
     ulong sigLoaded = HostSyncPublisher.ComputeCoreContainerAndHibernatableSignature(casket);
     Assert(sigEmpty != sigLoaded, "PLAY-21: Core container structural signature must change immediately when a pawn boards");
+
+    var bank = new LoadIDsWantedBank();
+    var detachedStub = MakeFakePawn(4417);
+    var keptOwner = MakeFakePawn(4418);
+    bank.RegisterLoadIDReadFromXml(null, typeof(Faction), "/deadlifeDustFaction", detachedStub);
+    bank.RegisterLoadIDListReadFromXml(new List<string> { "Faction_1" }, "/stubFactions", detachedStub);
+    bank.RegisterLoadIDReadFromXml("Faction_2", typeof(Faction), "/keptFaction", keptOwner);
+    int purged = ThingScribeSerializer.PurgeWantedLoadIdsForDetachedObjects(
+        bank,
+        new HashSet<object>(ReferenceEqualityComparer.Instance) { detachedStub });
+    Assert(purged == 2, $"PLAY-21: Expected 2 purged stub loadID entries, got {purged}");
+    Assert(bank.Take<Faction>("/keptFaction", keptOwner) == "Faction_2",
+        "PLAY-21: Non-detached parent loadID entry must remain intact after stub purge");
+    Assert(SyncPerfTuning.WorldPawnsSubstateCoalesceMs >= 5000 && SyncPerfTuning.HeavyCasketDirtyScanCooldownMs >= 3000,
+        "PLAY-21: WorldPawns & heavy casket cooldown constants must guard against main-thread Scribe storms");
+});
+
+RunTest("SanitizeUnresolvedLogEntryRefs_NullifiesOnlyMissingLogEntries", () =>
+{
+    var crossRefs = new CrossRefHandler();
+    var parent = new FakeVerbListComponent();
+    var resolvedLog = (LogEntry)RuntimeHelpers.GetUninitializedObject(typeof(BattleLogEntry_StateTransition));
+    typeof(LogEntry).GetField("logID", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.SetValue(resolvedLog, 777);
+    string existingId = resolvedLog.GetUniqueLoadID();
+    var dir = (LoadedObjectDirectory)typeof(CrossRefHandler)
+        .GetField("loadedObjectDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(crossRefs)!;
+    dir.RegisterLoaded(resolvedLog);
+
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("LogEntry_680802_30", typeof(LogEntry), "/combatLogEntry", parent);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml(existingId, typeof(LogEntry), "/existingLogEntry", parent);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Faction_99", typeof(Faction), "/factionRef", parent);
+
+    int sanitized = ThingScribeSerializer.SanitizeUnresolvedLogEntryRefsBeforeFinalize(crossRefs);
+    Assert(sanitized == 1, $"Expected exactly 1 unresolved LogEntry sanitized, got {sanitized}");
+    Assert(crossRefs.loadIDs.Take<LogEntry>("/combatLogEntry", parent) == "null",
+        "Unresolved LogEntry reference must become 'null' to prevent WARN stack-trace storms");
+    Assert(crossRefs.loadIDs.Take<LogEntry>("/existingLogEntry", parent) == existingId,
+        "Existing LogEntry present in loadedObjectDirectory must remain intact");
+    Assert(crossRefs.loadIDs.Take<Faction>("/factionRef", parent) == "Faction_99",
+        "Non-LogEntry references must never be altered");
+});
+
+RunTest("SanitizeUnresolvedMirrorRefs_PrunesOrphanRelationsAndSocialMemoriesAndNullifiesJobLord", () =>
+{
+    var crossRefs = new CrossRefHandler();
+    var dir = (LoadedObjectDirectory)typeof(CrossRefHandler)
+        .GetField("loadedObjectDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(crossRefs)!;
+
+    // Register one existing pawn and one existing lord in loadedObjectDirectory
+    var existingPawn = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+    existingPawn.thingIDNumber = 1001;
+    existingPawn.def = new ThingDef { defName = "Human" };
+    dir.RegisterLoaded(existingPawn);
+    string existingPawnId = existingPawn.GetUniqueLoadID();
+
+    var existingLord = (Verse.AI.Group.Lord)RuntimeHelpers.GetUninitializedObject(typeof(Verse.AI.Group.Lord));
+    existingLord.loadID = 9;
+    dir.RegisterLoaded(existingLord);
+    string existingLordId = existingLord.GetUniqueLoadID();
+
+    // 1. DirectPawnRelation: one orphan, one resolved
+    var orphanRel = new DirectPawnRelation();
+    var validRel = new DirectPawnRelation();
+    var relTracker = (Pawn_RelationsTracker)RuntimeHelpers.GetUninitializedObject(typeof(Pawn_RelationsTracker));
+    typeof(Pawn_RelationsTracker).GetField("directRelations", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(relTracker, new List<DirectPawnRelation> { orphanRel, validRel });
+
+    // 2. Thought_MemorySocial: one orphan, one resolved; plus non-social Thought_Memory with orphan otherPawn
+    var orphanSocial = new Thought_MemorySocial();
+    var validSocial = new Thought_MemorySocial();
+    var orphanPlainMem = new Thought_Memory();
+    var memHandler = (MemoryThoughtHandler)RuntimeHelpers.GetUninitializedObject(typeof(MemoryThoughtHandler));
+    typeof(MemoryThoughtHandler).GetField("memories", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(memHandler, new List<Thought_Memory> { orphanSocial, validSocial, orphanPlainMem });
+
+    // 3. Verse.AI.Job: one orphan Lord_6, one resolved Lord_9
+    var orphanLordJob = new Verse.AI.Job();
+    var validLordJob = new Verse.AI.Job();
+
+    crossRefs.crossReferencingExposables.Add(relTracker);
+    crossRefs.crossReferencingExposables.Add(orphanRel);
+    crossRefs.crossReferencingExposables.Add(validRel);
+    crossRefs.crossReferencingExposables.Add(memHandler);
+    crossRefs.crossReferencingExposables.Add(orphanSocial);
+    crossRefs.crossReferencingExposables.Add(validSocial);
+    crossRefs.crossReferencingExposables.Add(orphanPlainMem);
+    crossRefs.crossReferencingExposables.Add(orphanLordJob);
+    crossRefs.crossReferencingExposables.Add(validLordJob);
+
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Human48340", typeof(Pawn), "/otherPawn", orphanRel);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml(existingPawnId, typeof(Pawn), "/otherPawn", validRel);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Human48340", typeof(Pawn), "/otherPawn", orphanSocial);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml(existingPawnId, typeof(Pawn), "/otherPawn", validSocial);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Human48340", typeof(Pawn), "/otherPawn", orphanPlainMem);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml("Lord_6", typeof(Verse.AI.Group.Lord), "/lord", orphanLordJob);
+    crossRefs.loadIDs.RegisterLoadIDReadFromXml(existingLordId, typeof(Verse.AI.Group.Lord), "/lord", validLordJob);
+
+    int cleaned = ThingScribeSerializer.SanitizeUnresolvedDirectRelationsBeforeFinalize(crossRefs);
+    Assert(cleaned == 4, $"Expected 4 unresolved mirror refs cleaned (1 rel + 1 social mem + 1 plain mem + 1 job lord), got {cleaned}");
+
+    var keptRels = (List<DirectPawnRelation>)typeof(Pawn_RelationsTracker)
+        .GetField("directRelations", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(relTracker)!;
+    Assert(keptRels.Count == 1 && ReferenceEquals(keptRels[0], validRel),
+        "Orphan DirectPawnRelation must be pruned while resolved relation remains");
+
+    Assert(memHandler.Memories.Count == 2 &&
+           memHandler.Memories.Contains(validSocial) &&
+           memHandler.Memories.Contains(orphanPlainMem) &&
+           !memHandler.Memories.Contains(orphanSocial),
+        "Orphan Thought_MemorySocial must be pruned while resolved social memory and non-social Thought_Memory remain");
+
+    Assert(!crossRefs.crossReferencingExposables.Contains(orphanRel) &&
+           !crossRefs.crossReferencingExposables.Contains(orphanSocial),
+        "Pruned orphan objects must be removed from crossReferencingExposables");
+
+    Assert(crossRefs.loadIDs.Take<Pawn>("/otherPawn", validRel) == existingPawnId,
+        "Resolved DirectPawnRelation loadID must remain intact");
+    Assert(crossRefs.loadIDs.Take<Pawn>("/otherPawn", validSocial) == existingPawnId,
+        "Resolved Thought_MemorySocial loadID must remain intact");
+    Assert(crossRefs.loadIDs.Take<Pawn>("/otherPawn", orphanPlainMem) == "null",
+        "Unresolved non-social Thought_Memory otherPawn must become 'null'");
+    Assert(crossRefs.loadIDs.Take<Verse.AI.Group.Lord>("/lord", orphanLordJob) == "null",
+        "Unresolved Job.lord loadID must become 'null'");
+    Assert(crossRefs.loadIDs.Take<Verse.AI.Group.Lord>("/lord", validLordJob) == existingLordId,
+        "Resolved Job.lord loadID must remain intact");
+
+    // 4. RelationshipRecord.references (idListsRead) even when idsRead is empty!
+    var relCrossRefs = new CrossRefHandler();
+    var relDir = (LoadedObjectDirectory)typeof(CrossRefHandler)
+        .GetField("loadedObjectDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(relCrossRefs)!;
+    relDir.RegisterLoaded(existingPawn);
+    var relRecord = new RelationshipRecord(123, Gender.Female, "TestRel");
+    relCrossRefs.crossReferencingExposables.Add(relRecord);
+    relCrossRefs.loadIDs.RegisterLoadIDListReadFromXml(
+        new List<string> { existingPawnId, "Thing_Human48356" },
+        "/references",
+        relRecord);
+    int relCleaned = ThingScribeSerializer.SanitizeUnresolvedDirectRelationsBeforeFinalize(relCrossRefs);
+    Assert(relCleaned == 1, $"Expected 1 orphan pawn ref cleaned from RelationshipRecord.references, got {relCleaned}");
+    var resolvedList = relCrossRefs.loadIDs.TakeList("/references", relRecord);
+    Assert(resolvedList.Count == 2 && resolvedList[0] == existingPawnId && resolvedList[1] == "null",
+        $"RelationshipRecord.references must keep resolved pawn '{existingPawnId}' and nullify orphan pawn, got [{string.Join(", ", resolvedList)}]");
 });
 
 RunTest("Play22_RuntimeSpawnedNonPawnThing_InvokesPreFinalizeInitBeforePostMapInit", () =>
@@ -2903,8 +3172,8 @@ RunTest("Play23_And_Play24_DialogGiveNameForcePauseSync_And_CommitHandler", () =
     typeof(Dialog_GiveName).GetField("secondNameGenerator", BindingFlags.Instance | BindingFlags.NonPublic)!
         .SetValue(fakeGiveName, (Func<string>)(() => "Rerolled Settlement"));
 
-    Assert(WorldEventSync.IsSyncableHostForcePauseModal(fakeGiveName),
-        "PLAY-24: Core Dialog_GiveName subclasses (such as Dialog_NamePlayerFactionAndSettlement) must be synced as forcePause modals");
+    Assert(!WorldEventSync.IsSyncableHostForcePauseModal(fakeGiveName),
+        "A1 State-Only Policy: Core Dialog_GiveName subclasses must stay local to Host (only resulting name state syncs)");
 
     bool closedOnReroll = WorldEventSync.TryHandleHostDialogGiveNameAction(fakeGiveName, dialogId: 9901, optionIdx: 1);
     Assert(!closedOnReroll, "PLAY-24: Option 1 (Randomize) must keep Dialog_GiveName open and reroll names");
@@ -2929,8 +3198,8 @@ RunTest("Play25_DialogMessageBoxForcePauseSync_And_SystemMenuExclusion", () =>
     msgBox.buttonBText = "拒绝";
     msgBox.buttonBAction = () => rejected++;
 
-    Assert(WorldEventSync.IsSyncableHostForcePauseModal(msgBox),
-        "PLAY-25: Gameplay forcePause Dialog_MessageBox must be recognized as syncable modal");
+    Assert(!WorldEventSync.IsSyncableHostForcePauseModal(msgBox),
+        "A1 State-Only Policy: Gameplay Dialog_MessageBox must stay local to Host and not broadcast DialogOpen popups");
 
     var optionsWindow = (Dialog_Options)RuntimeHelpers.GetUninitializedObject(typeof(Dialog_Options));
     Assert(WorldEventSync.IsHostSystemMenuOpen(new List<Window> { optionsWindow, msgBox }),
@@ -3017,8 +3286,8 @@ RunTest("Play27_DialogGrowthMomentChoices_And_DialogNamePawn_UniversalForcePause
     typeof(Dialog_GrowthMomentChoices).GetField("chosenPassions", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
         .SetValue(growthDlg, chosenList);
 
-    Assert(WorldEventSync.IsSyncableHostForcePauseModal(growthDlg),
-        "PLAY-27: Dialog_GrowthMomentChoices must be synced as a spontaneous forcePause modal");
+    Assert(!WorldEventSync.IsSyncableHostForcePauseModal(growthDlg),
+        "A1 State-Only Policy: Dialog_GrowthMomentChoices must stay local to Host (letter & resulting choices sync via state)");
     WorldEventSync.BuildDialogGrowthMomentProxy(growthDlg, out _, out string body, out var opts);
     Assert(body.Contains("Patton reached age 14!", StringComparison.Ordinal) &&
            opts.Any(o => o.Index == 0) &&
@@ -3032,8 +3301,8 @@ RunTest("Play27_DialogGrowthMomentChoices_And_DialogNamePawn_UniversalForcePause
 
     var namePawnDlg = (Dialog_NamePawn)RuntimeHelpers.GetUninitializedObject(typeof(Dialog_NamePawn));
     namePawnDlg.forcePause = true;
-    Assert(WorldEventSync.IsSyncableHostForcePauseModal(namePawnDlg),
-        "PLAY-27: Dialog_NamePawn must be synced as a spontaneous forcePause modal");
+    Assert(!WorldEventSync.IsSyncableHostForcePauseModal(namePawnDlg),
+        "A1 State-Only Policy: Dialog_NamePawn must stay local to Host (resulting name syncs via RenamePawn)");
 });
 
 RunTest("Play28_PruneNullDictionaryKeyEntriesInXml_RemovesDestroyedPawnNullKeys", () =>
@@ -3057,7 +3326,7 @@ RunTest("Play28_PruneNullDictionaryKeyEntriesInXml_RemovesDestroyedPawnNullKeys"
         Current.Game = game;
 
         const string destroyedKeyXml =
-            "<RimStreamExposable><envoyJoinTimes><keys><li>Thing_Alien_Miho42073</li><li>null</li><li IsNull=\"True\" /></keys><values><li>240000</li><li>300000</li><li>360000</li></values></envoyJoinTimes></RimStreamExposable>";
+            "<RimCoopExposable><envoyJoinTimes><keys><li>Thing_Alien_Miho42073</li><li>null</li><li IsNull=\"True\" /></keys><values><li>240000</li><li>300000</li><li>360000</li></values></envoyJoinTimes></RimCoopExposable>";
         var dst = new FakePawnIntDictComponent();
         Assert(ThingScribeSerializer.TryRefreshExposableInPlace(dst, destroyedKeyXml, targetMap: null),
             "PLAY-28: Refreshing dictionary with Host-serialized destroyed '<li>null</li>' key must succeed");
@@ -3069,6 +3338,23 @@ RunTest("Play28_PruneNullDictionaryKeyEntriesInXml_RemovesDestroyedPawnNullKeys"
         ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
         Current.Game = prevGame;
     }
+});
+
+RunTest("Scribe_PreservesCompoundVerbIdsAlongsideInvalidThingRefs", () =>
+{
+    var doc = new System.Xml.XmlDocument();
+    doc.LoadXml("""
+        <thing><verbTracker><verbs>
+          <li><loadID>Thing_Megaspider41267_0_Slash</loadID><currentTarget><thing>Thing_Mote_Text</thing></currentTarget></li>
+          <li><loadID>Thing_Megaspider41267_1_Smash</loadID><currentDestination><thing>Thing_Human8</thing></currentDestination></li>
+        </verbs></verbTracker></thing>
+        """);
+    int changes = ThingScribeSerializer.SanitizeUnnumberedThingRefsInXml(doc.DocumentElement);
+    Assert(changes == 1 && doc.SelectSingleNode("//currentTarget/thing")!.InnerText == "null" &&
+        doc.SelectSingleNode("//currentDestination/thing")!.InnerText == "Thing_Human8" &&
+        doc.SelectSingleNode("//li[1]/loadID")!.InnerText == "Thing_Megaspider41267_0_Slash" &&
+        doc.SelectSingleNode("//li[2]/loadID")!.InnerText == "Thing_Megaspider41267_1_Smash",
+        $"Expected only the invalid Thing reference to be rewritten, got {changes} changes");
 });
 
 RunTest("Play29_SanitizeUnnumberedThingRefsInXml_PreventsMoteTextFormatException", () =>
@@ -3092,7 +3378,7 @@ RunTest("Play29_SanitizeUnnumberedThingRefsInXml_PreventsMoteTextFormatException
         Current.Game = game;
 
         const string moteRefXml =
-            "<RimStreamExposable><targetThing>Thing_Mote_Text</targetThing><negThing>Thing_Mote_Speech-1</negThing><envoyJoinTimes><keys><li>Thing_Alien_Miho42073</li><li>Thing_Mote_Text</li></keys><values><li>240000</li><li>702011</li></values></envoyJoinTimes></RimStreamExposable>";
+            "<RimCoopExposable><targetThing>Thing_Mote_Text</targetThing><negThing>Thing_Mote_Speech-1</negThing><envoyJoinTimes><keys><li>Thing_Alien_Miho42073</li><li>Thing_Mote_Text</li></keys><values><li>240000</li><li>702011</li></values></envoyJoinTimes></RimCoopExposable>";
         var dst = new FakeMoteRefAndDictComponent();
         Assert(ThingScribeSerializer.TryRefreshExposableInPlace(dst, moteRefXml, targetMap: null),
             "PLAY-29: Refreshing component containing unnumbered Thing_Mote_Text reference must succeed without FormatException");
@@ -3111,7 +3397,7 @@ RunTest("Play29_SanitizeUnnumberedThingRefsInXml_PreventsMoteTextFormatException
 RunTest("Play30_DuplicateNullVerbLoadIds_DeduplicatedWithoutLoadedObjectDirectoryCollision", () =>
 {
     const string twoNullVerbsXml =
-        "<RimStreamExposable><verbs><li Class=\"Verb_MeleeAttackDamage\"><loadID>null</loadID></li><li Class=\"Verb_MeleeAttackDamage\" /></verbs></RimStreamExposable>";
+        "<RimCoopExposable><verbs><li Class=\"Verb_MeleeAttackDamage\"><loadID>null</loadID></li><li Class=\"Verb_MeleeAttackDamage\" /></verbs></RimCoopExposable>";
     var holder = new FakeVerbListComponent();
     Assert(ThingScribeSerializer.TryRefreshExposableInPlace(holder, twoNullVerbsXml, targetMap: null),
         "PLAY-30: Refreshing component with multiple null-loadID Verb_MeleeAttackDamage entries must succeed");
@@ -3194,12 +3480,12 @@ RunTest("Play34_ShouldBlockMirrorJobMutation_BlocksAllMirrorJobMutationsIncludin
 RunTest("Play35_LargeLateGameMapSubstateAndQuestManagerScribe_RoundTripsMultiMegabytePayloads", () =>
 {
     Assert(SyncWireCodec.MaxXmlBytes >= 16 * 1024 * 1024, "PLAY-35: SyncWireCodec.MaxXmlBytes must allow >= 16 MiB late-game WorldPawns/ModComponents XML");
-    Assert(RimStream.Net.FrameCodec.MaxRawPayloadBytes >= 32 * 1024 * 1024, "PLAY-35: FrameCodec.MaxRawPayloadBytes must exceed SyncWireCodec.MaxXmlBytes");
+    Assert(RimCoop.Net.FrameCodec.MaxRawPayloadBytes >= 32 * 1024 * 1024, "PLAY-35: FrameCodec.MaxRawPayloadBytes must exceed SyncWireCodec.MaxXmlBytes");
 
     string largeXml = "<worldPawns>" + new string('X', 3 * 1024 * 1024) + "</worldPawns>";
     var subMsg = new MapSubstateScribeMessage(77L, -1, MapSubstateKind.WorldPawns, largeXml);
     byte[] rawSub = SyncWireCodec.EncodeMapSubstateScribe(subMsg);
-    byte[] framedSub = RimStream.Net.FrameCodec.Encode(RimStream.Net.PacketType.MapSubstateScribe, rawSub, out int wireBytes);
+    byte[] framedSub = RimCoop.Net.FrameCodec.Encode(RimCoop.Net.PacketType.MapSubstateScribe, rawSub, out int wireBytes);
     Assert(wireBytes < rawSub.Length / 10, "PLAY-35: LZ4 framing compresses multi-MiB MapSubstate XML tightly on the wire");
     Assert(SyncWireCodec.TryDecodeMapSubstateScribe(rawSub, out var decSub) && decSub != null && decSub.XmlPayload.Length == largeXml.Length,
         "PLAY-35: 3 MiB+ WorldPawns MapSubstateScribeMessage must encode & decode without InvalidDataException");
@@ -3252,9 +3538,9 @@ RunTest("Perf02_SubstateCommitAfterSend_DoesNotPoisonHashOnSendFailure", () =>
     const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
     var prevGame = Current.Game;
     var prevState = Current.ProgramState;
-    var prevRole = RimStreamSession.Role;
-    var prevServer = RimStreamSession.HostServer;
-    var prevHandshake = typeof(RimStreamSession).GetField("_hostHandshake", All)!.GetValue(null);
+    var prevRole = RimCoopSession.Role;
+    var prevServer = RimCoopSession.HostServer;
+    var prevHandshake = typeof(RimCoopSession).GetField("_hostHandshake", All)!.GetValue(null);
     try
     {
         var game = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
@@ -3265,16 +3551,16 @@ RunTest("Perf02_SubstateCommitAfterSend_DoesNotPoisonHashOnSendFailure", () =>
         Current.Game = game;
         Current.ProgramState = ProgramState.Playing;
 
-        var server = (RimStream.Net.StreamHostServer)RuntimeHelpers.GetUninitializedObject(typeof(RimStream.Net.StreamHostServer));
-        var peers = new System.Collections.Concurrent.ConcurrentDictionary<int, RimStream.Net.StreamPeer>();
-        typeof(RimStream.Net.StreamHostServer).GetField("_peers", All)!.SetValue(server, peers);
+        var server = (RimCoop.Net.StreamHostServer)RuntimeHelpers.GetUninitializedObject(typeof(RimCoop.Net.StreamHostServer));
+        var peers = new System.Collections.Concurrent.ConcurrentDictionary<int, RimCoop.Net.StreamPeer>();
+        typeof(RimCoop.Net.StreamHostServer).GetField("_peers", All)!.SetValue(server, peers);
         var handshake = new HostHandshakeCoordinator(Guid.NewGuid(), 402L, new ModManifest("1.7", new[] { new ModEntry("test", "test", new string('1', 64)) }));
         var authDict = (Dictionary<int, AuthenticatedPeer>)typeof(HostHandshakeCoordinator).GetField("_authenticated", All)!.GetValue(handshake)!;
         authDict[1] = new AuthenticatedPeer(1, Guid.NewGuid(), "perf02-peer", 0);
 
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, RimStreamRole.Host);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, server);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, RimCoopRole.Host);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, server);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
 
         var pub = new HostSyncPublisher();
         pub.NotifyMapSubstateDirty(map, MapSubstateKind.Areas);
@@ -3290,12 +3576,12 @@ RunTest("Perf02_SubstateCommitAfterSend_DoesNotPoisonHashOnSendFailure", () =>
         Assert(!hashes.ContainsKey((402, MapSubstateKind.Areas)), "PERF-02: Failed substate send must not commit _lastSubstateHash");
 
         // Now attach a live peer queue and retry at the same timestamp (no false cooldown block).
-        var livePeer = (RimStream.Net.StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(RimStream.Net.StreamPeer));
+        var livePeer = (RimCoop.Net.StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(RimCoop.Net.StreamPeer));
         var q = new System.Collections.Concurrent.BlockingCollection<byte[]>(32);
-        typeof(RimStream.Net.StreamPeer).GetField("_sendQueue", All)!.SetValue(livePeer, q);
-        typeof(RimStream.Net.StreamPeer).GetField("_sendGate", All)!.SetValue(livePeer, new object());
-        typeof(RimStream.Net.StreamPeer).GetField("_codec", All)!.SetValue(livePeer, new RimStream.Net.StatefulFrameCodec());
-        typeof(RimStream.Net.StreamPeer).GetField("_stats", All)!.SetValue(livePeer, new RimStream.Net.NetStats());
+        typeof(RimCoop.Net.StreamPeer).GetField("_sendQueue", All)!.SetValue(livePeer, q);
+        typeof(RimCoop.Net.StreamPeer).GetField("_sendGate", All)!.SetValue(livePeer, new object());
+        typeof(RimCoop.Net.StreamPeer).GetField("_codec", All)!.SetValue(livePeer, new RimCoop.Net.StatefulFrameCodec());
+        typeof(RimCoop.Net.StreamPeer).GetField("_stats", All)!.SetValue(livePeer, new RimCoop.Net.NetStats());
         peers[1] = livePeer;
 
         flushMethod.Invoke(pub, new object[] { peerList, 402L, 1000L, false });
@@ -3306,9 +3592,9 @@ RunTest("Perf02_SubstateCommitAfterSend_DoesNotPoisonHashOnSendFailure", () =>
     {
         Current.Game = prevGame;
         Current.ProgramState = prevState;
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, prevRole);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, prevRole);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
     }
 });
 
@@ -3459,9 +3745,9 @@ RunTest("Perf08_FlushPawnPoses_SlowPeerRecoversFinalStationaryPose", () =>
     const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
     var prevGame = Current.Game;
     var prevState = Current.ProgramState;
-    var prevRole = RimStreamSession.Role;
-    var prevServer = RimStreamSession.HostServer;
-    var prevHandshake = typeof(RimStreamSession).GetField("_hostHandshake", All)!.GetValue(null);
+    var prevRole = RimCoopSession.Role;
+    var prevServer = RimCoopSession.HostServer;
+    var prevHandshake = typeof(RimCoopSession).GetField("_hostHandshake", All)!.GetValue(null);
     try
     {
         var game = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
@@ -3472,28 +3758,28 @@ RunTest("Perf08_FlushPawnPoses_SlowPeerRecoversFinalStationaryPose", () =>
         Current.Game = game;
         Current.ProgramState = ProgramState.Playing;
 
-        var server = (RimStream.Net.StreamHostServer)RuntimeHelpers.GetUninitializedObject(typeof(RimStream.Net.StreamHostServer));
-        var peers = new System.Collections.Concurrent.ConcurrentDictionary<int, RimStream.Net.StreamPeer>();
-        typeof(RimStream.Net.StreamHostServer).GetField("_peers", All)!.SetValue(server, peers);
+        var server = (RimCoop.Net.StreamHostServer)RuntimeHelpers.GetUninitializedObject(typeof(RimCoop.Net.StreamHostServer));
+        var peers = new System.Collections.Concurrent.ConcurrentDictionary<int, RimCoop.Net.StreamPeer>();
+        typeof(RimCoop.Net.StreamHostServer).GetField("_peers", All)!.SetValue(server, peers);
         var handshake = new HostHandshakeCoordinator(Guid.NewGuid(), 408L, new ModManifest("1.7", new[] { new ModEntry("test", "test", new string('1', 64)) }));
         var authDict = (Dictionary<int, AuthenticatedPeer>)typeof(HostHandshakeCoordinator).GetField("_authenticated", All)!.GetValue(handshake)!;
         var queues = new List<System.Collections.Concurrent.BlockingCollection<byte[]>>();
         for (int id = 1; id <= 2; id++)
         {
-            var sp = (RimStream.Net.StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(RimStream.Net.StreamPeer));
+            var sp = (RimCoop.Net.StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(RimCoop.Net.StreamPeer));
             var q = new System.Collections.Concurrent.BlockingCollection<byte[]>(128);
-            typeof(RimStream.Net.StreamPeer).GetField("_sendQueue", All)!.SetValue(sp, q);
-            typeof(RimStream.Net.StreamPeer).GetField("_sendGate", All)!.SetValue(sp, new object());
-            typeof(RimStream.Net.StreamPeer).GetField("_codec", All)!.SetValue(sp, new RimStream.Net.StatefulFrameCodec());
-            typeof(RimStream.Net.StreamPeer).GetField("_stats", All)!.SetValue(sp, new RimStream.Net.NetStats());
+            typeof(RimCoop.Net.StreamPeer).GetField("_sendQueue", All)!.SetValue(sp, q);
+            typeof(RimCoop.Net.StreamPeer).GetField("_sendGate", All)!.SetValue(sp, new object());
+            typeof(RimCoop.Net.StreamPeer).GetField("_codec", All)!.SetValue(sp, new RimCoop.Net.StatefulFrameCodec());
+            typeof(RimCoop.Net.StreamPeer).GetField("_stats", All)!.SetValue(sp, new RimCoop.Net.NetStats());
             peers[id] = sp;
             authDict[id] = new AuthenticatedPeer(id, Guid.NewGuid(), "pose-peer-" + id, 0);
             queues.Add(q);
         }
 
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, RimStreamRole.Host);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, server);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, RimCoopRole.Host);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, server);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
 
         var pawn = (FakePerf08Pawn)RuntimeHelpers.GetUninitializedObject(typeof(FakePerf08Pawn));
         pawn.def = new ThingDef { defName = "Perf08Pawn", thingClass = typeof(FakePerf08Pawn), category = ThingCategory.Pawn };
@@ -3536,9 +3822,9 @@ RunTest("Perf08_FlushPawnPoses_SlowPeerRecoversFinalStationaryPose", () =>
     {
         Current.Game = prevGame;
         Current.ProgramState = prevState;
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, prevRole);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, prevRole);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
     }
 });
 
@@ -3605,9 +3891,9 @@ RunTest("Perf04_Perf12_DirtyScanXmlReuse_AndInspectSerializeCache", () =>
     const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
     var prevGame = Current.Game;
     var prevState = Current.ProgramState;
-    var prevRole = RimStreamSession.Role;
-    var prevServer = RimStreamSession.HostServer;
-    var prevHandshake = typeof(RimStreamSession).GetField("_hostHandshake", All)!.GetValue(null);
+    var prevRole = RimCoopSession.Role;
+    var prevServer = RimCoopSession.HostServer;
+    var prevHandshake = typeof(RimCoopSession).GetField("_hostHandshake", All)!.GetValue(null);
     try
     {
         var game = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
@@ -3637,9 +3923,9 @@ RunTest("Perf04_Perf12_DirtyScanXmlReuse_AndInspectSerializeCache", () =>
             queues.Add(q);
         }
 
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, RimStreamRole.Host);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, server);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, RimCoopRole.Host);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, server);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
 
         var item = (FakePerfCountingThing)RuntimeHelpers.GetUninitializedObject(typeof(FakePerfCountingThing));
         item.def = new ThingDef { defName = "PerfCountingItem", thingClass = typeof(FakePerfCountingThing), category = ThingCategory.Item, stackLimit = 75 };
@@ -3683,9 +3969,9 @@ RunTest("Perf04_Perf12_DirtyScanXmlReuse_AndInspectSerializeCache", () =>
     {
         Current.Game = prevGame;
         Current.ProgramState = prevState;
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, prevRole);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, prevRole);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
     }
 });
 
@@ -3718,9 +4004,9 @@ RunTest("Perf11_RequestImmediateFlush_SharesSingleFrameBudgetAndPoseThrottle", (
     const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
     var prevGame = Current.Game;
     var prevState = Current.ProgramState;
-    var prevRole = RimStreamSession.Role;
-    var prevServer = RimStreamSession.HostServer;
-    var prevHandshake = typeof(RimStreamSession).GetField("_hostHandshake", All)!.GetValue(null);
+    var prevRole = RimCoopSession.Role;
+    var prevServer = RimCoopSession.HostServer;
+    var prevHandshake = typeof(RimCoopSession).GetField("_hostHandshake", All)!.GetValue(null);
     var prevReadyPeers = (HashSet<int>)typeof(MirrorWorldBootstrap).GetField("SnapshotStartedPeers", All)!.GetValue(null)!;
     bool hadPeer1 = prevReadyPeers.Contains(1);
     try
@@ -3750,9 +4036,9 @@ RunTest("Perf11_RequestImmediateFlush_SharesSingleFrameBudgetAndPoseThrottle", (
         authDict[1] = new AuthenticatedPeer(1, Guid.NewGuid(), "perf11-peer", 0);
         prevReadyPeers.Add(1);
 
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, RimStreamRole.Host);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, server);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, RimCoopRole.Host);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, server);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
 
         var def = new ThingDef { defName = "Perf11Item", thingClass = typeof(FakePerfCountingThing), category = ThingCategory.Item };
         for (int i = 0; i < 100; i++)
@@ -3789,9 +4075,9 @@ RunTest("Perf11_RequestImmediateFlush_SharesSingleFrameBudgetAndPoseThrottle", (
         if (!hadPeer1) prevReadyPeers.Remove(1);
         Current.Game = prevGame;
         Current.ProgramState = prevState;
-        typeof(RimStreamSession).GetProperty("Role", All)!.SetValue(null, prevRole);
-        typeof(RimStreamSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
-        typeof(RimStreamSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
+        typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, prevRole);
+        typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
+        typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
     }
 });
 
@@ -3856,11 +4142,15 @@ RunTest("PERF-01: WorldObject movement delta separates from structural signature
         typeof(Caravan_PathFollower).GetField("nextTile", Flags)?.SetValue(c.pather, new PlanetTile(nextTileId, 0));
         typeof(Caravan_PathFollower).GetField("nextTileCostLeft", Flags)?.SetValue(c.pather, costLeft);
         typeof(Caravan_PathFollower).GetField("nextTileCostTotal", Flags)?.SetValue(c.pather, costTotal);
+        c.tweener = new Caravan_Tweener(c);
         return c;
     }
 
     var hostCaravan = MakeCaravan(77, 100, true, 120, 101, 450.5f, 1000f);
     var clientCaravan = MakeCaravan(77, 100, false, -1, -1, 0f, 0f);
+    var tweenedPosField = typeof(Caravan_Tweener).GetField("tweenedPos", Flags)!;
+    tweenedPosField.SetValue(hostCaravan.tweener, new Vector3(1.25f, 2.5f, 3.75f));
+    tweenedPosField.SetValue(clientCaravan.tweener, new Vector3(-4f, -5f, -6f));
     typeof(WorldObjectsHolder).GetField("worldObjects", Flags)!.SetValue(holderHost, new List<WorldObject> { hostCaravan });
     typeof(WorldObjectsHolder).GetField("worldObjects", Flags)!.SetValue(holderClient, new List<WorldObject> { clientCaravan });
 
@@ -3881,7 +4171,7 @@ RunTest("PERF-01: WorldObject movement delta separates from structural signature
 
     Assert(HostSyncPublisher.TryBuildWorldObjectMovePayload(holderHost, out string payload),
         "PERF-01: Moving vanilla caravan must build WORLDMOVE payload.");
-    Assert(payload.StartsWith(HostSyncPublisher.WorldObjectMovePrefix, StringComparison.Ordinal) && payload.Length < 160,
+    Assert(payload.StartsWith(HostSyncPublisher.WorldObjectMovePrefix, StringComparison.Ordinal) && payload.Length < 220,
         $"PERF-01: WORLDMOVE payload must be compact, got len={payload.Length}");
 
     Assert(ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, payload),
@@ -3893,19 +4183,58 @@ RunTest("PERF-01: WorldObject movement delta separates from structural signature
         $"PERF-01: Client destination should be 120, got {clientCaravan.pather.Destination.tileId}");
     Assert(Math.Abs((float)typeof(Caravan_PathFollower).GetField("nextTileCostLeft", Flags)!.GetValue(clientCaravan.pather)! - 312.25f) < 0.001f,
         "PERF-01: Client nextTileCostLeft should match host bit-exact.");
+    Assert(clientCaravan.tweener.TweenedPos == new Vector3(1.25f, 2.5f, 3.75f),
+        $"PERF-01: Client Caravan_Tweener position should match host, got {clientCaravan.tweener.TweenedPos}.");
 
+    // The rendered position itself is part of the movement signature. This catches
+    // a mirror whose world icon is stuck while pather cost remains unchanged.
+    var movedTweenedPos = new Vector3(8.5f, 9.5f, 10.5f);
+    tweenedPosField.SetValue(hostCaravan.tweener, movedTweenedPos);
+    Assert(HostSyncPublisher.ComputeWorldObjectsMovementSignature(holderHost) != moveAfterMove,
+        "PERF-01: Caravan tweener movement must dirty the movement signature.");
+    Assert(HostSyncPublisher.TryBuildWorldObjectMovePayload(holderHost, out var movedPayload) &&
+           ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, movedPayload) &&
+           clientCaravan.tweener.TweenedPos == movedTweenedPos,
+        "PERF-01: Updated Caravan tweener position must round-trip.");
+
+    ulong beforePause = HostSyncPublisher.ComputeWorldObjectsMovementSignature(holderHost);
     var pause = typeof(Caravan_PathFollower).GetField("paused", Flags)!;
     pause.SetValue(hostCaravan.pather, true);
-    Assert(HostSyncPublisher.ComputeWorldObjectsMovementSignature(holderHost) != moveAfterMove &&
+    Assert(HostSyncPublisher.ComputeWorldObjectsMovementSignature(holderHost) != beforePause &&
            HostSyncPublisher.ComputeWorldObjectsStructureSignature(holderHost) == structBefore,
         "Pausing must dirty movement without changing world membership.");
     Assert(HostSyncPublisher.TryBuildWorldObjectMovePayload(holderHost, out var paused) &&
            ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, paused) &&
            pause.GetValue(clientCaravan.pather) is true, "Pause must reach the existing client pather.");
-    Assert(ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, paused[..paused.LastIndexOf('|')]) &&
-           pause.GetValue(clientCaravan.pather) is true, "Legacy eleven-field rows must preserve pause.");
-    Assert(!ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, paused[..^1] + "9") &&
+    var baselineObjects = new List<WorldObject>();
+    var baselineHolder = (WorldObjectsHolder)RuntimeHelpers.GetUninitializedObject(typeof(WorldObjectsHolder));
+    typeof(WorldObjectsHolder).GetField("worldObjects", Flags)!.SetValue(baselineHolder, baselineObjects);
+    Assert(!HostSyncPublisher.TryBuildWorldObjectMovePayload(baselineHolder, out _, caravansOnly: true),
+        "Empty worlds must not send a movement baseline.");
+    baselineObjects.Add((TravellingTransporters)RuntimeHelpers.GetUninitializedObject(typeof(TravellingTransporters)));
+    Assert(!HostSyncPublisher.TryBuildWorldObjectMovePayload(baselineHolder, out _, caravansOnly: true),
+        "A caravan baseline must exclude other moving world objects.");
+    baselineObjects.Add(hostCaravan);
+    Assert(HostSyncPublisher.TryBuildWorldObjectMovePayload(baselineHolder, out var baseline, caravansOnly: true) && baseline == paused,
+        "A paused caravan must receive its complete position baseline in a mixed world.");
+    string[] pausedFields = paused.Split('|');
+    string legacyWithPause = string.Join('|', pausedFields.Take(12));
+    string legacyWithoutPause = string.Join('|', pausedFields.Take(11));
+    Assert(pausedFields.Length == 15, "Caravan movement must include all three visual coordinates.");
+    Assert(ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, legacyWithPause) &&
+           pause.GetValue(clientCaravan.pather) is true && clientCaravan.tweener.TweenedPos == movedTweenedPos,
+        "Legacy twelve-field rows must apply pause and leave the icon position intact.");
+    foreach (var tail in new[] { "|0", "|0|0", "|0|0|NaN", "|0|2139095040|0", "|-4194304|0|0", "|0|0|0|0" })
+    {
+        Assert(!ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, legacyWithPause[..^1] + "0" + tail) &&
+               pause.GetValue(clientCaravan.pather) is true && clientCaravan.tweener.TweenedPos == movedTweenedPos,
+            "Malformed or nonfinite coordinate tails must not change the pather or icon.");
+    }
+    pausedFields[11] = "9";
+    Assert(!ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, string.Join('|', pausedFields)) &&
            pause.GetValue(clientCaravan.pather) is true, "Invalid pause flags must not mutate movement.");
+    Assert(ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, legacyWithoutPause) &&
+           pause.GetValue(clientCaravan.pather) is true, "Legacy eleven-field rows must preserve pause.");
     Assert(ClientSyncApplier.TryApplyWorldObjectMovePayload(holderClient, payload) &&
            pause.GetValue(clientCaravan.pather) is false, "Resume must clear the client pause flag.");
 
@@ -4019,8 +4348,8 @@ RunTest("PERF-03: Domain-scoped live cross-ref cache refresh avoids full map reb
 RunTest("PERF-05: Research progress delta roundtrips bit-exact and completion triggers structural signature change", () =>
 {
     const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-    var projA = new ResearchProjectDef { defName = "RimStreamPerf05ProjA", baseCost = 1000f };
-    var projB = new ResearchProjectDef { defName = "RimStreamPerf05ProjB", baseCost = 500f };
+    var projA = new ResearchProjectDef { defName = "RimCoopPerf05ProjA", baseCost = 1000f };
+    var projB = new ResearchProjectDef { defName = "RimCoopPerf05ProjB", baseCost = 500f };
     var defsList = (List<ResearchProjectDef>?)typeof(DefDatabase<ResearchProjectDef>).GetField("defsList", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
     var defsByName = (Dictionary<string, ResearchProjectDef>?)typeof(DefDatabase<ResearchProjectDef>).GetField("defsByName", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
     defsList?.Add(projA);
@@ -4237,7 +4566,7 @@ RunTest("Play43_RemoteOrderedTradeJob_RoutesDialogTradeToInitiatingClientPeer", 
     ColonyStateSync.ClearTrackedRemoteTradeJobs();
 
     // PLAY-44: Local player UI picker/config windows (e.g. NicePlantsMenu.Dialog_PlantBrowser holding List<IPlantToGrowSettable>,
-    // DubsMintMenus bill browsers holding BillStack/IBillGiver, or RimStream's own Dialog_Multiplayer) must NOT be broadcast
+    // DubsMintMenus bill browsers holding BillStack/IBillGiver, or RimCoop's own Dialog_Multiplayer) must NOT be broadcast
     // as bogus 1-button Dialog_NodeTree proxies onto peer screens when opened on Host.
     var plantBrowserWin = new FakeDialogPlantBrowserWindow();
     var billBrowserWin = new FakeDialogBillBrowserWindow();
@@ -4479,10 +4808,10 @@ RunTest("PLAY-53: Core CompAssignableToPawn dirty signature and in-place Buildin
         fakeMap.listerThings = lister;
 
         string twoOwnersXml =
-            "<RimStreamThing><thing Class=\"RimWorld.Building_Bed\">" +
+            "<RimCoopThing><thing Class=\"RimWorld.Building_Bed\">" +
             $"<def>FakeDoubleBed_Play53</def><id>{clientDoubleBed.ThingID}</id>" +
             $"<assignedPawns><li>{cHuifu.GetUniqueLoadID()}</li><li>{cGuangxi.GetUniqueLoadID()}</li></assignedPawns>" +
-            "</thing></RimStreamThing>";
+            "</thing></RimCoopThing>";
         var doc = new System.Xml.XmlDocument();
         doc.LoadXml(twoOwnersXml);
         ThingScribeSerializer.ReconcileAssignableBuildingPawnOwnershipBeforeFinalize(
@@ -4500,10 +4829,10 @@ RunTest("PLAY-53: Core CompAssignableToPawn dirty signature and in-place Buildin
         clientDoubleBed.CompAssignableToPawn.ForceAddPawn(cHuifu);
         clientDoubleBed.CompAssignableToPawn.ForceAddPawn(cGuangxi);
         string oneOwnerXml =
-            "<RimStreamThing><thing Class=\"RimWorld.Building_Bed\">" +
+            "<RimCoopThing><thing Class=\"RimWorld.Building_Bed\">" +
             $"<def>FakeDoubleBed_Play53</def><id>{clientDoubleBed.ThingID}</id>" +
             $"<assignedPawns><li>{cGuangxi.GetUniqueLoadID()}</li></assignedPawns>" +
-            "</thing></RimStreamThing>";
+            "</thing></RimCoopThing>";
         var doc2 = new System.Xml.XmlDocument();
         doc2.LoadXml(oneOwnerXml);
         ThingScribeSerializer.ReconcileAssignableBuildingPawnOwnershipBeforeFinalize(
@@ -4911,8 +5240,103 @@ RunTest("Play59_CaravanReformTransfersItemsChecksMapRemovalAndSkipsAlreadyCarrie
 });
 
 CompatibilityChecks.Run(RunTest);
+RunTest("Compat_HostServiceExchange_BoundedSessionAndTimeout", () =>
+{
+    var cancelled = new List<string>();
+    var exchange = new HostServiceExchange<string>(2, 100, cancelled.Add, maxReplies: 2);
+    int a = exchange.Begin("a", 10, 1);
+    int b = exchange.Begin("b", 10, 2);
+    Assert(a > 0 && b != a && exchange.Begin("overflow", 10, 3) == 0, "Request limit failed");
+    Assert(exchange.Take(a, 9, 5) == null && exchange.Take(a, 10, 5) == "a" &&
+        exchange.Take(a, 10, 6) == null, "Wrong session or duplicate result");
+    exchange.Expire(10, 102);
+    Assert(cancelled.SequenceEqual(["b"]) && exchange.Take(b, 10, 103) == null, "Idle timeout failed");
+    int late = exchange.Begin("late", 10, 110);
+    Assert(exchange.Take(late, 10, 210) == null && cancelled.Last() == "late", "Accepted late result");
+    exchange.Begin("stale", 10, 211);
+    exchange.Begin("current", 11, 212);
+    Assert(cancelled.Last() == "stale", "Old session leaked");
+    Assert(exchange.Enqueue(1, 10, [1]) && exchange.Enqueue(2, 11, [2]) &&
+        !exchange.Enqueue(3, 11, [3]), "Reply queue exceeded capacity");
+    var sent = new List<int>();
+    exchange.Drain(11, (peer, epoch, data) => sent.Add(peer));
+    Assert(sent.SequenceEqual([2]), "Incorrect host epoch delivered");
+    exchange.Enqueue(3, 11, [3]);
+    exchange.Reset();
+    exchange.Drain(11, (peer, epoch, data) => sent.Add(peer));
+    Assert(sent.Count == 1 && cancelled.SequenceEqual(["b", "late", "stale", "current"]), "Reset leaked requests");
+});
+
+WorkReservationChecks.Run(RunTest);
+ComponentReferenceChecks.Run(RunTest);
+RunTest("Mirror_RepairInjectedCostFormatterByType", MirrorReferenceChecks.CostLocals);
+RunTest("Mirror_DesignatorCircuitBreaksConsecutiveFailures", MirrorReferenceChecks.Circuit);
+RunTest("Mirror_WorldReferencesBeforeLordGraph", MirrorReferenceChecks.References);
+RunTest("Mirror_Round1FixesAndReflectionAudit", MirrorReferenceChecks.Round1Fixes);
+RunTest("Mirror_Round2Fixes", MirrorReferenceChecks.Round2Fixes);
+RunTest("Mirror_Round3Fixes", MirrorReferenceChecks.Round3Fixes);
+RunTest("Mirror_Round4Fixes", MirrorReferenceChecks.Round4Fixes);
+RunTest("Mirror_FactionGenerationRequiresAuthorityDuringAndAfterLoad", FactionIsolationChecks.Run);
+RunTest("Mirror_FilthSurvivesLaterChunkSpawn", () =>
+{
+    var filth = new Filth { def = new ThingDef { category = ThingCategory.Filth } };
+    var other = new Filth { def = filth.def };
+    var rock = new Thing { def = new ThingDef { category = ThingCategory.Item, passability = Traversability.PassThroughOnly } };
+    var item = new Thing { def = new ThingDef { category = ThingCategory.Item } };
+    Assert(GenSpawn.SpawningWipes(rock.def, filth.def) && !GenSpawn.SpawningWipes(filth.def, rock.def),
+        "Native wipe direction has changed");
+    var loaded = new List<Thing> { item, filth, other, rock };
+    TolerantMirrorScribePatches.LoadSurfaceDetailsLast(loaded);
+    TolerantMirrorScribePatches.LoadSurfaceDetailsLast(loaded);
+    Assert(loaded.Count == 4 && ReferenceEquals(loaded[0], item) && ReferenceEquals(loaded[1], rock) &&
+        ReferenceEquals(loaded[2], filth) && ReferenceEquals(loaded[3], other), "Mirror spawn order is unstable");
+});
+RunTest("Mirror_FilthInsideRotatedBuildingSurvivesSecondSpawnPass", () =>
+{
+    var def = new ThingDef { category = ThingCategory.Filth };
+    var ruin = new Building
+    {
+        def = new ThingDef { category = ThingCategory.Building, size = new IntVec2(1, 3), passability = Traversability.PassThroughOnly },
+        Position = new IntVec3(8, 0, 9), Rotation = Rot4.East
+    };
+    var floor = new Building
+    {
+        def = new ThingDef { category = ThingCategory.Building, passability = Traversability.Standable },
+        Position = new IntVec3(8, 0, 10)
+    };
+    var normal = new Filth { def = def, Position = floor.Position };
+    var edge = new Filth { def = def, Position = new IntVec3(9, 0, 9) };
+    var center = new Filth { def = def, Position = ruin.Position };
+    Assert(GenSpawn.SpawningWipes(ruin.def, def) && !GenSpawn.SpawningWipes(def, ruin.def), "Unexpected native wipe direction");
+    var loaded = new List<Thing> { normal, ruin, edge, floor, center };
+    var deferred = TolerantMirrorScribePatches.LoadSurfaceDetailsLast(loaded);
+    Assert(loaded.SequenceEqual(new Thing[] { ruin, floor, normal }) &&
+           deferred != null && deferred.SequenceEqual(new[] { edge, center }), "Incorrect building footprint or duplicate");
+    Assert(TolerantMirrorScribePatches.LoadSurfaceDetailsLast(loaded) == null, "Repeated partition removed more details");
+    loaded = new List<Thing> { ruin, edge };
+    Assert(TolerantMirrorScribePatches.LoadSurfaceDetailsLast(loaded)?.Single() == edge && loaded.Count == 1,
+        "Native second pass still wipes a detail already last in the list");
+});
+DownedPoseChecks.Run(RunTest);
+MapVisualChecks.Run(RunTest);
+MapDrawChecks.Run(RunTest);
+SchedulingChecks.Run(RunTest);
 ReviewChecks.Run(RunTest);
+InteractionSixChecks.Run(RunTest);
+CompatM1ToM5Checks.Run(RunTest);
 BehaviorContracts.Run(RunTest);
+AgentServerChecks.Run(RunTest);
+GenericRelayAndPlayLogChecks.Run(RunTest);
+CompatBridgeAuditChecks.Run(RunTest);
+SyncSplitLifecycleChecks.Run(RunTest);
+ExceptionAuditChecks.Run(RunTest);
+Task2ConsistencyAndReplayChecks.Run(RunTest);
+Task2DiagnosticsAndSyncChecks.Run(RunTest);
+Edge17To22Checks.Run(RunTest);
+Edge01To16Checks.Run(RunTest);
+Task4CompatibilityChecks.Run(RunTest);
+Task3ExperienceChecks.Run(RunTest);
+ComponentEffectChecks.Run(RunTest);
 Console.WriteLine($"UniversalChecks summary: {passed} passed, {failed} failed.");
 Environment.Exit(failed > 0 ? 1 : 0);
 
@@ -4967,13 +5391,13 @@ public static class SyntheticRelayTarget
     public static readonly List<(int n, string s)> BroadcastCalls = new();
     public static int HostOnlyCalls;
 
-    [RimStreamSync(RelayMode.HostAndBroadcast)]
+    [RimCoopSync(RelayMode.HostAndBroadcast)]
     public static void StaticBroadcastOp(int n, string s)
     {
         BroadcastCalls.Add((n, s));
     }
 
-    [RimStreamSync(RelayMode.HostOnly)]
+    [RimCoopSync(RelayMode.HostOnly)]
     public static void StaticHostOnlyOp(bool flag)
     {
         if (flag) HostOnlyCalls++;
@@ -5079,7 +5503,7 @@ public sealed class FakeModBlockingTarget
         return false;
     }
 
-    public static bool RimStreamFirstPrefix()
+    public static bool RimCoopFirstPrefix()
     {
         FirstRan++;
         return false;
@@ -5392,6 +5816,23 @@ public sealed class FakeVisualProjectile : Projectile
 {
     public int ImpactCount;
     protected override void Impact(Thing hitThing, bool blockedByShield = false) => ImpactCount++;
+}
+
+public sealed class FakeCustomExposeProjectile : Projectile
+{
+    public string? CustomVisualTag;
+    public override void ExposeData() => base.ExposeData();
+}
+
+public sealed class FakeFieldlessExposeOnlyProjectile : Bullet
+{
+    public static int LastImpactedCount;
+    public override void ExposeData() => base.ExposeData();
+}
+
+public sealed class DummyExposableParent : IExposable
+{
+    public void ExposeData() { }
 }
 
 public sealed class FakePassiveBloodmoonHudWindow : Window

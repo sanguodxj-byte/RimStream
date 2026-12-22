@@ -1,4 +1,4 @@
-namespace RimStream.Net;
+namespace RimCoop.Net;
 
 public enum PacketDirection : byte
 {
@@ -45,6 +45,7 @@ public static class PacketDescriptor
         [PacketType.ThingRefreshScribe] = new(PacketType.ThingRefreshScribe, false, PacketDirection.HostToClient, true, true),
         [PacketType.GridDelta] = new(PacketType.GridDelta, false, PacketDirection.HostToClient, true, true),
         [PacketType.DesignationDelta] = new(PacketType.DesignationDelta, false, PacketDirection.HostToClient, true, true),
+        [PacketType.MapVisualFrame] = new(PacketType.MapVisualFrame, false, PacketDirection.HostToClient, true, true),
         [PacketType.VisualEventBatch] = new(PacketType.VisualEventBatch, false, PacketDirection.HostToClient, true, true),
         [PacketType.InspectRefreshRequest] = new(PacketType.InspectRefreshRequest, false, PacketDirection.ClientToHost, false, true),
         [PacketType.MapSubstateScribe] = new(PacketType.MapSubstateScribe, false, PacketDirection.HostToClient, true, true),
@@ -65,7 +66,11 @@ public static class PacketDescriptor
         [PacketType.CustomModSync] = new(PacketType.CustomModSync, false, PacketDirection.Bidirectional, true, true),
         [PacketType.WorldEventSync] = new(PacketType.WorldEventSync, false, PacketDirection.Bidirectional, true, true),
         [PacketType.CoopEvent] = new(PacketType.CoopEvent, false, PacketDirection.Bidirectional, false, true),
-        [PacketType.RemotePromptSync] = new(PacketType.RemotePromptSync, false, PacketDirection.Bidirectional, false, true)
+        [PacketType.RemotePromptSync] = new(PacketType.RemotePromptSync, false, PacketDirection.Bidirectional, false, true),
+        [PacketType.StateIntegritySync] = new(PacketType.StateIntegritySync, false, PacketDirection.Bidirectional, false, true),
+        [PacketType.ReplayResumeSync] = new(PacketType.ReplayResumeSync, false, PacketDirection.Bidirectional, false, false),
+        [PacketType.PlaceholderMarkerSync] = new(PacketType.PlaceholderMarkerSync, false, PacketDirection.HostToClient, true, true),
+        [PacketType.IntentResult] = new(PacketType.IntentResult, false, PacketDirection.HostToClient, false, true)
     };
 
     public static bool TryGet(PacketType type, out PacketMeta meta) => Table.TryGetValue(type, out meta);
