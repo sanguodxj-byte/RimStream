@@ -90,6 +90,8 @@ public static class UniversalGizmoInteractionObserver
     private static long _pendingDragRemoteGen;
     private static bool _pendingDragSawDrag;
     private static bool _patched;
+    private static Harmony? _inputHarmony;
+    private static readonly HashSet<MethodInfo> InputVirtualHooks = new();
 
     internal static bool IsObservingInteraction => _gridDepth > 0;
     internal static bool HasPendingDragBaselineForTest => _pendingDragBaseline != null;
@@ -98,6 +100,7 @@ public static class UniversalGizmoInteractionObserver
     {
         if (_patched) return;
         _patched = true;
+        _inputHarmony = harmony;
 
         WindowLifecycleHub.EnsurePatched(harmony);
         WindowLifecycleHub.RegisterAddPostfix("UniversalGizmoInteractionObserver.WindowAdded", OnWindowAdded);
@@ -122,7 +125,91 @@ public static class UniversalGizmoInteractionObserver
                 prefix: new HarmonyMethod(typeof(UniversalGizmoInteractionObserver), nameof(DrawGizmoGrid_Prefix)) { priority = Priority.First },
                 finalizer: new HarmonyMethod(typeof(UniversalGizmoInteractionObserver), nameof(DrawGizmoGrid_Finalizer)));
         }
+
+        // One framework boundary for custom Gizmos, never a per-control patch. Commands retain
+        // UniversalIntentPatches' existing semantic and selected-slot route above.
+        MethodInfo? gizmoInput = AccessTools.Method(typeof(Gizmo), nameof(Gizmo.ProcessInput), new[] { typeof(Event) });
+        if (gizmoInput != null)
+            harmony.Patch(gizmoInput,
+                prefix: new HarmonyMethod(typeof(UniversalGizmoInteractionObserver), nameof(Gizmo_ProcessInput_ModInput_Prefix)) { priority = Priority.First });
+        MethodInfo? commandInput = AccessTools.Method(typeof(Command), nameof(Command.ProcessInput), new[] { typeof(Event) });
+        if (commandInput != null)
+            harmony.Patch(commandInput,
+                prefix: new HarmonyMethod(typeof(UniversalGizmoInteractionObserver), nameof(Command_ProcessInput_ModInput_Prefix)) { priority = Priority.First + 1 });
+        MethodInfo? rootOnGUI = AccessTools.Method(typeof(Root), nameof(Root.OnGUI));
+        if (rootOnGUI != null)
+            harmony.Patch(rootOnGUI, prefix: new HarmonyMethod(typeof(UniversalGizmoInteractionObserver), nameof(Root_OnGUI_ModInput_Prefix)) { priority = Priority.Last });
+        MethodInfo? stackOnGUI = AccessTools.Method(typeof(WindowStack), "WindowStackOnGUI");
+        if (stackOnGUI != null)
+            harmony.Patch(stackOnGUI, prefix: new HarmonyMethod(typeof(UniversalGizmoInteractionObserver), nameof(WindowStack_OnGUI_ModInput_Prefix)) { priority = Priority.First });
+        foreach (Type type in ModInputBindings.RegisteredControlTypes) EnsureInputVirtual(type);
     }
+
+    internal static void EnsureInputVirtual(Type type)
+    {
+        if (!_patched || !typeof(Gizmo).IsAssignableFrom(type)) return;
+        MethodInfo? method = AccessTools.Method(type, nameof(Gizmo.ProcessInput), new[] { typeof(Event) });
+        if (method != null && !method.IsAbstract && method.DeclaringType != typeof(Gizmo) && method.DeclaringType != typeof(Command))
+            PatchInputVirtual(method, nameof(Gizmo_ProcessInput_ModInput_Prefix));
+        MethodInfo? draw = AccessTools.Method(type, nameof(Gizmo.GizmoOnGUI),
+            new[] { typeof(Vector2), typeof(float), typeof(GizmoRenderParms) });
+        if (draw != null && !draw.IsAbstract && draw.DeclaringType != typeof(Gizmo) && draw.DeclaringType != typeof(Command))
+            PatchInputVirtual(draw, nameof(Gizmo_GizmoOnGUI_ModInput_Prefix));
+    }
+
+    private static void PatchInputVirtual(MethodInfo method, string prefixName)
+    {
+        lock (CacheLock)
+        {
+            if (!InputVirtualHooks.Add(method) || _inputHarmony == null) return;
+            try
+            {
+                _inputHarmony.Patch(method, prefix: new HarmonyMethod(typeof(UniversalGizmoInteractionObserver),
+                    prefixName) { priority = Priority.First });
+            }
+            catch (Exception ex)
+            {
+                InputVirtualHooks.Remove(method);
+                Log.Error("[RimCoop.Input] Shared declared-input hook failed for " + method.DeclaringType?.FullName + ": " + ex.Message);
+            }
+        }
+    }
+
+    private static void Root_OnGUI_ModInput_Prefix()
+    {
+        ModInputBindings.ProcessKeyboardShortcuts();
+    }
+
+    private static void WindowStack_OnGUI_ModInput_Prefix(WindowStack __instance)
+    {
+        if (ModInputBindings.ProcessKeyboardShortcuts()) return;
+        ModInputBindings.ObserveWindowStack(__instance);
+    }
+
+    // Shared semantic boundary for self-drawn Gizmos. The visual callback is never
+    // forwarded: only a complete semantic event reaches the existing selected-pawn relay.
+    private static bool Gizmo_GizmoOnGUI_ModInput_Prefix(Gizmo __instance, Vector2 topLeft,
+        float maxWidth, GizmoRenderParms parms, ref GizmoResult __result)
+    {
+        Event? evt = ModInputBindings.CurrentEvent;
+        if (__instance is Command || !ModInputBindings.IsDeclaredBindingForGizmo(__instance.GetType())) return true;
+        float width = __instance.GetWidth(maxWidth);
+        ModInputBindings.ObserveGizmoDrawn(__instance, new Rect(topLeft.x, topLeft.y, width, width));
+        if (!ModInputBindings.ObserveProcessInput(__instance, evt)) return true;
+        __result = new GizmoResult(GizmoState.Clear);
+        return false;
+    }
+
+    private static bool Gizmo_ProcessInput_ModInput_Prefix(Gizmo __instance, Event? __0)
+    {
+        if (__instance is not Command command) return !ModInputBindings.ObserveProcessInput(__instance, __0);
+        return !ModInputBindings.IsDeclaredBindingForGizmo(command.GetType()) ||
+            !ModInputBindings.ObserveProcessInput(command, __0);
+    }
+
+    private static bool Command_ProcessInput_ModInput_Prefix(Command __instance, Event? __0) =>
+        !ModInputBindings.IsDeclaredBindingForGizmo(__instance.GetType()) ||
+        !ModInputBindings.ObserveProcessInput(__instance, __0);
 
     internal static void InvalidatePendingDragBaseline()
     {
@@ -135,6 +222,7 @@ public static class UniversalGizmoInteractionObserver
     private static void OnWindowAdded(Window win)
     {
         InvalidatePendingDragBaseline();
+        ModInputBindings.ObserveWindowOpened();
         if (_gridDepth <= 0 || win is not FloatMenu menu || MirrorSyncRuntime.IsApplyingRemote)
             return;
 
@@ -235,6 +323,7 @@ public static class UniversalGizmoInteractionObserver
         InvalidatePendingDragBaseline();
         UniversalGizmoSliderSync.ResetControlDrags();
         ObservedGizmosScratch.Clear();
+        ModInputBindings.ResetSession();
         _activeGridBaseline = null;
         _gridDepth = 0;
     }
@@ -245,6 +334,8 @@ public static class UniversalGizmoInteractionObserver
         TestGearTransferOverride = null;
         TestReconcileOverride = null;
         _patched = false;
+        _inputHarmony = null;
+        lock (CacheLock) InputVirtualHooks.Clear();
     }
 
     /// <summary>
@@ -253,8 +344,9 @@ public static class UniversalGizmoInteractionObserver
     /// </summary>
     internal static bool IsObservedDirectGizmo(Gizmo? gizmo)
     {
-        if (gizmo == null || gizmo is Command || gizmo is Gizmo_Slider)
-            return false;
+        if (gizmo == null || gizmo is Gizmo_Slider) return false;
+        if (ModInputBindings.IsDeclaredBindingForGizmo(gizmo.GetType())) return true;
+        if (gizmo is Command) return false;
         return ThingScribeSerializer.IsNonCoreModType(gizmo.GetType());
     }
 
@@ -272,8 +364,13 @@ public static class UniversalGizmoInteractionObserver
         }
 
         var type = cmd.GetType();
+        // A semantic binding is observed only once; it never goes through the generic delta relay.
+        if (ModInputBindings.IsDeclaredBindingForGizmo(type)) return true;
         if (!ThingScribeSerializer.IsNonCoreModType(type))
             return false;
+
+        // Registered commands have already completed a full semantic gesture.
+        // Existing direct/stateful command analysis remains unchanged for other commands.
 
         lock (CacheLock)
         {
@@ -602,6 +699,12 @@ public static class UniversalGizmoInteractionObserver
             InvalidatePendingDragBaseline();
         }
 
+        // Non-interactive IMGUI Layout/Repaint passes cannot begin or finish a semantic action.
+        if (evType is EventType.Layout or EventType.Repaint)
+            return;
+        ModInputBindings.ObserveMapDraw();
+
+        // Modal windows and box-selection state are not gameplay shortcuts.
         if (evType == EventType.KeyDown && HasOpenModalWindow())
             return;
 

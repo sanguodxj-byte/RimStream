@@ -62,7 +62,7 @@ public static class UniversalActionRelay
         public bool InjectHostTicksGameLastArg;
     }
 
-    private sealed class AsyncServiceEntry
+    internal sealed class AsyncServiceEntry
     {
         public required string Key;
         public required MethodInfo Method;
@@ -79,21 +79,210 @@ public static class UniversalActionRelay
         public Func<object?, object?[]?, bool>? CallGuard;
         public Func<object?, RelayArgValue>? ResultEncoder;
         public Func<RelayArgValue, object?>? ResultResolver;
+        public bool MutatesWorld;
+        public string FrozenVersion = string.Empty;
+        public AsyncServiceRegistration? HostPolicy;
     }
 
-    private sealed record PendingAsyncCall(AsyncServiceEntry Entry, object Tcs);
+    internal readonly record struct ScopedAsyncSession(long Epoch, int Peer, int Generation, long Run)
+    {
+        internal bool IsValid => new AsyncClientSession(Epoch, Peer, Generation, Run).IsValid;
+    }
+    internal static Func<ScopedAsyncSession>? ScopedAsyncSessionForTest;
+    internal static Func<int, AsyncConnectionReceipt>? ScopedReceiptForTest;
+    internal static Func<string, byte[], bool>? ScopedClientSendForTest;
+    internal static Func<string, byte[], bool>? ScopedClientCancelForTest;
+    internal static Action<int, string, byte[]>? ScopedHostSendForTest;
+    private static readonly Dictionary<Type, FieldInfo[]> RegistryFieldsCache = new();
+    private static readonly object ScopedGate = new();
+    private static readonly Dictionary<int, ScopedInvocation> ScopedClientCalls = new();
+    private static readonly List<ScopedHostCompletion> ScopedHostAwaits=new();
+    private static readonly Dictionary<int,AsyncConnectionReceipt> LastScopedReceipts=new();
+    private static bool _clientBridgeInstalled, _hostBridgeInstalled;
+    private static int _clientPeerId, _clientGeneration, _scopedSlotSequence;
+    private static long _clientRunId, _clientEpoch;
+    internal static readonly AsyncServiceDispatcher ScopedAsync = new();
+    private sealed record ScopedInvocation(AsyncServiceEntry Entry, object Tcs, RelayCallEnvelope Call,
+        AsyncServiceCall Network, string Version, int MapId, AsyncClientSession Session, long CreatedMs, int Slot);
+    private sealed record ScopedHostCompletion(AsyncServiceEntry Entry, ImmutableServiceRequest Input,
+        Guid Nonce, Task Task, long CreatedMs, CancellationToken Token, object? Target,
+        TaskCompletionSource<ImmutableServiceResult>? Completion = null);
+    internal static int ScopedClientPendingCount => ScopedClientCalls.Count;
+    internal static int ScopedHostPendingCount => ScopedHostAwaits.Count;
 
-    private static readonly Dictionary<string, RegisteredEntry> RegistryByKey = new(StringComparer.Ordinal);
-    private static readonly Dictionary<MethodBase, RegisteredEntry> RegistryByMethod = new();
-    private static readonly Dictionary<string, AsyncServiceEntry> AsyncRegistryByKey = new(StringComparer.Ordinal);
-    private static readonly Dictionary<MethodBase, AsyncServiceEntry> AsyncRegistryByMethod = new();
-    private static readonly HostServiceExchange<PendingAsyncCall> AsyncExchange = new(
-        MaxPendingAsyncRpc,
-        AsyncRpcTimeoutMs,
-        static pending => CompleteAsyncTcs(pending.Entry, pending.Tcs, pending.Entry.DefaultResult));
-    private static readonly Dictionary<Type, FieldInfo[]> TrackerOwnerFields = new();
+    private static bool _legacyTransportInstalled;
+    private static void EnsureLegacyTransport()
+    {
+        if (_legacyTransportInstalled) return;
+        _legacyTransportInstalled = true;
+        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(ChannelAsyncRpcReq, HandleAsyncRpcRequestOnHost);
+        UniversalIntentRouter.Shared.RegisterCustomModClientHandler(ChannelAsyncRpcResp, HandleAsyncRpcResponseOnClient);
+        RimCoopSession.NetworkPumped += PumpAsyncExchange;
+        CommandSessionBridge.SessionReset += ResetAsyncExchange;
+    }
+    private static ScopedAsyncSession CurrentScopedClientSession()
+    {
+        if (ScopedAsyncSessionForTest?.Invoke() is { } test) return test;
+        if (!RimCoopSession.IsClientAuthenticated || !MirrorWorldBootstrap.IsMirrorWorldReady) return default;
+        int generation=RimCoopSession.ClientConnection?.ActiveGeneration??0;
+        if (generation<=0 || _clientGeneration!=generation || _clientPeerId<=0 || _clientRunId==0 || _clientEpoch!=RimCoopSession.HostEpoch)
+            return default;
+        return new(RimCoopSession.HostEpoch,_clientPeerId,generation,_clientRunId);
+    }
+    private static void BindScopedClient(global::RimCoop.Net.WelcomePayload welcome)
+    {
+        ResetScopedClientIdentity();
+        int generation=RimCoopSession.ClientConnection?.ActiveGeneration??0;
+        if (!RimCoopSession.IsClientAuthenticated || generation<=0 || welcome.AssignedPeerId<=0 || welcome.HostEpoch!=RimCoopSession.HostEpoch) return;
+        _clientPeerId=welcome.AssignedPeerId; _clientGeneration=generation; _clientEpoch=welcome.HostEpoch; _clientRunId=ScopedRunId(welcome.ServerId,welcome.HostEpoch,welcome.HelloNonce);
+    }
+    private static void ResetScopedClientIdentity()
+    {
+        _clientPeerId=0; _clientGeneration=0; _clientEpoch=0; _clientRunId=0;
+    }
+    private static string FreezeScopedVersion(AsyncServiceEntry entry)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
+        writer.Write((byte)1); writer.Write(entry.Key); writer.Write(entry.Method.ReturnType.AssemblyQualifiedName??string.Empty);
+        writer.Write(entry.MutatesWorld); writer.Write(entry.CustomTargetEncoder!=null); writer.Write(entry.CustomTargetResolver!=null);
+        foreach (Type parameter in entry.Method.GetParameters().Select(p=>p.ParameterType)) writer.Write(parameter.AssemblyQualifiedName??parameter.Name);
+        writer.Write(entry.Method.DeclaringType?.Assembly.ManifestModule.ModuleVersionId.ToString("N")??string.Empty);
+        return Convert.ToBase64String(SHA256.HashData(stream.ToArray()));
+    }
+    internal static string ScopedServiceId(AsyncServiceEntry entry) =>
+        "service."+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("rimcoop.service.v1\0"+entry.Key))).ToLowerInvariant();
+    internal static byte[] EncodeScopedRequest(AsyncServiceEntry entry, RelayCallEnvelope call, int mapId=-1)
+    {
+        if (string.IsNullOrEmpty(entry.FrozenVersion) || call.MethodKey!=entry.Key || entry.FrozenVersion.Length!=44) throw new InvalidDataException();
+        byte[] head=Encoding.UTF8.GetBytes("1|"+entry.FrozenVersion+"|"+mapId+"\n");
+        byte[] payload=UniversalRelayCodec.EncodeEnvelope(call);
+        if (payload.Length+head.Length>UniversalIntentProtocol.MaxCustomPayloadBytes) throw new InvalidDataException();
+        return head.Concat(payload).ToArray();
+    }
+    internal static bool TryDecodeScopedRequest(ReadOnlySpan<byte> bytes, AsyncServiceEntry entry, out RelayCallEnvelope call, out int mapId)
+    {
+        call=default; mapId=-1;
+        try
+        {
+            string packet=Encoding.UTF8.GetString(bytes);
+            if (Encoding.UTF8.GetByteCount(packet)!=bytes.Length) return false;
+            string prefix="1|"+entry.FrozenVersion+"|";
+            if (!packet.StartsWith(prefix,StringComparison.Ordinal)||entry.FrozenVersion.Length!=44) return false;
+            int split=packet.IndexOf('\n');
+            if (split<=prefix.Length || !int.TryParse(packet[prefix.Length..split],out mapId) || mapId < -1 || split+1==packet.Length) return false;
+            return UniversalRelayCodec.TryDecodeEnvelope(Encoding.UTF8.GetBytes(packet[(split+1)..]),out call) && call.MethodKey==entry.Key;
+        }
+        catch { call=default; mapId=-1; return false; }
+    }
+    internal static bool ScopedClientSend(string channel, byte[] data)
+    {
+        var current=CurrentScopedClientSession();
+        if (!current.IsValid || (channel!=AsyncServiceWire.RequestChannel && channel!=AsyncServiceWire.CancelChannel)) return false;
+        if (!AsyncServiceWire.Try(data, channel==AsyncServiceWire.RequestChannel?AsyncServiceWire.Kind.Request:AsyncServiceWire.Kind.Cancel,out var frame) ||
+            frame.Session!=new AsyncClientSession(current.Epoch,current.Peer,current.Generation,current.Run)) return false;
+        try
+        {
+            return channel==AsyncServiceWire.CancelChannel?ScopedClientCancelForTest is { } cancel?cancel(channel,data):CommandSessionBridge.SendCustomModToHost(channel,data)
+                :ScopedClientSendForTest is { } send?send(channel,data):CommandSessionBridge.SendCustomModToHost(channel,data);
+        }
+        catch { return false; }
+    }
+    internal static void EnsureClientAsyncBridge()
+    {
+        ScopedAsync.ClientSession=()=> { var current=CurrentScopedClientSession(); return new(current.Epoch,current.Peer,current.Generation,current.Run); };
+        ScopedAsync.ClientSend=data=>ScopedClientSend(AsyncServiceWire.RequestChannel,data);
+        ScopedAsync.ClientCancel=data=>ScopedClientSend(AsyncServiceWire.CancelChannel,data);
+        if (_clientBridgeInstalled) return;
+        _clientBridgeInstalled=true;
+        RimCoopSession.ClientDisconnected+=_=>ResetAsyncExchange();
+        UniversalIntentRouter.Shared.RegisterCustomModClientHandler(AsyncServiceWire.ResponseChannel,packet=>
+        {
+            var current=CurrentScopedClientSession();
+            if (!current.IsValid || packet.HostEpoch!=current.Epoch || !AsyncServiceWire.Try(packet.Data,AsyncServiceWire.Kind.Response,out var frame) ||
+                frame.Session!=new AsyncClientSession(current.Epoch,current.Peer,current.Generation,current.Run)) return;
+            ScopedAsync.AcceptResponseOnMainThread(packet.Data);
+        });
+        RimCoopSession.ClientAuthenticated+=BindScopedClient;
+    }
+    internal static void EnsureHostAsyncBridge()
+    {
+        EnsureLegacyTransport();
+        ScopedAsync.HostEpoch=()=>RimCoopSession.HostEpoch;
+        ScopedAsync.CurrentPeer=receipt=>RimCoopSession.IsHost && TryScopedReceipt(receipt.PeerId,out var current)&&current==receipt;
+        ScopedAsync.Authorize=(caller,policy)=>ScopedAsync.CurrentPeer(caller)&&
+            ((byte)PeerPermissionManager.Shared.GetPermissions(caller.PeerId)&policy.RequiredPermissionMask)==policy.RequiredPermissionMask&&
+            (policy.Ownership!=AsyncServiceOwnership.HostMutation||(PeerPermissionManager.Shared.CanControl(caller.PeerId)&&MirrorWorldBootstrap.CanControl(caller.PeerId)))&&
+            MirrorWorldBootstrap.CanPublish(caller.PeerId);
+        ScopedAsync.HostSend=(peer,epoch,data)=>
+        {
+            if (!RimCoopSession.IsHost || RimCoopSession.HostEpoch<=0 || epoch!=RimCoopSession.HostEpoch ||
+                !TryScopedReceipt(peer,out _)) return;
+            if (ScopedHostSendForTest!=null) ScopedHostSendForTest(peer,AsyncServiceWire.ResponseChannel,data);
+            else CommandSessionBridge.SendCustomModToPeer(peer,epoch,AsyncServiceWire.ResponseChannel,data);
+        };
+        if (_hostBridgeInstalled) return;
+        _hostBridgeInstalled=true;
+        RimCoopSession.HostPeerDisconnected+=ForgetScopedPeer;
+        RimCoopSession.HostPeerAuthenticated+=RememberScopedPeer;
+        foreach (var entry in AsyncRegistryByKey.Values) RegisterScopedHostPolicy(entry);
+        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(AsyncServiceWire.RequestChannel,(peer,packet)=>
+        {
+            if (!RimCoopSession.IsHost || packet.HostEpoch!=RimCoopSession.HostEpoch || packet.HostEpoch<=0 || !TryScopedReceipt(peer,out var receipt) || !ValidScopedHostSession(peer,packet.Data)) return;
+            ScopedAsync.AcceptHostRequestOnMainThread(packet.Data,receipt,Environment.TickCount64);
+        });
+        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(AsyncServiceWire.CancelChannel,(peer,packet)=>
+        {
+            if (!RimCoopSession.IsHost || packet.HostEpoch!=RimCoopSession.HostEpoch || packet.HostEpoch<=0 || !TryScopedReceipt(peer,out var receipt) || !ValidScopedHostSession(peer,packet.Data)) return;
+            ScopedAsync.CancelHostRequestOnMainThread(packet.Data,receipt);
+        });
+    }
+    private static void RememberScopedPeer(global::RimCoop.Net.AuthenticatedPeer peer)
+    {
+        var receipt=new AsyncConnectionReceipt(peer.PeerId,peer.ClientNonce,peer.AuthenticatedAtMs);
+        lock (ScopedGate) LastScopedReceipts[peer.PeerId]=receipt;
+    }
+    private static void ForgetScopedPeer(int peerId)
+    {
+        TryScopedReceipt(peerId,out var receipt);
+        lock (ScopedGate)
+        {
+            if (!receipt.IsValid) LastScopedReceipts.TryGetValue(peerId,out receipt);
+            LastScopedReceipts.Remove(peerId);
+        }
+        if (!receipt.IsValid) return;
+        ScopedAsync.DisconnectHostPeer(receipt);
+        foreach (var pending in ScopedHostAwaits.Where(pending => pending.Input.Caller == receipt).ToArray())
+        {
+            ScopedHostAwaits.Remove(pending);
+            pending.Completion?.TrySetResult(ImmutableServiceResult.Unknown());
+        }
+        LegacyHostCompletions.RemoveAll(pending=>pending.PeerId==peerId);
+    }
+    private static long ScopedRunId(Guid serverId,long epoch,Guid clientNonce)
+    {
+        byte[] digest=SHA256.HashData(serverId.ToByteArray().Concat(BitConverter.GetBytes(epoch)).Concat(clientNonce.ToByteArray()).ToArray());
+        long run=BitConverter.ToInt64(digest);
+        return run==0?1:run;
+    }
+    private static bool ValidScopedHostSession(int peerId,byte[] data)
+    {
+        if (!TryScopedReceipt(peerId,out var caller)) return false;
+        return (AsyncServiceWire.Try(data,AsyncServiceWire.Kind.Request,out var request) ||
+            AsyncServiceWire.Try(data,AsyncServiceWire.Kind.Cancel,out request)) &&
+            request.Epoch==RimCoopSession.HostEpoch && request.Session.PeerId==caller.PeerId &&
+            request.Session.RunId==ScopedRunId(RimCoopSession.ServerId,request.Epoch,caller.ClientNonce);
+    }
+
+    private static bool TryScopedReceipt(int peerId,out AsyncConnectionReceipt receipt)
+    {
+        if (ScopedReceiptForTest?.Invoke(peerId) is { IsValid:true } test) { receipt=test; return true; }
+        var peer=RimCoopSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p=>p.PeerId==peerId);
+        receipt=peer==null?default:new(peer.PeerId,peer.ClientNonce,peer.AuthenticatedAtMs);
+        if (peer!=null&&receipt.IsValid) lock (ScopedGate) LastScopedReceipts[peer.PeerId]=receipt;
+        return peer!=null&&receipt.IsValid;
+    }
     private static readonly Dictionary<Type, FieldInfo[]> TrackerSlots = new();
-    private static readonly Dictionary<Type, FieldInfo[]> ThingOrCompOwnerFieldsCache = new();
     private static readonly Dictionary<Type, FieldInfo[]> SubObjectDiscriminatorFieldsCache = new();
     private static readonly Dictionary<string, Type> ResolvedTypeCache = new(StringComparer.Ordinal);
     private static readonly HarmonyMethod SharedPrefix =
@@ -104,6 +293,16 @@ public static class UniversalActionRelay
         new(typeof(UniversalActionRelay), nameof(Universal_Postfix));
     private static readonly HarmonyMethod SharedAsyncPrefix =
         new(typeof(UniversalActionRelay), nameof(AsyncHostService_Prefix)) { priority = Priority.First };
+
+    private sealed record AsyncPending(AsyncServiceEntry Entry, object Tcs);
+    private static readonly HostServiceExchange<AsyncPending> AsyncExchange =
+        new(MaxPendingAsyncRpc, AsyncRpcTimeoutMs, value => CompleteAsyncTcs(value.Entry, value.Tcs, value.Entry.DefaultResult));
+    private static readonly Dictionary<string, RegisteredEntry> RegistryByKey = new(StringComparer.Ordinal);
+    private static readonly Dictionary<MethodBase, RegisteredEntry> RegistryByMethod = new();
+    private static readonly Dictionary<string, AsyncServiceEntry> AsyncRegistryByKey = new(StringComparer.Ordinal);
+    private static readonly Dictionary<MethodBase, AsyncServiceEntry> AsyncRegistryByMethod = new();
+    private static readonly Dictionary<Type, FieldInfo[]> ThingOrCompOwnerFieldsCache = new();
+    private static readonly Dictionary<Type, FieldInfo[]> TrackerOwnerFields = new();
 
     private static Harmony? _harmony;
     private static bool _initialized;
@@ -145,11 +344,8 @@ public static class UniversalActionRelay
         if (_initialized) return;
         _initialized = true;
 
-        UniversalIntentRouter.Shared.RegisterCustomModHostHandler(ChannelAsyncRpcReq, HandleAsyncRpcRequestOnHost);
-        UniversalIntentRouter.Shared.RegisterCustomModClientHandler(ChannelAsyncRpcResp, HandleAsyncRpcResponseOnClient);
-        RimCoopSession.NetworkPumped += PumpAsyncExchange;
-        CommandSessionBridge.SessionReset += ResetAsyncExchange;
-        RimCoopSession.ClientDisconnected += _ => ResetAsyncExchange();
+        EnsureHostAsyncBridge();
+        EnsureClientAsyncBridge();
 
         // Patch any methods registered before Initialize()
         foreach (var entry in RegistryByKey.Values.ToArray())
@@ -247,7 +443,8 @@ public static class UniversalActionRelay
         Func<object?, RelayArgValue>? customTargetEncoder = null,
         Func<RelayArgValue, object?>? customTargetResolver = null,
         RelayArgEncoder? customArgEncoder = null,
-        RelayArgResolver? customArgResolver = null)
+        RelayArgResolver? customArgResolver = null,
+        bool mutatesWorld = false)
     {
         if (method == null || method.IsAbstract || method.ContainsGenericParameters) return false;
         var returnType = method.ReturnType;
@@ -289,8 +486,14 @@ public static class UniversalActionRelay
             ResultEncoder = resultEncoder,
             ResultResolver = resultResolver
         };
+        entry.MutatesWorld = mutatesWorld;
+        entry.FrozenVersion = FreezeScopedVersion(entry);
+        EntryAuthorizedService(entry);
         AsyncRegistryByKey[key] = entry;
         AsyncRegistryByMethod[declared] = entry;
+        EnsureClientAsyncBridge();
+        EnsureHostAsyncBridge();
+        RegisterScopedHostPolicy(entry);
 
         return _harmony == null || Install(_harmony, entry);
     }
@@ -581,236 +784,417 @@ public static class UniversalActionRelay
 
     internal static void PumpAsyncExchange()
     {
-        AsyncExchange.Expire(RimCoopSession.HostEpoch, Environment.TickCount64);
-        AsyncExchange.Drain(
-            RimCoopSession.IsHost ? RimCoopSession.HostEpoch : 0,
-            static (peer, epoch, data) =>
-            {
-                if (AsyncHostSendOverrideForTest != null)
-                    AsyncHostSendOverrideForTest(peer, epoch, ChannelAsyncRpcResp, data);
-                else
-                    CommandSessionBridge.SendCustomModToPeer(peer, epoch, ChannelAsyncRpcResp, data);
-            });
+        EnsureClientAsyncBridge();
+        EnsureHostAsyncBridge();
+        long now=Environment.TickCount64;
+        AsyncExchange.Expire(RimCoopSession.HostEpoch,now);
+        DrainLegacyHosts(now);
+        DrainScopedHosts(now);
+        AsyncExchange.Drain(RimCoopSession.HostEpoch,static (peer,epoch,data)=>
+        {
+            if (!RimCoopSession.IsHost || epoch != RimCoopSession.HostEpoch || !TryScopedReceipt(peer, out _)) return;
+            if (AsyncHostSendOverrideForTest!=null) AsyncHostSendOverrideForTest(peer,epoch,ChannelAsyncRpcResp,data);
+            else CommandSessionBridge.SendCustomModToPeer(peer,epoch,ChannelAsyncRpcResp,data);
+        });
+        ScopedAsync.PumpOnMainThread(now);
+        DrainScopedCalls(now);
     }
-
-    internal static void ResetAsyncExchange() => AsyncExchange.Reset();
-
-    private static void CompleteAsyncTcs(AsyncServiceEntry entry, object tcs, object? value)
+    internal static void ResetAsyncExchange()
     {
-        try
-        {
-            entry.TcsTrySetResultMethod.Invoke(tcs, new[] { value });
-        }
-        catch (Exception ex)
-        {
-            Log.Warning($"[RimCoop.Relay] Async service completion failed for {entry.Key}: {ex.InnerException?.Message ?? ex.Message}");
-        }
+        AsyncExchange.Reset(); ScopedAsync.DisconnectClient(); ScopedAsync.ResetHost();
+        ScopedHostAwaits.Clear(); LegacyHostCompletions.Clear(); LegacyHostResults.Clear(); LegacyHostResultAge.Clear();
+        lock (ScopedGate) LastScopedReceipts.Clear();
+        ScopedInvocation[] stale;
+        lock (ScopedGate) { stale=ScopedClientCalls.Values.ToArray(); ScopedClientCalls.Clear(); }
+        // Existing Task<T> APIs cannot surface a new exception type without breaking their callers: default means no result.
+        foreach (var call in stale) CompleteAsyncTcs(call.Entry,call.Tcs,call.Entry.DefaultResult);
+        ResetScopedClientIdentity();
     }
-
-    private static bool AsyncHostService_Prefix(MethodBase __originalMethod, object? __instance, object?[]? __args, ref object? __result)
+    private static void CompleteAsyncTcs(AsyncServiceEntry entry,object tcs,object? value)
     {
-        if (Scribe.mode != LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror)
-            return true;
-        if (!AsyncRegistryByMethod.TryGetValue(__originalMethod, out var entry))
-            return true;
-
-        object tcs = Activator.CreateInstance(entry.TcsType, TaskCreationOptions.RunContinuationsAsynchronously)!;
-        __result = entry.TcsTaskProp.GetValue(tcs);
-
-        if (CoopPresenceManager.IsLocalSpectator)
+        try { entry.TcsTrySetResultMethod.Invoke(tcs,new[]{value}); }
+        catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization,"UniversalActionRelay.AsyncCompletion",ex); }
+    }
+    private static bool AsyncHostService_Prefix(MethodBase __originalMethod,object? __instance,object?[]? __args,ref object? __result)
+    {
+        if (Scribe.mode!=LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote || !MirrorWorldBootstrap.IsCurrentGameMirror ||
+            RimCoopSession.IsHost || !AsyncRegistryByMethod.TryGetValue(__originalMethod,out var entry)) return true; // Host and single player run the original.
+        object tcs=Activator.CreateInstance(entry.TcsType,TaskCreationOptions.RunContinuationsAsynchronously)!;
+        __result=entry.TcsTaskProp.GetValue(tcs);
+        EnsureClientAsyncBridge(); EnsureHostAsyncBridge();
+        if (CoopPresenceManager.IsLocalSpectator || !MirrorWorldBootstrap.IsMirrorWorldReady || !CurrentScopedClientSession().IsValid ||
+            !TryBuildEnvelopeCore(entry.Key,entry.Method,RelayMode.HostOnly,false,false,entry.CustomTargetEncoder,entry.CustomArgEncoder,
+                entry.CallGuard,__instance,__args,out var env,out int mapId))
         {
-            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
+            CompleteAsyncTcs(entry,tcs,entry.DefaultResult);
             return false;
         }
-
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady ||
-            RimCoopSession.HostEpoch <= 0 ||
-            !TryBuildEnvelopeCore(
-                entry.Key,
-                entry.Method,
-                RelayMode.HostOnly,
-                bindSelectedPawnSelection: false,
-                bindMapSelection: false,
-                entry.CustomTargetEncoder,
-                entry.CustomArgEncoder,
-                entry.CallGuard,
-                __instance,
-                __args,
-                out var env,
-                out int mapId))
-        {
-            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
-            return false;
-        }
-
-        long epoch = RimCoopSession.HostEpoch;
-        int requestId = AsyncExchange.Begin(new PendingAsyncCall(entry, tcs), epoch, Environment.TickCount64);
-        if (requestId == 0)
-        {
-            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
-            return false;
-        }
-
-        byte[] reqBytes;
-        try
-        {
-            reqBytes = UniversalRelayCodec.EncodeAsyncRequest(new AsyncRpcRequestEnvelope(requestId, mapId, env));
-        }
-        catch (Exception ex)
-        {
-            SyncFaultTracker.RecordCritical(SyncFaultCategory.Serialization, $"UniversalActionRelay.EncodeAsyncRequest.{entry.Key}", ex);
-            AsyncExchange.Take(requestId, epoch, Environment.TickCount64);
-            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
-            return false;
-        }
-
-        if (reqBytes.Length > UniversalIntentProtocol.MaxCustomPayloadBytes)
-        {
-            AsyncExchange.Take(requestId, epoch, Environment.TickCount64);
-            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
-            return false;
-        }
-
-        if (AsyncClientSendOverrideForTest != null)
-        {
-            AsyncClientSendOverrideForTest(ChannelAsyncRpcReq, reqBytes);
-        }
-        else if (!CommandSessionBridge.SendCustomModToHost(ChannelAsyncRpcReq, reqBytes))
-        {
-            AsyncExchange.Take(requestId, epoch, Environment.TickCount64);
-            CompleteAsyncTcs(entry, tcs, entry.DefaultResult);
-        }
+        BeginScopedAsyncCall(entry,tcs,env,mapId);
         return false;
     }
-
-    internal static void HandleAsyncRpcRequestOnHost(int peerId, CustomModSyncPayload packet)
+    private static int NextScopedSlotLocked()
     {
-        if (!RimCoopSession.IsHost) return;
-        long epoch = RimCoopSession.HostEpoch;
-        if (epoch <= 0 || packet.HostEpoch != epoch) return;
-        if (!UniversalRelayCodec.TryDecodeAsyncRequest(packet.Data, out var req)) return;
-
-        if (!AsyncRegistryByKey.TryGetValue(req.Call.MethodKey, out var entry))
+        for (int attempts=0;attempts<=MaxPendingAsyncRpc;attempts++)
         {
-            EnqueueAsyncFailure(peerId, epoch, req.RequestId);
-            return;
+            _scopedSlotSequence=_scopedSlotSequence==int.MaxValue?1:_scopedSlotSequence+1;
+            if (!ScopedClientCalls.ContainsKey(_scopedSlotSequence)) return _scopedSlotSequence;
         }
+        return 0;
+    }
 
-        if (!TryResolveCallTargetAndArgs(
-                entry.Method,
-                req.Call,
-                req.MapId,
-                entry.CustomTargetResolver,
-                entry.CustomArgResolver,
-                entry.CallGuard,
-                injectHostTicksGameLastArg: false,
-                out object? target,
-                out object?[] resolvedArgs))
+    private static AsyncServiceCall? BeginScopedAsyncCall(AsyncServiceEntry entry,object tcs,RelayCallEnvelope env,int mapId,Guid? nonce=null)
+    {
+        EnsureClientAsyncBridge();
+        lock (ScopedGate)
         {
-            EnqueueAsyncFailure(peerId, epoch, req.RequestId);
-            return;
+            if (ScopedClientCalls.Count>=MaxPendingAsyncRpc) { CompleteAsyncTcs(entry,tcs,entry.DefaultResult); return null; }
+            byte[] payload;
+            try { payload=EncodeScopedRequest(entry,env,mapId); }
+            catch { CompleteAsyncTcs(entry,tcs,entry.DefaultResult); return null; }
+            var current=CurrentScopedClientSession();
+            if (!current.IsValid) { CompleteAsyncTcs(entry,tcs,entry.DefaultResult); return null; }
+            var network=ScopedAsync.BeginOnMainThread(ScopedServiceId(entry),payload,entry.HostPolicy!.Mutating,Environment.TickCount64,nonce);
+            if (network.RequestNonce==Guid.Empty || network.RequestId<=0)
+            {
+                CompleteAsyncTcs(entry,tcs,entry.DefaultResult);
+                return null;
+            }
+            var session=new AsyncClientSession(current.Epoch,current.Peer,current.Generation,current.Run);
+            if (ScopedClientCalls.TryGetValue(network.RequestId,out var existing) && existing.Network.RequestNonce==network.RequestNonce)
+            {
+                if (!ReferenceEquals(existing.Entry,entry) || existing.Version!=entry.FrozenVersion)
+                { CompleteAsyncTcs(entry,tcs,entry.DefaultResult); return null; }
+                int slot=NextScopedSlotLocked();
+                if (slot==0 || !ReferenceEquals(existing.Entry,entry) || existing.MapId!=mapId ||
+                    existing.Version!=entry.FrozenVersion || existing.Session!=session || existing.Network.Task.IsCompleted)
+                { CompleteAsyncTcs(entry,tcs,entry.DefaultResult); return null; }
+                ScopedClientCalls.Add(slot,new(entry,tcs,env,network,entry.FrozenVersion,mapId,session,existing.CreatedMs,slot));
+                return network;
+            }
+            ScopedClientCalls.Add(network.RequestId,new(entry,tcs,env,network,entry.FrozenVersion,mapId,session,Environment.TickCount64,network.RequestId));
+            return network;
         }
-
-        Task? task;
+    }
+    private static void DrainScopedCalls(long now)
+    {
+        ScopedInvocation[] completed;
+        lock (ScopedGate) completed=ScopedClientCalls.Values.ToArray();
+        foreach (var call in completed)
+        {
+            var currentSession=CurrentScopedClientSession();
+            if (!call.Network.Task.IsCompleted && now-call.CreatedMs<AsyncRpcTimeoutMs &&
+                new AsyncClientSession(currentSession.Epoch,currentSession.Peer,currentSession.Generation,currentSession.Run)==call.Session) continue;
+            bool removed;
+            lock (ScopedGate) removed=ScopedClientCalls.Remove(call.Slot);
+            if (removed)
+            {
+                if (!call.Network.Task.IsCompleted) ScopedAsync.CancelOnMainThread(call.Network);
+                DrainOneScopedCompletion(call.Entry,call.Tcs,call.Network,call.Version,call.MapId,call.Session);
+            }
+        }
+    }
+    private static void DrainOneScopedCompletion(AsyncServiceEntry entry,object tcs,AsyncServiceCall call,string version,int mapId,AsyncClientSession session)
+    {
+        EnsureClientAsyncBridge();
+        object? value=entry.DefaultResult;
         try
         {
-            task = entry.Method.Invoke(target, resolvedArgs) as Task;
+            if (call.Task.IsCompletedSuccessfully && call.Task.Result.Outcome==AsyncServiceOutcome.Success && version==entry.FrozenVersion &&
+                session==ScopedAsync.ClientSession() && UniversalRelayCodec.TryDecodeAsyncResponse(call.Task.Result.Data,out var response) &&
+                response.Success && response.RequestId==call.RequestId)
+            {
+                if (response.Result.Kind==RelayArgKind.Null) value=entry.DefaultResult;
+                else if (entry.ResultResolver!=null) value=entry.ResultResolver(response.Result);
+                else if (TryDecodeValue(response.Result,entry.ResultType,mapId,out var result)) value=result;
+            }
         }
-        catch (Exception ex)
-        {
-            SyncFaultTracker.RecordCritical(SyncFaultCategory.AuthoritativeExecution, $"UniversalActionRelay.AsyncInvoke.{entry.Key}", ex);
-            task = null;
-        }
+        catch { value=entry.DefaultResult; }
+        CompleteAsyncTcs(entry,tcs,value);
+    }
+    internal static bool CancelScopedAsyncCallForTest(int requestId)
+    {
+        ScopedInvocation? call;
+        lock (ScopedGate)
+            call = ScopedClientCalls.Values.FirstOrDefault(candidate => candidate.Network.RequestId == requestId);
+        if (call == null) return false;
+        AsyncClientSession session = ScopedAsync.ClientSession();
+        if (session != call.Session) return false;
+        // This test hook cancels the selected caller, not another caller sharing the execution.
+        if (!ScopedAsync.CancelOnMainThread(call.Network)) return false;
+        DrainScopedCalls(Environment.TickCount64);
+        return true;
+    }
 
-        if (task == null)
+    internal static Task<int> InstallLegacyClientPendingForTest(int requestId, MethodInfo method, long epoch)
+    {
+        if (!AsyncRegistryByKey.TryGetValue(UniversalRelayCodec.BuildMethodKey(method),out var entry) || entry.ResultType!=typeof(int))
+            throw new InvalidOperationException("Invalid legacy test service.");
+        if (AsyncExchange.Take(requestId,epoch,Environment.TickCount64)!=null) throw new InvalidOperationException("Duplicate legacy request ID.");
+        var pending=new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if(!AsyncExchange.TryAdd(requestId,new AsyncPending(entry,pending),epoch,Environment.TickCount64)) throw new InvalidOperationException("Invalid legacy request ID.");
+        return pending.Task;
+    }
+
+    internal static void ResetAsyncSessionForTest() => ResetAsyncExchange();
+
+    internal static bool RegisterScopedReflectionService(Type declaringType,string methodName,bool mutatesWorld=true)
+    {
+        EnsureClientAsyncBridge();
+        EnsureHostAsyncBridge();
+        var method=declaringType.GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance|BindingFlags.Static)
+            .Where(m=>m.Name==methodName&&!m.ContainsGenericParameters&&m.ReturnType.IsGenericType&&m.ReturnType.GetGenericTypeDefinition()==typeof(Task<>)).ToArray();
+        return method.Length==1 && RegisterAsyncHostService(method[0],mutatesWorld:mutatesWorld);
+    }
+    private static void EntryAuthorizedService(AsyncServiceEntry entry)
+    {
+        entry.HostPolicy=new AsyncServiceRegistration(entry.MutatesWorld?AsyncServiceOwnership.HostMutation:AsyncServiceOwnership.HostReadOnly,
+            static (_,_)=>Task.FromResult(ImmutableServiceResult.Unknown()),(byte)PeerPermissions.Control,
+            Mutating:entry.MutatesWorld,MayIncurCost:true,ExecuteOnMainThread:true) { ResultForRequest = ScopedResultForRequest, MainThreadDispatch = DispatchScopedAsyncService };
+    }
+    private static void RegisterScopedHostPolicy(AsyncServiceEntry entry)
+    {
+        if (string.IsNullOrEmpty(entry.FrozenVersion)) entry.FrozenVersion=FreezeScopedVersion(entry);
+        if (entry.HostPolicy==null) EntryAuthorizedService(entry);
+        ScopedAsync.RegisterHostService(ScopedServiceId(entry),entry.HostPolicy!);
+    }
+    private static bool ValidScopedRequest(ImmutableServiceRequest request,AsyncServiceEntry entry)
+    {
+        EnsureHostAsyncBridge();
+        return RimCoopSession.IsHost && !string.IsNullOrEmpty(entry.FrozenVersion) && request.Session.HostEpoch==ScopedAsync.HostEpoch() && request.Session.HostEpoch>0 &&
+            (!entry.MutatesWorld || request.Mutating) && ScopedAsync.CurrentPeer(request.Caller) && ScopedAsync.Authorize(request.Caller,entry.HostPolicy!);
+    }
+    private static (bool Accepted, Task<ImmutableServiceResult>? Result) DispatchScopedAsyncService(ImmutableServiceRequest request, CancellationToken token)
+    {
+        TaskCompletionSource<ImmutableServiceResult>? completion = null;
+        try
         {
-            EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+            var entry = AsyncRegistryByKey.Values.FirstOrDefault(candidate => ScopedServiceId(candidate) == request.ServiceId);
+            if (entry == null) return (false, null);
+            if (!ValidScopedRequest(request, entry) || token.IsCancellationRequested || ScopedHostAwaits.Count >= MaxPendingAsyncRpc)
+                return (false, null);
+            if (!TryDecodeScopedRequest(request.CopyPayload(), entry, out var call, out int mapId) || call.Mode != RelayMode.HostOnly)
+                return (false, null);
+            // World/Map resolution and target invocation occur before any continuation is exposed to a worker.
+            if (!TryResolveCallTargetAndArgs(entry.Method, call, mapId, entry.CustomTargetResolver, entry.CustomArgResolver, entry.CallGuard,
+                false, out object? target, out object?[] args) || !ValidScopedRequest(request, entry) || token.IsCancellationRequested ||
+                !MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(request.Caller.PeerId, entry.Method, target, args))
+                return (false, null);
+            using var remoteTradeScope = ColonyStateSync.EnterRemoteTradeOrderScope(request.Caller.PeerId);
+            if (entry.Method.Invoke(target, args) is not Task task) return (true, Task.FromResult(ImmutableServiceResult.Unknown()));
+            ObserveScopedHostTask(task);
+            if (task.IsCompleted)
+                return (true, Task.FromResult(ValidScopedHostCompletion(new(entry, request, request.RequestNonce, task, 0, token, target))
+                    ? EncodeScopedHostResult(entry, task, request) : ImmutableServiceResult.Unknown()));
+            completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            ScopedHostAwaits.Add(new(entry, request, request.RequestNonce, task, Environment.TickCount64, token, target, completion));
+            return (true, completion.Task);
+        }
+        catch
+        {
+            completion?.TrySetResult(ImmutableServiceResult.Unknown());
+            return (true, Task.FromResult(ImmutableServiceResult.Unknown()));
+        }
+    }
+    private static void ObserveScopedHostTask(Task task)
+    {
+        _ = task.ContinueWith(completed => _ = completed.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private static bool ValidScopedHostCompletion(ScopedHostCompletion pending)
+    {
+        try
+        {
+            if (!pending.Task.IsCompletedSuccessfully || !ValidScopedRequest(pending.Input, pending.Entry) ||
+                pending.Nonce != pending.Input.RequestNonce ||
+                !TryDecodeScopedRequest(pending.Input.CopyPayload(), pending.Entry, out var call, out int mapId) ||
+                call.Mode != RelayMode.HostOnly ||
+                !TryResolveCallTargetAndArgs(pending.Entry.Method, call, mapId, pending.Entry.CustomTargetResolver,
+                    pending.Entry.CustomArgResolver, pending.Entry.CallGuard, false, out var target, out var args) ||
+                !ReferenceEquals(pending.Target, target)) return false;
+            return MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(pending.Input.Caller.PeerId,
+                pending.Entry.Method, target, args);
+        }
+        catch { return false; }
+    }
+
+    private static ImmutableServiceResult EncodeScopedHostResult(AsyncServiceEntry entry,Task task,ImmutableServiceRequest request)
+    {
+        if (!task.IsCompletedSuccessfully) return ImmutableServiceResult.Unknown();
+        try
+        {
+            object? raw=entry.TaskResultProp.GetValue(task);
+            RelayArgValue value=RelayArgValue.NullValue;
+            int mapId=-1;
+            if (raw!=null)
+            {
+                if (entry.ResultEncoder!=null) value = entry.ResultEncoder(raw);
+                else if (!TryEncodeValue(raw, out value, ref mapId)) return ImmutableServiceResult.Unknown();
+            }
+            return ImmutableServiceResult.Success(UniversalRelayCodec.EncodeAsyncResponse(new(request.RequestId,true,value)));
+        }
+        catch { return ImmutableServiceResult.Unknown(); }
+    }
+    private static byte[] ScopedResultForRequest(byte[] data,int requestId)
+    {
+        if (!UniversalRelayCodec.TryDecodeAsyncResponse(data, out var response)) throw new InvalidDataException("Invalid scoped service result.");
+        return UniversalRelayCodec.EncodeAsyncResponse(response with { RequestId=requestId });
+    }
+    private static void DrainScopedHosts(long now)
+    {
+        EnsureHostAsyncBridge();
+        foreach (var pending in ScopedHostAwaits.ToArray())
+        {
+            bool disconnected=!ScopedAsync.CurrentPeer(pending.Input.Caller);
+            if (!pending.Token.IsCancellationRequested && !disconnected && !pending.Task.IsCompleted && now-pending.CreatedMs<AsyncRpcTimeoutMs) continue;
+            ScopedHostAwaits.Remove(pending);
+            bool valid = !pending.Token.IsCancellationRequested && !disconnected && ValidScopedHostCompletion(pending);
+            var result = valid ? EncodeScopedHostResult(pending.Entry, pending.Task, pending.Input) : ImmutableServiceResult.Unknown();
+            // The worker continuation in the dispatcher receives only this frozen result.
+            pending.Completion?.TrySetResult(result);
+            // This completion remains associated with its original pending execution.
+        }
+    }
+    private readonly record struct LegacyRequestKey(int PeerId, int RequestId);
+    private sealed record LegacyHostCompletion(int PeerId,long Epoch,int RequestId,AsyncServiceEntry Entry,Task Task,long Created,AsyncConnectionReceipt Caller,object? Target,int MapId,RelayCallEnvelope Call,string Business);
+    private sealed record LegacyHostResult(AsyncConnectionReceipt Caller,long Epoch,string Business,byte[] Response,long Created);
+    private static readonly List<LegacyHostCompletion> LegacyHostCompletions=new();
+    private static readonly Dictionary<LegacyRequestKey,LegacyHostResult> LegacyHostResults=new();
+    private static readonly Queue<LegacyRequestKey> LegacyHostResultAge=new();
+    internal static void HandleAsyncRpcRequestOnHost(int peerId,CustomModSyncPayload packet)
+    {
+        if (!RimCoopSession.IsHost || packet.HostEpoch!=RimCoopSession.HostEpoch || packet.HostEpoch<=0) return;
+        if (!UniversalRelayCodec.TryDecodeAsyncRequest(packet.Data,out var request)) return;
+        EnsureHostAsyncBridge();
+        PruneLegacyResults(Environment.TickCount64);
+        if (!TryScopedReceipt(peerId,out var caller) || !AsyncRegistryByKey.TryGetValue(request.Call.MethodKey,out var entry) ||
+            entry.HostPolicy==null || !ScopedAsync.Authorize(caller,entry.HostPolicy))
+        {
+            EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId);
             return;
         }
-
-        task.ContinueWith(completed =>
+        string business=Convert.ToHexString(SHA256.HashData(packet.Data));
+        var key=new LegacyRequestKey(peerId,request.RequestId);
+        if (LegacyHostResults.TryGetValue(key,out var completed))
         {
-            if (completed.Status != TaskStatus.RanToCompletion)
+            // A new connection/epoch may not inherit an old success. The old protocol has
+            // no nonce, so an id collision is failed closed instead of executing a replay.
+            if (completed.Caller==caller && completed.Epoch==packet.HostEpoch && completed.Business==business)
+                AsyncExchange.Enqueue(peerId,packet.HostEpoch,(byte[])completed.Response.Clone());
+            else EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId);
+            return;
+        }
+        var pending=LegacyHostCompletions.FirstOrDefault(call=>call.PeerId==peerId && call.RequestId==request.RequestId);
+        if (pending!=null)
+        {
+            if (pending.Caller!=caller || pending.Epoch!=packet.HostEpoch || pending.Business!=business)
+                EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId);
+            return;
+        }
+        // Admission is bounded before user code is invoked, including synchronously completed tasks.
+        if (LegacyHostCompletions.Count>=MaxPendingAsyncRpc)
+        {
+            EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId);
+            return;
+        }
+        object? target=null;
+        object?[] args=Array.Empty<object?>();
+        bool targetAccepted=request.Call.Mode==RelayMode.HostOnly &&
+            TryResolveCallTargetAndArgs(entry.Method,request.Call,request.MapId,entry.CustomTargetResolver,
+                entry.CustomArgResolver,entry.CallGuard,false,out target,out args) &&
+            ScopedAsync.Authorize(caller,entry.HostPolicy) &&
+            MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(peerId,entry.Method,target,args);
+        if (!targetAccepted) { EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId); return; }
+        Task? task;
+        try { task=entry.Method.Invoke(target,args) as Task; }
+        catch { task=null; }
+        if (task==null) { EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId); return; }
+        ObserveScopedHostTask(task);
+        try
+        {
+            if (task.IsCompleted)
             {
-                if (completed.Exception != null)
-                    SyncFaultTracker.RecordCritical(SyncFaultCategory.AuthoritativeExecution, $"UniversalActionRelay.AsyncTask.{entry.Key}", completed.Exception);
-                EnqueueAsyncFailure(peerId, epoch, req.RequestId);
+                EnqueueLegacyResult(task,entry,peerId,packet.HostEpoch,request.RequestId,caller,target,request.MapId,request.Call,business);
                 return;
             }
-
-            try
-            {
-                object? rawResult = entry.TaskResultProp.GetValue(completed);
-                RelayArgValue encodedResult;
-                if (rawResult == null)
-                {
-                    encodedResult = RelayArgValue.NullValue;
-                }
-                else if (entry.ResultEncoder != null)
-                {
-                    encodedResult = entry.ResultEncoder(rawResult);
-                }
-                else
-                {
-                    int unusedMapId = req.MapId;
-                    if (!TryEncodeValue(rawResult, out encodedResult, ref unusedMapId))
-                    {
-                        EnqueueAsyncFailure(peerId, epoch, req.RequestId);
-                        return;
-                    }
-                }
-
-                byte[] respBytes = UniversalRelayCodec.EncodeAsyncResponse(
-                    new AsyncRpcResponseEnvelope(req.RequestId, true, encodedResult));
-                if (!AsyncExchange.Enqueue(peerId, epoch, respBytes))
-                    EnqueueAsyncFailure(peerId, epoch, req.RequestId);
-            }
-            catch (Exception ex)
-            {
-                SyncFaultTracker.RecordCritical(SyncFaultCategory.Serialization, $"UniversalActionRelay.AsyncResponse.{entry.Key}", ex);
-                EnqueueAsyncFailure(peerId, epoch, req.RequestId);
-            }
-        }, TaskScheduler.Default);
+            LegacyHostCompletions.Add(new(peerId,packet.HostEpoch,request.RequestId,entry,task,
+                Environment.TickCount64,caller,target,request.MapId,request.Call,business));
+        }
+        catch { EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId); }
     }
-
-    private static void EnqueueAsyncFailure(int peerId, long epoch, int requestId)
+    private static void DrainLegacyHosts(long now)
     {
-        byte[] respBytes = UniversalRelayCodec.EncodeAsyncResponse(
-            new AsyncRpcResponseEnvelope(requestId, false, RelayArgValue.NullValue));
-        AsyncExchange.Enqueue(peerId, epoch, respBytes);
+        PruneLegacyResults(now);
+        foreach (var call in LegacyHostCompletions.ToArray())
+        {
+            bool revoked=call.Epoch!=RimCoopSession.HostEpoch || !TryScopedReceipt(call.PeerId,out var revokedPeer) || revokedPeer!=call.Caller;
+            if (!revoked && !call.Task.IsCompleted && now-call.Created<AsyncRpcTimeoutMs) continue;
+            LegacyHostCompletions.Remove(call);
+            if (!revoked)
+                EnqueueLegacyResult(call.Task,call.Entry,call.PeerId,call.Epoch,call.RequestId,call.Caller,call.Target,call.MapId,call.Call,call.Business);
+        }
     }
-
-    internal static void HandleAsyncRpcResponseOnClient(CustomModSyncPayload packet)
+    private static void EnqueueLegacyResult(Task task,AsyncServiceEntry entry,int peerId,long epoch,int requestId,
+        AsyncConnectionReceipt caller,object? target,int mapId,RelayCallEnvelope original,string business)
     {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror) return;
-        if (!UniversalRelayCodec.TryDecodeAsyncResponse(packet.Data, out var resp)) return;
-        if (packet.HostEpoch != RimCoopSession.HostEpoch) return;
-        if (AsyncExchange.Take(resp.RequestId, packet.HostEpoch, Environment.TickCount64) is not { } pending)
-            return;
-
-        object? resolved = pending.Entry.DefaultResult;
+        // The old packet format is unchanged, but late results recheck the authenticated
+        // receipt, target identity, permission and epoch before entering bounded history.
+        if (!RimCoopSession.IsHost || epoch!=RimCoopSession.HostEpoch || !TryScopedReceipt(peerId,out var receipt) ||
+            caller!=receipt || entry.HostPolicy is not { } policy || !ScopedAsync.Authorize(receipt,policy) ||
+            original.Mode!=RelayMode.HostOnly) return;
+        byte[] response=UniversalRelayCodec.EncodeAsyncResponse(new(requestId,false,RelayArgValue.NullValue));
         try
         {
-            if (resp.Success)
+            if (task.IsCompletedSuccessfully &&
+                TryResolveCallTargetAndArgs(entry.Method,original,mapId,entry.CustomTargetResolver,entry.CustomArgResolver,
+                    entry.CallGuard,false,out object? currentTarget,out object?[] args) &&
+                ReferenceEquals(target,currentTarget) &&
+                MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(peerId,entry.Method,currentTarget,args) &&
+                ScopedAsync.Authorize(receipt,policy) && epoch==RimCoopSession.HostEpoch)
             {
-                if (resp.Result.Kind == RelayArgKind.Null)
-                {
-                    resolved = pending.Entry.DefaultResult;
-                }
-                else if (pending.Entry.ResultResolver != null)
-                {
-                    resolved = pending.Entry.ResultResolver(resp.Result);
-                }
-                else if (TryDecodeValue(resp.Result, pending.Entry.ResultType, Find.CurrentMap?.uniqueID ?? -1, out var decoded))
-                {
-                    resolved = decoded;
-                }
+                object? value=entry.TaskResultProp.GetValue(task);
+                var result=RelayArgValue.NullValue;
+                bool success=value==null;
+                if (value!=null && entry.ResultEncoder!=null) { result=entry.ResultEncoder(value); success=true; }
+                else if (value!=null) { int resultMapId=-1; success=TryEncodeValue(value,out result,ref resultMapId); }
+                if (success) response=UniversalRelayCodec.EncodeAsyncResponse(new(requestId,true,result));
             }
         }
-        finally
+        catch { response=UniversalRelayCodec.EncodeAsyncResponse(new(requestId,false,RelayArgValue.NullValue)); }
+        var key=new LegacyRequestKey(peerId,requestId);
+        if (LegacyHostResults.TryAdd(key,new(caller,epoch,business,(byte[])response.Clone(),Environment.TickCount64)))
+            LegacyHostResultAge.Enqueue(key);
+        PruneLegacyResults(Environment.TickCount64);
+        AsyncExchange.Enqueue(peerId,epoch,response);
+    }
+    private static void PruneLegacyResults(long now)
+    {
+        while (LegacyHostResultAge.TryPeek(out var key) &&
+            (!LegacyHostResults.TryGetValue(key,out var old) || LegacyHostResults.Count>MaxPendingAsyncRpc ||
+                now-old.Created>=AsyncRpcTimeoutMs))
         {
-            CompleteAsyncTcs(pending.Entry, pending.Tcs, resolved);
+            LegacyHostResultAge.Dequeue();
+            LegacyHostResults.Remove(key);
         }
+    }
+    private static void EnqueueAsyncFailure(int peerId,long epoch,int requestId) =>
+        AsyncExchange.Enqueue(peerId,epoch,UniversalRelayCodec.EncodeAsyncResponse(new(requestId,false,RelayArgValue.NullValue)));
+    internal static void HandleAsyncRpcResponseOnClient(CustomModSyncPayload packet)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || packet.HostEpoch!=RimCoopSession.HostEpoch) return;
+        if (!UniversalRelayCodec.TryDecodeAsyncResponse(packet.Data,out var response)) return;
+        if (AsyncExchange.Take(response.RequestId,packet.HostEpoch,Environment.TickCount64) is not { } pending) return;
+        object? value=pending.Entry.DefaultResult;
+        try
+        {
+            if (response.Success)
+            {
+                if (response.Result.Kind==RelayArgKind.Null) value=pending.Entry.DefaultResult;
+                else if (pending.Entry.ResultResolver!=null) value=pending.Entry.ResultResolver(response.Result);
+                else if (TryDecodeValue(response.Result,pending.Entry.ResultType,Find.CurrentMap?.uniqueID??-1,out var result)) value=result;
+            }
+        }
+        finally { CompleteAsyncTcs(pending.Entry,pending.Tcs,value); }
     }
 
     // Local UI / service methods that cannot be expressed as a portable call envelope.

@@ -3,7 +3,6 @@ using System.Reflection;
 using System.Text;
 using RimCoop.Core;
 using RimCoop.Mirror;
-using RimCoop.Net;
 using RimCoop.Sync;
 
 namespace RimCoop.Commands;
@@ -13,6 +12,21 @@ public enum DeclarativeMemberScope : byte
     LocalDisplayPreference = 1,
     SharedStaticState = 2,
     HostAuthoritativeHudAction = 3
+}
+
+/// <summary>CDC-synced limits are validated again on the host, never trusted from a client packet.</summary>
+public readonly record struct DeclarativeMemberRange(long? Minimum = null, long? Maximum = null,
+    int MaximumStringLength = 256)
+{
+    public static DeclarativeMemberRange Any => new();
+    public static DeclarativeMemberRange Boolean => new(0, 1);
+    public static DeclarativeMemberRange Int32(int minimum = int.MinValue, int maximum = int.MaxValue) =>
+        new(minimum, maximum);
+    public static DeclarativeMemberRange Int64(long minimum = long.MinValue, long maximum = long.MaxValue) =>
+        new(minimum, maximum);
+    public static DeclarativeMemberRange Float32(float minimum = float.MinValue, float maximum = float.MaxValue) =>
+        new((long)Math.Ceiling(minimum), (long)Math.Floor(maximum));
+    public static DeclarativeMemberRange Text(int maximumLength = 256) => new(MaximumStringLength: maximumLength);
 }
 
 /// <summary>
@@ -48,6 +62,12 @@ public static class DeclarativeHudAndStaticSync
         public required Func<object?> Getter { get; init; }
         public required Action<object?> Setter { get; init; }
         public object? DefaultBaseline { get; init; }
+        public int Revision { get; set; }
+        public string? MemberSignature { get; set; }
+        public DeclarativeMemberRange Range { get; set; }
+        // Scoped bindings require a peer/member ruling. Legacy T2-05 bindings retain their
+        // already-tested registration contract and cannot be created through ModInputBindings.
+        public bool HostMemberChecked { get; set; }
     }
 
     private sealed class HostHudActionBinding
@@ -55,6 +75,8 @@ public static class DeclarativeHudAndStaticSync
         public required string ActionKey { get; init; }
         public required Type BaseHudType { get; init; }
         public required Action<int, Type, string> HostHandler { get; init; }
+        public string? MemberSignature { get; set; }
+        public bool HostMemberChecked { get; set; }
     }
 
     private static readonly object Gate = new();
@@ -119,6 +141,8 @@ public static class DeclarativeHudAndStaticSync
             try
             {
                 binding.Setter(binding.DefaultBaseline);
+                // A token issued before a save switch never matches the reset generation.
+                binding.Revision++;
             }
             catch (Exception ex)
             {
@@ -156,7 +180,16 @@ public static class DeclarativeHudAndStaticSync
         }
     }
 
-    public static void RegisterSharedStaticMember(string key, Type declaringType, string fieldOrPropertyName)
+    public static void RegisterSharedStaticMember(string key, Type declaringType, string fieldOrPropertyName) =>
+        RegisterSharedStaticMember(key, declaringType, fieldOrPropertyName, null);
+
+    /// <summary>
+    /// Production T5-06 registration. The method's local reflection signature, source-module
+    /// identity, range and monotonically increasing CAS revision form one write-only member.
+    /// A missing signature or disabled member cannot obtain a host-authoritative transport.
+    /// </summary>
+    public static void RegisterSharedStaticMember(string key, Type declaringType, string fieldOrPropertyName,
+        DeclarativeMemberRange? range)
     {
         if (string.IsNullOrWhiteSpace(key)) throw new ArgumentException("Key required.", nameof(key));
         ArgumentNullException.ThrowIfNull(declaringType);
@@ -190,6 +223,15 @@ public static class DeclarativeHudAndStaticSync
             }
         }
 
+        if (range.HasValue)
+        {
+            if (ModInputBindings.IsLocalOnly(declaringType, fieldOrPropertyName))
+                throw new ArgumentException("Display layout, caches, render clocks, debug switches and credentials are not shared static state.");
+            if (range.Value.Minimum.HasValue != range.Value.Maximum.HasValue ||
+                range.Value.MaximumStringLength is < 0 or > 4096 ||
+                range.Value.Minimum > range.Value.Maximum)
+                throw new ArgumentOutOfRangeException(nameof(range));
+        }
         if (valueType == null || getter == null || setter == null)
             throw new MissingMemberException(declaringType.FullName, fieldOrPropertyName);
 
@@ -209,13 +251,28 @@ public static class DeclarativeHudAndStaticSync
                 Setter = setter,
                 DefaultBaseline = getter()
             };
+            if (range.HasValue)
+            {
+                var reflected = FindMember(declaringType, fieldOrPropertyName);
+                if (reflected == null) throw new MissingMemberException(declaringType.FullName, fieldOrPropertyName);
+                SharedStatics[key].MemberSignature = ModInputBindings.MemberSignature(reflected.DeclaringType!, fieldOrPropertyName, valueType);
+                SharedStatics[key].Range = range.Value;
+                SharedStatics[key].HostMemberChecked = true;
+            }
         }
     }
 
     public static void RegisterHostHudAction(
         string actionKey,
         Type baseHudType,
-        Action<int, Type, string> hostAuthoritativeHandler)
+        Action<int, Type, string> hostAuthoritativeHandler) =>
+        RegisterHostHudAction(actionKey, baseHudType, hostAuthoritativeHandler, null);
+
+    public static void RegisterHostHudAction(
+        string actionKey,
+        Type baseHudType,
+        Action<int, Type, string> hostAuthoritativeHandler,
+        string? memberSignature)
     {
         if (string.IsNullOrWhiteSpace(actionKey)) throw new ArgumentException("Action key required.", nameof(actionKey));
         ArgumentNullException.ThrowIfNull(baseHudType);
@@ -231,6 +288,13 @@ public static class DeclarativeHudAndStaticSync
                 BaseHudType = baseHudType,
                 HostHandler = hostAuthoritativeHandler
             };
+            if (memberSignature != null)
+            {
+                if (string.IsNullOrWhiteSpace(memberSignature) || memberSignature.Length > 300)
+                    throw new ArgumentException("A bounded reflected member signature is required.", nameof(memberSignature));
+                HudActions[actionKey].MemberSignature = memberSignature;
+                HudActions[actionKey].HostMemberChecked = true;
+            }
         }
     }
 
@@ -280,42 +344,134 @@ public static class DeclarativeHudAndStaticSync
     /// </summary>
     public static bool TryRequestSharedStaticChange<TValue>(string key, TValue newValue)
     {
+        lock (Gate)
+            if (SharedStatics.TryGetValue(key, out var binding) && binding.HostMemberChecked)
+                return false;
+        return RequestSharedStaticChange(key, newValue, expectedRevision: null);
+    }
+
+    public static bool TryRequestSharedStaticChange<TValue>(string key, TValue newValue, int expectedRevision) =>
+        RequestSharedStaticChange(key, newValue, expectedRevision);
+
+    internal static bool RequestScopedStatic(Type owner, string field, object? value, int expectedRevision, DeclarativeMemberRange range) =>
+        RequestSharedStaticChange(owner.FullName + "::" + field, value, expectedRevision);
+
+    public static bool TryReadSharedStatic<TValue>(string key, out TValue value, out int expectedRevision)
+    {
+        lock (Gate)
+        {
+            if (SharedStatics.TryGetValue(key, out var binding))
+            {
+                expectedRevision = binding.Revision;
+                if (TryConvertValue(binding.ValueType, binding.Getter(), out object? normalized) && normalized is TValue typed)
+                {
+                    value = typed;
+                    return true;
+                }
+            }
+        }
+        value = default!;
+        expectedRevision = 0;
+        return false;
+    }
+
+    public static bool TryGetSharedStaticRevision(string key, out int revision)
+    {
+        lock (Gate)
+        {
+            revision = SharedStatics.TryGetValue(key, out var binding) ? binding.Revision : 0;
+            return binding != null;
+        }
+    }
+
+    public static bool CanWrite(string key)
+    {
+        lock (Gate)
+            return SharedStatics.TryGetValue(key, out var binding) &&
+                (!binding.HostMemberChecked || (!(TestIsSpectatorOverride?.Invoke() ?? CoopPresenceManager.IsLocalSpectator) &&
+                    CanReadMember(binding, 0)));
+    }
+
+    public static void RegisterLocalPreference<TValue>(Type declaringType, string key,
+        Func<TValue> getter, Action<TValue> setter) =>
+        RegisterLocalDisplayPreference(key, declaringType, getter, setter);
+
+    private static bool RequestSharedStaticChange<TValue>(string key, TValue newValue, int? expectedRevision)
+    {
         SharedStaticBinding? binding;
         lock (Gate)
         {
             if (!SharedStatics.TryGetValue(key, out binding))
                 return false;
+            if (binding.HostMemberChecked && expectedRevision is null) return false;
+            if (!TryConvertValue(binding.ValueType, newValue, out object? normalized) || !ValueInRange(binding, normalized))
+                return false;
+            newValue = (TValue)normalized!;
         }
 
         string corrKey = $"t205.static:{key}";
         string modId = ModOperationTracer.ResolveSourceModId(binding.OwnerType);
         bool isClient = TestIsClientOverride?.Invoke() ?? MirrorWorldBootstrap.IsCurrentGameMirror;
         bool isSpectator = TestIsSpectatorOverride?.Invoke() ?? CoopPresenceManager.IsLocalSpectator;
+        if (isSpectator || binding.HostMemberChecked && !CanReadMember(binding, 0))
+        {
+            ModOperationTracer.Shared.RecordSpectatorDenied(corrKey, modId, "SharedStatic:" + key, binding.OwnerType.Name);
+            return false;
+        }
 
-        ModOperationTracer.Shared.BeginOperation(corrKey, modId, "SharedStatic:" + key, binding.OwnerType.FullName ?? binding.OwnerType.Name, Convert.ToString(newValue, CultureInfo.InvariantCulture));
-
+        ModOperationTracer.Shared.BeginOperation(corrKey, modId, "SharedStatic:" + key, binding.OwnerType.FullName ?? binding.OwnerType.Name, Convert.ToString(newValue, CultureInfo.InvariantCulture) ?? "null");
         if (isClient)
         {
-            if (isSpectator)
-            {
-                ModOperationTracer.Shared.RecordSpectatorDenied(corrKey, modId, "SharedStatic:" + key, binding.OwnerType.Name);
-                return false;
-            }
-
-            byte[] wire = EncodeKeyValue(key, SerializeScalar(binding.ValueType, newValue));
-            bool sent = TestSendToHostOverride != null
-                ? TestSendToHostOverride(ChannelStaticSetReq, wire)
+            string? raw = SerializeScalar(binding.ValueType, newValue);
+            byte[] wire = binding.HostMemberChecked ? EncodeScopedStatic(key, binding.MemberSignature!, expectedRevision!.Value, raw)
+                : EncodeKeyValue(key, raw);
+            bool sent = TestSendToHostOverride != null ? TestSendToHostOverride(ChannelStaticSetReq, wire)
                 : CommandSessionBridge.SendCustomModToHost(ChannelStaticSetReq, wire);
             ModOperationTracer.Shared.RecordClientSendResult(corrKey, sent);
             return sent;
         }
 
-        // Host direct execution
-        binding.Setter(newValue);
+        if (!ApplyHostStatic(binding, newValue, expectedRevision, out int revision, out string? rawValue))
+        {
+            ModOperationTracer.Shared.RecordHostRuling(corrKey, accepted: false, rejectReason: "RevisionOrValueRejected");
+            return false;
+        }
         ModOperationTracer.Shared.RecordHostRuling(corrKey, accepted: true);
-        BroadcastSharedStaticFromHost(binding.Key, SerializeScalar(binding.ValueType, binding.Getter()));
+        BroadcastSharedStaticFromHost(binding, rawValue!, revision);
         return true;
     }
+
+    private static bool ApplyHostStatic(SharedStaticBinding binding, object? value, int? expected, out int revision, out string? raw)
+    {
+        lock (Gate)
+        {
+            revision = binding.Revision;
+            raw = null;
+            if (expected.HasValue && expected.Value != binding.Revision || !TryConvertValue(binding.ValueType, value, out object? normalized) || !ValueInRange(binding, normalized))
+                return false;
+            binding.Setter(normalized);
+            binding.Revision = revision = checked(binding.Revision + 1);
+            raw = SerializeScalar(binding.ValueType, binding.Getter());
+            return true;
+        }
+    }
+
+    private static bool CanReadMember(SharedStaticBinding binding, int peer)
+    {
+        if (!binding.HostMemberChecked) return true;
+        if (peer == 0)
+        {
+            if (TestLocalMemberWriteAllowedOverride != null) return TestLocalMemberWriteAllowedOverride(binding.OwnerType);
+            if (TestHostMemberWriteAllowedOverride != null) return TestHostMemberWriteAllowedOverride(peer, binding.OwnerType);
+            return ModInputBindings.LocalMemberWriteAllowed(binding.OwnerType);
+        }
+        return TestHostMemberWriteAllowedOverride?.Invoke(peer, binding.OwnerType) ??
+            ModInputBindings.HostMemberWriteAllowed(peer, binding.OwnerType);
+    }
+
+    public static Func<int, Type, bool>? TestHostMemberWriteAllowedOverride { get; set; }
+    public static Func<Type, bool>? TestLocalMemberWriteAllowedOverride { get; set; }
+    private static readonly HashSet<string> HostHudResponseKeys = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Invokes a standalone HUD action from an instance of the registered HUD class or any derived subclass.
@@ -334,6 +490,8 @@ public static class DeclarativeHudAndStaticSync
         Type actualHudType = hudInstance.GetType();
         if (!binding.BaseHudType.IsAssignableFrom(actualHudType))
             return false;
+        if (binding.HostMemberChecked && !IsMemberArgumentValid(argumentPayload))
+            return false;
 
         string corrKey = $"t205.hud:{actionKey}";
         string modId = ModOperationTracer.ResolveSourceModId(actualHudType);
@@ -350,7 +508,9 @@ public static class DeclarativeHudAndStaticSync
                 return false;
             }
 
-            byte[] wire = EncodeHudAction(actionKey, actualHudType.AssemblyQualifiedName ?? actualHudType.FullName ?? actualHudType.Name, argumentPayload ?? string.Empty);
+            byte[] wire = binding.HostMemberChecked
+                ? EncodeScopedHud(actionKey, actualHudType.AssemblyQualifiedName ?? actualHudType.FullName ?? actualHudType.Name, binding.MemberSignature!, argumentPayload ?? string.Empty)
+                : EncodeHudAction(actionKey, actualHudType.AssemblyQualifiedName ?? actualHudType.FullName ?? actualHudType.Name, argumentPayload ?? string.Empty);
             bool sent = TestSendToHostOverride != null
                 ? TestSendToHostOverride(ChannelHudActionReq, wire)
                 : CommandSessionBridge.SendCustomModToHost(ChannelHudActionReq, wire);
@@ -359,6 +519,12 @@ public static class DeclarativeHudAndStaticSync
         }
 
         // Host direct invocation: executes once on Host!
+        if (binding.HostMemberChecked && !CanLocalTypeWrite(actualHudType)) return false;
+        if (isSpectator)
+        {
+            ModOperationTracer.Shared.RecordHostRuling(corrKey, accepted: false, rejectReason: "LocalSpectatorDenied");
+            return false;
+        }
         binding.HostHandler(0, actualHudType, argumentPayload ?? string.Empty);
         ModOperationTracer.Shared.RecordHostRuling(corrKey, accepted: true);
         return true;
@@ -366,8 +532,39 @@ public static class DeclarativeHudAndStaticSync
 
     public static void HandleStaticSetOnHost(int peerId, CustomModSyncPayload payload)
     {
+        if (!TryDecodeScopedStatic(payload.Data, out string scopedKey, out string signature, out int expected, out string scopedValue))
+        {
+            if (payload.Data is { Length: > 0 } && payload.Data[0] == 0xF5) return;
+        }
+        else
+        {
+            string corr = $"t205.static:{scopedKey}";
+            bool control = TestHostCanPeerControlOverride?.Invoke(peerId) ?? PeerPermissionManager.Shared.CanControl(peerId);
+            SharedStaticBinding? member;
+            lock (Gate) SharedStatics.TryGetValue(scopedKey, out member);
+            if (!control || member == null || !member.HostMemberChecked || payload.HostEpoch != RimCoopSession.HostEpoch ||
+                !string.Equals(member.MemberSignature, signature, StringComparison.Ordinal) ||
+                !CanReadMember(member, peerId))
+            {
+                ModOperationTracer.Shared.RecordHostRuling(corr, false, "PeerOrMemberScopeDenied");
+                return;
+            }
+            if (!TryDeserializeScalar(member.ValueType, scopedValue, out object? value) ||
+                !ApplyHostStatic(member, value, expected, out int revision, out string? raw))
+            {
+                ModOperationTracer.Shared.RecordHostRuling(corr, false, "InvalidValueOrRevision");
+                return;
+            }
+            ModOperationTracer.Shared.RecordHostRuling(corr, true);
+            BroadcastSharedStaticFromHost(member, raw!, revision);
+            return;
+        }
         if (!TryDecodeKeyValue(payload.Data, out string key, out string rawVal))
             return;
+
+        SharedStaticBinding? legacyMember;
+        lock (Gate) SharedStatics.TryGetValue(key, out legacyMember);
+        if (legacyMember?.HostMemberChecked == true) return;
 
         string corrKey = $"t205.static:{key}";
         bool canControl = TestHostCanPeerControlOverride?.Invoke(peerId) ?? PeerPermissionManager.Shared.CanControl(peerId);
@@ -394,12 +591,27 @@ public static class DeclarativeHudAndStaticSync
         }
 
         binding.Setter(parsed);
+        binding.Revision++;
         ModOperationTracer.Shared.RecordHostRuling(corrKey, accepted: true);
-        BroadcastSharedStaticFromHost(binding.Key, SerializeScalar(binding.ValueType, binding.Getter()));
+        BroadcastSharedStaticFromHost(binding, SerializeScalar(binding.ValueType, binding.Getter()), binding.Revision);
     }
 
     public static void HandleStaticBroadcastOnClient(CustomModSyncPayload payload)
     {
+        if (TryDecodeVersionedBroadcast(payload.Data, out string scopedKey, out string scopedValue, out int revision))
+        {
+            if (payload.HostEpoch != RimCoopSession.HostEpoch) return;
+            lock (Gate)
+        {
+            if (!SharedStatics.TryGetValue(scopedKey, out var member) || !member.HostMemberChecked ||
+                revision <= member.Revision) return;
+            if (!TryDeserializeScalar(member.ValueType, scopedValue, out object? value) || !ValueInRange(member, value)) return;
+            MirrorSyncRuntime.RunAsRemoteApply(() => member.Setter(value));
+            member.Revision = revision;
+        }
+            ModOperationTracer.Shared.RecordClientApplyResult($"t205.static:{scopedKey}", true);
+            return;
+        }
         if (!TryDecodeKeyValue(payload.Data, out string key, out string rawVal))
             return;
 
@@ -426,6 +638,25 @@ public static class DeclarativeHudAndStaticSync
 
     public static void HandleHudActionOnHost(int peerId, CustomModSyncPayload payload)
     {
+        if (TryDecodeScopedHud(payload.Data, out string scopedKey, out string scopedType, out string signature, out string scopedArg))
+        {
+            string corr = $"t205.hud:{scopedKey}";
+            HostHudActionBinding? action;
+            lock (Gate) HudActions.TryGetValue(scopedKey, out action);
+            Type? actual = ModInputBindings.ResolveHostMember(scope: scopedType);
+            if (!(TestHostCanPeerControlOverride?.Invoke(peerId) ?? PeerPermissionManager.Shared.CanControl(peerId)) ||
+                action == null || !action.HostMemberChecked || actual == null || payload.HostEpoch != RimCoopSession.HostEpoch ||
+                !action.BaseHudType.IsAssignableFrom(actual) ||
+                !string.Equals(signature, action.MemberSignature, StringComparison.Ordinal) ||
+                !(TestHostMemberWriteAllowedOverride?.Invoke(peerId, actual) ?? ModInputBindings.HostMemberWriteAllowed(peerId, actual)) || !IsMemberArgumentValid(scopedArg))
+            {
+                ModOperationTracer.Shared.RecordHostRuling(corr, false, "HudMemberOrActualTypeDenied");
+                return;
+            }
+            action.HostHandler(peerId, actual, scopedArg);
+            ModOperationTracer.Shared.RecordHostRuling(corr, true);
+            return;
+        }
         if (!TryDecodeHudAction(payload.Data, out string actionKey, out string hudTypeName, out string arg))
             return;
 
@@ -448,7 +679,7 @@ public static class DeclarativeHudAndStaticSync
         }
 
         Type resolvedHudType = Type.GetType(hudTypeName, throwOnError: false) ?? binding.BaseHudType;
-        if (!binding.BaseHudType.IsAssignableFrom(resolvedHudType))
+        if (!binding.BaseHudType.IsAssignableFrom(resolvedHudType) || binding.HostMemberChecked)
         {
             ModOperationTracer.Shared.RecordHostRuling(corrKey, accepted: false, rejectReason: "IncompatibleHudSubtype");
             return;
@@ -458,10 +689,26 @@ public static class DeclarativeHudAndStaticSync
         ModOperationTracer.Shared.RecordHostRuling(corrKey, accepted: true);
     }
 
-    private static void BroadcastSharedStaticFromHost(string key, string serializedVal)
+    public static bool CanRead(string key)
     {
-        byte[] wire = EncodeKeyValue(key, serializedVal);
-        string corrKey = $"t205.static:{key}";
+        lock (Gate) return SharedStatics.ContainsKey(key);
+    }
+
+    internal static void ResetCompatibilityForTests()
+    {
+        TestHostMemberWriteAllowedOverride = null;
+        TestLocalMemberWriteAllowedOverride = null;
+        TestIsClientOverride = null;
+        TestIsSpectatorOverride = null;
+        TestHostCanPeerControlOverride = null;
+        TestSendToHostOverride = null;
+        TestBroadcastToClientsOverride = null;
+    }
+
+    private static void BroadcastSharedStaticFromHost(SharedStaticBinding binding, string serializedVal, int revision)
+    {
+        byte[] wire = binding.HostMemberChecked ? EncodeVersionedBroadcast(binding.Key, serializedVal, revision) : EncodeKeyValue(binding.Key, serializedVal);
+        string corrKey = $"t205.static:{binding.Key}";
         if (TestBroadcastToClientsOverride != null)
         {
             TestBroadcastToClientsOverride(ChannelStaticBroadcast, wire);
@@ -511,6 +758,176 @@ public static class DeclarativeHudAndStaticSync
             return true;
         }
         return false;
+    }
+
+    private static MemberInfo? FindMember(Type type, string member)
+    {
+        for (Type? current = type; current != null && current != typeof(object); current = current.BaseType)
+        {
+            FieldInfo? field = current.GetField(member, StaticAll | BindingFlags.DeclaredOnly);
+            if (field != null) return field;
+            PropertyInfo? property = current.GetProperty(member, StaticAll | BindingFlags.DeclaredOnly);
+            if (property != null) return property;
+        }
+        return null;
+    }
+
+    private static bool TryConvertValue(Type target, object? value, out object? normalized)
+    {
+        normalized = null;
+        if (value == null) return target == typeof(string) && (normalized = string.Empty) != null;
+        try
+        {
+            if (target == typeof(string))
+            {
+                if (value is not string text || text.Length > 4096) return false;
+                normalized = text;
+                return true;
+            }
+            if (target == typeof(bool))
+            {
+                if (value is not bool flag) return false;
+                normalized = flag;
+                return true;
+            }
+            if (target == typeof(int) && value is int intValue)
+            {
+                normalized = intValue;
+                return true;
+            }
+            if (target == typeof(long) && value is long longValue)
+            {
+                normalized = longValue;
+                return true;
+            }
+            if (target == typeof(float) && value is float floatValue)
+            {
+                if (!float.IsFinite(floatValue)) return false;
+                normalized = floatValue;
+                return true;
+            }
+            if (target.IsEnum && value.GetType() == target && Enum.IsDefined(target, value))
+            {
+                normalized = value;
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException) { return false; }
+    }
+
+    private static bool ValueInRange(SharedStaticBinding binding, object? value)
+    {
+        if (!binding.HostMemberChecked) return true;
+        var range = binding.Range;
+        if (value is string text) return text.Length <= range.MaximumStringLength;
+        if (binding.ValueType == typeof(bool)) return true;
+        double numeric;
+        try { numeric = Convert.ToDouble(value, CultureInfo.InvariantCulture); }
+        catch { return false; }
+        if (!double.IsFinite(numeric)) return false;
+        if (binding.ValueType == typeof(int) || binding.ValueType == typeof(long) || binding.ValueType.IsEnum)
+            return numeric >= (range.Minimum ?? long.MinValue) && numeric <= (range.Maximum ?? long.MaxValue);
+        // A float range does not round an out-of-range value into an allowed discrete value.
+        return numeric >= (range.Minimum ?? float.MinValue) && numeric <= (range.Maximum ?? float.MaxValue);
+    }
+
+    private static bool IsMemberArgumentValid(string? argument) =>
+        argument != null && argument.Length <= 4096 && argument.IndexOf('\0') < 0;
+
+    private static bool CanLocalTypeWrite(Type type) =>
+        TestLocalMemberWriteAllowedOverride?.Invoke(type) ?? ModInputBindings.LocalMemberWriteAllowed(type);
+
+    private static byte[] EncodeScopedStatic(string key, string signature, int revision, string value)
+    {
+        if (key.Length > 160 || signature.Length > 300 || revision < 0) throw new ArgumentOutOfRangeException(nameof(key));
+        using var stream = new MemoryStream(128);
+        using var writer = new BinaryWriter(stream, Encoding.UTF8);
+        writer.Write((byte)0xF5);
+        writer.Write(key);
+        writer.Write(signature);
+        writer.Write(revision);
+        writer.Write(value);
+        return stream.ToArray();
+    }
+
+    private static bool TryDecodeScopedStatic(ReadOnlySpan<byte> data, out string key, out string signature, out int revision, out string value)
+    {
+        key = signature = value = string.Empty;
+        revision = 0;
+        if (data.Length < 6 || data[0] != 0xF5) return false;
+        try
+        {
+            using var stream = new MemoryStream(data.ToArray(), writable: false);
+            using var reader = new BinaryReader(stream, Encoding.UTF8);
+            reader.ReadByte();
+            key = reader.ReadString();
+            signature = reader.ReadString();
+            revision = reader.ReadInt32();
+            value = reader.ReadString();
+            return stream.Position == stream.Length && revision >= 0 && key.Length is > 0 and <= 160 && signature.Length <= 300 && value.Length <= 4096;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or DecoderFallbackException) { return false; }
+    }
+
+    private static byte[] EncodeVersionedBroadcast(string key, string value, int revision)
+    {
+        using var stream = new MemoryStream(80);
+        using var writer = new BinaryWriter(stream, Encoding.UTF8);
+        writer.Write((byte)0xF6);
+        writer.Write(key);
+        writer.Write(value);
+        writer.Write(revision);
+        return stream.ToArray();
+    }
+
+    private static bool TryDecodeVersionedBroadcast(ReadOnlySpan<byte> data, out string key, out string value, out int revision)
+    {
+        key = value = string.Empty;
+        revision = 0;
+        if (data.Length < 10 || data[0] != 0xF6) return false;
+        try
+        {
+            using var stream = new MemoryStream(data.ToArray(), writable: false);
+            using var reader = new BinaryReader(stream, Encoding.UTF8);
+            reader.ReadByte();
+            key = reader.ReadString();
+            value = reader.ReadString();
+            revision = reader.ReadInt32();
+            return stream.Position == stream.Length && key.Length is > 0 and <= 160 && value.Length <= 4096 && revision >= 0;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or DecoderFallbackException) { return false; }
+    }
+
+    private static byte[] EncodeScopedHud(string key, string type, string signature, string argument)
+    {
+        using var stream = new MemoryStream(128);
+        using var writer = new BinaryWriter(stream, Encoding.UTF8);
+        writer.Write((byte)0xF7);
+        writer.Write(key);
+        writer.Write(type);
+        writer.Write(signature);
+        writer.Write(argument);
+        return stream.ToArray();
+    }
+
+    private static bool TryDecodeScopedHud(ReadOnlySpan<byte> data, out string key, out string type, out string signature, out string argument)
+    {
+        key = type = signature = argument = string.Empty;
+        if (data.Length < 5 || data[0] != 0xF7) return false;
+        try
+        {
+            using var stream = new MemoryStream(data.ToArray(), writable: false);
+            using var reader = new BinaryReader(stream, Encoding.UTF8);
+            reader.ReadByte();
+            key = reader.ReadString();
+            type = reader.ReadString();
+            signature = reader.ReadString();
+            argument = reader.ReadString();
+            return stream.Position == stream.Length && key.Length is > 0 and <= 160 &&
+                type.Length is > 0 and <= 400 && signature.Length is > 0 and <= 300 && IsMemberArgumentValid(argument);
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or DecoderFallbackException) { return false; }
     }
 
     private static byte[] EncodeKeyValue(string key, string val)
