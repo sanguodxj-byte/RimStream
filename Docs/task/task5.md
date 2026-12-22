@@ -2,15 +2,17 @@
 
 [主任务板](../task.md#task5) · [协同分配板](round3-allocation.md) · [已实现接口](../mod-sdk.md#7-多对象事务和运行时状态) · [项目规范](../../AGENTS.md)
 
-**T5-01 已认领（`dev-task5-01`，施工中），其余 7 项待认领。** 首次交付仅覆盖 T5-01；共享入口按分配板的短时写窗串行合拢。开发完成与双端验收分开记录。
+**T5-01～02 已完成代码与离线验证；T5-03～08 六路并行开发中。** 分支接口、生产接线与独立测试由各认领人交付，主线程统一注册、审查和完整门禁；双端实机验收另待测试会话执行。
+
+**当前合拢纪律**：源码及独立能力测试以提交 `34f602733896` 为可核验基线，接口兼容补丁存档为 `8bd0da06fa07`。`Source/Sync/RuntimeStateProviders.cs` 曾在共享目录中整体缺失，现已按该提交精确恢复并验证 Git blob `c79c4133bcdd2598c9d729107e55e43cb857996a` 一致，不得再以中间状态覆盖。`T5-03～08` 当前在隔离候选 `.verify/t5-integration/` 继续做真实主套件适配与完整门禁，早期独立通过不代表全组通过。
 
 | T5-01 阶段 | 状态 |
 | --- | --- |
-| 01a 可复用 IL 分析与有界缓存 | 施工中 |
-| 01b Update / OnGUI 执行策略 | 待实现 |
-| 01c 统一入口与能力报告 | 待实现 |
-| 01d 隔离专项回归 | 待实现 |
-| 后续实机验收 | 未执行，不宣称完成 |
+| 01a 可复用 IL 分析与有界缓存 | 已完成 |
+| 01b Update / OnGUI 执行策略 | 已完成 |
+| 01c 统一入口与能力报告 | 已完成 |
+| 01d 隔离专项回归 | **5/5 通过**；完整八套离线门禁 **1318/1318** |
+| 后续实机验收 | 未执行，独立测试会话待验收 |
 
 ## 1. 范围与决策依据
 
@@ -71,10 +73,10 @@
 
 **已有入口**　[MirrorClientPatches](../../Source/Core/MirrorClientPatches.cs) 在镜像保留组件 Update 和 OnGUI，对部分任务、生成、销毁和健康调用已有保护。[SectorIntegrityReconciler](../../Source/Sync/SectorIntegrityReconciler.cs) 已有持久化字段 CIL 分析。[ModCapabilityScanner](../../Source/Core/ModCapabilityScanner.cs) 目前主要报告结构与注册证据。
 
-- [ ] **01a 提取分析器。** 新增 `Core/ComponentEffectAnalysis.cs`，从 `ScanMethodIlForPersistedFields` 提取可复用的指令解码与解析能力，保留原有持久化字段规则。以程序集 MVID、方法元数据标识及实际泛型上下文缓存。追踪同模块辅助调用及可解析委托，首版最多 3 层、每入口 150 个方法。动态调用、循环、无法解析或预算耗尽标注未知，输出证据路径与不确定原因。
-- [ ] **01b 制定执行策略。** 新增 `Core/MirrorUpdatePolicy.cs`，分别判定 Update 与 OnGUI。区分显示、输入、可能写世界、混合和未知。只在绑定、配置变化或显式扫描时分析，逐帧只查缓存。扫描命中不直接跳过整个组件。已有安全渲染提供者可替代混合回调中的显示部分，无法拆分时保留既有保护并报告，明确危险的交互单独只读。
-- [ ] **01c 接入统一入口。** 在 `RunMirrorModComponentUpdateSafely`、`RunMirrorComponentOnGuiSafely` 和能力报告展示同一决策。区分本地表现和远端权威应用，禁止拦截正常读档或主机增量。重点覆盖容器 Remove/TryAdd、队列 Clear、成员集合变化和静态写入。不得为任意集合或第三方方法批量打补丁。
-- [ ] **01d 回归。** 新增 `Tests/Universal/ComponentEffectChecks.cs`。覆盖纯绘制、同一方法混合读写、辅助方法、继承、闭包、异常 IL、递归及同名不同程序集。连续调用 1,000 帧不新增类型扫描。对账字段集合与原用例一致。危险分支被隔离时仍可显示。
+- [x] **01a 提取分析器。** 新增 `Core/ComponentEffectAnalysis.cs`，从 `ScanMethodIlForPersistedFields` 提取可复用的指令解码与解析能力，保留原有持久化字段规则。以程序集 MVID、方法元数据标识及实际泛型上下文缓存。追踪同模块辅助调用及可解析委托，首版最多 3 层、每入口 150 个方法。动态调用、循环、无法解析或预算耗尽标注未知，输出证据路径与不确定原因。
+- [x] **01b 制定执行策略。** 新增 `Core/MirrorUpdatePolicy.cs`，分别判定 Update 与 OnGUI。区分显示、输入、可能写世界、混合和未知。只在绑定、配置变化或显式扫描时分析，逐帧只查缓存。扫描命中不直接跳过整个组件。已有安全渲染提供者可替代混合回调中的显示部分，无法拆分时保留既有保护并报告，明确危险的交互单独只读。
+- [x] **01c 接入统一入口。** 在 `RunMirrorModComponentUpdateSafely`、`RunMirrorComponentOnGuiSafely` 和能力报告展示同一决策。区分本地表现和远端权威应用，禁止拦截正常读档或主机增量。重点覆盖容器 Remove/TryAdd、队列 Clear、成员集合变化和静态写入。不得为任意集合或第三方方法批量打补丁。
+- [x] **01d 回归。** 新增 `Tests/Universal/ComponentEffectChecks.cs`。覆盖纯绘制、同一方法混合读写、辅助方法、继承、闭包、异常 IL、递归及同名不同程序集。连续调用 1,000 帧不新增类型扫描。对账字段集合与原用例一致。危险分支被隔离时仍可显示。
 
 **双端验收**　Ocean Overhaul 的 `VentTracker.FrameUpdate → SettleOre`、Hive Creature Framework 的 `GameComponent_UnitGroup.GameComponentUpdate → AcceptUnit`、Custom Quest Framework 的 `CQFCrossMapCoordinator.Advance`。同时检查生成结果、持有者、待处理队列及角色任务。另测 Rigor Mortis 和米莉拉简陋中世纪补丁的更新回调。
 
@@ -83,10 +85,10 @@
 
 **依赖**　01b 的动作归属约定。复用 [WindowLifecycleHub](../../Source/Core/WindowLifecycleHub.cs)、[UniversalWindowSideEffectRelay](../../Source/Commands/UniversalWindowSideEffectRelay.cs)、[UniversalConfigDialogRelay](../../Source/Commands/UniversalConfigDialogRelay.cs) 和 [RemotePromptManager](../../Source/Commands/RemotePromptManager.cs)。
 
-- [ ] **02a 预先绑定。** 新增 `Commands/WindowSettlementSession.cs`。窗口打开时关联主机操作标识、来源实体、父子窗口和提交语义。主机发起的远程提示沿用原会话，客机打开的窗口先请求绑定。区分「确认才提交」「关闭也结算」「纯显示」，不得把所有关闭都当确认。
-- [ ] **02b 处理回调时序。** 1.7 的 `WindowStack.TryRemove` 依次调用 `OnCloseRequest`、`PreClose`、移出窗口、`PostClose`。现有移除后回调已经晚于原生结算。优先在 Add、输入或已知委托处接管。无法替换内部结算时使用只读展示或安全代理窗口，禁止先在客机执行再冲销。拒绝关闭时保留会话。
-- [ ] **02c 合并终止事件。** 动画完成、按键、按钮、提前关闭和父窗口销毁必须指向同一个业务标识。已领结果再次请求只返回已知状态或拒绝，不二次提交。清理过期会话、重连遗留回调和切档引用。仅在确实缺少通用时序入口时，单独论证引擎级钩子。
-- [ ] **02d 回归。** 新增 `Tests/Universal/WindowSettlementChecks.cs`。覆盖取消、关闭被拒、双击和回车同帧、未播放完关闭、先结束再关闭、发起人断线、换档后旧提示。断言每件奖品对应一次消耗，房主无多余窗口。
+- [x] **02a 预先绑定。** 新增 `Commands/WindowSettlementSession.cs`。窗口打开时关联主机操作标识、来源实体、父子窗口和提交语义。主机发起的远程提示沿用原会话，客机打开的窗口先请求绑定。区分「确认才提交」「关闭也结算」「纯显示」，不得把所有关闭都当确认。
+- [x] **02b 处理回调时序。** 1.7 的 `WindowStack.TryRemove` 依次调用 `OnCloseRequest`、`PreClose`、移出窗口、`PostClose`。现有移除后回调已经晚于原生结算。优先在 Add、输入或已知委托处接管。无法替换内部结算时使用只读展示或安全代理窗口，禁止先在客机执行再冲销。拒绝关闭时保留会话。
+- [x] **02c 合并终止事件。** 动画完成、按键、按钮、提前关闭和父窗口销毁必须指向同一个业务标识。已领结果再次请求只返回已知状态或拒绝，不二次提交。清理过期会话、重连遗留回调和切档引用。仅在确实缺少通用时序入口时，单独论证引擎级钩子。
+- [x] **02d 回归。** 新增 `Tests/Universal/WindowSettlementChecks.cs`。覆盖取消、关闭被拒、双击和回车同帧、未播放完关闭、先结束再关闭、发起人断线、换档后旧提示。断言每件奖品对应一次消耗，房主无多余窗口。
 
 **双端验收**　ISEKAI DUNGEONS 的 `Window_TreasureReel.DoAward` 由动画和 `PostClose` 两处触发。对照宝箱 ID、堆叠数、奖品 ID 和领取人。同一堆叠合法开启下一次时必须分配新操作标识。Fortified 的 `Dialog_PaintConfig.PostClose` 先确认销毁对象是否仅为预览。
 
@@ -185,6 +187,23 @@
 | 2891845502 | Alpha Genes | 03 | 基因状态与工具消耗一致 |
 | 3590863552 | Progression: Education | 05 | 课程、日程与动态 Def 同步 |
 | 3852840657 | Simple sidearms | 04、06 | 武器唯一归属、切换和任务状态 |
+
+<a id="task5-live-acceptance"></a>
+## 5. 独立测试任务（待独立测试会话认领）
+
+开发认领人与实机验收分开登记。每项按基础验收策略执行：使用本轮部署后的隔离双端配置，记录实际模组 MVID、操作者、前后对象与数量、日志增量；需要视觉时随机 5 节点逐对检查后立即清理截图。未实测项一律为待验，不能以离线测试替代。
+
+| 编号 | 验收主题与通过标准 | 当前状态 |
+| --- | --- | --- |
+| T5-QA-01 | 组件 Update/OnGUI：Ocean Overhaul 的 VentTracker.FrameUpdate→SettleOre、Hive Creature Framework 的 AcceptUnit、Custom Quest Framework 跨图 Advance；正常显示与输入登记仍可运行，主机只发生一次世界写入。并检查 Rigor Mortis、米莉拉补丁的回调和错误限频。 | 待验；T5-01 专项 5/5 已离线通过，不代表实机通过 |
+| T5-QA-02 | 窗口终局：ISEKAI DUNGEONS 的两次动画/PostClose 路径、同一物件新一次开启动画的新操作 ID、未播完提前关闭、回车与双击同帧、发起人断线；实际宝箱堆叠、奖品 ID、数量和领取人逐一对账。Fortified 的 PostClose 先确认是否仅预览。 | 待验；T5-02 当前专项 9/9 已离线通过（含 R4-08 窗口配额回归），执行 `.verify/task5-02/T502Checks.csproj`，实机未执行 |
+| T5-QA-03 | 跨对象结算：ISEKAI RPG LEVELING 的修复同时核对精华数量和耐久；Alpha Genes 核对基因与工具；魔法奥德赛付款与锻造不重复扣费。 | 待验；T5-03 已接收14/14独立回执，整仓待合拢，实机未执行 |
+| T5-QA-04 | 容器与跨图：Ratkin Underground+ 乘员弹出核对 Remove、Spawn、enterPawns 归属；Simple sidearms 和 Fortified 的装备、槽位、同成员冲突、切换与任务保持一致。 | 待验；T5-04 开发中 |
+| T5-QA-05 | 动态 Def：Progression: Education 从玩家 UI 开课/排课/停课/删除并重连；Fortified 动态机械胶囊校验引用与退役；启动期普通定义不得误发生成。 | 待验；T5-05 主线程再次复跑11/11真实源码专项（`.verify/task5-05-finish/Probe.csproj`）及会话权限门；整仓严格构建与实机仍待闭合 |
+| T5-QA-06 | 自绘输入：Hive Creature Framework 快捷键、Fortified 自绘副炮按钮、Melee Animation 征召菜单不重复触发；Dubs Mint Minimap 本地显示偏好不得跨房传播。 | 待验；T5-06 已接收7/7独立回执，整仓待合拢，实机未执行 |
+| T5-QA-07 | 持续声源：风车、洗衣机/洒水器、导弹等支持对象，检查起停、暂停、摧毁、重连、切图、重复帧、一次播放不回归，不残留自建声源。 | 待验；T5-07 主线程复跑 `.verify/task5-07/Verification.csproj` 为7/7通过，退出码0；整组合拢与实机仍未执行
+| T5-QA-08 | 临时表现 / 异步服务：魔法奥德赛持续施法与感知，新增独立地图表现提供者和多个同组件提供者；旧 ID、迟到响应、取消、重连、退回单机均不得写入新世界。付费服务不在测试内调用。 | 待验；T5-08a 表现专项6/6、T5-08b 异步relay专项11/11／0超时已接收；主套件适配与实机仍未完成 |
+| T5-QA-09 | 合并门禁：最新部署候选执行 `python Tests/run_offline.py` 和真实 AManaOdyssey DLL 的 --interaction-six；结果回填报告路径、退出码及关键日志。对可替代同一套 SDK 的通用桥补扫插件更新/输入/取消行为。 | 待验；T5-02 历史批次八套离线 1326/1326（该数字不代表 T5-03～08 或当前全组合拢）；最新全八套、真实工坊 DLL 与部署回执待独立测试会话验收 |
 
 **每项提交条件**
 
