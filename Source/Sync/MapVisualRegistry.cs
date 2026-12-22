@@ -11,12 +11,30 @@ namespace RimCoop.Sync;
 internal static class MapVisualRegistry
 {
     private static readonly Dictionary<ushort, MapVisualAdapter> Channels = new();
+    private static readonly HashSet<ushort> Faulted = new();
     internal static IEnumerable<MapVisualAdapter> All => Channels.Values;
     internal static bool Enabled => Channels.Count != 0;
+
+    internal static void SetFaulted(ushort channel, bool faulted)
+    {
+        if (faulted) Faulted.Add(channel);
+        else Faulted.Remove(channel);
+    }
+
+    internal static bool IsFaulted(ushort channel) => Faulted.Contains(channel);
+    internal static void ClearFaults() => Faulted.Clear();
+
     internal static bool Owns(Type type)
     {
         foreach (var adapter in Channels.Values)
-            if (adapter.OwnsDraws && adapter.Type.IsAssignableFrom(type)) return true;
+            if (adapter.OwnsDraws && !Faulted.Contains(adapter.Channel) && adapter.Type.IsAssignableFrom(type)) return true;
+        return false;
+    }
+
+    internal static bool Owns(Type type, ComponentEntryKind entry)
+    {
+        foreach (var adapter in Channels.Values)
+            if (adapter.Owns(entry) && !Faulted.Contains(adapter.Channel) && adapter.Type.IsAssignableFrom(type)) return true;
         return false;
     }
 
@@ -25,9 +43,18 @@ internal static class MapVisualRegistry
 
     internal static void Register(MapVisualAdapter adapter)
     {
-        if (adapter.Channel is 0 or MapDrawFrame.Update or MapDrawFrame.Draw or MapDrawFrame.GameUpdate || adapter.Version == 0 || Channels.Values.Any(a => a.Type == adapter.Type))
+        if (adapter.Channel is 0 or MapDrawFrame.Update or MapDrawFrame.Draw or MapDrawFrame.GameUpdate || adapter.Version == 0 ||
+            Channels.Values.Any(a => (a.Type.IsAssignableFrom(adapter.Type) || adapter.Type.IsAssignableFrom(a.Type)) &&
+                (a.OwnsDraws && adapter.OwnsDraws || a.OwnsUpdate && adapter.OwnsUpdate || a.OwnsOnGui && adapter.OwnsOnGui)))
             throw new ArgumentException("Invalid or duplicate map visual adapter");
         Channels.Add(adapter.Channel, adapter);
+    }
+
+    internal static bool Unregister(ushort channel)
+    {
+        if (!Channels.Remove(channel)) return false;
+        Faulted.Remove(channel);
+        return true;
     }
 
     internal static void Bind(string assembly, string name, Func<Type, MapVisualAdapter> create)
@@ -50,6 +77,9 @@ internal abstract class MapVisualAdapter
 {
     private readonly FieldInfo? list;
     internal virtual bool OwnsDraws => true;
+    internal virtual bool OwnsUpdate => OwnsDraws;
+    internal virtual bool OwnsOnGui => OwnsDraws;
+    internal bool Owns(ComponentEntryKind entry) => entry == ComponentEntryKind.Update ? OwnsUpdate : OwnsOnGui;
     internal readonly ushort Channel;
     internal readonly byte Version;
     internal readonly Type Type;
@@ -196,9 +226,8 @@ internal sealed class MapVisualPublisher
     private readonly Dictionary<(int Map, ushort Channel), State> states = new();
     private long sequence, lastSample, lastPrune;
     internal readonly MapDrawPublisher Draws = new();
-    private readonly HashSet<Type> failed = new();
-
-    internal bool Owns(Type type) => !failed.Contains(type) && MapVisualRegistry.Owns(type);
+    internal bool Owns(Type type) => MapVisualRegistry.Owns(type);
+    internal bool Owns(Type type, ComponentEntryKind entry) => MapVisualRegistry.Owns(type, entry);
 
     internal void Invalidate()
     {
@@ -210,7 +239,7 @@ internal sealed class MapVisualPublisher
     internal void Reset(bool newWorld)
     {
         Draws.Reset();
-        if (newWorld) failed.Clear();
+        if (newWorld) MapVisualRegistry.ClearFaults();
         states.Clear();
         lastSample = 0;
         if (newWorld) sequence = 0;
@@ -256,36 +285,36 @@ internal sealed class MapVisualPublisher
         }
     }
 
-    private static FeatureFaultKey VisualSampleFaultKey(Type adapterType, long epoch) => new(
+    private static FeatureFaultKey VisualSampleFaultKey(Type adapterType, ushort channel, long epoch) => new(
         Math.Max(1L, epoch).ToString(System.Globalization.CultureInfo.InvariantCulture),
         FeatureFaultRole.Host,
         adapterType.Assembly.GetName().Name ?? "unknown",
         adapterType.FullName ?? adapterType.Name,
-        "MapVisualSample",
+        "MapVisualSample:" + channel,
         "host-visual");
 
     internal byte[]? Sample(MapVisualAdapter adapter, MapComponent component, long epoch, int map, int tick, long now)
     {
         var key = (map, adapter.Channel);
         bool isolationEnabled = UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true;
-        var faultKey = VisualSampleFaultKey(adapter.Type, epoch);
+        var faultKey = VisualSampleFaultKey(adapter.Type, adapter.Channel, epoch);
         bool wasProbe = false;
         bool recoveredThisSample = false;
 
-        if (failed.Contains(adapter.Type) && isolationEnabled && now >= 0)
+        if (MapVisualRegistry.IsFaulted(adapter.Channel) && isolationEnabled && now >= 0)
         {
             var decision = FeatureFaultRegistry.Shared.Evaluate(faultKey, now, FeatureFaultOperation.ReadOnlyOrLocal, out _);
             if (decision == FeatureIsolationAction.ProbeAllowed)
             {
                 wasProbe = true;
-                failed.Remove(adapter.Type);
+                MapVisualRegistry.SetFaulted(adapter.Channel, false);
             }
         }
 
         byte[] body;
         try
         {
-            body = failed.Contains(adapter.Type) ? MapVisualAdapter.Empty : adapter.Capture(component);
+            body = MapVisualRegistry.IsFaulted(adapter.Channel) ? MapVisualAdapter.Empty : adapter.Capture(component);
             if (wasProbe)
             {
                 FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, true, Math.Max(0L, now));
@@ -294,7 +323,7 @@ internal sealed class MapVisualPublisher
         }
         catch (Exception ex)
         {
-            failed.Add(adapter.Type);
+            MapVisualRegistry.SetFaulted(adapter.Channel, true);
             body = MapVisualAdapter.Empty;
             if (isolationEnabled && now >= 0)
             {

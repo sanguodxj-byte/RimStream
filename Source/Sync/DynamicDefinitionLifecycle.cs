@@ -15,12 +15,15 @@ namespace RimCoop.Sync
     internal static class DynamicDefinitionLifecycle
     {
         internal sealed record DynamicDefinitionMigration(string Key, string Owner, Def? Previous, Def? Replacement);
-        internal sealed record Entry(string Name, Def Definition, Pawn Owner)
+        internal sealed record Entry(string Name, Def Definition, Pawn? Owner, string? OwnerKey = null)
         {
             // Compatibility with the verified Entry.Key contract's positional key.
             internal string Key => Name;
+            internal string ResolvedOwnerKey => !string.IsNullOrEmpty(OwnerKey)
+                ? OwnerKey!
+                : Owner != null ? $"pawn:{Owner.thingIDNumber}" : "global";
         }
-        private sealed record Binding(Type OwnerType, Func<object, IEnumerable<Entry>> Entries, Action<Pawn, Def, Def> Rebind, Action<Def> Drain);
+        private sealed record Binding(Type OwnerType, Func<object, IEnumerable<Entry>> Entries, Action<Pawn?, Def, Def?> Rebind, Action<Def> Drain);
         private static readonly Dictionary<Type, Binding> Bindings = new();
         private static readonly Dictionary<string, Def> Active = new(StringComparer.Ordinal);
         private static readonly Dictionary<string, Def> Native = new(StringComparer.Ordinal);
@@ -39,10 +42,10 @@ namespace RimCoop.Sync
             foreach (Entry entry in Entries(component, binding, out bool valid))
             {
                 if (!valid || entry.Definition == null || string.IsNullOrEmpty(entry.Name) || entry.Name.Length > 240) return null;
-                Def definition = entry.Definition; Pawn owner = entry.Owner!;
+                Def definition = entry.Definition;
                 string key = FindStableKey(definition) ?? DynamicDefinitionProvider.StableKey(definition.GetType().FullName!, definition.defName);
                 if (snapshot.Any(d => d.Key == key || d.Slot == entry.Name)) return null;
-                snapshot.Add((entry.Name, definition, key, RootKey(owner)));
+                snapshot.Add((entry.Name, definition, key, entry.ResolvedOwnerKey));
             }
             if (snapshot.Any(d => !DynamicDefinitionProvider.IsRegisteredType(d.Definition.GetType()))) return null;
             (int scope, int map, string type)? location = Locate(component);
@@ -50,7 +53,6 @@ namespace RimCoop.Sync
             string root = $"component|scope={location.Value.scope}|map={location.Value.map}|{location.Value.type}";
             return new(root, location.Value.type, location.Value.map, location.Value.scope, snapshot);
         }
-        private static string RootKey(Pawn pawn) => $"pawn:{pawn.thingIDNumber}";
         private static (int Scope, int MapId, string Type)? Locate(object component)
         {
             if (Current.Game?.components?.Contains(component) == true) return (0, -1, component.GetType().FullName!);
@@ -68,6 +70,16 @@ namespace RimCoop.Sync
         internal static IEnumerable<Type> RegisteredTypes => Bindings.Keys;
 
         internal static void Register(Type owner, Func<object, IEnumerable<Entry>> entries, Action<Pawn, Def, Def> rebind, Action<Def> drain)
+        {
+            if (owner == null || entries == null || rebind == null || drain == null || owner.Assembly == typeof(Def).Assembly) return;
+            Bindings[owner] = new(owner, entries, (pawn, previous, replacement) =>
+            {
+                if (pawn != null) rebind(pawn, previous, replacement!);
+            }, drain);
+            DynamicDefinitionProvider.RegisterComponentProvider(owner);
+        }
+
+        internal static void RegisterScoped(Type owner, Func<object, IEnumerable<Entry>> entries, Action<Pawn?, Def, Def?> rebind, Action<Def> drain)
         {
             if (owner == null || entries == null || rebind == null || drain == null || owner.Assembly == typeof(Def).Assembly) return;
             Bindings[owner] = new(owner, entries, rebind, drain);
@@ -126,7 +138,7 @@ namespace RimCoop.Sync
         // Compatibility with the verified comparison helper. Materialize and key all inputs
         // before invoking user code; duplicate keys therefore cannot cause a partial rebind.
         internal static void Reconcile(IEnumerable<Entry> oldEntries, IEnumerable<Entry> newEntries,
-            Action<Pawn, Def, Def?> rebind, Action<Def> retire)
+            Action<Pawn?, Def, Def?> rebind, Action<Def> retire)
         {
             ArgumentNullException.ThrowIfNull(oldEntries);
             ArgumentNullException.ThrowIfNull(newEntries);
@@ -207,6 +219,8 @@ namespace RimCoop.Sync
         {
             LastCommitFailure = null;
             var schedules = new Dictionary<Pawn, List<TimeAssignmentDef>>(ReferenceEqualityComparer.Instance);
+            var plannedSchedules = new List<(Pawn Pawn, Def Previous, TimeAssignmentDef Fallback)>();
+            var undoRewrites = new List<Action>();
             var states = new List<TransactionState>();
             try
             {
@@ -247,11 +261,14 @@ namespace RimCoop.Sync
                             fallback = DefDatabase<TimeAssignmentDef>.GetNamedSilentFail("Anything");
                             if (fallback == null || ReferenceEquals(fallback, previous)) return RejectCommit("No vanilla timetable fallback.");
                         }
-                        foreach (Pawn pawn in TimetableOwners(previous))
+                        if (fallback is TimeAssignmentDef assignment)
                         {
-                            if (!schedules.ContainsKey(pawn)) schedules[pawn] = new(pawn.timetable.times);
-                            if (fallback is not TimeAssignmentDef assignment || !Reassign(pawn, previous, assignment))
-                                throw new InvalidOperationException("Timetable migration failed.");
+                            foreach (Pawn pawn in TimetableOwners(previous))
+                                plannedSchedules.Add((pawn, previous, assignment));
+                        }
+                        else if (TimetableOwners(previous).Any())
+                        {
+                            return RejectCommit("Incompatible timetable replacement.");
                         }
                     }
                 }
@@ -259,6 +276,12 @@ namespace RimCoop.Sync
                 foreach (var migration in migrations.Where(m => m.Previous != null))
                     foreach (var root in roots) Rewrite(root, migration.Previous, migration.Replacement, 0,
                         new HashSet<object>(ReferenceEqualityComparer.Instance), validateOnly: true, definitionRoot: root is Def);
+                foreach (var (pawn, previous, assignment) in plannedSchedules)
+                {
+                    if (!schedules.ContainsKey(pawn)) schedules[pawn] = new(pawn.timetable.times);
+                    if (!Reassign(pawn, previous, assignment))
+                        throw new InvalidOperationException("Timetable migration failed.");
+                }
                 foreach (var migration in migrations)
                 {
                     Def? previous = migration.Previous, replacement = migration.Replacement;
@@ -267,7 +290,7 @@ namespace RimCoop.Sync
                         throw new InvalidOperationException("Registered adapter could not migrate references.");
                     if (previous != null)
                         foreach (var root in roots) Rewrite(root, previous, replacement, 0,
-                            new HashSet<object>(ReferenceEqualityComparer.Instance), definitionRoot: root is Def);
+                            new HashSet<object>(ReferenceEqualityComparer.Instance), definitionRoot: root is Def, undo: undoRewrites);
                     string? oldKey = null, nextKey = null;
                     (string Key, string Owner) owned = default, nextOwned = default;
                     var state = new TransactionState(migration.Key,
@@ -329,11 +352,8 @@ namespace RimCoop.Sync
                         MigratePawnReferences(migrations[i].Replacement!, migrations[i].Previous!);
                         RebindAdapter(migrations[i].Replacement!, migrations[i].Previous!);
                     }
-                foreach (var migration in migrations.AsEnumerable().Reverse())
-                    if (migration.Previous != null)
-                        foreach (var root in TransactionRoots(migrations, additionalRoots))
-                            Rewrite(root, migration.Replacement, migration.Previous, 0,
-                                new HashSet<object>(ReferenceEqualityComparer.Instance), definitionRoot: root is Def);
+                for (int i = undoRewrites.Count - 1; i >= 0; i--)
+                    undoRewrites[i]();
                 foreach (var migration in migrations) Invalidate((migration.Previous ?? migration.Replacement)!.GetType());
                 return false;
             }
@@ -569,7 +589,7 @@ namespace RimCoop.Sync
             foreach (Entry item in Entries(component, binding, out _))
             {
                 if (item.Definition != null) Invalidate(item.Definition.GetType());
-                if (item.Definition == null || item.Owner == null) throw new InvalidOperationException("Incomplete managed entry.");
+                if (item.Definition == null) throw new InvalidOperationException("Incomplete managed entry.");
                 binding.Rebind(item.Owner, item.Definition, item.Definition);
             }
         }
@@ -635,7 +655,7 @@ namespace RimCoop.Sync
                     foreach (object component in ComponentRoots().Where(c => c?.GetType() == binding.OwnerType))
                         foreach (Entry item in Entries(component, binding, out _))
                         {
-                            if (previous is TimeAssignmentDef || item.Owner == null) continue; // Authoritative timetable migration already ran.
+                            if (previous is TimeAssignmentDef || (item.Owner == null && string.IsNullOrEmpty(item.OwnerKey))) continue;
                             if (!References(component).Contains(previous, ReferenceEqualityComparer.Instance)) continue;
                             binding.Rebind(item.Owner, previous, replacement);
                             if (References(component).Contains(previous, ReferenceEqualityComparer.Instance)) return false;
@@ -666,7 +686,7 @@ namespace RimCoop.Sync
             foreach (var root in roots) Rewrite(root.Root, previous, replacement, 0,
                 new HashSet<object>(ReferenceEqualityComparer.Instance), definitionRoot: root.Definition);
         }
-        private static void Rewrite(object? value, Def? previous, Def? replacement, int depth, HashSet<object> visited, bool validateOnly = false, bool definitionRoot = false)
+        private static void Rewrite(object? value, Def? previous, Def? replacement, int depth, HashSet<object> visited, bool validateOnly = false, bool definitionRoot = false, List<Action>? undo = null)
         {
             if (value == null || value is Def && !definitionRoot || value is string || depth > 4 || !visited.Add(value)) return;
             if (value is IDictionary table)
@@ -682,10 +702,13 @@ namespace RimCoop.Sync
                     if (ReferenceEquals(list[index], previous)) {
                         if (list.IsReadOnly || list.IsFixedSize && value is not Array) throw new InvalidOperationException("Read-only reference list.");
                         if (validateOnly) continue;
+                        int capturedIndex = index;
+                        Def? capturedPrevious = previous;
                         list[index] = replacement;
                         if (!ReferenceEquals(list[index], replacement)) throw new InvalidOperationException("List readback failed.");
+                        undo?.Add(() => list[capturedIndex] = capturedPrevious);
                     }
-                    else Rewrite(list[index], previous, replacement, depth + 1, visited, validateOnly);
+                    else Rewrite(list[index], previous, replacement, depth + 1, visited, validateOnly, undo: undo);
                 return;
             }
             int count = 0;
@@ -699,10 +722,14 @@ namespace RimCoop.Sync
                     {
                         if (field.IsInitOnly || replacement != null && !field.FieldType.IsInstanceOfType(replacement)) throw new InvalidOperationException("Incompatible or readonly reference field.");
                         if (validateOnly) continue;
+                        object capturedOwner = value;
+                        FieldInfo capturedField = field;
+                        Def? capturedPrevious = previous;
                         field.SetValue(value, replacement);
                         if (!ReferenceEquals(field.GetValue(value), replacement)) throw new InvalidOperationException("Field readback failed.");
+                        undo?.Add(() => capturedField.SetValue(capturedOwner, capturedPrevious));
                     }
-                    else Rewrite(member, previous, replacement, depth + 1, visited, validateOnly);
+                    else Rewrite(member, previous, replacement, depth + 1, visited, validateOnly, undo: undo);
                 }
         }
 
@@ -797,7 +824,7 @@ namespace RimCoop.Sync
             var result = new List<Entry>();
             foreach (Entry item in binding.Entries(component) ?? Enumerable.Empty<Entry>())
             {
-                if (item == null || item.Definition == null || item.Owner == null || !DynamicDefinitionProvider.ValidIdentity(item.Definition.defName)) { valid = false; continue; }
+                if (item == null || item.Definition == null || (item.Owner == null && string.IsNullOrEmpty(item.OwnerKey)) || !DynamicDefinitionProvider.ValidIdentity(item.Definition.defName)) { valid = false; continue; }
                 if (result.Count >= 64) { valid = false; break; }
                 result.Add(item);
             }
