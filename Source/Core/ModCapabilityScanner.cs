@@ -8,8 +8,17 @@ using Verse;
 namespace RimCoop.Core;
 
 internal enum CapabilityEvidence { Registered, Candidate, Review }
+internal enum CoverageOutcome { UniversalPass, AdapterRequired, Degraded, Failed, Untested }
 internal sealed record CapabilityFinding(CapabilityEvidence Evidence, string Feature, string Owner);
 internal sealed record ModCapabilities(string Package, string Name, int Assemblies, int Types, CapabilityFinding[] Findings);
+internal sealed record CoverageSample(string Dimension, string Target, CapabilityEvidence StaticEvidence, CoverageOutcome? ExecutedOutcome);
+internal sealed record CoverageBreakdown(int TotalSamples, int UniversalPass, int AdapterRequired, int Degraded, int Failed, int Untested);
+internal sealed record ModCoverageSummary(
+    string ManifestLabel,
+    int PackageCount,
+    CoverageBreakdown Interaction,
+    CoverageBreakdown State,
+    CoverageBreakdown Presentation);
 
 // A snapshot of registration metadata, not a compatibility score. Do not instantiate
 // mod classes, inspect static values, load DLLs from disk or invoke gameplay methods.
@@ -47,6 +56,31 @@ internal sealed class ModCapabilityScanner
             if (feature.StartsWith(prefix, StringComparison.Ordinal)) staticBindings.Add((type, feature[prefix.Length..]));
             Add(type, feature);
         }
+    }
+
+    internal static ModCoverageSummary SummarizeCoverage(string manifestLabel, int packageCount, IEnumerable<CoverageSample> samples)
+    {
+        CoverageBreakdown Bucket(string dimension)
+        {
+            int total = 0, universal = 0, adapter = 0, degraded = 0, failed = 0, untested = 0;
+            foreach (var sample in samples)
+            {
+                if (!string.Equals(sample.Dimension, dimension, StringComparison.OrdinalIgnoreCase)) continue;
+                total++;
+                // Static scan findings (Candidate/Review/Registered) without an executed runtime result NEVER count as pass.
+                switch (sample.ExecutedOutcome)
+                {
+                    case CoverageOutcome.UniversalPass: universal++; break;
+                    case CoverageOutcome.AdapterRequired: adapter++; break;
+                    case CoverageOutcome.Degraded: degraded++; break;
+                    case CoverageOutcome.Failed: failed++; break;
+                    default: untested++; break;
+                }
+            }
+            return new(total, universal, adapter, degraded, failed, untested);
+        }
+
+        return new(manifestLabel, packageCount, Bucket("Interaction"), Bucket("State"), Bucket("Presentation"));
     }
 
     internal ModCapabilities Scan(string package, string name, IEnumerable<Assembly> assemblies)
@@ -127,11 +161,11 @@ internal sealed class ModCapabilityScanner
         foreach (var entry in new[] { ComponentEntryKind.Update, ComponentEntryKind.OnGui })
         {
             if (!ComponentEffectAnalysis.EntryMethods(type, entry).Any()) continue;
-            var decision = MirrorUpdatePolicy.AnalyzeAtBindingOrScan(type, entry, projections.Contains(type));
+            var decision = MirrorUpdatePolicy.InspectForReport(type, entry, MapVisualRegistry.Owns(type, entry));
             Add(decision.ReportKey + "." + decision.Kind + "." + decision.Execution,
                 decision.Analysis.Certainty == ComponentEffectCertainty.Incomplete ? CapabilityEvidence.Review : CapabilityEvidence.Candidate);
         }
-        if (!global || projections.Contains(type)) return;
+        if (!global || MapVisualRegistry.Owns(type)) return;
         if (type.GetMethods(methods | BindingFlags.DeclaredOnly).Any(m => m.IsVirtual &&
             m.Name is "MapComponentUpdate" or "MapComponentOnGUI" or "MapComponentDraw" or
                 "GameComponentUpdate" or "GameComponentOnGUI" or "WorldComponentUpdate" or "WorldComponentOnGUI"))

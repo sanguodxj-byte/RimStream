@@ -46,10 +46,550 @@ public static partial class ThingScribeSerializer
     private static int _cachedLiveMapThingCount = -1;
     private static bool _cachedLiveValid;
 
+    internal enum CrossRefBatchMode
+    {
+        None = 0,
+        NormalLoad = 1,
+        MirrorIncremental = 2,
+        StandaloneTolerant = 3
+    }
+
+    internal readonly record struct CrossRefSanitizationStats(
+        CrossRefBatchMode LastMode,
+        long PassCount,
+        long SingleRefVisitCount,
+        long ListRefVisitCount,
+        long ListItemVisitCount,
+        long SanitizedCount,
+        long SkippedDuplicatePassCount,
+        long AbortedBatchCount,
+        long LastAllocationDeltaBytes);
+
+    private readonly record struct CrossRefSanitizationStamp(
+        long BatchGeneration,
+        bool MirrorPoliciesIncluded,
+        int PendingCount,
+        int IdsReadCount,
+        int IdListsReadCount);
+
+    internal struct CrossRefBatchScope : IDisposable
+    {
+        private readonly bool _active;
+        private readonly long _prevGeneration;
+        private readonly CrossRefBatchMode _prevMode;
+        private bool _succeeded;
+
+        internal CrossRefBatchScope(CrossRefBatchMode mode)
+        {
+            _active = true;
+            _prevGeneration = _activeBatchGeneration;
+            _prevMode = _activeBatchMode;
+            _succeeded = false;
+            _activeBatchDepth++;
+            _activeBatchGeneration = Interlocked.Increment(ref _batchGenerationSeq);
+            _activeBatchMode = mode;
+            ClearCrossRefSanitizationStamp();
+        }
+
+        public void MarkSucceeded() => _succeeded = true;
+
+        public void Dispose()
+        {
+            if (!_active)
+                return;
+
+            if (!_succeeded)
+                CrossRefSanitizationAbortedBatchCount++;
+
+            ClearCrossRefSanitizationStamp();
+            _activeBatchDepth = Math.Max(0, _activeBatchDepth - 1);
+            _activeBatchGeneration = _prevGeneration;
+            _activeBatchMode = _prevMode;
+        }
+    }
+
+    private sealed class CrossRefBatchIndex
+    {
+        public readonly CrossRefHandler CrossRefs;
+        public readonly System.Collections.IDictionary? IdsRead;
+        public readonly System.Collections.IDictionary? IdListsRead;
+        public readonly Dictionary<string, ILoadReferenceable>? ByLoadId;
+        public readonly Dictionary<int, ILoadReferenceable>? ByThingId;
+        public readonly List<IExposable>? Pending;
+
+        private bool _pendingIndexed;
+        private Dictionary<string, ILoadReferenceable>? _pendingByLoadId;
+        private Dictionary<int, ILoadReferenceable>? _pendingByThingId;
+        private HashSet<string>? _batchLogEntryIds;
+
+        public CrossRefBatchIndex(CrossRefHandler crossRefs)
+        {
+            CrossRefs = crossRefs;
+            IdsRead = crossRefs.loadIDs != null ? WantedIdsReadField?.GetValue(crossRefs.loadIDs) as System.Collections.IDictionary : null;
+            IdListsRead = crossRefs.loadIDs != null ? WantedIdListsReadField?.GetValue(crossRefs.loadIDs) as System.Collections.IDictionary : null;
+            if (CrossRefDirField?.GetValue(crossRefs) is LoadedObjectDirectory dir)
+            {
+                ByLoadId = DirByLoadIdField?.GetValue(dir) as Dictionary<string, ILoadReferenceable>;
+                ByThingId = DirByThingIdField?.GetValue(dir) as Dictionary<int, ILoadReferenceable>;
+            }
+            Pending = crossRefs.crossReferencingExposables;
+        }
+
+        public void InvalidatePendingIndex()
+        {
+            _pendingIndexed = false;
+            _pendingByLoadId = null;
+            _pendingByThingId = null;
+            _batchLogEntryIds = null;
+        }
+
+        private void EnsurePendingIndexed()
+        {
+            if (_pendingIndexed)
+                return;
+            _pendingIndexed = true;
+            if (Pending == null || Pending.Count == 0)
+                return;
+
+            _pendingByLoadId = new Dictionary<string, ILoadReferenceable>(Pending.Count, StringComparer.Ordinal);
+            _pendingByThingId = new Dictionary<int, ILoadReferenceable>(Pending.Count);
+            for (int i = 0; i < Pending.Count; i++)
+            {
+                var item = Pending[i];
+                if (item is ILoadReferenceable lr)
+                {
+                    try
+                    {
+                        string uid = lr.GetUniqueLoadID();
+                        if (!string.IsNullOrEmpty(uid))
+                        {
+                            if (!_pendingByLoadId.ContainsKey(uid))
+                                _pendingByLoadId[uid] = lr;
+                            if (item is LogEntry)
+                            {
+                                _batchLogEntryIds ??= new HashSet<string>(StringComparer.Ordinal);
+                                _batchLogEntryIds.Add(uid);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.CrossRef.Catch5", ex);
+                    }
+
+                    if (lr is Thing pendingThing && pendingThing.thingIDNumber >= 0 && !_pendingByThingId.ContainsKey(pendingThing.thingIDNumber))
+                        _pendingByThingId[pendingThing.thingIDNumber] = pendingThing;
+                }
+            }
+        }
+
+        public bool IsLogEntryKnown(string id)
+        {
+            if (ByLoadId != null && ByLoadId.ContainsKey(id))
+                return true;
+            EnsurePendingIndexed();
+            return _batchLogEntryIds != null && _batchLogEntryIds.Contains(id);
+        }
+
+        public bool IsLoadIdKnown(string id)
+        {
+            if (ByLoadId != null && ByLoadId.ContainsKey(id))
+                return true;
+            EnsurePendingIndexed();
+            return _pendingByLoadId != null && _pendingByLoadId.ContainsKey(id);
+        }
+
+        public bool IsKnownOrResolvable(string id, Type? targetType)
+        {
+            if (id == "null")
+                return true;
+
+            if (ByLoadId != null && ByLoadId.TryGetValue(id, out var exactObj) && exactObj != null)
+                return targetType == null || targetType.IsInstanceOfType(exactObj);
+
+            EnsurePendingIndexed();
+            if (_pendingByLoadId != null && _pendingByLoadId.TryGetValue(id, out var pendingExact))
+                return targetType == null || targetType.IsInstanceOfType(pendingExact);
+
+            if (id.StartsWith("Thing_", StringComparison.Ordinal) &&
+                TryExtractThingIdNumber(id, out int tid))
+            {
+                ILoadReferenceable? fallbackObj = null;
+                if (ByThingId != null && ByThingId.TryGetValue(tid, out var liveByTid) && liveByTid != null)
+                    fallbackObj = liveByTid;
+                else if (_pendingByThingId != null && _pendingByThingId.TryGetValue(tid, out var pendingByTid))
+                    fallbackObj = pendingByTid;
+
+                if (fallbackObj != null)
+                {
+                    if (targetType != null)
+                        return typeof(Thing).IsAssignableFrom(targetType) && targetType.IsInstanceOfType(fallbackObj);
+
+                    return fallbackObj is Thing fallbackThing &&
+                           TryExtractThingDefName(id, out string wantedDef) &&
+                           string.Equals(fallbackThing.def?.defName, wantedDef, StringComparison.Ordinal);
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private static long _batchGenerationSeq;
+
+    [ThreadStatic] private static int _activeBatchDepth;
+    [ThreadStatic] private static long _activeBatchGeneration;
+    [ThreadStatic] private static CrossRefBatchMode _activeBatchMode;
+    [ThreadStatic] private static CrossRefHandler? _stampedCrossRefs;
+    [ThreadStatic] private static CrossRefSanitizationStamp _lastSanitizationStamp;
+
     internal static long LiveCrossRefZeroSkipCount { get; private set; }
     internal static long LiveCrossRefCacheHitCount { get; private set; }
     internal static long LiveCrossRefFullRebuildCount { get; private set; }
     internal static long LiveCrossRefDomainRefreshCount { get; private set; }
+
+    internal static CrossRefBatchMode LastCrossRefSanitizationMode { get; private set; }
+    internal static long CrossRefSanitizationPassCount { get; private set; }
+    internal static long CrossRefSingleRefVisitCount { get; private set; }
+    internal static long CrossRefListRefVisitCount { get; private set; }
+    internal static long CrossRefListItemVisitCount { get; private set; }
+    internal static long CrossRefSanitizationSkippedDuplicateCount { get; private set; }
+    internal static long CrossRefSanitizationAbortedBatchCount { get; private set; }
+    internal static long LastCrossRefSanitizationAllocBytes { get; private set; }
+
+    internal static CrossRefBatchScope BeginCrossRefBatchScope(CrossRefBatchMode mode) =>
+        new(mode);
+
+    internal static bool IsCrossRefStampedFor(CrossRefHandler? crossRefs) =>
+        crossRefs != null && ReferenceEquals(_stampedCrossRefs, crossRefs);
+
+    internal static void ClearCrossRefSanitizationStamp()
+    {
+        _stampedCrossRefs = null;
+        _lastSanitizationStamp = default;
+    }
+
+    internal static void ResetCrossRefSanitizationDiagnostics()
+    {
+        LastCrossRefSanitizationMode = CrossRefBatchMode.None;
+        CrossRefSanitizationPassCount = 0;
+        CrossRefSingleRefVisitCount = 0;
+        CrossRefListRefVisitCount = 0;
+        CrossRefListItemVisitCount = 0;
+        CrossRefSanitizationSkippedDuplicateCount = 0;
+        CrossRefSanitizationAbortedBatchCount = 0;
+        LastCrossRefSanitizationAllocBytes = 0;
+    }
+
+    internal static CrossRefSanitizationStats GetCrossRefSanitizationStats() =>
+        new(
+            LastCrossRefSanitizationMode,
+            CrossRefSanitizationPassCount,
+            CrossRefSingleRefVisitCount,
+            CrossRefListRefVisitCount,
+            CrossRefListItemVisitCount,
+            UnresolvedCrossRefsSanitizedCount,
+            CrossRefSanitizationSkippedDuplicateCount,
+            CrossRefSanitizationAbortedBatchCount,
+            LastCrossRefSanitizationAllocBytes);
+
+    internal static bool IsCrossRefSanitizationCurrent(CrossRefHandler? crossRefs, bool requireMirrorPolicies)
+    {
+        if (crossRefs == null || !ReferenceEquals(_stampedCrossRefs, crossRefs))
+            return false;
+        if (requireMirrorPolicies && !_lastSanitizationStamp.MirrorPoliciesIncluded)
+            return false;
+
+        int pendingCount = crossRefs.crossReferencingExposables?.Count ?? 0;
+        int idsCount = (crossRefs.loadIDs != null && WantedIdsReadField?.GetValue(crossRefs.loadIDs) is System.Collections.IDictionary ids)
+            ? ids.Count
+            : 0;
+        int idListsCount = (crossRefs.loadIDs != null && WantedIdListsReadField?.GetValue(crossRefs.loadIDs) is System.Collections.IDictionary lists)
+            ? lists.Count
+            : 0;
+
+        return _lastSanitizationStamp.PendingCount == pendingCount &&
+               _lastSanitizationStamp.IdsReadCount == idsCount &&
+               _lastSanitizationStamp.IdListsReadCount == idListsCount;
+    }
+
+    private static void StampCrossRefSanitization(CrossRefHandler crossRefs, bool includeMirrorPolicies)
+    {
+        int pendingCount = crossRefs.crossReferencingExposables?.Count ?? 0;
+        int idsCount = (crossRefs.loadIDs != null && WantedIdsReadField?.GetValue(crossRefs.loadIDs) is System.Collections.IDictionary ids)
+            ? ids.Count
+            : 0;
+        int idListsCount = (crossRefs.loadIDs != null && WantedIdListsReadField?.GetValue(crossRefs.loadIDs) is System.Collections.IDictionary lists)
+            ? lists.Count
+            : 0;
+
+        long generation = _activeBatchDepth > 0
+            ? _activeBatchGeneration
+            : Interlocked.Increment(ref _batchGenerationSeq);
+        _stampedCrossRefs = crossRefs;
+        _lastSanitizationStamp = new CrossRefSanitizationStamp(
+            generation,
+            includeMirrorPolicies,
+            pendingCount,
+            idsCount,
+            idListsCount);
+    }
+
+    /// <summary>
+    /// T6-01: Single-pass cross-reference sanitization shared across TryLoadXml and
+    /// TolerantMirrorScribePatches.ResolveAllCrossReferences prefix. Traverses idsRead and
+    /// idListsRead at most once per batch, shares a single CrossRefBatchIndex, commits
+    /// mutations uniformly (preserving LogEntry, DirectPawnRelation, Thought_MemorySocial,
+    /// Thought_Memory, Job/Lord, RelationshipRecord, and generic mirror-scope policies),
+    /// and stamps the active CrossRefHandler so ResolveAllCrossReferences skips duplicate passes.
+    /// </summary>
+    internal static int SanitizeCrossRefsBatchBeforeFinalize(
+        CrossRefHandler? crossRefs,
+        bool includeMirrorPolicies,
+        CrossRefBatchMode mode)
+    {
+        if (crossRefs == null)
+            return 0;
+
+        if (IsCrossRefSanitizationCurrent(crossRefs, requireMirrorPolicies: includeMirrorPolicies))
+        {
+            CrossRefSanitizationSkippedDuplicateCount++;
+            return 0;
+        }
+
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        LastCrossRefSanitizationMode = mode;
+        CrossRefSanitizationPassCount++;
+
+        var index = new CrossRefBatchIndex(crossRefs);
+        var idsRead = index.IdsRead;
+        var idListsRead = index.IdListsRead;
+        bool hasIds = idsRead != null && idsRead.Count > 0 && IdRecordTargetLoadIdField != null;
+        bool hasIdLists = includeMirrorPolicies && idListsRead != null && idListsRead.Count > 0 && IdListRecordTargetLoadIdsField != null;
+
+        int sanitizedTotal = 0;
+        int genericSanitizedCount = 0;
+        if (hasIds || hasIdLists)
+        {
+            HashSet<object>? unresolvedPruneParents = null;
+            List<(object Key, object Boxed, string TargetId, object? Parent, bool CountAsGeneric)>? nullifyIdUpdates = null;
+
+            if (hasIds)
+            {
+                CrossRefSingleRefVisitCount += idsRead!.Count;
+                foreach (System.Collections.DictionaryEntry entry in idsRead)
+                {
+                    object? boxed = entry.Value;
+                    if (boxed == null)
+                        continue;
+                    if (IdRecordTargetLoadIdField!.GetValue(boxed) is not string targetId ||
+                        string.IsNullOrEmpty(targetId) ||
+                        string.Equals(targetId, "null", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    object? parent = null;
+                    if (entry.Key is System.Runtime.CompilerServices.ITuple tuple && tuple.Length >= 1)
+                        parent = tuple[0];
+
+                    Type? targetType = null;
+                    bool targetTypeRead = false;
+                    Type? GetTargetType()
+                    {
+                        if (!targetTypeRead)
+                        {
+                            targetTypeRead = true;
+                            targetType = IdRecordTargetTypeField?.GetValue(boxed) as Type;
+                        }
+                        return targetType;
+                    }
+
+                    // 1. LogEntry policy (always active in both NormalLoad and MirrorIncremental)
+                    bool isLogEntryRef = targetId.StartsWith("LogEntry_", StringComparison.Ordinal);
+                    if (!isLogEntryRef && GetTargetType() is Type ttLog)
+                        isLogEntryRef = typeof(LogEntry).IsAssignableFrom(ttLog);
+                    if (isLogEntryRef)
+                    {
+                        if (!index.IsLogEntryKnown(targetId))
+                        {
+                            (nullifyIdUpdates ??= new(4)).Add((entry.Key, boxed, targetId, parent, CountAsGeneric: false));
+                        }
+                        continue;
+                    }
+
+                    if (!includeMirrorPolicies)
+                        continue;
+
+                    // 2. DirectPawnRelation & Thought_MemorySocial prune policy
+                    if (parent is DirectPawnRelation)
+                    {
+                        if (!index.IsLoadIdKnown(targetId))
+                        {
+                            unresolvedPruneParents ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+                            unresolvedPruneParents.Add(parent);
+                        }
+                        continue;
+                    }
+
+                    if (parent is Thought_Memory)
+                    {
+                        bool isPawnRef = targetId.StartsWith("Thing_", StringComparison.Ordinal);
+                        if (!isPawnRef && GetTargetType() is Type ttPawn)
+                            isPawnRef = typeof(Pawn).IsAssignableFrom(ttPawn);
+                        if (isPawnRef)
+                        {
+                            if (!index.IsLoadIdKnown(targetId))
+                            {
+                                if (parent is Thought_MemorySocial)
+                                {
+                                    unresolvedPruneParents ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+                                    unresolvedPruneParents.Add(parent);
+                                }
+                                else
+                                {
+                                    (nullifyIdUpdates ??= new(4)).Add((entry.Key, boxed, targetId, parent, CountAsGeneric: false));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    if (parent is Verse.AI.Job)
+                    {
+                        bool isLordRef = targetId.StartsWith("Lord_", StringComparison.Ordinal);
+                        if (!isLordRef && GetTargetType() is Type ttLord)
+                            isLordRef = typeof(Verse.AI.Group.Lord).IsAssignableFrom(ttLord);
+                        if (isLordRef)
+                        {
+                            if (!index.IsLoadIdKnown(targetId))
+                            {
+                                (nullifyIdUpdates ??= new(4)).Add((entry.Key, boxed, targetId, parent, CountAsGeneric: false));
+                            }
+                            continue;
+                        }
+                    }
+
+                    // 3. Generic mirror cross-ref compatibility & existence policy
+                    if (!index.IsKnownOrResolvable(targetId, GetTargetType()))
+                    {
+                        (nullifyIdUpdates ??= new(4)).Add((entry.Key, boxed, targetId, parent, CountAsGeneric: true));
+                    }
+                }
+            }
+
+            if (unresolvedPruneParents != null && unresolvedPruneParents.Count > 0)
+            {
+                var pending = index.Pending;
+                if (pending != null && pending.Count > 0)
+                {
+                    int write = 0;
+                    for (int i = 0; i < pending.Count; i++)
+                    {
+                        var item = pending[i];
+                        if (item != null && unresolvedPruneParents.Contains(item))
+                            continue;
+                        if (item is Pawn_RelationsTracker tracker &&
+                            PawnRelationsDirectListField != null &&
+                            PawnRelationsDirectListField.GetValue(tracker) is List<DirectPawnRelation> rels &&
+                            rels.Count > 0)
+                        {
+                            rels.RemoveAll(r => r != null && unresolvedPruneParents.Contains(r));
+                        }
+                        else if (item is MemoryThoughtHandler memHandler &&
+                                 memHandler.Memories is List<Thought_Memory> mems &&
+                                 mems.Count > 0)
+                        {
+                            mems.RemoveAll(m => m != null && unresolvedPruneParents.Contains(m));
+                        }
+                        pending[write++] = item!;
+                    }
+                    if (write < pending.Count)
+                    {
+                        pending.RemoveRange(write, pending.Count - write);
+                        index.InvalidatePendingIndex();
+                    }
+                }
+                RemoveEntriesForDetachedParents(idsRead, unresolvedPruneParents);
+                sanitizedTotal += unresolvedPruneParents.Count;
+            }
+
+            if (nullifyIdUpdates != null && idsRead != null && IdRecordTargetLoadIdField != null)
+            {
+                for (int i = 0; i < nullifyIdUpdates.Count; i++)
+                {
+                    var (key, boxed, targetId, parent, countAsGeneric) = nullifyIdUpdates[i];
+                    if (unresolvedPruneParents != null && parent != null && unresolvedPruneParents.Contains(parent))
+                        continue;
+                    LastUnresolvedRefDiagnostic = targetId;
+                    IdRecordTargetLoadIdField.SetValue(boxed, "null");
+                    idsRead[key] = boxed;
+                    sanitizedTotal++;
+                    if (countAsGeneric)
+                    {
+                        genericSanitizedCount++;
+                        if (parent != null)
+                        {
+                            string parentType = parent.GetType().FullName ?? parent.GetType().Name;
+                            if (LoggedUnresolvedCrossRefParentTypes.Add(parentType))
+                                Log.Message($"[RimCoop.Sync] Nullified unresolved mirror cross-ref on {parentType} (e.g. {targetId}; further repeats suppressed).");
+                        }
+                    }
+                }
+            }
+
+            if (hasIdLists)
+            {
+                CrossRefListRefVisitCount += idListsRead!.Count;
+                foreach (System.Collections.DictionaryEntry entry in idListsRead)
+                {
+                    object? boxed = entry.Value;
+                    if (boxed == null)
+                        continue;
+                    if (IdListRecordTargetLoadIdsField!.GetValue(boxed) is not List<string> targetList ||
+                        targetList.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    bool isRelationshipRecord =
+                        entry.Key is System.Runtime.CompilerServices.ITuple tuple &&
+                        tuple.Length >= 1 &&
+                        tuple[0] is RelationshipRecord;
+
+                    CrossRefListItemVisitCount += targetList.Count;
+                    for (int i = 0; i < targetList.Count; i++)
+                    {
+                        string id = targetList[i];
+                        if (string.IsNullOrEmpty(id) || string.Equals(id, "null", StringComparison.Ordinal))
+                            continue;
+
+                        if (isRelationshipRecord && id.StartsWith("Thing_", StringComparison.Ordinal))
+                        {
+                            if (!index.IsLoadIdKnown(id))
+                            {
+                                targetList[i] = "null";
+                                sanitizedTotal++;
+                            }
+                            continue;
+                        }
+
+                        if (!index.IsKnownOrResolvable(id, null))
+                        {
+                            targetList[i] = "null";
+                            sanitizedTotal++;
+                            genericSanitizedCount++;
+                        }
+                    }
+                }
+            }
+        }
+
+        UnresolvedCrossRefsSanitizedCount += genericSanitizedCount;
+        StampCrossRefSanitization(crossRefs, includeMirrorPolicies);
+        LastCrossRefSanitizationAllocBytes = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+        return sanitizedTotal;
+    }
 
     /// <summary>
     /// PLAY-03: Clears the cached live cross-reference snapshot (called on Game.FinalizeInit or test reset).
@@ -406,28 +946,21 @@ public static partial class ThingScribeSerializer
             byThingId = DirByThingIdField?.GetValue(dir) as Dictionary<int, ILoadReferenceable>;
         }
 
-        var knownByLoadId = new Dictionary<string, ILoadReferenceable>(StringComparer.Ordinal);
-        var knownByThingId = new Dictionary<int, ILoadReferenceable>();
-        if (byLoadId != null)
-        {
-            foreach (var kv in byLoadId)
-            {
-                if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null)
-                    knownByLoadId[kv.Key] = kv.Value;
-            }
-        }
-        if (byThingId != null)
-        {
-            foreach (var kv in byThingId)
-            {
-                if (kv.Value != null)
-                    knownByThingId[kv.Key] = kv.Value;
-            }
-        }
-
         var pending = crossRefs.crossReferencingExposables;
-        if (pending != null && pending.Count > 0)
+        bool pendingIndexed = false;
+        Dictionary<string, ILoadReferenceable>? pendingByLoadId = null;
+        Dictionary<int, ILoadReferenceable>? pendingByThingId = null;
+
+        void EnsurePendingIndexed()
         {
+            if (pendingIndexed)
+                return;
+            pendingIndexed = true;
+            if (pending == null || pending.Count == 0)
+                return;
+
+            pendingByLoadId = new Dictionary<string, ILoadReferenceable>(pending.Count, StringComparer.Ordinal);
+            pendingByThingId = new Dictionary<int, ILoadReferenceable>(pending.Count);
             for (int i = 0; i < pending.Count; i++)
             {
                 if (pending[i] is ILoadReferenceable lr)
@@ -435,12 +968,12 @@ public static partial class ThingScribeSerializer
                     try
                     {
                         string uid = lr.GetUniqueLoadID();
-                        if (!string.IsNullOrEmpty(uid) && !knownByLoadId.ContainsKey(uid))
-                            knownByLoadId[uid] = lr;
+                        if (!string.IsNullOrEmpty(uid) && !pendingByLoadId.ContainsKey(uid))
+                            pendingByLoadId[uid] = lr;
                     }
                     catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.CrossRef.Catch5", ex); }
-                    if (lr is Thing pendingThing && pendingThing.thingIDNumber >= 0 && !knownByThingId.ContainsKey(pendingThing.thingIDNumber))
-                        knownByThingId[pendingThing.thingIDNumber] = pendingThing;
+                    if (lr is Thing pendingThing && pendingThing.thingIDNumber >= 0 && !pendingByThingId.ContainsKey(pendingThing.thingIDNumber))
+                        pendingByThingId[pendingThing.thingIDNumber] = pendingThing;
                 }
             }
         }
@@ -450,8 +983,12 @@ public static partial class ThingScribeSerializer
             if (id == "null")
                 return true;
 
-            if (knownByLoadId.TryGetValue(id, out var exactObj))
+            if (byLoadId != null && byLoadId.TryGetValue(id, out var exactObj) && exactObj != null)
                 return targetType == null || targetType.IsInstanceOfType(exactObj);
+
+            EnsurePendingIndexed();
+            if (pendingByLoadId != null && pendingByLoadId.TryGetValue(id, out var pendingExact))
+                return targetType == null || targetType.IsInstanceOfType(pendingExact);
 
             // Verse.LoadedObjectDirectory.ObjectWithLoadID<T> falls back to allThingsByThingID[tid]
             // without checking `value is T` first, throwing InvalidCastException when a stale/orphaned
@@ -459,15 +996,23 @@ public static partial class ThingScribeSerializer
             // FullThingSaveScope entity (such as Slate346499 colliding with Pawn 346499).
             // Only treat numeric fallback as resolvable when the loaded Thing is actually compatible.
             if (id.StartsWith("Thing_", StringComparison.Ordinal) &&
-                TryExtractThingIdNumber(id, out int tid) &&
-                knownByThingId.TryGetValue(tid, out var fallbackObj))
+                TryExtractThingIdNumber(id, out int tid))
             {
-                if (targetType != null)
-                    return typeof(Thing).IsAssignableFrom(targetType) && targetType.IsInstanceOfType(fallbackObj);
+                ILoadReferenceable? fallbackObj = null;
+                if (byThingId != null && byThingId.TryGetValue(tid, out var liveByTid) && liveByTid != null)
+                    fallbackObj = liveByTid;
+                else if (pendingByThingId != null && pendingByThingId.TryGetValue(tid, out var pendingByTid))
+                    fallbackObj = pendingByTid;
 
-                return fallbackObj is Thing fallbackThing &&
-                       TryExtractThingDefName(id, out string wantedDef) &&
-                       string.Equals(fallbackThing.def?.defName, wantedDef, StringComparison.Ordinal);
+                if (fallbackObj != null)
+                {
+                    if (targetType != null)
+                        return typeof(Thing).IsAssignableFrom(targetType) && targetType.IsInstanceOfType(fallbackObj);
+
+                    return fallbackObj is Thing fallbackThing &&
+                           TryExtractThingDefName(id, out string wantedDef) &&
+                           string.Equals(fallbackThing.def?.defName, wantedDef, StringComparison.Ordinal);
+                }
             }
             return false;
         }
@@ -551,10 +1096,18 @@ public static partial class ThingScribeSerializer
         if (CrossRefDirField?.GetValue(crossRefs) is LoadedObjectDirectory dir)
             byLoadId = DirByLoadIdField?.GetValue(dir) as Dictionary<string, ILoadReferenceable>;
 
-        HashSet<string>? batchLogEntryIds = null;
         var pending = crossRefs.crossReferencingExposables;
-        if (pending != null && pending.Count > 0)
+        bool batchLogEntryIdsBuilt = false;
+        HashSet<string>? batchLogEntryIds = null;
+
+        void EnsureBatchLogEntryIds()
         {
+            if (batchLogEntryIdsBuilt)
+                return;
+            batchLogEntryIdsBuilt = true;
+            if (pending == null || pending.Count == 0)
+                return;
+
             for (int i = 0; i < pending.Count; i++)
             {
                 if (pending[i] is LogEntry le)
@@ -593,11 +1146,12 @@ public static partial class ThingScribeSerializer
             if (!isLogEntryRef)
                 continue;
 
-            if ((byLoadId != null && byLoadId.ContainsKey(targetId)) ||
-                (batchLogEntryIds != null && batchLogEntryIds.Contains(targetId)))
-            {
+            if (byLoadId != null && byLoadId.ContainsKey(targetId))
                 continue;
-            }
+
+            EnsureBatchLogEntryIds();
+            if (batchLogEntryIds != null && batchLogEntryIds.Contains(targetId))
+                continue;
 
             IdRecordTargetLoadIdField.SetValue(boxed, "null");
             updates ??= new List<(object Key, object Value)>(4);
@@ -746,31 +1300,39 @@ public static partial class ThingScribeSerializer
         if (CrossRefDirField?.GetValue(crossRefs) is LoadedObjectDirectory dir)
             byLoadId = DirByLoadIdField?.GetValue(dir) as Dictionary<string, ILoadReferenceable>;
 
-        HashSet<string>? batchLoadIds = null;
         var pending = crossRefs.crossReferencingExposables;
-        if (pending != null && pending.Count > 0)
+        bool batchLoadIdsBuilt = false;
+        HashSet<string>? batchLoadIds = null;
+
+        bool IsKnown(string id)
         {
-            for (int i = 0; i < pending.Count; i++)
+            if (byLoadId != null && byLoadId.ContainsKey(id))
+                return true;
+
+            if (!batchLoadIdsBuilt)
             {
-                if (pending[i] is ILoadReferenceable lr)
+                batchLoadIdsBuilt = true;
+                if (pending != null && pending.Count > 0)
                 {
-                    try
+                    batchLoadIds = new HashSet<string>(pending.Count, StringComparer.Ordinal);
+                    for (int i = 0; i < pending.Count; i++)
                     {
-                        string uid = lr.GetUniqueLoadID();
-                        if (!string.IsNullOrEmpty(uid))
+                        if (pending[i] is ILoadReferenceable lr)
                         {
-                            batchLoadIds ??= new HashSet<string>(StringComparer.Ordinal);
-                            batchLoadIds.Add(uid);
+                            try
+                            {
+                                string uid = lr.GetUniqueLoadID();
+                                if (!string.IsNullOrEmpty(uid))
+                                    batchLoadIds.Add(uid);
+                            }
+                            catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.CrossRef.Catch7", ex); }
                         }
                     }
-                    catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.CrossRef.Catch7", ex); }
                 }
             }
-        }
 
-        bool IsKnown(string id) =>
-            (byLoadId != null && byLoadId.ContainsKey(id)) ||
-            (batchLoadIds != null && batchLoadIds.Contains(id));
+            return batchLoadIds != null && batchLoadIds.Contains(id);
+        }
 
         int totalCleaned = 0;
 
@@ -1679,19 +2241,25 @@ public static partial class ThingScribeSerializer
             return;
 
         // Avoid colliding with objects that ResolveAllCrossReferences() is about to register itself.
-        var reservedLoadIds = new HashSet<string>(StringComparer.Ordinal);
-        var reservedThingIds = new HashSet<int>();
-        foreach (var exp in crossRefs.crossReferencingExposables)
+        var exposables = crossRefs.crossReferencingExposables;
+        HashSet<string>? reservedLoadIds = null;
+        HashSet<int>? reservedThingIds = null;
+        if (exposables != null && exposables.Count > 0)
         {
-            if (exp is ILoadReferenceable lr)
+            for (int i = 0; i < exposables.Count; i++)
             {
-                try
+                if (exposables[i] is ILoadReferenceable lr)
                 {
-                    string id = lr.GetUniqueLoadID();
-                    if (!string.IsNullOrEmpty(id)) reservedLoadIds.Add(id);
+                    try
+                    {
+                        string id = lr.GetUniqueLoadID();
+                        if (!string.IsNullOrEmpty(id))
+                            (reservedLoadIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+                    }
+                    catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.CrossRef.Catch11", ex); }
+                    if (lr is Thing t)
+                        (reservedThingIds ??= new HashSet<int>()).Add(t.thingIDNumber);
                 }
-                catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.CrossRef.Catch11", ex); }
-                if (lr is Thing t) reservedThingIds.Add(t.thingIDNumber);
             }
         }
 
@@ -1701,10 +2269,10 @@ public static partial class ThingScribeSerializer
             try
             {
                 string id = obj.GetUniqueLoadID();
-                if (!string.IsNullOrEmpty(id) && !reservedLoadIds.Contains(id) && !byLoadId.ContainsKey(id))
+                if (!string.IsNullOrEmpty(id) && (reservedLoadIds == null || !reservedLoadIds.Contains(id)) && !byLoadId.ContainsKey(id))
                     byLoadId[id] = obj;
                 if (obj is Thing t && t.def?.saveCompressible != true &&
-                    !reservedThingIds.Contains(t.thingIDNumber) && !byThingId.ContainsKey(t.thingIDNumber))
+                    (reservedThingIds == null || !reservedThingIds.Contains(t.thingIDNumber)) && !byThingId.ContainsKey(t.thingIDNumber))
                     byThingId[t.thingIDNumber] = obj;
             }
             catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.CrossRef.Catch12", ex); }
@@ -1726,7 +2294,7 @@ public static partial class ThingScribeSerializer
                 bool anyMissing = false;
                 foreach (string wantedId in ReusableWantedLoadIds)
                 {
-                    if (reservedLoadIds.Contains(wantedId) || byLoadId.ContainsKey(wantedId))
+                    if ((reservedLoadIds != null && reservedLoadIds.Contains(wantedId)) || byLoadId.ContainsKey(wantedId))
                         continue;
 
                     if (CachedLiveByLoadId.TryGetValue(wantedId, out ILoadReferenceable? obj))
@@ -1768,7 +2336,7 @@ public static partial class ThingScribeSerializer
                     // (or a Quest_1) is never satisfied by a Thing with ID 1.
                     if (wantedId.StartsWith("Thing_", StringComparison.Ordinal) &&
                         TryExtractThingIdNumber(wantedId, out int tid) &&
-                        !reservedThingIds.Contains(tid) &&
+                        (reservedThingIds == null || !reservedThingIds.Contains(tid)) &&
                         CachedLiveByThingId.TryGetValue(tid, out ILoadReferenceable? byTidObj))
                     {
                         TrySeed(byTidObj);
@@ -1796,7 +2364,7 @@ public static partial class ThingScribeSerializer
                 foreach (object? record in singles.Values)
                 {
                     if (record == null || IdRecordTargetLoadIdField?.GetValue(record) is not string id ||
-                        !ReusableWantedLoadIds.Contains(id) || reservedLoadIds.Contains(id) || byLoadId.ContainsKey(id) ||
+                        !ReusableWantedLoadIds.Contains(id) || (reservedLoadIds != null && reservedLoadIds.Contains(id)) || byLoadId.ContainsKey(id) ||
                         IdRecordTargetTypeField?.GetValue(record) is not Type type || !IsNonCoreModType(type))
                         continue;
 
@@ -1821,13 +2389,132 @@ public static partial class ThingScribeSerializer
 
         foreach (var kv in CachedLiveByLoadId)
         {
-            if (!reservedLoadIds.Contains(kv.Key) && !byLoadId.ContainsKey(kv.Key))
+            if ((reservedLoadIds == null || !reservedLoadIds.Contains(kv.Key)) && !byLoadId.ContainsKey(kv.Key))
                 byLoadId[kv.Key] = kv.Value;
         }
         foreach (var kv in CachedLiveByThingId)
         {
-            if (!reservedThingIds.Contains(kv.Key) && !byThingId.ContainsKey(kv.Key))
+            if ((reservedThingIds == null || !reservedThingIds.Contains(kv.Key)) && !byThingId.ContainsKey(kv.Key))
                 byThingId[kv.Key] = kv.Value;
         }
     }
+
+    internal readonly record struct ScribeLoadTimingSnapshot(
+        long LoadCalls,
+        long ElementRefreshCalls,
+        long DirectoryBuildCount,
+        double LastXmlParseMs,
+        double LastLoadVarsMs,
+        double LastDirSeedMs,
+        double LastCrossRefSanitizeMs,
+        double LastFinalizeMs,
+        double LastTotalMs,
+        double DirSeedP95Ms,
+        double DirSeedMaxMs,
+        double TotalP95Ms,
+        double TotalMaxMs,
+        long LastAllocBytes,
+        long PeakAllocBytes);
+
+    private const int TimingRingSize = 64;
+    private static readonly double[] _dirSeedSamples = new double[TimingRingSize];
+    private static readonly double[] _totalLoadSamples = new double[TimingRingSize];
+    private static int _timingSampleWriteIdx;
+    private static int _timingSampleCount;
+    private static long _scribeLoadCalls;
+    private static long _scribeElementRefreshCalls;
+    private static long _scribeDirBuildCount;
+    private static double _lastXmlParseMs;
+    private static double _lastLoadVarsMs;
+    private static double _lastDirSeedMs;
+    private static double _lastCrossRefSanitizeMs;
+    private static double _lastFinalizeMs;
+    private static double _lastTotalMs;
+    private static double _dirSeedMaxMs;
+    private static double _totalMaxMs;
+    private static long _lastAllocBytes;
+    private static long _peakAllocBytes;
+
+    internal static void ResetScribeTimingDiagnostics()
+    {
+        Array.Clear(_dirSeedSamples, 0, _dirSeedSamples.Length);
+        Array.Clear(_totalLoadSamples, 0, _totalLoadSamples.Length);
+        _timingSampleWriteIdx = 0;
+        _timingSampleCount = 0;
+        _scribeLoadCalls = 0;
+        _scribeElementRefreshCalls = 0;
+        _scribeDirBuildCount = 0;
+        _lastXmlParseMs = 0;
+        _lastLoadVarsMs = 0;
+        _lastDirSeedMs = 0;
+        _lastCrossRefSanitizeMs = 0;
+        _lastFinalizeMs = 0;
+        _lastTotalMs = 0;
+        _dirSeedMaxMs = 0;
+        _totalMaxMs = 0;
+        _lastAllocBytes = 0;
+        _peakAllocBytes = 0;
+    }
+
+    private static void RecordScribeTiming(
+        bool isElementRefresh,
+        double xmlParseMs,
+        double loadVarsMs,
+        double dirSeedMs,
+        double crossRefSanitizeMs,
+        double finalizeMs,
+        double totalMs,
+        long allocBytes,
+        long dirBuildDelta)
+    {
+        if (isElementRefresh) _scribeElementRefreshCalls++;
+        else _scribeLoadCalls++;
+
+        if (dirBuildDelta > 0) _scribeDirBuildCount += dirBuildDelta;
+        _lastXmlParseMs = xmlParseMs;
+        _lastLoadVarsMs = loadVarsMs;
+        _lastDirSeedMs = dirSeedMs;
+        _lastCrossRefSanitizeMs = crossRefSanitizeMs;
+        _lastFinalizeMs = finalizeMs;
+        _lastTotalMs = totalMs;
+        if (dirSeedMs > _dirSeedMaxMs) _dirSeedMaxMs = dirSeedMs;
+        if (totalMs > _totalMaxMs) _totalMaxMs = totalMs;
+        _lastAllocBytes = allocBytes;
+        if (allocBytes > _peakAllocBytes) _peakAllocBytes = allocBytes;
+
+        _dirSeedSamples[_timingSampleWriteIdx] = dirSeedMs;
+        _totalLoadSamples[_timingSampleWriteIdx] = totalMs;
+        _timingSampleWriteIdx = (_timingSampleWriteIdx + 1) % TimingRingSize;
+        if (_timingSampleCount < TimingRingSize) _timingSampleCount++;
+    }
+
+    private static double ComputeP95(double[] ring, int count)
+    {
+        if (count <= 0) return 0;
+        Span<double> scratch = stackalloc double[TimingRingSize];
+        for (int i = 0; i < count; i++)
+            scratch[i] = ring[i];
+        var slice = scratch.Slice(0, count);
+        slice.Sort();
+        int idx = Math.Clamp((int)Math.Ceiling(count * 0.95) - 1, 0, count - 1);
+        return slice[idx];
+    }
+
+    internal static ScribeLoadTimingSnapshot GetScribeTimingSnapshot() =>
+        new(
+            _scribeLoadCalls,
+            _scribeElementRefreshCalls,
+            _scribeDirBuildCount,
+            _lastXmlParseMs,
+            _lastLoadVarsMs,
+            _lastDirSeedMs,
+            _lastCrossRefSanitizeMs,
+            _lastFinalizeMs,
+            _lastTotalMs,
+            ComputeP95(_dirSeedSamples, _timingSampleCount),
+            _dirSeedMaxMs,
+            ComputeP95(_totalLoadSamples, _timingSampleCount),
+            _totalMaxMs,
+            _lastAllocBytes,
+            _peakAllocBytes);
 }

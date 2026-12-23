@@ -102,6 +102,10 @@ internal static class CompatM1ToM5Checks
         run("Wave4_WeatherAgeAdvancesOnTickSync_AndSignatureTracksTransition", Wave4_WeatherAgeSync);
         run("Wave4_GizmoInteractionObserver_PawnGearSwapRelayAndHostExecution", Wave4_GizmoPawnGearSwapRelay);
         run("Iter3_StatefulCommandDirectProcessInputObservation_RepaintAndNoDoubleEmit", Iter3_StatefulCommandDirectObservation);
+        run("T6_12a_FloatMenuTradeContextGuard_AndDiagnostics", T6_12a_FloatMenuTradeContextGuard_AndDiagnostics);
+        run("T6_12b_GizmoControlClassification_AndIdleRepaintZeroXml", T6_12b_GizmoControlClassification_AndIdleRepaintZeroXml);
+        run("T6_12c_StandardCommandSkipsXmlObserver_NoDoubleEmit", T6_12c_StandardCommandSkipsXmlObserver_NoDoubleEmit);
+        run("T6_12d_DragCancelWindowOverlay_AndGearIdentityPreserved", T6_12d_DragCancelWindowOverlay_AndGearIdentityPreserved);
     }
 
     // ==================== M1 Tests ====================
@@ -656,6 +660,7 @@ internal static class CompatM1ToM5Checks
             allWorldObjects.Add(outpost);
 
             var steel = Bare<Thing>();
+            SetField(typeof(Thing), "mapIndexOrState", steel, (sbyte)-1);
             steel.thingIDNumber = 9101;
             steel.stackCount = 45;
             steel.def = new ThingDef { defName = "Steel_M4", stackLimit = 75, category = ThingCategory.Item };
@@ -2203,6 +2208,153 @@ internal static class CompatM1ToM5Checks
         public override void ProcessInput(Event ev)
         {
             _ = _deepSlot;
+        }
+    }
+
+    // ==================== T6-12 Tests (12a..12d) ====================
+
+    private sealed class FakeStandardCommand_T612 : Command
+    {
+        public override void ProcessInput(Event ev) { }
+    }
+
+    private sealed class FakeDirectGizmo_T612 : Gizmo
+    {
+        public override float GetWidth(float maxWidth) => 75f;
+        public override GizmoResult GizmoOnGUI(Vector2 topLeft, float maxWidth, GizmoRenderParms parms) =>
+            new(GizmoState.Clear);
+    }
+
+    private sealed class FakeSliderGizmo_T612 : Gizmo_Slider
+    {
+        protected override string Title => "Slider";
+        protected override float ValuePercent => 0.5f;
+        protected override float Target { get; set; }
+        protected override bool DraggingBar { get; set; }
+        protected override string GetTooltip() => "Slider";
+    }
+
+    private static void T6_12a_FloatMenuTradeContextGuard_AndDiagnostics()
+    {
+        UniversalIntentPatches.ResetFloatMenuDiagnosticsForTest();
+        NativeUniversalExecutors.ResetFloatMenuDiagnosticForTest();
+
+        Check(!UniversalIntentPatches.HasCompleteFloatMenuTradeContext(null, null, out string r0) &&
+              r0 == "missing_target_pawn", $"Expected missing_target_pawn, got '{r0}'");
+
+        var selector = MakeSyntheticPawn(61201, name: "Neg");
+        SetField(typeof(Thing), "factionInt", selector, Bare<Faction>());
+
+        var trader = MakeSyntheticPawn(61202, name: "Trader");
+        Check(!UniversalIntentPatches.HasCompleteFloatMenuTradeContext(trader, new[] { selector }, out string r1) &&
+              r1 == "missing_mindState", $"Expected missing_mindState, got '{r1}'");
+
+        trader.mindState = Bare<Verse.AI.Pawn_MindState>();
+        Check(!UniversalIntentPatches.HasCompleteFloatMenuTradeContext(trader, new[] { selector }, out string r2) &&
+              r2 == "missing_trader", $"Expected missing_trader, got '{r2}'");
+
+        var tracker = Bare<Pawn_TraderTracker>();
+        tracker.traderKind = new TraderKindDef { defName = "Caravan_Outlander_BulkGoods" };
+        trader.trader = tracker;
+        Check(UniversalIntentPatches.HasCompleteFloatMenuTradeContext(trader, new[] { selector }, out string r3) &&
+              r3.Length == 0, $"Complete trader context should pass, got '{r3}'");
+
+        // Diagnostic snapshot must work safely with partial mirror state and include key identifiers
+        string diag = UniversalIntentPatches.DescribeFloatMenuDiagnosticContext(new[] { selector }, trader);
+        Check(diag.Contains("61201", StringComparison.Ordinal) &&
+              diag.Contains("61202", StringComparison.Ordinal) &&
+              diag.Contains("Caravan_Outlander_BulkGoods", StringComparison.Ordinal) &&
+              diag.Contains("mindState=True", StringComparison.Ordinal) &&
+              diag.Contains("lord=none", StringComparison.Ordinal),
+              $"Unexpected float-menu diagnostic context: '{diag}'");
+    }
+
+    private static void T6_12b_GizmoControlClassification_AndIdleRepaintZeroXml()
+    {
+        UniversalGizmoInteractionObserver.ResetForTest();
+        try
+        {
+            Check(UniversalGizmoInteractionObserver.ClassifyGizmoControl(null) ==
+                  UniversalGizmoInteractionObserver.GizmoControlFamily.LocalOnlyDisplay,
+                  "null gizmo should classify as LocalOnlyDisplay");
+            Check(UniversalGizmoInteractionObserver.ClassifyGizmoControl(new FakeSliderGizmo_T612()) ==
+                  UniversalGizmoInteractionObserver.GizmoControlFamily.SliderDrag,
+                  "Gizmo_Slider should classify as SliderDrag");
+            Check(UniversalGizmoInteractionObserver.ClassifyGizmoControl(new FakeDirectGizmo_T612()) ==
+                  UniversalGizmoInteractionObserver.GizmoControlFamily.DirectOnGuiWriter,
+                  "Direct non-core Gizmo should classify as DirectOnGuiWriter");
+            Check(UniversalGizmoInteractionObserver.ClassifyGizmoControl(new FakeDeepStatefulSidearmCommand()) ==
+                  UniversalGizmoInteractionObserver.GizmoControlFamily.StatefulMultiButtonCommand,
+                  "Stateful multi-button Command should classify as StatefulMultiButtonCommand");
+            Check(UniversalGizmoInteractionObserver.ClassifyGizmoControl(new FakeStandardCommand_T612()) ==
+                  UniversalGizmoInteractionObserver.GizmoControlFamily.StandardCommand,
+                  "Standard stateless Command should classify as StandardCommand");
+
+            // Idle redraw events must never perform XML capture
+            var direct = new FakeDirectGizmo_T612();
+            UniversalGizmoInteractionObserver.RunObservedInteractionForTest(
+                new Gizmo[] { direct }, EventType.Repaint, () => { });
+            UniversalGizmoInteractionObserver.RunObservedInteractionForTest(
+                new Gizmo[] { direct }, EventType.Layout, () => { });
+            UniversalGizmoInteractionObserver.RunObservedInteractionForTest(
+                new Gizmo[] { direct }, EventType.MouseMove, () => { });
+
+            Check(UniversalGizmoInteractionObserver.XmlCaptureCount == 0,
+                $"Idle redraw must produce 0 XML captures, got {UniversalGizmoInteractionObserver.XmlCaptureCount}");
+            Check(UniversalGizmoInteractionObserver.LastCapturedXmlBytes == 0,
+                $"Idle redraw must produce 0 captured XML bytes, got {UniversalGizmoInteractionObserver.LastCapturedXmlBytes}");
+        }
+        finally
+        {
+            UniversalGizmoInteractionObserver.ResetForTest();
+        }
+    }
+
+    private static void T6_12c_StandardCommandSkipsXmlObserver_NoDoubleEmit()
+    {
+        UniversalGizmoInteractionObserver.ResetForTest();
+        try
+        {
+            var stdCmd = new FakeStandardCommand_T612 { defaultLabel = "Toggle" };
+            var state = UniversalGizmoInteractionObserver.BeginDirectCommandObservation(stdCmd);
+            Check(state == null, "Standard command must skip XML observation to avoid double intent + delta emit");
+            Check(UniversalGizmoInteractionObserver.SkippedStandardCommandCount == 1,
+                $"Expected SkippedStandardCommandCount == 1, got {UniversalGizmoInteractionObserver.SkippedStandardCommandCount}");
+            Check(UniversalGizmoInteractionObserver.XmlCaptureCount == 0,
+                $"Standard command must not capture XML, got {UniversalGizmoInteractionObserver.XmlCaptureCount}");
+        }
+        finally
+        {
+            UniversalGizmoInteractionObserver.ResetForTest();
+        }
+    }
+
+    private static void T6_12d_DragCancelWindowOverlay_AndGearIdentityPreserved()
+    {
+        UniversalGizmoInteractionObserver.ResetForTest();
+        var prevGame = Current.Game;
+        try
+        {
+            var (game, map) = CreateSyntheticMap(6129);
+            Current.Game = game;
+
+            // Cancelling a pending drag (e.g. modal window opened) clears drag baseline with zero XML capture
+            UniversalGizmoInteractionObserver.InvalidatePendingDragBaseline();
+            Check(!UniversalGizmoInteractionObserver.HasPendingDragBaselineForTest,
+                "Pending drag baseline must be cleared on cancel/window overlay");
+            Check(UniversalGizmoInteractionObserver.XmlCaptureCount == 0,
+                "Drag cancellation must not emit XML capture");
+
+            // Equipment/container identity snapshot helper remains active
+            var pawn = MakeSyntheticPawn(61210, name: "GearCheck");
+            MarkSpawnedOnMap0(pawn, map);
+            var slots = UniversalGizmoInteractionObserver.CapturePawnGearSlots(pawn);
+            Check(slots != null, "CapturePawnGearSlots must remain active for spawned pawns");
+        }
+        finally
+        {
+            UniversalGizmoInteractionObserver.ResetForTest();
+            Current.Game = prevGame;
         }
     }
 }

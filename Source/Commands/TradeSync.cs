@@ -14,20 +14,57 @@ public static partial class ColonyStateSync
     private sealed record PendingTrade(int Sequence, TradeDeal Deal, Window? Window);
     private readonly record struct PendingRemoteTradeJob(int PeerId, int JobLoadId, string JobDefName, long CreatedAtMs);
     private readonly record struct PendingRemoteWorldTrade(int PeerId, long CreatedAtMs);
+    private readonly record struct ActiveRemoteTradeSession(
+        int PeerId,
+        int NegotiatorPawnId,
+        int TraderId,
+        TradeTraderKind TraderKind,
+        int MapId,
+        bool GiftMode,
+        long OpenedAtMs);
     private static PendingTrade? _pendingTrade;
     internal static bool HasPendingTrade => _pendingTrade != null;
 
+    // R5-01: Only actual opened/unresolved remote trade sessions or unknown-outcome trade receipts
+    // may block short-disconnect replay. Remote work attribution maps are strictly for delayed dialog routing.
     internal static bool HasActivePeerTrade(int peerId)
     {
         if (peerId <= 0) return false;
-        foreach (var kv in PendingRemoteTradeJobsByPawnId)
-            if (kv.Value.PeerId == peerId) return true;
-        foreach (var kv in PendingRemoteWorldTrades)
-            if (kv.Value.PeerId == peerId) return true;
-        return false;
+        if (ActiveRemoteTradeSessionsByPeerId.ContainsKey(peerId))
+            return true;
+        return TradeReceipts.TryGetValue(peerId, out var receipt) &&
+               receipt.Outcome == TradeOutcome.Unknown;
     }
+
+    internal static void BeginActiveRemoteTradeSession(
+        int peerId,
+        int negotiatorPawnId,
+        int traderId,
+        TradeTraderKind traderKind,
+        int mapId,
+        bool giftMode,
+        long? openedAtMs = null)
+    {
+        if (peerId <= 0) return;
+        ActiveRemoteTradeSessionsByPeerId[peerId] = new ActiveRemoteTradeSession(
+            peerId,
+            negotiatorPawnId,
+            traderId,
+            traderKind,
+            mapId,
+            giftMode,
+            openedAtMs ?? Environment.TickCount64);
+    }
+
+    internal static void EndActiveRemoteTradeSession(int peerId)
+    {
+        if (peerId <= 0) return;
+        ActiveRemoteTradeSessionsByPeerId.Remove(peerId);
+    }
+
     // TCP orders requests. Only the highest sequence on this connection can be retried.
     private static readonly Dictionary<int, TradeResultPayload> TradeReceipts = new();
+    private static readonly Dictionary<int, ActiveRemoteTradeSession> ActiveRemoteTradeSessionsByPeerId = new();
     private static readonly Dictionary<int, PendingRemoteTradeJob> PendingRemoteTradeJobsByPawnId = new();
     private static readonly Dictionary<(int SettlementId, int PawnId), PendingRemoteWorldTrade> PendingRemoteWorldTrades = new();
     private static readonly System.Reflection.FieldInfo? CaravanPatherCaravanField =
@@ -58,6 +95,7 @@ public static partial class ColonyStateSync
     internal static void ForgetPeerTrades(int id)
     {
         TradeReceipts.Remove(id);
+        ActiveRemoteTradeSessionsByPeerId.Remove(id);
         if (PendingRemoteTradeJobsByPawnId.Count > 0)
         {
             var toRemove = new List<int>();
@@ -85,6 +123,7 @@ public static partial class ColonyStateSync
     internal static void ResetTradeSession()
     {
         TradeReceipts.Clear();
+        ActiveRemoteTradeSessionsByPeerId.Clear();
         PendingRemoteTradeJobsByPawnId.Clear();
         PendingRemoteWorldTrades.Clear();
         if (_pendingTrade == null) return;
@@ -484,7 +523,8 @@ public static partial class ColonyStateSync
             packedFlags,
             traderId.ToString(System.Globalization.CultureInfo.InvariantCulture),
             string.Empty);
-        RimCoopSession.TrySendToPeer(peerId, PacketType.ColonyStateAction, ColonyStateProtocol.EncodeColonyStateAction(openMsg));
+        if (RimCoopSession.TrySendToPeer(peerId, PacketType.ColonyStateAction, ColonyStateProtocol.EncodeColonyStateAction(openMsg)))
+            BeginActiveRemoteTradeSession(peerId, negotiator.thingIDNumber, traderId, traderKind, mapId, giftMode);
         return false;
     }
 
@@ -596,6 +636,8 @@ public static partial class ColonyStateSync
                 return TradeOutcome.Rejected;
             return ExecuteIsolatedTrade(trader, pawn, req);
         });
+        if (result.Outcome != TradeOutcome.Unknown)
+            EndActiveRemoteTradeSession(peerId);
         if (!RimCoopSession.TrySendToPeer(peerId, PacketType.TradeResult, ColonyStateProtocol.EncodeTradeResult(result)))
             RimCoopSession.HostServer?.DisconnectPeer(peerId);
         if (result.Outcome != TradeOutcome.Rejected) MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();

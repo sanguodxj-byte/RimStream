@@ -1,3 +1,4 @@
+using System.Xml;
 using RimCoop.Core;
 using RimCoop.Mirror;
 using RimCoop.Sync;
@@ -5,6 +6,38 @@ using RimWorld.Planet;
 using Verse;
 
 namespace RimCoop.Commands;
+
+/// <summary>
+/// Explicit concurrency resolution outcome for T7-07b operations.
+/// </summary>
+public enum ConcurrentOutcome : byte
+{
+    Applied = 0,
+    IdempotentNoOp = 1,
+    MergedDisjointFields = 2,
+    ConflictReturnedCurrentValue = 3,
+    StaleTargetDeleted = 4,
+    HostArbitrated = 5,
+    RouteToExistingTransaction = 6
+}
+
+/// <summary>
+/// Per-operation concurrency rule classification for T7-07b.
+/// </summary>
+public enum ConcurrencyRuleKind : byte
+{
+    IdempotentTarget = 0,
+    MergeDisjointConfig = 1,
+    RejectStaleFieldReturnCurrent = 2,
+    HostArbitratedItem = 3,
+    DiscardIfDeleted = 4,
+    ExistingTransaction = 5
+}
+
+public readonly record struct ExposableMergeResult(
+    ConcurrentOutcome Outcome,
+    string EffectiveXml,
+    IReadOnlyList<string> ConflictingFields);
 
 /// <summary>
 /// Shared snapshot + top-level Scribe XML diff &amp; rebase utility for
@@ -371,20 +404,178 @@ public static class ExposableDiffSession
         }
     }
 
-    public static bool RebaseLiveExposableAgainstOpenBaseline(
+    public static ExposableMergeResult ResolveConcurrencyOutcome(
+        ConcurrencyRuleKind rule,
+        bool targetExists,
+        bool matchesDesiredState = false,
+        bool hasDisjointFieldConflict = false,
+        string? currentValueXml = null,
+        IReadOnlyList<string>? conflictingFields = null)
+    {
+        if (!targetExists)
+            return new ExposableMergeResult(ConcurrentOutcome.StaleTargetDeleted, string.Empty, Array.Empty<string>());
+
+        return rule switch
+        {
+            ConcurrencyRuleKind.IdempotentTarget => new ExposableMergeResult(
+                matchesDesiredState ? ConcurrentOutcome.IdempotentNoOp : ConcurrentOutcome.Applied,
+                currentValueXml ?? string.Empty,
+                Array.Empty<string>()),
+            ConcurrencyRuleKind.MergeDisjointConfig => hasDisjointFieldConflict
+                ? new ExposableMergeResult(
+                    ConcurrentOutcome.ConflictReturnedCurrentValue,
+                    currentValueXml ?? string.Empty,
+                    conflictingFields ?? Array.Empty<string>())
+                : new ExposableMergeResult(
+                    ConcurrentOutcome.MergedDisjointFields,
+                    currentValueXml ?? string.Empty,
+                    Array.Empty<string>()),
+            ConcurrencyRuleKind.RejectStaleFieldReturnCurrent => new ExposableMergeResult(
+                ConcurrentOutcome.ConflictReturnedCurrentValue,
+                currentValueXml ?? string.Empty,
+                conflictingFields ?? Array.Empty<string>()),
+            ConcurrencyRuleKind.HostArbitratedItem => new ExposableMergeResult(
+                ConcurrentOutcome.HostArbitrated,
+                currentValueXml ?? string.Empty,
+                Array.Empty<string>()),
+            ConcurrencyRuleKind.DiscardIfDeleted => new ExposableMergeResult(
+                ConcurrentOutcome.Applied,
+                currentValueXml ?? string.Empty,
+                Array.Empty<string>()),
+            ConcurrencyRuleKind.ExistingTransaction => new ExposableMergeResult(
+                ConcurrentOutcome.RouteToExistingTransaction,
+                currentValueXml ?? string.Empty,
+                Array.Empty<string>()),
+            _ => new ExposableMergeResult(
+                ConcurrentOutcome.ConflictReturnedCurrentValue,
+                currentValueXml ?? string.Empty,
+                Array.Empty<string>())
+        };
+    }
+
+    /// <summary>
+    /// Attempts to merge a Scribe XML top-level diff onto <paramref name="liveXml"/> under T7-07b rules:
+    /// deleted targets invalidate late edits, identical target state completes idempotently, disjoint
+    /// field edits merge, and stale same-field edits return the authoritative current XML plus conflict paths.
+    /// </summary>
+    public static ExposableMergeResult TryMergeExposableEdit(
+        string? liveXml,
+        string? diffXml,
+        bool targetExists = true)
+    {
+        if (!targetExists || string.IsNullOrWhiteSpace(liveXml))
+            return new ExposableMergeResult(ConcurrentOutcome.StaleTargetDeleted, string.Empty, Array.Empty<string>());
+
+        if (string.IsNullOrWhiteSpace(diffXml))
+            return new ExposableMergeResult(ConcurrentOutcome.IdempotentNoOp, liveXml, Array.Empty<string>());
+
+        if (ThingScribeSerializer.TryMergeExposableTopLevelDiff(liveXml, diffXml, out string mergedXml))
+        {
+            return string.Equals(mergedXml, liveXml, StringComparison.Ordinal)
+                ? new ExposableMergeResult(ConcurrentOutcome.IdempotentNoOp, liveXml, Array.Empty<string>())
+                : new ExposableMergeResult(ConcurrentOutcome.MergedDisjointFields, mergedXml, Array.Empty<string>());
+        }
+
+        var conflicts = FindConflictingFieldPaths(liveXml, diffXml);
+        return new ExposableMergeResult(ConcurrentOutcome.ConflictReturnedCurrentValue, liveXml, conflicts);
+    }
+
+    private static IReadOnlyList<string> FindConflictingFieldPaths(string liveXml, string diffXml)
+    {
+        var conflicts = new List<string>();
+        try
+        {
+            var live = ThingScribeSerializer.LoadXmlSafe(liveXml).DocumentElement;
+            var patch = ThingScribeSerializer.LoadXmlSafe(diffXml).DocumentElement;
+            if (live == null || patch == null || live.Name != patch.Name)
+                return conflicts;
+            CollectConflictingFields(live, patch, string.Empty, 0, conflicts);
+        }
+        catch
+        {
+            // Fall back to empty conflict list when malformed XML fails parsing.
+        }
+        return conflicts;
+    }
+
+    private static void CollectConflictingFields(
+        XmlElement live,
+        XmlElement patch,
+        string prefix,
+        int depth,
+        List<string> conflicts)
+    {
+        if (depth > 24) return;
+        var liveFields = GroupDirectChildrenByName(live);
+        var patchFields = GroupDirectChildrenByName(patch);
+
+        var expected = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string pair in patch.GetAttribute("rimcoop_before").Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq > 0) expected[pair[..eq]] = pair[(eq + 1)..];
+        }
+
+        var removed = patch.GetAttribute("rimcoop_removed").Split(',', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string name in patchFields.Keys.Concat(removed))
+        {
+            liveFields.TryGetValue(name, out var old);
+            patchFields.TryGetValue(name, out var updated);
+            string path = string.IsNullOrEmpty(prefix) ? name : prefix + "." + name;
+
+            if (updated?.Count == 1 && updated[0].GetAttribute("rimcoop_record") == "1")
+            {
+                if (old?.Count == 1 && old[0].GetAttribute("Class") == updated[0].GetAttribute("Class"))
+                    CollectConflictingFields(old[0], updated[0], path, depth + 1, conflicts);
+                else
+                    conflicts.Add(path);
+                continue;
+            }
+
+            if (expected.TryGetValue(name, out string? expectedVersion))
+            {
+                string currentVal = old == null ? string.Empty : string.Concat(old.Select(e => e.OuterXml));
+                string updatedVal = updated == null ? string.Empty : string.Concat(updated.Select(e => e.OuterXml));
+                if (currentVal == updatedVal) continue;
+                string currentVersion = SyncPerfTuning.ComputeFnv1a64(currentVal).ToString("X16");
+                if (currentVersion != expectedVersion)
+                    conflicts.Add(path);
+            }
+        }
+    }
+
+    private static Dictionary<string, List<XmlElement>> GroupDirectChildrenByName(XmlElement root)
+    {
+        var map = new Dictionary<string, List<XmlElement>>(StringComparer.Ordinal);
+        foreach (XmlNode child in root.ChildNodes)
+        {
+            if (child is not XmlElement el) continue;
+            if (!map.TryGetValue(el.Name, out var list))
+            {
+                list = new List<XmlElement>(1);
+                map[el.Name] = list;
+            }
+            list.Add(el);
+        }
+        return map;
+    }
+
+    public static ExposableMergeResult RebaseLiveExposableWithOutcome(
         IExposable comp,
         string remoteXml,
         Map? targetMap,
         ref string baselineXml)
     {
+        if (comp == null)
+            return new ExposableMergeResult(ConcurrentOutcome.StaleTargetDeleted, string.Empty, Array.Empty<string>());
+
         bool hadPreXml = ThingScribeSerializer.TrySerializeExposable(comp, out string preRefreshLocalXml);
         if (hadPreXml && string.Equals(preRefreshLocalXml, remoteXml, StringComparison.Ordinal))
         {
-            // The host acknowledged the current draft. Advance the baseline
-            // without re-running loading and post-load callbacks on a live object.
             baselineXml = preRefreshLocalXml;
-            return true;
+            return new ExposableMergeResult(ConcurrentOutcome.IdempotentNoOp, preRefreshLocalXml, Array.Empty<string>());
         }
+
         string localDiff = string.Empty;
         if (hadPreXml && !string.Equals(preRefreshLocalXml, baselineXml, StringComparison.Ordinal))
         {
@@ -392,17 +583,31 @@ public static class ExposableDiffSession
         }
 
         if (!ClientSyncApplier.TryRefreshModComponentPreservingGizmos(comp, remoteXml, targetMap))
-            return false;
+            return new ExposableMergeResult(ConcurrentOutcome.StaleTargetDeleted, string.Empty, Array.Empty<string>());
 
         if (ThingScribeSerializer.TrySerializeExposable(comp, out string normalizedRemoteXml))
             baselineXml = normalizedRemoteXml;
 
-        if (!string.IsNullOrEmpty(localDiff) &&
-            ThingScribeSerializer.TryMergeExposableTopLevelDiff(baselineXml, localDiff, out string mergedWithLocalEdit) &&
-            !string.Equals(mergedWithLocalEdit, baselineXml, StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(localDiff))
+            return new ExposableMergeResult(ConcurrentOutcome.Applied, baselineXml, Array.Empty<string>());
+
+        var mergeResult = TryMergeExposableEdit(baselineXml, localDiff, targetExists: true);
+        if (mergeResult.Outcome == ConcurrentOutcome.MergedDisjointFields &&
+            !string.Equals(mergeResult.EffectiveXml, baselineXml, StringComparison.Ordinal))
         {
-            return ClientSyncApplier.TryRefreshModComponentPreservingGizmos(comp, mergedWithLocalEdit, targetMap);
+            if (!ClientSyncApplier.TryRefreshModComponentPreservingGizmos(comp, mergeResult.EffectiveXml, targetMap))
+                return new ExposableMergeResult(ConcurrentOutcome.ConflictReturnedCurrentValue, baselineXml, Array.Empty<string>());
         }
-        return true;
+        return mergeResult;
+    }
+
+    public static bool RebaseLiveExposableAgainstOpenBaseline(
+        IExposable comp,
+        string remoteXml,
+        Map? targetMap,
+        ref string baselineXml)
+    {
+        var result = RebaseLiveExposableWithOutcome(comp, remoteXml, targetMap, ref baselineXml);
+        return result.Outcome != ConcurrentOutcome.StaleTargetDeleted;
     }
 }

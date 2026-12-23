@@ -329,12 +329,22 @@ public sealed class SecureRoomHostGateway : IDisposable
     private const byte AuthOk = 0x01;
     private const byte AuthFail = 0x02;
 
+    private sealed class PeerSession(Stream stream, StatefulFrameCodec encoder, StatefulFrameCodec decoder, ulong verifiedSteamId)
+    {
+        public Stream Stream { get; } = stream;
+        public StatefulFrameCodec Encoder { get; } = encoder;
+        public StatefulFrameCodec Decoder { get; } = decoder;
+        public ulong VerifiedSteamId { get; } = verifiedSteamId;
+        public object SendGate { get; } = new();
+        public bool Disposed { get; set; }
+    }
+
     private readonly object _gate = new();
     private readonly byte[] _inviteSecret;
     private readonly X509Certificate2 _tlsCertificate;
     private readonly string _certPinSha256Hex;
     private readonly ISteamRoomRelayBackend _steamBackend;
-    private readonly Dictionary<int, (Stream Stream, StatefulFrameCodec Encoder, StatefulFrameCodec Decoder, ulong VerifiedSteamId)> _peers = new();
+    private readonly Dictionary<int, PeerSession> _peers = new();
     private readonly HashSet<int> _explicitlyApprovedSnapshotPeers = new();
     private TcpListener? _directListener;
     private TcpListener? _tlsListener;
@@ -477,19 +487,26 @@ public sealed class SecureRoomHostGateway : IDisposable
 
     public void DisconnectPeer(int peerId)
     {
-        (Stream Stream, StatefulFrameCodec Encoder, StatefulFrameCodec Decoder, ulong VerifiedSteamId) entry;
+        PeerSession? entry;
         bool found;
         lock (_gate)
         {
             found = _peers.Remove(peerId, out entry);
             _explicitlyApprovedSnapshotPeers.Remove(peerId);
         }
-        if (found)
+        if (found && entry != null)
         {
             Handshake.RemoveExternalAuthenticatedPeer(peerId);
             try { entry.Stream.Dispose(); } catch { }
-            entry.Encoder.Dispose();
-            entry.Decoder.Dispose();
+            lock (entry.SendGate)
+            {
+                if (!entry.Disposed)
+                {
+                    entry.Disposed = true;
+                    entry.Encoder.Dispose();
+                    entry.Decoder.Dispose();
+                }
+            }
         }
     }
 
@@ -587,13 +604,14 @@ public sealed class SecureRoomHostGateway : IDisposable
 
             long nowMs = Environment.TickCount64;
             var welcome = Handshake.RegisterExternalAuthenticatedPeer(peerId, hello, report, nowMs);
-            lock (_gate)
-                _peers[peerId] = (activeStream, encoder, decoder, claimedSteamId);
-
             await SecureStreamFraming.WritePacketAsync(activeStream, PacketType.Welcome, HandshakeCodec.EncodeWelcome(welcome), encoder, ct).ConfigureAwait(false);
+            var session = new PeerSession(activeStream, encoder, decoder, claimedSteamId);
+            lock (_gate)
+                _peers[peerId] = session;
         }
         catch
         {
+            Handshake.RemoveExternalAuthenticatedPeer(peerId);
             encoder.Dispose();
             decoder.Dispose();
             try { activeStream.Dispose(); } catch { }
@@ -602,15 +620,20 @@ public sealed class SecureRoomHostGateway : IDisposable
 
     public bool TrySendPacketToPeer(int peerId, PacketType type, ReadOnlySpan<byte> payload)
     {
-        (Stream Stream, StatefulFrameCodec Encoder, StatefulFrameCodec Decoder, ulong VerifiedSteamId) entry;
+        PeerSession? entry;
         lock (_gate)
         {
-            if (!_peers.TryGetValue(peerId, out entry))
+            if (!_peers.TryGetValue(peerId, out entry) || entry == null)
                 return false;
         }
         try
         {
-            SecureStreamFraming.WritePacketSync(entry.Stream, type, payload, entry.Encoder);
+            lock (entry.SendGate)
+            {
+                if (entry.Disposed)
+                    return false;
+                SecureStreamFraming.WritePacketSync(entry.Stream, type, payload, entry.Encoder);
+            }
             return true;
         }
         catch
@@ -679,6 +702,7 @@ public sealed class SecureRoomClientConnector : IDisposable
 
     private readonly ISteamRoomRelayBackend _steamBackend;
     private readonly Guid _resumeKey;
+    private readonly object _streamGate = new();
     private Stream? _activeStream;
     private StatefulFrameCodec? _encoder;
     private StatefulFrameCodec? _decoder;
@@ -956,14 +980,23 @@ public sealed class SecureRoomClientConnector : IDisposable
 
     public void CloseCurrentStream()
     {
-        try { _activeStream?.Dispose(); } catch { }
-        _activeStream = null;
-        _encoder?.Dispose();
-        _encoder = null;
-        _decoder?.Dispose();
-        _decoder = null;
-        ActiveMode = null;
-        CurrentWelcome = null;
+        Stream? stream;
+        StatefulFrameCodec? enc;
+        StatefulFrameCodec? dec;
+        lock (_streamGate)
+        {
+            stream = _activeStream;
+            _activeStream = null;
+            enc = _encoder;
+            _encoder = null;
+            dec = _decoder;
+            _decoder = null;
+            ActiveMode = null;
+            CurrentWelcome = null;
+        }
+        try { stream?.Dispose(); } catch { }
+        enc?.Dispose();
+        dec?.Dispose();
     }
 
     public void Dispose() => CloseCurrentStream();

@@ -202,8 +202,8 @@ namespace RimCoop.Commands
                 Assert(first != duplicate, "each client caller retains its own task");
                 Assert(FakeServices.Calls == 0, "client never runs trusted host service");
                 Equal(1, bridge.Packets.Count, "duplicate client caller does not transmit twice");
-                bridge.DeliverHostPackets();
-                Assert(FakeServices.Calls == 1 && bridge.HostPending == 1, "real registration and main-thread dispatch");
+                var outcome = bridge.DeliverHostPackets();
+                Assert(FakeServices.Calls == 1 && bridge.HostPending == 1, $"real registration and main-thread dispatch (calls={FakeServices.Calls}, hostPending={bridge.HostPending}, outcome={outcome})");
                 CompleteOnWorker(41);
                 bridge.Spin(() => first.IsCompleted && duplicate.IsCompleted);
                 Equal(50, first.Result, "real nonce response then reflection result resolver");
@@ -237,15 +237,15 @@ namespace RimCoop.Commands
                 bridge.Spin(() => result.IsCompleted);
                 Equal(7, result.Result, "second trusted fake read-only service");
                 Equal(typeof(FakeServices).Assembly.GetName().Name!, FakeServices.ReadAssemblies, "the actual trusted service was invoked, not a test-only replacement");
-                var transport = UniversalRelayTestTransport.ToHost;
+                var transport = UniversalActionRelay.ScopedClientSendForTest;
                 try
                 {
-                    UniversalRelayTestTransport.ToHost = (_, _) => false;
+                    UniversalActionRelay.ScopedClientSendForTest = (_, _) => false;
                     var sendFailure = RelayCall<int>(read, new object?[] { 20 });
                     Equal(0, sendFailure.Result, "transport admission failure completes the original API with its default");
                     Equal(0, bridge.ClientPending, "transport admission failure leaves no scoped callback");
                 }
-                finally { UniversalRelayTestTransport.ToHost = transport; }
+                finally { UniversalActionRelay.ScopedClientSendForTest = transport; }
                 var error = RelayCall<int>(Method(nameof(FakeServices.Failure)), Array.Empty<object?>());
                 bridge.Spin(() => error.IsCompleted);
                 Equal(0, error.Result, "fault is unknown and mapped to existing Task default");
@@ -256,18 +256,19 @@ namespace RimCoop.Commands
                 bridge.Connected();
                 var stale = RelayCall<int>(Method(nameof(FakeServices.DelayedSequence)), new object?[] { 60 });
                 bridge.DeliverHostPackets();
-                RimCoopSession.HostEpoch++;
+                SetHostEpoch(RimCoopSession.HostEpoch + 1);
                 UniversalActionRelay.ResetAsyncSessionForTest();
                 CompleteOnWorker(99);
                 bridge.Pump(3);
+                bridge.Spin(() => stale.IsCompleted);
                 Equal(0, stale.Result, "old generation completion cannot populate new session");
                 FakeServerPermission(false);
                 var denied = RelayCall<int>(Method(nameof(FakeServices.AuthorizedFakeMutation)), new object?[] { 2 });
-                bridge.Pump(2);
+                bridge.Spin(() => denied.IsCompleted);
                 Equal(0, denied.Result, "explicit mutation is host permission checked");
                 Equal(0, FakeServices.Mutations, "unauthorized charge-free fake never invoked");
-                Assert(UniversalIntentRouter.Shared.HasHost(AsyncServiceWire.RequestChannel) &&
-                    UniversalIntentRouter.Shared.HasClient(AsyncServiceWire.ResponseChannel), "real host/client bridge handlers installed");
+                Assert(HasRouterHandler("_customHostHandlers", AsyncServiceWire.RequestChannel) &&
+                    HasRouterHandler("_customClientHandlers", AsyncServiceWire.ResponseChannel), "real host/client bridge handlers installed");
             });
 
             test("legacy codec client default and old host permission epoch", () =>
@@ -278,18 +279,18 @@ namespace RimCoop.Commands
                 var encoded = UniversalRelayCodec.EncodeAsyncRequest(new AsyncRpcRequestEnvelope(44, -1,
                     new RelayCallEnvelope(UniversalRelayCodec.BuildMethodKey(method), RelayMode.HostOnly,
                         RelayArgValue.NullValue, new[] { RelayArgValue.FromInt32(5) })));
-                bridge.DispatchHost(UniversalActionRelay.ChannelAsyncRpcReq, encoded);
+                var legacyOutcome = bridge.DispatchHost(UniversalActionRelay.ChannelAsyncRpcReq, encoded);
                 bridge.Pump(1);
-                Assert(bridge.SentResponses.Count == 1, "legacy host response emitted");
+                Assert(bridge.SentResponses.Count == 1, $"legacy host response emitted (outcome={legacyOutcome}, legacyCalls={FakeServices.LegacyCalls}, activeEpoch={UniversalIntentRouter.Shared.ActiveHostEpoch}, epoch={RimCoopSession.HostEpoch}, role={RimCoopSession.Role}, peers={RimCoopSession.AuthenticatedPeerCount})");
                 Assert(UniversalRelayCodec.TryDecodeAsyncResponse(bridge.SentResponses[0].Data, out var good), "legacy response preserves the old codec");
                 bridge.InstallLegacyClientPending(good.RequestId, method, out Task<int> task);
-                UniversalActionRelay.HandleAsyncRpcResponseOnClient(new CustomModSyncPayload(RimCoopSession.HostEpoch, 0,
+                UniversalActionRelay.HandleAsyncRpcResponseOnClient(new CustomModSyncPayload(RimCoopSession.HostEpoch, 1,
                     UniversalActionRelay.ChannelAsyncRpcResp, UniversalRelayCodec.EncodeAsyncResponse(good)));
                 Equal(25, task.Result, "legacy reflection Task<T> result preserved");
                 var stale = UniversalRelayCodec.EncodeAsyncRequest(new AsyncRpcRequestEnvelope(45, -1,
                     new RelayCallEnvelope(UniversalRelayCodec.BuildMethodKey(method), RelayMode.HostOnly,
                         RelayArgValue.NullValue, new[] { RelayArgValue.FromInt32(1) })));
-                RimCoopSession.HostEpoch++;
+                SetHostEpoch(RimCoopSession.HostEpoch + 1);
                 bridge.Connected();
                 bridge.DispatchHost(UniversalActionRelay.ChannelAsyncRpcReq, stale, RimCoopSession.HostEpoch - 1);
                 Assert(FakeServices.LegacyCalls == 1, "stale legacy epoch rejected before invocation");
@@ -330,17 +331,17 @@ namespace RimCoop.Commands
                 using var bridge = new RelayBridge();
                 bridge.Register();
                 FakeServerPermission(true);
-                RimCoopSession.IsClientAuthenticated = false;
-                MirrorWorldBootstrap.IsCurrentGameMirror = false;
+                SetClientAuthenticated(false);
+                SetMirrorGame(false, false);
                 MethodInfo read = Method(nameof(FakeServices.ReadOnlyEcho));
                 object?[] args = { 11 };
                 object? original = read.Invoke(null, args);
                 int previous = FakeServices.Reads;
                 bool prefix = Prefix(read, args, out Task<int> relayed, (Task<int>)original!);
-                Assert(prefix && ReferenceEquals(original, relayed), $"single-player original service remains the caller (prefix={prefix}, mirror={MirrorWorldBootstrap.IsCurrentGameMirror}, ready={MirrorWorldBootstrap.IsMirrorWorldReady}, authenticated={RimCoopSession.IsClientAuthenticated}, remote={MirrorSyncRuntime.IsApplyingRemote}, original={ReferenceEquals(original, relayed)})");
+                Assert(prefix && ReferenceEquals(original, relayed), $"single-player original service remains the caller (prefix={prefix}, mirror={MirrorWorldBootstrap.IsCurrentGameMirror}, ready={MirrorWorldBootstrap.IsMirrorWorldReady}, authenticated={RimCoopSession.IsClientAuthenticated}, remote={RimCoop.Sync.MirrorSyncRuntime.IsApplyingRemote}, original={ReferenceEquals(original, relayed)})");
                 read.Invoke(null, args);
                 Equal(previous + 1, FakeServices.Reads, "single-player service was not charged during reflection relay test");
-                UniversalRelayTestTransport.SendToHost("corrupt", new byte[] { 1, 2, 3 });
+                UniversalActionRelay.ScopedClientSendForTest?.Invoke("corrupt", new byte[] { 1, 2, 3 });
                 Fault(new AsyncServiceDispatcher().BeginOnMainThread("unknown", Array.Empty<byte>()).Task, "offline unknown service semantics");
             });
         }
@@ -386,10 +387,10 @@ namespace RimCoop.Commands
                 ?? throw new MissingMethodException("AsyncHostService_Prefix");
             object?[] parameters = { method, null, args, original };
             bool previousHost = RimCoopSession.IsHost;
-            RimCoopSession.IsHost = false; // The isolated loopback invokes the client and host prefixes separately.
+            SetRole(RimCoopRole.Client); // The isolated loopback invokes the client and host prefixes separately.
             bool allowOriginal;
             try { allowOriginal = (bool)prefix.Invoke(null, parameters)!; }
-            finally { RimCoopSession.IsHost = previousHost; }
+            finally { SetRole(previousHost ? RimCoopRole.Host : RimCoopRole.Off); }
             result = parameters[3] as Task<T> ?? Task.FromResult(default(T)!);
             return allowOriginal;
         }
@@ -398,11 +399,76 @@ namespace RimCoop.Commands
             Assert(!Prefix(method, args, out Task<T> result), "authenticated relay must skip original method");
             return result;
         }
+        private const BindingFlags AllFlags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        private static long _testEpoch = 100;
+        private static Guid _testServerId = Guid.NewGuid();
+        private static Guid _testNonce = Guid.NewGuid();
+        private static int _testGeneration = 1;
+        private static int _testSeq = 0;
+        private static long ComputeTestRunId(Guid serverId, long epoch, Guid clientNonce)
+        {
+            byte[] digest = System.Security.Cryptography.SHA256.HashData(
+                serverId.ToByteArray().Concat(BitConverter.GetBytes(epoch)).Concat(clientNonce.ToByteArray()).ToArray());
+            long run = BitConverter.ToInt64(digest);
+            return run == 0 ? 1 : run;
+        }
+        private static RimCoop.Net.HostHandshakeCoordinator? _testHostHs;
+        private static RimCoop.Net.ModManifest TestManifest =>
+            new("1.7", new[] { new RimCoop.Net.ModEntry("ludeon.rimworld", "Core", new string('a', 64)) });
+        private static void SetRole(RimCoopRole role) =>
+            typeof(RimCoopSession).GetProperty(nameof(RimCoopSession.Role), AllFlags)!.SetValue(null, role);
+        private static RimCoop.Net.StreamHostServer CreateFakeHostServer()
+        {
+            var server = (RimCoop.Net.StreamHostServer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(RimCoop.Net.StreamHostServer));
+            typeof(RimCoop.Net.StreamHostServer).GetField("_cts", AllFlags)!.SetValue(server, new CancellationTokenSource());
+            typeof(RimCoop.Net.StreamHostServer).GetField("_peers", AllFlags)!.SetValue(server, new System.Collections.Concurrent.ConcurrentDictionary<int, RimCoop.Net.StreamPeer>());
+            typeof(RimCoop.Net.StreamHostServer).GetField("_lifecycle", AllFlags)!.SetValue(server, new object());
+            typeof(RimCoop.Net.StreamHostServer).GetField("_notices", AllFlags)!.SetValue(server, Activator.CreateInstance(typeof(RimCoop.Net.StreamHostServer).GetField("_notices", AllFlags)!.FieldType, [RimCoop.Net.StreamHostServer.PeerNoticeCapacity]));
+            return server;
+        }
+        private static void SetHostEpoch(long epoch)
+        {
+            _testEpoch = epoch;
+            _testHostHs = new RimCoop.Net.HostHandshakeCoordinator(_testServerId, epoch, TestManifest);
+            typeof(RimCoopSession).GetField("_hostHandshake", AllFlags)!.SetValue(null, _testHostHs);
+            var auth = (Dictionary<int, RimCoop.Net.AuthenticatedPeer>)typeof(RimCoop.Net.HostHandshakeCoordinator)
+                .GetField("_authenticated", AllFlags)!.GetValue(_testHostHs)!;
+            auth[7] = new RimCoop.Net.AuthenticatedPeer(7, _testNonce, "test-peer-7", 1, Guid.NewGuid());
+            typeof(RimCoopSession).GetProperty(nameof(RimCoopSession.HostServer), AllFlags)!.SetValue(null, CreateFakeHostServer());
+            UniversalIntentRouter.Shared.BindHostEpoch(epoch);
+        }
+        private static void SetClientAuthenticated(bool authenticated)
+        {
+            var hs = new RimCoop.Net.ClientHandshakeCoordinator(TestManifest, "test");
+            typeof(RimCoop.Net.ClientHandshakeCoordinator).GetProperty("BoundGeneration", AllFlags)!.SetValue(hs, _testGeneration);
+            typeof(RimCoop.Net.ClientHandshakeCoordinator).GetProperty("Phase", AllFlags)!
+                .SetValue(hs, authenticated ? RimCoop.Net.ClientHandshakePhase.Authenticated : default(RimCoop.Net.ClientHandshakePhase));
+            if (authenticated)
+                typeof(RimCoop.Net.ClientHandshakeCoordinator).GetProperty("CurrentWelcome", AllFlags)!.SetValue(hs,
+                    new RimCoop.Net.WelcomePayload(RimCoop.Net.HandshakeCodec.CurrentProtocolVersion, Guid.NewGuid(), _testEpoch, 7, "1.7", 1, Guid.NewGuid(), new string('0', 64)));
+            typeof(RimCoopSession).GetField("_clientHandshake", AllFlags)!.SetValue(null, hs);
+        }
+        private static void SetMirrorGame(bool isMirror, bool ready)
+        {
+            var game = Verse.Current.Game ?? (Verse.Game)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Verse.Game));
+            Verse.Current.Game = game;
+            typeof(MirrorWorldBootstrap).GetField("_activeMirrorGame", AllFlags)!
+                .SetValue(null, isMirror ? new System.WeakReference<Verse.Game>(game) : null);
+            typeof(MirrorWorldBootstrap).GetField("_readyGeneration", AllFlags)!
+                .SetValue(null, ready ? _testGeneration : 0);
+            var readySet = (HashSet<int>)typeof(MirrorWorldBootstrap).GetField("ReadyPeers", AllFlags)!.GetValue(null)!;
+            var startedSet = (HashSet<int>)typeof(MirrorWorldBootstrap).GetField("SnapshotStartedPeers", AllFlags)!.GetValue(null)!;
+            if (ready) { readySet.Add(7); startedSet.Add(7); } else { readySet.Remove(7); startedSet.Remove(7); }
+        }
+        private static bool HasRouterHandler(string fieldName, string channel)
+        {
+            var dict = (System.Collections.IDictionary?)typeof(UniversalIntentRouter).GetField(fieldName, AllFlags)?.GetValue(UniversalIntentRouter.Shared);
+            return dict != null && dict.Contains(channel);
+        }
         private static void FakeServerPermission(bool allowed)
         {
+            RimCoop.Core.PeerPermissionManager.Shared.RegisterPeer(7, allowed ? PeerPermissions.Default : PeerPermissions.Spectator);
             RimCoop.Core.PeerPermissionManager.Shared.SetPermissions(7, allowed ? PeerPermissions.Default : PeerPermissions.Spectator);
-            MirrorWorldBootstrap.ControlAllowed = peer => PeerPermissionManager.Shared.CanControl(peer) && RimCoopSession.Peers.Any(p => p.PeerId == peer);
-            MirrorWorldBootstrap.PublishAllowed = peer => PeerPermissionManager.Shared.CanChat(peer) && RimCoopSession.Peers.Any(p => p.PeerId == peer);
         }
         private static void DispatchCancels(Pair pair)
         {
@@ -491,24 +557,30 @@ namespace RimCoop.Commands
                 UniversalActionRelay.ScopedClientSendForTest = null;
                 UniversalActionRelay.ScopedClientCancelForTest = null;
                 UniversalActionRelay.ScopedHostSendForTest = null;
-                RimCoopSession.IsClientAuthenticated = true;
-                RimCoopSession.HostEpoch++;
-                MirrorWorldBootstrap.IsCurrentGameMirror = true;
-                MirrorWorldBootstrap.IsMirrorWorldReady = true;
-                MirrorWorldBootstrap.ControlAllowed = peer => PeerPermissionManager.Shared.CanControl(peer);
-                MirrorWorldBootstrap.PublishAllowed = peer => PeerPermissionManager.Shared.CanChat(peer);
+                UniversalActionRelay.AsyncHostSendOverrideForTest = null;
+                typeof(RimCoopSession).GetProperty(nameof(RimCoopSession.HostServer), AllFlags)!.SetValue(null, null);
+                SetHostEpoch(_testEpoch + 1);
+                SetClientAuthenticated(true);
+                SetMirrorGame(true, true);
                 FakeServerPermission(true);
                 FakeServices.Reset();
                 Connected();
-                RimCoopSession.Disconnect();
                 Packets.Clear(); Responses.Clear(); SentResponses.Clear();
-                Connected();
-                UniversalRelayTestTransport.ToHost = (channel, data) => { Packets.Enqueue((channel, (byte[])data.Clone())); return true; };
-                UniversalRelayTestTransport.ToClient = (peer, epoch, channel, data) =>
+                UniversalActionRelay.ScopedAsyncSessionForTest = () => new(_testEpoch, 7, _testGeneration, ComputeTestRunId(_testServerId, _testEpoch, _testNonce));
+                UniversalActionRelay.ScopedReceiptForTest = pid => pid == 7 ? new AsyncConnectionReceipt(7, _testNonce, 1) : default;
+                UniversalActionRelay.ScopedClientSendForTest = (channel, data) => { Packets.Enqueue((channel, (byte[])data.Clone())); return true; };
+                UniversalActionRelay.ScopedClientCancelForTest = (channel, data) => { Packets.Enqueue((channel, (byte[])data.Clone())); return true; };
+                UniversalActionRelay.ScopedHostSendForTest = (peer, channel, data) =>
                 {
-                    byte[] copy=(byte[])data.Clone();
-                    SentResponses.Add((peer,channel,copy));
-                    Responses.Enqueue((peer,channel,copy));
+                    byte[] copy = (byte[])data.Clone();
+                    SentResponses.Add((peer, channel, copy));
+                    Responses.Enqueue((peer, channel, copy));
+                };
+                UniversalActionRelay.AsyncHostSendOverrideForTest = (peer, _, channel, data) =>
+                {
+                    byte[] copy = (byte[])data.Clone();
+                    SentResponses.Add((peer, channel, copy));
+                    Responses.Enqueue((peer, channel, copy));
                 };
             }
             internal void Register()
@@ -527,42 +599,52 @@ namespace RimCoop.Commands
             }
             internal void Connected()
             {
-                var nonce = Guid.NewGuid();
-                RimCoopSession.IsHost = true;
-                RimCoopSession.IsClientAuthenticated = true;
-                RimCoopSession.ClientConnection = new ClientConnection { ActiveGeneration = Random.Shared.Next(1, 1000000) };
-                RimCoopSession.Peers.Clear();
-                RimCoopSession.Peers.Add(new AuthenticatedPeer { PeerId = 7, ClientNonce = nonce, AuthenticatedAtMs = 1 });
-                RatchetUntilConnected(nonce);
+                _testNonce = Guid.NewGuid();
+                _testGeneration = Random.Shared.Next(1, 1000000);
+                SetRole(RimCoopRole.Host);
+                SetHostEpoch(_testEpoch);
+                SetClientAuthenticated(true);
+                SetMirrorGame(true, true);
+                var fakeConn = (RimCoop.Net.StreamClientConnection)System.Runtime.CompilerServices.RuntimeHelpers
+                    .GetUninitializedObject(typeof(RimCoop.Net.StreamClientConnection));
+                typeof(RimCoop.Net.StreamClientConnection).GetField("_gate", AllFlags)!.SetValue(fakeConn, new object());
+                var linkType = typeof(RimCoop.Net.StreamClientConnection).GetNestedType("Link", AllFlags)!;
+                var fakeLink = Activator.CreateInstance(linkType, new object?[] { _testGeneration, null, new System.Collections.Concurrent.ConcurrentQueue<RimCoop.Net.IncomingPacket>() });
+                typeof(RimCoop.Net.StreamClientConnection).GetField("_active", AllFlags)!.SetValue(fakeConn, fakeLink);
+                typeof(RimCoopSession).GetProperty(nameof(RimCoopSession.ClientConnection), AllFlags)!.SetValue(null, fakeConn);
             }
-            private static void RatchetUntilConnected(Guid nonce)
+            internal IntentDispatchOutcome DeliverHostPackets()
             {
-                RimCoopSession.Authenticate(new WelcomePayload(1, RimCoopSession.ServerId, RimCoopSession.HostEpoch, 7, "test", 1, nonce));
-            }
-            private async Task RatchetUntilConnectedAsync(Guid nonce)
-            {
-                // Explicit no-await test helper is intentionally forbidden: authentication is an immediate main-thread event.
-                await Task.CompletedTask;
-                RatchetUntilConnected(nonce);
-            }
-            internal void DeliverHostPackets()
-            {
+                IntentDispatchOutcome last = default;
                 while (Packets.TryDequeue(out var packet))
                 {
                     if (packet.Channel == AsyncServiceWire.RequestChannel || packet.Channel == AsyncServiceWire.CancelChannel)
-                        UniversalIntentRouter.Shared.DispatchHost(7, new CustomModSyncPayload(RimCoopSession.HostEpoch, 0, packet.Channel, packet.Data));
+                    {
+                        SetRole(RimCoopRole.Host);
+                        last = UniversalIntentRouter.Shared.HandleHostPacket(7, RimCoop.Net.PacketType.CustomModSync,
+                            UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(RimCoopSession.HostEpoch, ++_testSeq, packet.Channel, packet.Data)));
+                    }
                 }
+                return last;
             }
-            internal void DispatchHost(string channel, byte[] data, long? epoch = null) =>
-                UniversalIntentRouter.Shared.DispatchHost(7, new CustomModSyncPayload(epoch ?? RimCoopSession.HostEpoch, 0, channel, data));
+            internal IntentDispatchOutcome DispatchHost(string channel, byte[] data, long? epoch = null)
+            {
+                SetRole(RimCoopRole.Host);
+                return UniversalIntentRouter.Shared.HandleHostPacket(7, RimCoop.Net.PacketType.CustomModSync,
+                    UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch ?? RimCoopSession.HostEpoch, ++_testSeq, channel, data)));
+            }
             internal void Pump(int times)
             {
                 for (int i = 0; i < times; i++)
                 {
                     DeliverHostPackets();
                     UniversalActionRelay.PumpAsyncExchange();
-                    while (Responses.TryDequeue(out var response)) UniversalIntentRouter.Shared.DispatchClient(
-                        new CustomModSyncPayload(RimCoopSession.HostEpoch, 0, response.Channel, response.Data));
+                    while (Responses.TryDequeue(out var response))
+                    {
+                        SetRole(RimCoopRole.Client);
+                        UniversalIntentRouter.Shared.HandleClientPacket(RimCoopSession.HostEpoch, RimCoop.Net.PacketType.CustomModSync,
+                            UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(RimCoopSession.HostEpoch, ++_testSeq, response.Channel, response.Data)));
+                    }
                 }
             }
             internal void Spin(Func<bool> condition)
@@ -582,9 +664,15 @@ namespace RimCoop.Commands
             public void Dispose()
             {
                 FakeServices.Complete(0);
-                RimCoopSession.Disconnect();
-                UniversalRelayTestTransport.ToHost = null;
-                UniversalRelayTestTransport.ToClient = null;
+                UniversalActionRelay.ResetAsyncExchange();
+                UniversalActionRelay.ScopedAsyncSessionForTest = null;
+                UniversalActionRelay.ScopedReceiptForTest = null;
+                UniversalActionRelay.ScopedClientSendForTest = null;
+                UniversalActionRelay.ScopedClientCancelForTest = null;
+                UniversalActionRelay.ScopedHostSendForTest = null;
+                UniversalActionRelay.AsyncHostSendOverrideForTest = null;
+                SetRole(RimCoopRole.Off);
+                typeof(RimCoopSession).GetProperty(nameof(RimCoopSession.ClientConnection), AllFlags)!.SetValue(null, null);
                 FakeServerPermission(true);
             }
         }

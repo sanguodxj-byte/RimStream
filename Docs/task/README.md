@@ -7,6 +7,8 @@
 - **架构设计**：[RimStream v2 架构文档](../01_Engine_Research_And_Architecture.md)
 - **标准 200-Mod 持久化排序档**：[mods_200_profile.xml](../profiles/mods_200_profile.xml)（原生排序 XML）｜[mods_200_order.txt](../profiles/mods_200_order.txt)（可读序号清单）｜[mods_200_manifest.json](../profiles/mods_200_manifest.json)
 - **里程碑总表**：[v2 主任务表](../task.md)
+- **Task 7 · 镜像一致性与联机质量**　[源码对应任务](../task.md#task7) · [首批修复顺序](task7.md#dispatch) · [认领入口](round3-allocation.md#task7-allocation) · [验收矩阵](task7.md#acceptance)
+- **Task 6 · 架构收敛与性能优化**：[十二项编码任务](../task.md#task6) · [子代理分派与验收](task6.md#dispatch) · [认领入口](round3-allocation.md#task6-allocation)
 - **Task 5 · 通用层架构与编码任务**：[八项开发任务与依赖](../task.md#task5) · [源码入口和验收矩阵](task5.md)
 - **Round 2 讨论与分配**：[Round 2 协同讨论与任务分配板](round2-allocation.md)（M1–M5、U1–U6 与二期通用层 P0–P2 已全部完成并留档）
 - **Round 3 工坊全量收口分配板（当前活跃开发板）**：[Round 3 协同开发分配板：创意工坊全量收口](round3-allocation.md)（零文件交集双泳道 `W3-A` = `ARCH-U19` + 工坊 `RimTalkCompatBridge` `RT-01..03`；`W3-B` = `ARCH-U20a/b` 派系快照与积分商店/空投终端桥）
@@ -23,4 +25,4 @@
 2. **禁止复用旧路线**：不再修改或扩展旧 `_Work/` 下的 B 路或逐物 `Entity` 白名单（`m1-route-a-bridge.md` 等历史文件仅作旧方案留档，不再作为 v2 接口依据）。
 3. **验证与实机红线**：编译、单测必须标注实际命令与退出结果；未经明确许可，不擅自启动双游戏实例、向 Steam Mods 目录部署或读取普通玩家存档。
 4. **测试员视觉一致性抽检规范**：执行实机联机测试时，须从流程中**随机抽取 5 个节点**对 Host 与 Client 进行双端截图并完成视觉一致性核对，**检查完成后立即清理截图文件**（详见项目根目录 [AGENTS.md](../../AGENTS.md)）。
-5. **启动前强制部署最新版**：每次启动实机联机测试前，必须先将最新工作区 `1.7\Assemblies\RimStream.dll` 覆盖部署至 Steam `Mods\RimStream\1.7\Assemblies\RimStream.dll` 并核对两端 SHA-256 一致，严禁沿用旧版 DLL 开跑。
+5. **启动前强制部署最新版**。按 [AGENTS.md](../../AGENTS.md) 第 2～4 节执行。使用 `rimdeploy` 与项目 `rimdeploy.json` 核实计划并授权部署，校验工作区与正式 `Mods/RimCoop/1.7/Assemblies/RimCoop.dll` 的 SHA-256 及完整文件集合。禁止保留部署备份。

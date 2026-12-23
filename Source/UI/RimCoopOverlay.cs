@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Sockets;
 using RimCoop.Core;
 using RimCoop.Mirror;
@@ -10,7 +11,36 @@ namespace RimCoop.UI;
 
 public static class RimCoopOverlay
 {
+    private const long StatusCacheIntervalMs = 300;
     private static bool _collapsed;
+    private static long _lastTitleRefreshMs;
+    private static int _cachedTitleMode = -1;
+    private static int _cachedTitlePeerCount = -1;
+    private static bool _cachedTitleConnected;
+    private static readonly GUIContent _cachedTitleContent = new();
+
+    private static long _lastHostLinesRefreshMs;
+    private static int _cachedHostPort = -1;
+    private static int _cachedHostAuthPeers = -1;
+    private static int _cachedHostSendTenths = -1;
+    private static int _cachedHostRecvTenths = -1;
+    private static readonly GUIContent _cachedHostLine1Content = new();
+    private static readonly GUIContent _cachedHostLine2Content = new();
+
+    private static long _lastClientLinesRefreshMs;
+    private static int _cachedClientStateKey = -1;
+    private static int _cachedClientSnapshotPct = -1;
+    private static long _cachedClientRttMs = -1;
+    private static int _cachedClientRecvTenths = -1;
+    private static int _cachedClientSendTenths = -1;
+    private static string _cachedClientEndpoint = string.Empty;
+    private static readonly GUIContent _cachedClientLine1Content = new();
+    private static readonly GUIContent _cachedClientLine2Content = new();
+
+    private static int _cachedIdlePort = -1;
+    private static string _cachedIdleHost = string.Empty;
+    private static readonly GUIContent _cachedIdleLine1Content = new();
+    private static readonly GUIContent _cachedIdleLine2Content = new();
 
     public static void OnGUI()
     {
@@ -30,8 +60,9 @@ public static class RimCoopOverlay
         Text.Font = GameFont.Tiny;
         Text.Anchor = TextAnchor.MiddleLeft;
 
+        long nowMs = Environment.TickCount64;
         var headerRect = new Rect(rect.x + 8f, rect.y + 4f, rect.width - 42f, 20f);
-        Widgets.Label(headerRect, BuildTitle());
+        GUI.Label(headerRect, GetCachedTitleContent(nowMs), Text.CurFontStyle);
 
         var toggleRect = new Rect(rect.xMax - 28f, rect.y + 4f, 22f, 20f);
         if (Widgets.ButtonText(toggleRect, _collapsed ? "+" : "-"))
@@ -53,8 +84,29 @@ public static class RimCoopOverlay
         if (RimCoopSession.IsHost && RimCoopSession.HostServer is { } server)
         {
             var s = server.Stats;
-            DrawLine(x, ref y, w, "RimCoop_HostingLine".Translate(server.Port, RimCoopSession.AuthenticatedPeerCount));
-            DrawLine(x, ref y, w, "RimCoop_TrafficHost".Translate(s.SendKBps.ToString("F1"), s.RecvKBps.ToString("F1")));
+            int port = server.Port;
+            int authPeers = RimCoopSession.AuthenticatedPeerCount;
+            int sendTenths = (int)MathF.Round((float)(s.SendKBps * 10.0));
+            int recvTenths = (int)MathF.Round((float)(s.RecvKBps * 10.0));
+            if (port != _cachedHostPort || authPeers != _cachedHostAuthPeers)
+            {
+                _cachedHostPort = port;
+                _cachedHostAuthPeers = authPeers;
+                _cachedHostLine1Content.text = "RimCoop_HostingLine".Translate(port, authPeers);
+            }
+            if (_lastHostLinesRefreshMs == 0 ||
+                (nowMs - _lastHostLinesRefreshMs >= StatusCacheIntervalMs &&
+                 (sendTenths != _cachedHostSendTenths || recvTenths != _cachedHostRecvTenths)))
+            {
+                _lastHostLinesRefreshMs = nowMs;
+                _cachedHostSendTenths = sendTenths;
+                _cachedHostRecvTenths = recvTenths;
+                _cachedHostLine2Content.text = "RimCoop_TrafficHost".Translate(
+                    s.SendKBps.ToString("F1", CultureInfo.InvariantCulture),
+                    s.RecvKBps.ToString("F1", CultureInfo.InvariantCulture));
+            }
+            DrawLine(x, ref y, w, _cachedHostLine1Content);
+            DrawLine(x, ref y, w, _cachedHostLine2Content);
             if (hasPending)
             {
                 if (Current.ProgramState == ProgramState.Playing)
@@ -76,13 +128,54 @@ public static class RimCoopOverlay
         else if (RimCoopSession.IsMirrorClient && RimCoopSession.ClientConnection is { } client)
         {
             var s = client.Stats;
-            DrawLine(x, ref y, w, BuildClientStatusText());
-            DrawLine(x, ref y, w, "RimCoop_TrafficClient".Translate(s.RecvKBps.ToString("F1"), s.SendKBps.ToString("F1")));
+            int recvTenths = (int)MathF.Round((float)(s.RecvKBps * 10.0));
+            int sendTenths = (int)MathF.Round((float)(s.SendKBps * 10.0));
+            long rttMs = RimCoopSession.ClientRttMs;
+            int stateKey = ComputeClientStatusKey(out int snapshotPct, out string endpoint);
+            bool statusChanged = stateKey != _cachedClientStateKey ||
+                snapshotPct != _cachedClientSnapshotPct ||
+                !string.Equals(endpoint, _cachedClientEndpoint, StringComparison.Ordinal);
+            bool intervalElapsed = _lastClientLinesRefreshMs == 0 ||
+                nowMs - _lastClientLinesRefreshMs >= StatusCacheIntervalMs;
+            if (statusChanged || (intervalElapsed && rttMs != _cachedClientRttMs))
+            {
+                _cachedClientStateKey = stateKey;
+                _cachedClientSnapshotPct = snapshotPct;
+                _cachedClientEndpoint = endpoint;
+                _cachedClientRttMs = rttMs;
+                _cachedClientLine1Content.text = BuildClientStatusText();
+            }
+            if (intervalElapsed && (recvTenths != _cachedClientRecvTenths || sendTenths != _cachedClientSendTenths || _lastClientLinesRefreshMs == 0))
+            {
+                _cachedClientRecvTenths = recvTenths;
+                _cachedClientSendTenths = sendTenths;
+                _cachedClientLine2Content.text = "RimCoop_TrafficClient".Translate(
+                    s.RecvKBps.ToString("F1", CultureInfo.InvariantCulture),
+                    s.SendKBps.ToString("F1", CultureInfo.InvariantCulture));
+            }
+            if (intervalElapsed)
+                _lastClientLinesRefreshMs = nowMs;
+            DrawLine(x, ref y, w, _cachedClientLine1Content);
+            DrawLine(x, ref y, w, _cachedClientLine2Content);
         }
         else
         {
-            DrawLine(x, ref y, w, "RimCoop_ReadyLine".Translate(RimCoopMod.Settings.Port));
-            DrawLine(x, ref y, w, "RimCoop_TargetLine".Translate(RimCoopMod.Settings.HostAddress, RimCoopMod.Settings.Port));
+            int port = RimCoopMod.Settings.Port;
+            string host = RimCoopMod.Settings.HostAddress ?? string.Empty;
+            if (port != _cachedIdlePort)
+            {
+                _cachedIdlePort = port;
+                _cachedIdleLine1Content.text = "RimCoop_ReadyLine".Translate(port);
+                _cachedIdleLine2Content.text = "RimCoop_TargetLine".Translate(host, port);
+                _cachedIdleHost = host;
+            }
+            else if (!string.Equals(host, _cachedIdleHost, StringComparison.Ordinal))
+            {
+                _cachedIdleHost = host;
+                _cachedIdleLine2Content.text = "RimCoop_TargetLine".Translate(host, port);
+            }
+            DrawLine(x, ref y, w, _cachedIdleLine1Content);
+            DrawLine(x, ref y, w, _cachedIdleLine2Content);
         }
 
         y = rect.yMax - 30f;
@@ -105,7 +198,7 @@ public static class RimCoopOverlay
         {
             try
             {
-                RimCoopSession.StartClient(RimCoopMod.Settings.HostAddress, RimCoopMod.Settings.Port);
+                RimCoopSession.StartClient(RimCoopMod.Settings.HostAddress ?? string.Empty, RimCoopMod.Settings.Port);
             }
             catch (Exception ex)
             {
@@ -121,6 +214,51 @@ public static class RimCoopOverlay
 
         Text.Font = GameFont.Small;
         Text.Anchor = TextAnchor.UpperLeft;
+    }
+
+    private static GUIContent GetCachedTitleContent(long nowMs)
+    {
+        int mode = RimCoopSession.IsHost ? 1 : (RimCoopSession.IsMirrorClient ? 2 : 0);
+        int peerCount = mode == 1 ? RimCoopSession.HostPeerCount : 0;
+        bool connected = mode == 2 && RimCoopSession.IsClientConnected;
+        if (mode != _cachedTitleMode ||
+            (mode == 1 && peerCount != _cachedTitlePeerCount && nowMs - _lastTitleRefreshMs >= StatusCacheIntervalMs) ||
+            (mode == 2 && connected != _cachedTitleConnected) ||
+            _lastTitleRefreshMs == 0)
+        {
+            _lastTitleRefreshMs = nowMs;
+            _cachedTitleMode = mode;
+            _cachedTitlePeerCount = peerCount;
+            _cachedTitleConnected = connected;
+            _cachedTitleContent.text = BuildTitle();
+        }
+        return _cachedTitleContent;
+    }
+
+    private static int ComputeClientStatusKey(out int snapshotPct, out string endpoint)
+    {
+        snapshotPct = 0;
+        endpoint = string.Empty;
+        if (MirrorWorldBootstrap.IsMirrorWorldLoading)
+            return 1;
+        if (MirrorWorldBootstrap.IsReceivingSnapshot)
+        {
+            snapshotPct = Mathf.Clamp(Mathf.RoundToInt(MirrorWorldBootstrap.SnapshotProgress01 * 100f), 0, 100);
+            return 2;
+        }
+        if (RimCoopSession.ClientHandshakePhase == ClientHandshakePhase.Rejected &&
+            RimCoopSession.LastReject is { } rej)
+            return 100 + (int)rej.Reason;
+        if (RimCoopSession.IsClientAuthenticated)
+            return MirrorWorldBootstrap.IsMirrorWorldReady ? 3 : 4;
+        if (RimCoopSession.ClientHandshakePhase == ClientHandshakePhase.WaitingWelcome)
+            return 5;
+        if (RimCoopSession.ClientHandshakePhase == ClientHandshakePhase.Connecting)
+        {
+            endpoint = RimCoopSession.ClientTargetEndpoint ?? string.Empty;
+            return 6;
+        }
+        return 0;
     }
 
     private static string BuildTitle()
@@ -157,8 +295,8 @@ public static class RimCoopOverlay
         if (RimCoopSession.IsClientAuthenticated)
         {
             return MirrorWorldBootstrap.IsMirrorWorldReady
-                ? "RimCoop_StatusInWorld".Translate(RimCoopSession.ClientRttMs.ToString())
-                : "RimCoop_StatusWaitingWorld".Translate(RimCoopSession.ClientRttMs.ToString());
+                ? "RimCoop_StatusInWorld".Translate(RimCoopSession.ClientRttMs.ToString(CultureInfo.InvariantCulture))
+                : "RimCoop_StatusWaitingWorld".Translate(RimCoopSession.ClientRttMs.ToString(CultureInfo.InvariantCulture));
         }
 
         if (RimCoopSession.ClientHandshakePhase == ClientHandshakePhase.WaitingWelcome)
@@ -209,6 +347,12 @@ public static class RimCoopOverlay
     private static void DrawLine(float x, ref float y, float w, string text)
     {
         Widgets.Label(new Rect(x, y, w, 18f), text);
+        y += 18f;
+    }
+
+    private static void DrawLine(float x, ref float y, float w, GUIContent content)
+    {
+        GUI.Label(new Rect(x, y, w, 18f), content, Text.CurFontStyle);
         y += 18f;
     }
 }

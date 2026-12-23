@@ -3577,8 +3577,9 @@ RunTest("Perf02_SubstateCommitAfterSend_DoesNotPoisonHashOnSendFailure", () =>
 
         // Now attach a live peer queue and retry at the same timestamp (no false cooldown block).
         var livePeer = (RimCoop.Net.StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(RimCoop.Net.StreamPeer));
-        var q = new System.Collections.Concurrent.BlockingCollection<byte[]>(32);
-        typeof(RimCoop.Net.StreamPeer).GetField("_sendQueue", All)!.SetValue(livePeer, q);
+        var q = new Queue<RimCoop.Net.StreamPeer.QueuedFrame>();
+        typeof(RimCoop.Net.StreamPeer).GetField("_highPriorityQueue", All)!.SetValue(livePeer, q);
+        typeof(RimCoop.Net.StreamPeer).GetField("_normalQueue", All)!.SetValue(livePeer, q);
         typeof(RimCoop.Net.StreamPeer).GetField("_sendGate", All)!.SetValue(livePeer, new object());
         typeof(RimCoop.Net.StreamPeer).GetField("_codec", All)!.SetValue(livePeer, new RimCoop.Net.StatefulFrameCodec());
         typeof(RimCoop.Net.StreamPeer).GetField("_stats", All)!.SetValue(livePeer, new RimCoop.Net.NetStats());
@@ -3763,12 +3764,13 @@ RunTest("Perf08_FlushPawnPoses_SlowPeerRecoversFinalStationaryPose", () =>
         typeof(RimCoop.Net.StreamHostServer).GetField("_peers", All)!.SetValue(server, peers);
         var handshake = new HostHandshakeCoordinator(Guid.NewGuid(), 408L, new ModManifest("1.7", new[] { new ModEntry("test", "test", new string('1', 64)) }));
         var authDict = (Dictionary<int, AuthenticatedPeer>)typeof(HostHandshakeCoordinator).GetField("_authenticated", All)!.GetValue(handshake)!;
-        var queues = new List<System.Collections.Concurrent.BlockingCollection<byte[]>>();
+        var queues = new List<Queue<RimCoop.Net.StreamPeer.QueuedFrame>>();
         for (int id = 1; id <= 2; id++)
         {
             var sp = (RimCoop.Net.StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(RimCoop.Net.StreamPeer));
-            var q = new System.Collections.Concurrent.BlockingCollection<byte[]>(128);
-            typeof(RimCoop.Net.StreamPeer).GetField("_sendQueue", All)!.SetValue(sp, q);
+            var q = new Queue<RimCoop.Net.StreamPeer.QueuedFrame>();
+            typeof(RimCoop.Net.StreamPeer).GetField("_highPriorityQueue", All)!.SetValue(sp, q);
+            typeof(RimCoop.Net.StreamPeer).GetField("_normalQueue", All)!.SetValue(sp, q);
             typeof(RimCoop.Net.StreamPeer).GetField("_sendGate", All)!.SetValue(sp, new object());
             typeof(RimCoop.Net.StreamPeer).GetField("_codec", All)!.SetValue(sp, new RimCoop.Net.StatefulFrameCodec());
             typeof(RimCoop.Net.StreamPeer).GetField("_stats", All)!.SetValue(sp, new RimCoop.Net.NetStats());
@@ -3797,10 +3799,10 @@ RunTest("Perf08_FlushPawnPoses_SlowPeerRecoversFinalStationaryPose", () =>
         // Initial pose delivered to both peers.
         flushPoses.Invoke(pub, new object[] { peerList, 408L });
         Assert(queues[0].Count == 1 && queues[1].Count == 1, "PERF-08: Both peers must receive initial pose");
-        foreach (var q in queues) while (q.TryTake(out _)) { }
+        foreach (var q in queues) while (q.TryDequeue(out _)) { }
 
         // Saturate peer 2's low-priority queue (cap 32) and move pawn to final resting spot.
-        for (int i = 0; i < 32; i++) queues[1].Add(Array.Empty<byte>());
+        for (int i = 0; i < 32; i++) queues[1].Enqueue(new RimCoop.Net.StreamPeer.QueuedFrame(RimCoop.Net.PacketType.Ping, Array.Empty<byte>(), 0, 0, true));
         pawn.PosX = 11f;
         typeof(Thing).GetField("positionInt", All)!.SetValue(pawn, new IntVec3(11, 0, 10));
         flushPoses.Invoke(pub, new object[] { peerList, 408L });
@@ -3808,13 +3810,13 @@ RunTest("Perf08_FlushPawnPoses_SlowPeerRecoversFinalStationaryPose", () =>
             "PERF-08: Peer 1 must receive final pose while congested peer 2 drops it");
 
         // Drain queues and flush while pawn stays stationary.
-        foreach (var q in queues) while (q.TryTake(out _)) { }
+        foreach (var q in queues) while (q.TryDequeue(out _)) { }
         flushPoses.Invoke(pub, new object[] { peerList, 408L });
         Assert(queues[0].Count == 0 && queues[1].Count == 1,
             $"PERF-08: Congested peer 2 must receive catch-up pose once queue drains (peer1={queues[0].Count}, peer2={queues[1].Count})");
 
         // Subsequent stationary flushes must emit nothing to either peer.
-        foreach (var q in queues) while (q.TryTake(out _)) { }
+        foreach (var q in queues) while (q.TryDequeue(out _)) { }
         flushPoses.Invoke(pub, new object[] { peerList, 408L });
         Assert(queues[0].Count == 0 && queues[1].Count == 0, "PERF-08: No duplicate catch-up poses after recovery");
     }
@@ -3853,9 +3855,16 @@ RunTest("Perf09_ClientSyncApplier_DefersSuppressedRefreshAndAppliesOnExpiry", ()
         var applier = new ClientSyncApplier();
         applier.SuppressInspectRefresh(40901, 350);
 
+        DefDatabase<ThingDef>.Add(thing.def);
+        thing.stackCount = 22;
+        Assert(ThingScribeSerializer.TrySerializeThing(thing, out string xml1), "PERF-09: Failed to serialize msg1");
+        thing.stackCount = 37;
+        Assert(ThingScribeSerializer.TrySerializeThing(thing, out string xml2), "PERF-09: Failed to serialize msg2");
+        thing.stackCount = 10;
+
         var applyRefresh = typeof(ClientSyncApplier).GetMethod("ApplyThingRefresh", All)!;
-        var msg1 = new ThingScribeMessage(409L, 409, 40901, 5, 5, 0, "<thing><stackCount>22</stackCount></thing>");
-        var msg2 = new ThingScribeMessage(409L, 409, 40901, 5, 5, 0, "<thing><stackCount>37</stackCount></thing>");
+        var msg1 = new ThingScribeMessage(409L, 409, 40901, 5, 5, 0, xml1);
+        var msg2 = new ThingScribeMessage(409L, 409, 40901, 5, 5, 0, xml2);
         applyRefresh.Invoke(applier, new object[] { msg1 });
         applyRefresh.Invoke(applier, new object[] { msg2 });
 
@@ -3909,12 +3918,13 @@ RunTest("Perf04_Perf12_DirtyScanXmlReuse_AndInspectSerializeCache", () =>
         typeof(StreamHostServer).GetField("_peers", All)!.SetValue(server, peers);
         var handshake = new HostHandshakeCoordinator(Guid.NewGuid(), 412L, new ModManifest("1.7", new[] { new ModEntry("test", "test", new string('1', 64)) }));
         var authDict = (Dictionary<int, AuthenticatedPeer>)typeof(HostHandshakeCoordinator).GetField("_authenticated", All)!.GetValue(handshake)!;
-        var queues = new List<System.Collections.Concurrent.BlockingCollection<byte[]>>();
+        var queues = new List<Queue<StreamPeer.QueuedFrame>>();
         for (int id = 1; id <= 2; id++)
         {
             var sp = (StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(StreamPeer));
-            var q = new System.Collections.Concurrent.BlockingCollection<byte[]>(128);
-            typeof(StreamPeer).GetField("_sendQueue", All)!.SetValue(sp, q);
+            var q = new Queue<StreamPeer.QueuedFrame>();
+            typeof(StreamPeer).GetField("_highPriorityQueue", All)!.SetValue(sp, q);
+            typeof(StreamPeer).GetField("_normalQueue", All)!.SetValue(sp, q);
             typeof(StreamPeer).GetField("_sendGate", All)!.SetValue(sp, new object());
             typeof(StreamPeer).GetField("_codec", All)!.SetValue(sp, new StatefulFrameCodec());
             typeof(StreamPeer).GetField("_stats", All)!.SetValue(sp, new NetStats());
@@ -3951,7 +3961,7 @@ RunTest("Perf04_Perf12_DirtyScanXmlReuse_AndInspectSerializeCache", () =>
             $"PERF-12: Expected <=2 saves and >=46 cache hits for 48 simultaneous inspect requests, got saves={item.SaveCalls}, hits={pub.InspectSerializeCacheHits}");
 
         // PERF-04: Dirty scan baseline + 1 mutation -> dirty scan saves once, FlushThingRefreshes reuses XML (0 extra saves)!
-        foreach (var q in queues) while (q.TryTake(out _)) { }
+        foreach (var q in queues) while (q.TryDequeue(out _)) { }
         var scanMethod = typeof(HostSyncPublisher).GetMethod("ScanModThingsForDirtyState", All)!;
         var flushRefreshMethod = typeof(HostSyncPublisher).GetMethod("FlushThingRefreshes", All)!;
         scanMethod.Invoke(pub, new object[] { 1000L }); // establish baseline hash
@@ -4027,8 +4037,9 @@ RunTest("Perf11_RequestImmediateFlush_SharesSingleFrameBudgetAndPoseThrottle", (
         var handshake = new HostHandshakeCoordinator(Guid.NewGuid(), 411L, new ModManifest("1.7", new[] { new ModEntry("test", "test", new string('1', 64)) }));
         var authDict = (Dictionary<int, AuthenticatedPeer>)typeof(HostHandshakeCoordinator).GetField("_authenticated", All)!.GetValue(handshake)!;
         var sp = (StreamPeer)RuntimeHelpers.GetUninitializedObject(typeof(StreamPeer));
-        var q = new System.Collections.Concurrent.BlockingCollection<byte[]>(256);
-        typeof(StreamPeer).GetField("_sendQueue", All)!.SetValue(sp, q);
+        var q = new Queue<StreamPeer.QueuedFrame>();
+        typeof(StreamPeer).GetField("_highPriorityQueue", All)!.SetValue(sp, q);
+        typeof(StreamPeer).GetField("_normalQueue", All)!.SetValue(sp, q);
         typeof(StreamPeer).GetField("_sendGate", All)!.SetValue(sp, new object());
         typeof(StreamPeer).GetField("_codec", All)!.SetValue(sp, new StatefulFrameCodec());
         typeof(StreamPeer).GetField("_stats", All)!.SetValue(sp, new NetStats());
@@ -4065,7 +4076,7 @@ RunTest("Perf11_RequestImmediateFlush_SharesSingleFrameBudgetAndPoseThrottle", (
             pawn.PosX = 10f + i * 0.01f;
             pub.RequestImmediateFlushAt(5000);
         }
-        Assert(pub.PosesBatchesSent == 1 && q.Count(frame => frame[4] == (byte)PacketType.PawnPoseBatch) == 1,
+        Assert(pub.PosesBatchesSent == 1 && q.Count(frame => frame.Type == PacketType.PawnPoseBatch) == 1,
             $"PERF-11: exactly one pose publication in the frame (poses={pub.PosesBatchesSent}, all frames={q.Count})");
         Assert(pub.DirtyScanEvaluated > 0 && pub.DirtyScanEvaluated <= HostSyncPublisher.DirtyScanMaxEntitiesPerFrame,
             $"PERF-11: 32 back-to-back RequestImmediateFlush calls must share 12-entity frame budget, got {pub.DirtyScanEvaluated}");
@@ -5276,6 +5287,7 @@ RunTest("Mirror_Round1FixesAndReflectionAudit", MirrorReferenceChecks.Round1Fixe
 RunTest("Mirror_Round2Fixes", MirrorReferenceChecks.Round2Fixes);
 RunTest("Mirror_Round3Fixes", MirrorReferenceChecks.Round3Fixes);
 RunTest("Mirror_Round4Fixes", MirrorReferenceChecks.Round4Fixes);
+RunTest("Mirror_T6_01_SinglePassCrossRefSanitization", MirrorReferenceChecks.T6_01_SinglePassCrossRefSanitization);
 RunTest("Mirror_FactionGenerationRequiresAuthorityDuringAndAfterLoad", FactionIsolationChecks.Run);
 RunTest("Mirror_FilthSurvivesLaterChunkSpawn", () =>
 {
@@ -5337,6 +5349,18 @@ Edge01To16Checks.Run(RunTest);
 Task4CompatibilityChecks.Run(RunTest);
 Task3ExperienceChecks.Run(RunTest);
 ComponentEffectChecks.Run(RunTest);
+MultiProviderChecks.Run(RunTest);
+WindowSettlementChecks.Run(RunTest);
+RimCoop.UniversalTests.DynamicDefinitionProviderChecks.Run(RunTest);
+SustainedSoundChecks.Run(RunTest);
+HostMutationPlanChecks.Run(RunTest);
+ContainerTransferChecks.Run(RunTest);
+RimCoop.Tests.ModInputBindingChecks.Run(RunTest);
+RuntimeScopeChecks.Run(RunTest);
+AsyncServiceOwnershipChecks.Run(RunTest);
+T7_07Checks.Run(RunTest);
+Round4RepairAndKeepCompsChecks.Run(RunTest);
+Task7MultiClientFaultChecks.Run(RunTest);
 Console.WriteLine($"UniversalChecks summary: {passed} passed, {failed} failed.");
 Environment.Exit(failed > 0 ? 1 : 0);
 

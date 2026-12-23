@@ -651,6 +651,143 @@ public static class MirrorPartialStateGuard
         return true;
     }
 
+    /// <summary>
+    /// T6-08b strict validation for restricted pure-config edits.
+    /// Prohibits DTD/arbitrary XML class substitution, rejects unknown top-level fields,
+    /// and prevents asymmetric peers from dropping invisible host entries.
+    /// </summary>
+    public static bool ValidateRestrictedConfigXml(
+        int sourcePeerId,
+        in ColonyStateActionPayload act,
+        IExposable? target,
+        string? liveXml,
+        IReadOnlySet<string> allowedTopLevelTags,
+        out string rejectReason)
+    {
+        rejectReason = string.Empty;
+        if (target == null)
+        {
+            rejectReason = "TargetNotFound";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(act.XmlPayload))
+        {
+            rejectReason = "EmptyPayload";
+            return false;
+        }
+        if (System.Text.Encoding.UTF8.GetByteCount(act.XmlPayload) > ColonyStateProtocol.MaxXmlBytes)
+        {
+            rejectReason = "PayloadTooLarge";
+            return false;
+        }
+
+        XmlDocument doc;
+        try
+        {
+            doc = new XmlDocument { PreserveWhitespace = false, XmlResolver = null };
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
+            using var sr = new StringReader(act.XmlPayload.TrimStart('\uFEFF'));
+            using var xr = XmlReader.Create(sr, settings);
+            doc.Load(xr);
+        }
+        catch
+        {
+            rejectReason = "MalformedOrUnsafeXml";
+            return false;
+        }
+
+        var root = doc.DocumentElement;
+        if (root == null)
+        {
+            rejectReason = "MissingRootElement";
+            return false;
+        }
+
+        string? rootClass = root.Attributes?["Class"]?.Value?.Trim();
+        if (!string.IsNullOrEmpty(rootClass))
+        {
+            var targetType = target.GetType();
+            if (!string.Equals(rootClass, targetType.FullName, StringComparison.Ordinal) &&
+                !string.Equals(rootClass, targetType.Name, StringComparison.Ordinal))
+            {
+                rejectReason = "RootClassMismatch";
+                return false;
+            }
+        }
+
+        // Collect live top-level tags so RimWorld version-specific fields already present on the live object are allowed,
+        // while any arbitrary injected/unknown field is strictly rejected.
+        HashSet<string>? liveTags = null;
+        if (!string.IsNullOrWhiteSpace(liveXml))
+        {
+            try
+            {
+                var liveDoc = new XmlDocument { PreserveWhitespace = false, XmlResolver = null };
+                liveDoc.LoadXml(liveXml.TrimStart('\uFEFF'));
+                if (liveDoc.DocumentElement != null)
+                {
+                    foreach (XmlNode n in liveDoc.DocumentElement.ChildNodes)
+                    {
+                        if (n is XmlElement le)
+                        {
+                            liveTags ??= new HashSet<string>(StringComparer.Ordinal);
+                            liveTags.Add(le.Name);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore live XML parse error; fall back to schema allowlist.
+            }
+        }
+
+        foreach (XmlNode child in root.ChildNodes)
+        {
+            if (child is not XmlElement el) continue;
+            if (!allowedTopLevelTags.Contains(el.Name) && (liveTags == null || !liveTags.Contains(el.Name)))
+            {
+                rejectReason = $"UnknownField:{el.Name}";
+                return false;
+            }
+        }
+
+        if (sourcePeerId > 0 && !string.IsNullOrEmpty(liveXml) &&
+            MirrorCompatibilityRegistry.IsHostPeerAsymmetric(sourcePeerId))
+        {
+            var liveProtectedTokens = CollectPeerIncompatibleTokensInXml(sourcePeerId, liveXml);
+            if (liveProtectedTokens.Count > 0)
+            {
+                var incomingTokens = CollectAllElementTokensInXml(act.XmlPayload);
+                foreach (string req in liveProtectedTokens)
+                {
+                    if (!incomingTokens.Contains(req))
+                    {
+                        rejectReason = $"InvisibleEntryDropped:{req}";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static void SendUnicastConfigCorrection(
+        int peerId,
+        in ColonyStateActionPayload originalAct,
+        string? authoritativeXml)
+    {
+        if (peerId <= 0 || RimCoopSession.HostEpoch <= 0 || string.IsNullOrEmpty(authoritativeXml))
+            return;
+        var correction = originalAct with { Sequence = 0, XmlPayload = authoritativeXml };
+        RimCoopSession.TrySendToPeer(peerId, PacketType.ColonyStateAction, ColonyStateProtocol.EncodeColonyStateAction(correction));
+    }
+
     internal static bool XmlOverwriteDropsPeerIncompatibleNodes(int peerId, string liveXml, string diffOrFullXml)
     {
         if (string.IsNullOrWhiteSpace(liveXml) || string.IsNullOrWhiteSpace(diffOrFullXml))

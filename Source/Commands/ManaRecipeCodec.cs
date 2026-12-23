@@ -9,7 +9,11 @@ namespace RimCoop.Commands;
 // abilities are resolved by the host, never deserialized from a client graph.
 internal sealed class ManaRecipeCodec
 {
+    private const BindingFlags AllStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static MethodInfo Static(Type type, string name, params Type[] args) =>
+        type.GetMethod(name, AllStatic, null, args, null) ?? throw new MissingMethodException(type.FullName, name);
+
     private readonly Type recipe, link;
     private readonly FieldInfo tier, speed, words, links, affinity, form, look, focus, n, rider, style, values;
     private readonly MethodInfo own, allowed, looks, styles, dial;
@@ -31,11 +35,11 @@ internal sealed class ManaRecipeCodec
         n = Field(link, "n");
         rider = Field(link, "rider");
         style = Field(link, "style");
-        own = ManaInteractionBridge.Static(api, "Own", typeof(Pawn));
-        allowed = ManaInteractionBridge.Static(api, "FormAllowed", form.FieldType, typeof(int), typeof(int));
-        looks = ManaInteractionBridge.Static(api, "LooksOf", typeof(string), form.FieldType);
-        styles = ManaInteractionBridge.Static(api, "StyleCount", link, typeof(int));
-        dial = ManaInteractionBridge.Static(api, "DialOf", link, typeof(int));
+        own = Static(api, "Own", typeof(Pawn));
+        allowed = Static(api, "FormAllowed", form.FieldType, typeof(int), typeof(int));
+        looks = Static(api, "LooksOf", typeof(string), form.FieldType);
+        styles = Static(api, "StyleCount", link, typeof(int));
+        dial = Static(api, "DialOf", link, typeof(int));
         values = Field(dial.ReturnType, "values");
     }
 

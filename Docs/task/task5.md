@@ -97,10 +97,10 @@
 
 **依赖**　复用现有事务协调器，和 02c 联调。当前资源锁已经存在，缺少业务级报价、版本复核、变更范围与结果核对的统一契约。
 
-- [ ] **03a 建立主机计划。** 新增 `Commands/HostMutationPlan.cs`。由本地提供者根据意图解析真实对象，生成输入堆栈、数量、目标、预期修订、共享与独占资源、结果断言和需刷新的对象集合。报价只读，客机不得指定最终奖励、费用或任意 XML。
-- [ ] **03b 提交。** 扩展 `HostTransactions.Register` 与 `InteractionLedger.Execute`。资源一起取得后重查所有权、距离、库存、价格、可放置性和能力，任一不符时保持零写入。原生提交仅调用一次。只有显式可逆且尚未对外提交的步骤可补偿。部分成功或异常转入核对，禁止无条件再扣一次。
-- [ ] **03c 结果对账。** 合并刷新源堆栈、目标物、持有者和关联组件，先下发动态定义，再刷新引用者。用 [TargetedIntegrityRepairer](../../Source/Sync/TargetedIntegrityRepairer.cs) 处理缺失或不一致对象，保留现有重试上限与快照回退。拒绝时返回可理解的原因，不覆盖无关本地草稿。结果缓存按会话限量并过期清理。
-- [ ] **03d 回归。** 新增 `Tests/Universal/HostMutationPlanChecks.cs`。合成两种独立业务，覆盖同一堆栈竞争、跨堆消耗、价格改变、已销毁目标、提交后异常、丢回执、旧序号、重复确认及回执先到。断言未触及旁观对象、资源守恒、事件只触发一次。
+- [x] **03a 建立主机计划。** 新增 `Commands/HostMutationPlan.cs`。由本地提供者根据意图解析真实对象，生成输入堆栈、数量、目标、预期修订、共享与独占资源、结果断言和需刷新的对象集合。报价只读，客机不得指定最终奖励、费用或任意 XML。
+- [x] **03b 提交。** 扩展 `HostTransactions.Register` 与 `InteractionLedger.Execute`。资源一起取得后重查所有权、距离、库存、价格、可放置性和能力，任一不符时保持零写入。原生提交仅调用一次。只有显式可逆且尚未对外提交的步骤可补偿。部分成功或异常转入核对，禁止无条件再扣一次。
+- [x] **03c 结果对账。** 合并刷新源堆栈、目标物、持有者和关联组件，先下发动态定义，再刷新引用者。用 [TargetedIntegrityRepairer](../../Source/Sync/TargetedIntegrityRepairer.cs) 处理缺失或不一致对象，保留现有重试上限与快照回退。拒绝时返回可理解的原因，不覆盖无关本地草稿。结果缓存按会话限量并过期清理。
+- [x] **03d 回归。** 新增 `Tests/Universal/HostMutationPlanChecks.cs`。合成两种独立业务，覆盖同一堆栈竞争、跨堆消耗、价格改变、已销毁目标、提交后异常、丢回执、旧序号、重复确认及回执先到。断言未触及旁观对象、资源守恒、事件只触发一次。
 
 **双端验收**　ISEKAI RPG LEVELING 的 `RepairItem → ConsumeFromMap` 同时核对精华数量和耐久。Alpha Genes 的 `Dialog_ChooseAndRemoveGene` 同时核对基因与工具。用已有魔法奥德赛付款和锻造作为防回归样本。
 
@@ -109,10 +109,10 @@
 
 **依赖**　01、02、03。复用 [ContainerOrder.Begin](../../Source/Commands/ContainerOrderWindow.cs)、[UniversalTransferableRelay](../../Source/Commands/UniversalTransferableRelay.cs) 与 [ComponentReferences](../../Source/Sync/ComponentReferences.cs)。
 
-- [ ] **04a 描述端点。** 新增 `Commands/ContainerTransferPlan.cs`。端点包括世界或地图、根持有者、组件稳定键和嵌套路径。成员用 Thing ID、预期归属、数量与修订标识，目的地可为另一容器或合法地图位置。区分全量移交、部分拆堆、放置和遣散。
-- [ ] **04b 统一入口。** 直接选点、右键、窗口行按钮和拖放映射到同一计划。已由装载清单处理的动作只走一次。成员独占，父容器只有在不改共享容量和计数时才可共享。最后一个席位、同一槽位或共享容量必须参与冲突判定。
-- [ ] **04c 跨图与延迟。** 从移出到落地使用同一主机标识，跟踪中转持有者。目标不可达时不先移出。中途换图、持有者转交或地图销毁时核对真实归属，再决定恢复或修复。不可见成员不允许由裁剪后的客机清单清空。
-- [ ] **04d 回归。** 新增 `Tests/Universal/ContainerTransferChecks.cs`。验证双端抢同一人、同容器不同成员、争抢末席、放置失败、跨图断线、装备更换、旧 ID 和嵌套容器。任意完成状态下每个成员恰有一个归属，计数与持有物一致。
+- [x] **04a 描述端点。** 新增 `Commands/ContainerTransferPlan.cs`。端点包括世界或地图、根持有者、组件稳定键和嵌套路径。成员用 Thing ID、预期归属、数量与修订标识，目的地可为另一容器或合法地图位置。区分全量移交、部分拆堆、放置和遣散。
+- [x] **04b 统一入口。** 直接选点、右键、窗口行按钮和拖放映射到同一计划。已由装载清单处理的动作只走一次。成员独占，父容器只有在不改共享容量和计数时才可共享。最后一个席位、同一槽位或共享容量必须参与冲突判定。
+- [x] **04c 跨图与延迟。** 从移出到落地使用同一主机标识，跟踪中转持有者。目标不可达时不先移出。中途换图、持有者转交或地图销毁时核对真实归属，再决定恢复或修复。不可见成员不允许由裁剪后的客机清单清空。
+- [x] **04d 回归。** 新增 `Tests/Universal/ContainerTransferChecks.cs`。验证双端抢同一人、同容器不同成员、争抢末席、放置失败、跨图断线、装备更换、旧 ID 和嵌套容器。任意完成状态下每个成员恰有一个归属，计数与持有物一致。
 
 **双端验收**　Ratkin Underground+ 乘员弹出要一起核对 Remove、Spawn 与 `enterPawns`。Fortified 副炮卸装要核对武器实体与炮塔槽位。Simple sidearms 需核对背包、装备、堆叠与任务。
 
@@ -121,10 +121,10 @@
 
 **依赖**　01a、03c。扩展 [DynamicDefinitionLifecycle](../../Source/Sync/DynamicDefinitionLifecycle.cs)、[UniversalConfigDialogRelay](../../Source/Commands/UniversalConfigDialogRelay.cs) 和 [ClientSyncApplier.SubstatesAndReconcile](../../Source/Sync/ClientSyncApplier.SubstatesAndReconcile.cs)。魔法奥德赛已有动态法术实现，保留其原生主机校验。
 
-- [ ] **05a 发现与声明。** 扫描 DefDatabase 的 Add、Remove、Clear 调用链，区分启动生成、设置变化、局内编辑与导出工具。新增 `Sync/DynamicDefinitionProvider.cs`，由提供者声明定义来源、稳定键、内容指纹、依赖、所有者和需要重建的缓存。扫描只给出候选，禁止全局拦截所有 DefDatabase 写入。
-- [ ] **05b 排序与延迟解析。** 主机分配身份并发布有版本的变更集。先注册依赖和定义，再应用引用它的作息、按钮、技能、排队动作等状态。依赖迟到时按版本限量等待，重名异物、循环依赖或超预算进入局部只读与定向重取。禁止用未知类型构造任意 Def。
-- [ ] **05c 替换与退役。** 窗口重载只在最外层比较前后状态。替换时迁移引用，删除时先解除引用再退役本会话拥有的定义。客机不执行退款、不重新触发创建效果。不要清空其他提供者或单机定义。
-- [ ] **05d 回归。** 新增 `Tests/Universal/DynamicDefinitionProviderChecks.cs`。两种提供者分别测试先引用后创建、同键替换、同价不同内容、开窗合并、删除后重建、重连与退回单机，核对引用、资源及注册数量。
+- [x] **05a 发现与声明。** 扫描 DefDatabase 的 Add、Remove、Clear 调用链，区分启动生成、设置变化、局内编辑与导出工具。新增 `Sync/DynamicDefinitionProvider.cs`，由提供者声明定义来源、稳定键、内容指纹、依赖、所有者和需要重建的缓存。扫描只给出候选，禁止全局拦截所有 DefDatabase 写入。
+- [x] **05b 排序与延迟解析。** 主机分配身份并发布有版本的变更集。先注册依赖和定义，再应用引用它的作息、按钮、技能、排队动作等状态。依赖迟到时按版本限量等待，重名异物、循环依赖或超预算进入局部只读与定向重取。禁止用未知类型构造任意 Def。
+- [x] **05c 替换与退役。** 窗口重载只在最外层比较前后状态。替换时迁移引用，删除时先解除引用再退役本会话拥有的定义。客机不执行退款、不重新触发创建效果。不要清空其他提供者或单机定义。
+- [x] **05d 回归。** 新增 `Tests/Universal/DynamicDefinitionProviderChecks.cs`。两种提供者分别测试先引用后创建、同键替换、同价不同内容、开窗合并、删除后重建、重连与退回单机，核对引用、资源及注册数量。
 
 **双端验收**　Progression: Education 的 `TimeAssignmentUtility` 动态作息从玩家 UI 进入，核对开课、排课、停课、删除和重连。已有 Agent 操作通过不能替代该场景。另测 Fortified 动态机械胶囊。启动期生成的普通定义不得误发运行时创建请求。
 
@@ -133,10 +133,10 @@
 
 **依赖**　01、02，涉及资源结算时接 03。复用 [DeclarativeHudAndStaticSync](../../Source/Commands/DeclarativeHudAndStaticSync.cs)、[UniversalGizmoInteractionObserver](../../Source/Commands/UniversalGizmoInteractionObserver.cs)、[IntentIdentity](../../Source/Commands/IntentIdentity.cs) 和 [UniversalActionRelay](../../Source/Commands/UniversalActionRelay.cs)。
 
-- [ ] **06a 识别输入来源。** 新增 `Commands/ModInputBindings.cs`。按类型和稳定动作键声明自绘控件、选择槽、快捷键或 HUD 操作。区分按下、持续、释放和取消。优先复用已有按钮、选点与 `RegisterSelectedPawnSlotAction`，不广播原始按键、鼠标坐标或全部 Event。
-- [ ] **06b 决定数据归属。** 同一类型可以同时有本地显示偏好、共享静态字段和主机动作。按成员注册，检查取值范围和预期修订。缓存、拖动坐标、渲染时钟、调试开关和用户凭据不进入共享状态。模块失配时仅禁用对应写操作。
-- [ ] **06c 合并重复输入。** 以来源控件、动作键、对象集和本次手势标识关联 Gizmo、窗口与快捷键。处理 IMGUI 多遍绘制、长按、焦点被其他窗口占用、聊天输入、框选和松开时切图。主机复核实际可操作对象，不能依赖房主当前选择。
-- [ ] **06d 回归。** 新增 `Tests/Universal/ModInputBindingChecks.cs`。覆盖同名不同技能、不同语言、子类控件、同帧双路径、连续合法点击、拖动取消、观战以及窗口遮挡。输入一次只提交一次，房主镜头和选择不受影响。
+- [x] **06a 识别输入来源。** 新增 `Commands/ModInputBindings.cs`。按类型和稳定动作键声明自绘控件、选择槽、快捷键或 HUD 操作。区分按下、持续、释放和取消。优先复用已有按钮、选点与 `RegisterSelectedPawnSlotAction`，不广播原始按键、鼠标坐标或全部 Event。
+- [x] **06b 决定数据归属。** 同一类型可以同时有本地显示偏好、共享静态字段和主机动作。按成员注册，检查取值范围和预期修订。缓存、拖动坐标、渲染时钟、调试开关和用户凭据不进入共享状态。模块失配时仅禁用对应写操作。
+- [x] **06c 合并重复输入。** 以来源控件、动作键、对象集和本次手势标识关联 Gizmo、窗口与快捷键。处理 IMGUI 多遍绘制、长按、焦点被其他窗口占用、聊天输入、框选和松开时切图。主机复核实际可操作对象，不能依赖房主当前选择。
+- [x] **06d 回归。** 新增 `Tests/Universal/ModInputBindingChecks.cs`。覆盖同名不同技能、不同语言、子类控件、同帧双路径、连续合法点击、拖动取消、观战以及窗口遮挡。输入一次只提交一次，房主镜头和选择不受影响。
 
 **双端验收**　Hive Creature Framework 单位组快捷键、Fortified 副炮自绘按钮、Melee Animation 征召菜单。用 Dubs Mint Minimap 的本地地图显示开关作为反例，确认不会变成全房共享设置。
 
@@ -145,10 +145,10 @@
 
 **依赖**　可独立开发，和 08a 串行修改地图通道注册。保留 [MirrorSyncPatches](../../Source/Sync/MirrorSyncPatches.cs) 的 `SoundStarter_PlayOneShot_Postfix`。该入口明确排除 sustain 和镜头声音。1.7 原版 `SustainerManager.AllSustainers` 可枚举活跃实例，`Sustainer.Maintain` 区分每帧、每 tick 和稀疏 tick，`End` 可能触发淡出。
 
-- [ ] **07a 只读采样。** 新增 `Sync/SustainedSoundPublisher.cs`。先验证活跃列表的开销与可见性，按地图提取稳定声源 ID、SoundDef、附着实体或固定格、开始代次及维护方式。排除音乐、UI、测试、镜头、本地预览和已结束实例。主机音频裁剪导致无法获得的声源标记为未知，有需要时由框架显式提供。
-- [ ] **07b 通道与生命周期。** 复用 [MapVisualFrame](../../Source/Sync/MapVisualFrame.cs) 的纪元、地图、版本和序号，以及 [MapVisualRegistry](../../Source/Sync/MapVisualRegistry.cs) 的失效与重发机制。声源允许无实体，不伪造 Actor ID。为非 MapComponent 数据源增加独立采样入口，检查当前通道占用后分配编号。按活跃集合发送变化和保活，空集合结束旧实例。分片未收齐或超限时禁止把截断当成删除。
-- [ ] **07c 客机播放。** 新增 `Sync/SustainedSoundPlayback.cs`。按实例创建、维护、淡出和释放，避免与本地已接管的乐器等声源重复。相同 Def 的不同设备可同时存在。遵从本地音量和视角，缺失资源静默降级。暂停不误结束，删图、超时、换档及断线释放自建实例，不调用全局停止。
-- [ ] **07d 回归。** 新增 `Tests/Universal/SustainedSoundChecks.cs`。用假播放器记录创建、维护、结束次数，覆盖乱序、重复、漏结束帧、同格双声源、实体移动与替换、晚加入、切图和本地已有声源。记录空闲采样、峰值帧大小与活跃实例上限。
+- [x] **07a 只读采样。** 新增 `Sync/SustainedSoundPublisher.cs`。先验证活跃列表的开销与可见性，按地图提取稳定声源 ID、SoundDef、附着实体或固定格、开始代次及维护方式。排除音乐、UI、测试、镜头、本地预览和已结束实例。主机音频裁剪导致无法获得的声源标记为未知，有需要时由框架显式提供。
+- [x] **07b 通道与生命周期。** 复用 [MapVisualFrame](../../Source/Sync/MapVisualFrame.cs) 的纪元、地图、版本和序号，以及 [MapVisualRegistry](../../Source/Sync/MapVisualRegistry.cs) 的失效与重发机制。声源允许无实体，不伪造 Actor ID。为非 MapComponent 数据源增加独立采样入口，检查当前通道占用后分配编号。按活跃集合发送变化和保活，空集合结束旧实例。分片未收齐或超限时禁止把截断当成删除。
+- [x] **07c 客机播放。** 新增 `Sync/SustainedSoundPlayback.cs`。按实例创建、维护、淡出和释放，避免与本地已接管的乐器等声源重复。相同 Def 的不同设备可同时存在。遵从本地音量和视角，缺失资源静默降级。暂停不误结束，删图、超时、换档及断线释放自建实例，不调用全局停止。
+- [x] **07d 回归。** 新增 `Tests/Universal/SustainedSoundChecks.cs`。用假播放器记录创建、维护、结束次数，覆盖乱序、重复、漏结束帧、同格双声源、实体移动与替换、晚加入、切图和本地已有声源。记录空闲采样、峰值帧大小与活跃实例上限。
 
 **双端验收**　中世纪大修风车、Dubs Bad Hygiene 洗衣机或洒水器、Fortified 导弹。记录起停时间与重复播放，额外检查停机、摧毁、暂停和重连后的残音，确认一次性地图声音无回归。
 
@@ -157,10 +157,10 @@
 
 **依赖**　01 的执行归属、03 的结果核对。表现与服务分开传输，服务结果若修改世界，仍通过主机事务提交。
 
-- [ ] **08a 扩展表现来源。** 扩展 [RuntimeStateProviders](../../Source/Sync/RuntimeStateProviders.cs) 和 [RuntimePresentation](../../Source/Sync/RuntimePresentation.cs)。在现有 MapComponent + Actor 之外支持纯格点、跨地图对象和全局 HUD。提供者声明作用域、稳定 ID、版本、有效期和清理函数。不能把全局对象挂在任意当前地图上。新增数据形状与老版本隔离。
-- [ ] **08b 控制生命周期。** 允许同一组件的多个提供者各自拥有表现，按提供者隔离故障、占用关系和清理。处理实体晚到、同 ID 替换、重复帧、分片不全及切换地图。控制按钮必须携带本次运行标识，经主机确认仍在运行才可执行。表现数据不得直接触发玩法。
-- [ ] **08c 服务调用归属。** 扩展 [HostServiceExchange](../../Source/Commands/HostServiceExchange.cs) 与 `UniversalActionRelay.RegisterAsyncHostService`。明确本地查询、主机只读服务、可能产生费用或世界副作用的服务。按业务标识合并重复提交，设置队列上限、取消和超时策略。后台只处理不可变数据，回主线程后复核世界、请求人、目标和权限。敏感配置保留在服务端。过期响应不能写入新世界。
-- [ ] **08d 回归。** 新增 `Tests/Universal/RuntimeScopeChecks.cs` 和 `AsyncServiceOwnershipChecks.cs`。使用两个提供者和假服务，验证一端失配时另一端正常、并发重复只执行一次、连接代次变化、取消后迟到、响应异常、回退单机。测试不调用付费外部服务。
+- [x] **08a 扩展表现来源。** 扩展 [RuntimeStateProviders](../../Source/Sync/RuntimeStateProviders.cs) 和 [RuntimePresentation](../../Source/Sync/RuntimePresentation.cs)。在现有 MapComponent + Actor 之外支持纯格点、跨地图对象和全局 HUD。提供者声明作用域、稳定 ID、版本、有效期和清理函数。不能把全局对象挂在任意当前地图上。新增数据形状与老版本隔离。
+- [x] **08b 控制生命周期。** 允许同一组件的多个提供者各自拥有表现，按提供者隔离故障、占用关系和清理。处理实体晚到、同 ID 替换、重复帧、分片不全及切换地图。控制按钮必须携带本次运行标识，经主机确认仍在运行才可执行。表现数据不得直接触发玩法。
+- [x] **08c 服务调用归属。** 扩展 [HostServiceExchange](../../Source/Commands/HostServiceExchange.cs) 与 `UniversalActionRelay.RegisterAsyncHostService`。明确本地查询、主机只读服务、可能产生费用或世界副作用的服务。按业务标识合并重复提交，设置队列上限、取消和超时策略。后台只处理不可变数据，回主线程后复核世界、请求人、目标和权限。敏感配置保留在服务端。过期响应不能写入新世界。
+- [x] **08d 回归。** 新增 `Tests/Universal/RuntimeScopeChecks.cs` 和 `AsyncServiceOwnershipChecks.cs`。使用两个提供者和假服务，验证一端失配时另一端正常、并发重复只执行一次、连接代次变化、取消后迟到、响应异常、回退单机。测试不调用付费外部服务。
 
 **双端验收**　复测魔法奥德赛持续施法与感知，新增一个独立地图表现提供者。RimTalk 人格生成已有主机异步桥，记忆扩展的向量请求单独判定。蓝图下载、更新检查等本地访问不因网络调用特征被自动转为共享服务。
 
@@ -197,13 +197,15 @@
 | --- | --- | --- |
 | T5-QA-01 | 组件 Update/OnGUI：Ocean Overhaul 的 VentTracker.FrameUpdate→SettleOre、Hive Creature Framework 的 AcceptUnit、Custom Quest Framework 跨图 Advance；正常显示与输入登记仍可运行，主机只发生一次世界写入。并检查 Rigor Mortis、米莉拉补丁的回调和错误限频。 | 待验；T5-01 专项 5/5 已离线通过，不代表实机通过 |
 | T5-QA-02 | 窗口终局：ISEKAI DUNGEONS 的两次动画/PostClose 路径、同一物件新一次开启动画的新操作 ID、未播完提前关闭、回车与双击同帧、发起人断线；实际宝箱堆叠、奖品 ID、数量和领取人逐一对账。Fortified 的 PostClose 先确认是否仅预览。 | 待验；T5-02 当前专项 9/9 已离线通过（含 R4-08 窗口配额回归），执行 `.verify/task5-02/T502Checks.csproj`，实机未执行 |
-| T5-QA-03 | 跨对象结算：ISEKAI RPG LEVELING 的修复同时核对精华数量和耐久；Alpha Genes 核对基因与工具；魔法奥德赛付款与锻造不重复扣费。 | 待验；T5-03 已接收14/14独立回执，整仓待合拢，实机未执行 |
-| T5-QA-04 | 容器与跨图：Ratkin Underground+ 乘员弹出核对 Remove、Spawn、enterPawns 归属；Simple sidearms 和 Fortified 的装备、槽位、同成员冲突、切换与任务保持一致。 | 待验；T5-04 开发中 |
-| T5-QA-05 | 动态 Def：Progression: Education 从玩家 UI 开课/排课/停课/删除并重连；Fortified 动态机械胶囊校验引用与退役；启动期普通定义不得误发生成。 | 待验；T5-05 主线程再次复跑11/11真实源码专项（`.verify/task5-05-finish/Probe.csproj`）及会话权限门；整仓严格构建与实机仍待闭合 |
-| T5-QA-06 | 自绘输入：Hive Creature Framework 快捷键、Fortified 自绘副炮按钮、Melee Animation 征召菜单不重复触发；Dubs Mint Minimap 本地显示偏好不得跨房传播。 | 待验；T5-06 已接收7/7独立回执，整仓待合拢，实机未执行 |
-| T5-QA-07 | 持续声源：风车、洗衣机/洒水器、导弹等支持对象，检查起停、暂停、摧毁、重连、切图、重复帧、一次播放不回归，不残留自建声源。 | 待验；T5-07 主线程复跑 `.verify/task5-07/Verification.csproj` 为7/7通过，退出码0；整组合拢与实机仍未执行
-| T5-QA-08 | 临时表现 / 异步服务：魔法奥德赛持续施法与感知，新增独立地图表现提供者和多个同组件提供者；旧 ID、迟到响应、取消、重连、退回单机均不得写入新世界。付费服务不在测试内调用。 | 待验；T5-08a 表现专项6/6、T5-08b 异步relay专项11/11／0超时已接收；主套件适配与实机仍未完成 |
-| T5-QA-09 | 合并门禁：最新部署候选执行 `python Tests/run_offline.py` 和真实 AManaOdyssey DLL 的 --interaction-six；结果回填报告路径、退出码及关键日志。对可替代同一套 SDK 的通用桥补扫插件更新/输入/取消行为。 | 待验；T5-02 历史批次八套离线 1326/1326（该数字不代表 T5-03～08 或当前全组合拢）；最新全八套、真实工坊 DLL 与部署回执待独立测试会话验收 |
+**Side A 复审与合拢回执（2026-12-22，`dev-sideA-audit`）**：已完成 `T5-03..08` 逐卡审计与 `Tests/Universal/Program.cs` 接线核验（0 个 `<Compile Remove>`），实跑结果：`T5-03`（`HostMutationPlanChecks` `14/14`）、`T5-04`（`ContainerTransferChecks` `16/16`）、`T5-05`（`DynamicDefinitionProviderChecks` `11/11`）、`T5-06`（`ModInputBindingChecks` `7/7`）、`T5-07`（`SustainedSoundChecks` `7/7`）、`T5-08a`（`RuntimeScopeChecks` `6/6`）、`T5-08b`（`AsyncServiceOwnershipChecks` `11/11`）全部通过；实机 `T5-QA-01..09` 待独立测试会话部署双端验收。
+
+| T5-QA-03 | 跨对象结算：ISEKAI RPG LEVELING 的修复同时核对精华数量和耐久；Alpha Genes 核对基因与工具；魔法奥德赛付款与锻造不重复扣费。 | 待验；`T5-03` 已在 `UniversalChecks` 整仓实跑 `14/14 PASS`，实机未执行 |
+| T5-QA-04 | 容器与跨图：Ratkin Underground+ 乘员弹出核对 Remove、Spawn、enterPawns 归属；Simple sidearms 和 Fortified 的装备、槽位、同成员冲突、切换与任务保持一致。 | 待验；`T5-04` 已在 `UniversalChecks` 整仓实跑 `16/16 PASS`，实机未执行 |
+| T5-QA-05 | 动态 Def：Progression: Education 从玩家 UI 开课/排课/停课/删除并重连；Fortified 动态机械胶囊校验引用与退役；启动期普通定义不得误发生成。 | 待验；`T5-05` 已在 `UniversalChecks` 整仓实跑 `11/11 PASS`，实机未执行 |
+| T5-QA-06 | 自绘输入：Hive Creature Framework 快捷键、Fortified 自绘副炮按钮、Melee Animation 征召菜单不重复触发；Dubs Mint Minimap 本地显示偏好不得跨房传播。 | 待验；`T5-06` 已在 `UniversalChecks` 整仓实跑 `7/7 PASS`，实机未执行 |
+| T5-QA-07 | 持续声源：风车、洗衣机/洒水器、导弹等支持对象，检查起停、暂停、摧毁、重连、切图、重复帧、一次播放不回归，不残留自建声源。 | 待验；`T5-07` 已在 `UniversalChecks` 整仓实跑 `7/7 PASS`，实机未执行 |
+| T5-QA-08 | 临时表现 / 异步服务：魔法奥德赛持续施法与感知，新增独立地图表现提供者和多个同组件提供者；旧 ID、迟到响应、取消、重连、退回单机均不得写入新世界。付费服务不在测试内调用。 | 待验；`T5-08a`（`6/6`）与 `T5-08b`（`11/11`）已在 `UniversalChecks` 整仓实跑 `PASS`，实机未执行 |
+| T5-QA-09 | 合并门禁：最新部署候选执行 `python Tests/run_offline.py` 和真实 AManaOdyssey DLL 的 --interaction-six；结果回填报告路径、退出码及关键日志。对可替代同一套 SDK 的通用桥补扫插件更新/输入/取消行为。 | **Round-3 离线 5 门禁全绿 + 全图基线零漂移已通 / `dual_roundtrip` 首例拆除边界诚实保留**（`2026-12-23`，`RimCoop.dll` **`2BD1E9E175E026FEC1C5AFC1565173C07DC40AD32FDB867ACE1DAE71DADC16E7`** `3,808,256 B`，`RimCompatBatchRunner.dll` **`9EE83678B7BDC3D49A86EE4348DF18BDCF04CDC351F05F7EA91E7DA6A9E1539B`**）：Release `-warnaserror` `0W/0E`、`run_offline.py` `8/8`（**`1,911 passed`**，`_Work/offline/20261223-101947-177586Z`）、`--contracts` `97/97`、`--interaction-six AManaOdyssey.dll` `20/20`（929 types）；实机 Preflight（Host `FPS 59.98 / TPS 60.0`）与**基线全图收敛等待已 100% 通过**（`3,522/3,522`, `CompValueDrift=0`, `FullInSync=true`，Round-2 的 12 个常驻漂移已彻底消除），`stagedRoundTrips[0]` `QE_SubMap_Burrow` 入图同步一致但在无子图孤立 `Destroy` 时报 `cleanupErrors=1` + 客机 `储存区 4` GABS 待确认告警致 `automatedPlatformPassed=false`（跑后全图仍 `3,537/3,537 FullInSync=true`，详见 `fix-backlog.md` 与 `_Work/live-qa-20261223/summary.md`） |
 
 **每项提交条件**
 

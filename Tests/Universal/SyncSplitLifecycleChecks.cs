@@ -139,7 +139,7 @@ internal static class SyncSplitLifecycleChecks
     private static void CancelledOperationDoesNotEcho()
     {
         EnsureRelayPatchedAndRegistered();
-        OfflineSession.WithHost(fixture =>
+        OfflineSession.WithHostQueue(fixture =>
         {
             typeof(UnityData).GetField("mainThreadId", All)?.SetValue(null, Environment.CurrentManagedThreadId);
             fixture.Map.listerThings = new ListerThings(ListerThingsUse.Global);
@@ -181,7 +181,7 @@ internal static class SyncSplitLifecycleChecks
     private static void ValidOperationExecutesOnce()
     {
         EnsureRelayPatchedAndRegistered();
-        OfflineSession.WithHost(fixture =>
+        OfflineSession.WithHostQueue(fixture =>
         {
             typeof(UnityData).GetField("mainThreadId", All)?.SetValue(null, Environment.CurrentManagedThreadId);
             fixture.Map.listerThings = new ListerThings(ListerThingsUse.Global);
@@ -194,12 +194,12 @@ internal static class SyncSplitLifecycleChecks
             ColonyStateSync.HandleColonyStateOnHost(
                 fixture.Peer.PeerId,
                 BuildUniversalRelayPacket(RimCoopSession.HostEpoch, fixture.Map.uniqueID, comp, mSync, RelayMode.HostAndBroadcast, 77));
-            static int DrainColonyStatePackets(System.Collections.Concurrent.BlockingCollection<byte[]> q)
+            static int DrainColonyStatePackets(Queue<StreamPeer.QueuedFrame> q)
             {
                 int count = 0;
-                while (q.TryTake(out var frame))
+                while (q.TryDequeue(out var frame))
                 {
-                    if (frame.Length >= FrameCodec.HeaderSize && (PacketType)frame[4] == PacketType.ColonyStateAction)
+                    if (frame.Type == PacketType.ColonyStateAction)
                         count++;
                 }
                 return count;

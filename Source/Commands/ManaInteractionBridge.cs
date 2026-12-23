@@ -40,8 +40,18 @@ internal static class ManaInteractionBridge
         p.Map == map && p.Faction == Faction.OfPlayerSilentFail && p.Faction != null &&
         MirrorInteractionGuard.CanPeerMutateEntityOnHost(peer, p) ? p : null;
 
+    internal static bool IsBound { get; private set; }
+
+    internal static void ResetBoundFlagForTest() => IsBound = false;
+
     internal static void Bind(Assembly module)
     {
+        if (!ModCompatRelayBridge.IsOptionalAdapterEnabled(ModCompatRelayBridge.AManaOdysseyAdapterId))
+        {
+            Log.Message("[RimCoop.ModCompat] ManaInteractionBridge skipped because optional adapter 'AManaOdyssey' is disabled.");
+            return;
+        }
+        IsBound = true;
         // Install read-only fallbacks first, independently of private field/method availability.
         if (module.GetType("ManaOdyssey.Command_ShadowKeep") is { } command)
             HostInteractionBus.RegisterTargetCommand(command, null);

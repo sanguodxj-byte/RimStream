@@ -3,33 +3,38 @@ using Verse;
 
 namespace RimCoop.Sync;
 
-/// <summary>Register once on the game thread. Callbacks must only change visual state.</summary>
-public static class PawnVisualRegistry
+/// <summary>Internal visual channel registry. Callbacks must only change visual state.</summary>
+internal static class PawnVisualRegistry
 {
-    public delegate bool ApplyVisual(ThingComp component, ReadOnlySpan<byte> payload, int deltaTicks);
+    internal delegate bool ApplyVisual(ThingComp component, ReadOnlySpan<byte> payload, int deltaTicks);
 
     private sealed record Channel(ushort Id, byte Version, Type Type, Func<ThingComp, byte[]?> Capture, ApplyVisual Apply);
     private sealed class Playback { public int? Tick; }
     private static readonly List<Channel> Channels = new();
     private static readonly Dictionary<Type, Action<ThingComp, int>> Updates = new();
-    internal static IEnumerable<Type> RegisteredTypes => Channels.Select(c => c.Type).Concat(Updates.Keys);
-    private static readonly ConditionalWeakTable<ThingComp, Playback> Clocks = new();
+    internal static IEnumerable<Type> RegisteredTypes => Channels.Select(c => c.Type).Concat(Updates.Keys).Distinct();
+    private static readonly ConditionalWeakTable<ThingComp, Dictionary<ushort, Playback>> Clocks = new();
 
-    private static void Validate(Type type)
+    private static void ValidateType(Type type)
     {
         ArgumentNullException.ThrowIfNull(type);
         if (!typeof(ThingComp).IsAssignableFrom(type) || type.ContainsGenericParameters ||
             !ThingScribeSerializer.IsNonCoreModType(type))
             throw new ArgumentException("Expected a mod ThingComp", nameof(type));
-        if (Channels.Any(c => c.Type == type) || Updates.ContainsKey(type))
-            throw new InvalidOperationException($"Visual component already registered: {type}");
     }
 
-    /// <summary>Use a stable nonzero ID and version on both peers. Null omits a sample.</summary>
-    public static void RegisterHostDriven(ushort id, byte version, Type componentType,
+    private static Playback ClockFor(ThingComp comp, ushort key)
+    {
+        var table = Clocks.GetOrCreateValue(comp);
+        if (!table.TryGetValue(key, out var clock))
+            table[key] = clock = new Playback();
+        return clock;
+    }
+
+    internal static void RegisterHostDriven(ushort id, byte version, Type componentType,
         Func<ThingComp, byte[]?> capture, ApplyVisual apply)
     {
-        Validate(componentType);
+        ValidateType(componentType);
         ArgumentNullException.ThrowIfNull(capture);
         ArgumentNullException.ThrowIfNull(apply);
         if (id == 0 || version == 0 || Channels.Any(c => c.Id == id))
@@ -38,13 +43,17 @@ public static class PawnVisualRegistry
         Channels.Sort((a, b) => a.Id.CompareTo(b.Id));
     }
 
-    /// <summary>Opt in to a local visual clock. Never register simulation or gameplay code.</summary>
-    public static void RegisterVisualUpdate(Type componentType, Action<ThingComp, int> update)
+    internal static void RegisterVisualUpdate(Type componentType, Action<ThingComp, int> update)
     {
-        Validate(componentType);
+        ValidateType(componentType);
         ArgumentNullException.ThrowIfNull(update);
+        if (Updates.ContainsKey(componentType))
+            throw new InvalidOperationException($"Visual component already registered: {componentType}");
         Updates.Add(componentType, update);
     }
+
+    internal static bool UnregisterHostDriven(ushort id) => Channels.RemoveAll(c => c.Id == id) > 0;
+    internal static bool UnregisterVisualUpdate(Type componentType) => Updates.Remove(componentType);
 
     internal static bool HasUpdates => Updates.Count != 0;
     internal static void Reset() => Clocks.Clear();
@@ -116,7 +125,7 @@ public static class PawnVisualRegistry
             {
                 if (channel.Id != sample.Id || channel.Version != sample.Version ||
                     Find(pawn, channel.Type) is not { } comp) continue;
-                var clock = Clocks.GetOrCreateValue(comp);
+                var clock = ClockFor(comp, channel.Id);
                 if (clock.Tick > tick) break;
                 // A paused host can send corrections with the same tick.
                 int delta = ClientVisualTicker.ClampVisualTickDelta(clock.Tick ?? tick, tick);
@@ -133,7 +142,7 @@ public static class PawnVisualRegistry
     {
         var update = ResolveUpdateCallback(comp.GetType());
         if (update == null) return;
-        var clock = Clocks.GetOrCreateValue(comp);
+        var clock = ClockFor(comp, 0);
         long prev = clock.Tick ?? tick;
         long rawDelta = (long)tick - prev;
         clock.Tick = tick;

@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Reflection.Emit;
+using HarmonyLib;
 using RimCoop.Core;
 using RimCoop.Mirror;
 using RimCoop.Net;
@@ -25,6 +27,8 @@ namespace RimCoop.Sync;
 public static class ClientVisualTicker
 {
     public const int MaxTrackedVisualProjectiles = 256;
+    public const int MaxVisualStepsPerFrame = 2;
+    private const long BuildingCacheRefreshIntervalMs = 1_000;
     internal const int ClientVisualThingIdFloor = 2_000_000_000;
     private static int _nextClientVisualThingId = int.MaxValue;
 
@@ -89,6 +93,77 @@ public static class ClientVisualTicker
         typeof(Pawn_FlightTracker).GetField("lerpTick", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? PawnFlightCheckFlyAnimationMethod =
         typeof(Pawn_FlightTracker).GetMethod("CheckFlyAnimation", BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+
+    private static readonly AccessTools.FieldRef<CompPowerPlantWind, float>? WindPlantSpinPositionRef =
+        TryCreateFieldRef<CompPowerPlantWind, float>(WindPlantSpinPositionField, "spinPosition");
+    private static readonly AccessTools.FieldRef<CompPowerPlantWater, float>? WaterPlantSpinPositionRef =
+        TryCreateFieldRef<CompPowerPlantWater, float>(WaterPlantSpinPositionField, "spinPosition");
+    private static readonly AccessTools.FieldRef<CompPowerPlantWater, float>? WaterPlantSpinRateRef =
+        TryCreateFieldRef<CompPowerPlantWater, float>(WaterPlantSpinRateField, "spinRate");
+    private static readonly AccessTools.FieldRef<Pawn_FlightTracker, int>? PawnFlightLerpTickRef =
+        TryCreateFieldRef<Pawn_FlightTracker, int>(PawnFlightLerpTickField, "lerpTick");
+    private static readonly Func<Pawn_FlightTracker, int>? PawnFlightStateGetter =
+        TryCreateEnumAsIntGetter<Pawn_FlightTracker>(PawnFlightStateField);
+    private static readonly Action<Pawn_FlightTracker>? PawnFlightCheckFlyAnimationDelegate =
+        TryCreateMethodDelegate<Pawn_FlightTracker>(PawnFlightCheckFlyAnimationMethod);
+
+    private static AccessTools.FieldRef<TOwner, TField>? TryCreateFieldRef<TOwner, TField>(FieldInfo? fi, string fieldName)
+        where TOwner : class
+    {
+        if (fi == null)
+            return null;
+        try
+        {
+            return AccessTools.FieldRefAccess<TOwner, TField>(fieldName);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Func<TOwner, int>? TryCreateEnumAsIntGetter<TOwner>(FieldInfo? fi)
+        where TOwner : class
+    {
+        if (fi == null || !fi.FieldType.IsEnum)
+            return null;
+        try
+        {
+            var dm = new DynamicMethod(
+                $"RimCoop_Get_{typeof(TOwner).Name}_{fi.Name}",
+                typeof(int),
+                [typeof(TOwner)],
+                typeof(ClientVisualTicker),
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, fi);
+            Type underlying = Enum.GetUnderlyingType(fi.FieldType);
+            if (underlying != typeof(int) && underlying != typeof(uint))
+                il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Ret);
+            return (Func<TOwner, int>)dm.CreateDelegate(typeof(Func<TOwner, int>));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Action<TOwner>? TryCreateMethodDelegate<TOwner>(MethodInfo? mi)
+        where TOwner : class
+    {
+        if (mi == null)
+            return null;
+        try
+        {
+            return AccessTools.MethodDelegate<Action<TOwner>>(mi);
+        }
+        catch
+        {
+            return null;
+        }
+    }
     private static readonly FieldInfo? MusicalInstrumentSoundPlayingField =
         typeof(Building_MusicalInstrument).GetField("soundPlaying", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? CompLightballRotationMoteField =
@@ -116,6 +191,38 @@ public static class ClientVisualTicker
     private static readonly HashSet<Projectile> TrackedVisualProjectileSet = new();
     private static readonly Dictionary<int, MoteProgressBar> ClientProgressBars = new(32);
     private static readonly HashSet<Mote> ClientProgressBarSet = new();
+    private static readonly Dictionary<int, MapVisualBuildingCache> MapBuildingCaches = new();
+
+    private sealed class MapVisualBuildingCache
+    {
+        public int LastColonistCount = -1;
+        public int LastNonColonistCount = -1;
+        public long LastRefreshMs;
+        public readonly List<Building_Door> Doors = new();
+        public readonly List<Building_TurretGun> Turrets = new();
+        public readonly List<Building_MusicalInstrument> Instruments = new();
+        public readonly List<CompPowerPlantWind> WindPlants = new();
+        public readonly List<CompPowerPlantWater> WaterPlants = new();
+        public readonly List<CompLightball> Lightballs = new();
+        public readonly List<CompLoudspeaker> Loudspeakers = new();
+        public readonly List<CompPowerPlantSolar> SolarPlants = new();
+        public readonly List<CompPowerPlantElectroharvester> Electroharvesters = new();
+        public readonly List<CompSchedule> Schedules = new();
+
+        public void Clear()
+        {
+            Doors.Clear();
+            Turrets.Clear();
+            Instruments.Clear();
+            WindPlants.Clear();
+            WaterPlants.Clear();
+            Lightballs.Clear();
+            Loudspeakers.Clear();
+            SolarPlants.Clear();
+            Electroharvesters.Clear();
+            Schedules.Clear();
+        }
+    }
 
     public static int TrackedVisualProjectileCount => TrackedVisualProjectiles.Count;
     public static int ClientProgressBarCount => ClientProgressBars.Count;
@@ -168,6 +275,9 @@ public static class ClientVisualTicker
         }
         ClientProgressBars.Clear();
         ClientProgressBarSet.Clear();
+        MapBuildingCaches.Clear();
+        MoteSnapshotBuffer.Clear();
+        TickedSkyOverlaysScratch.Clear();
     }
 
     public static bool TryReadProjectileFlightState(
@@ -471,8 +581,50 @@ public static class ClientVisualTicker
         try { bar.Maintain(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch3", ex); }
     }
 
+    public static void PruneRemovedMapId(int mapId)
+    {
+        if (mapId >= 0)
+            MapBuildingCaches.Remove(mapId);
+
+        for (int i = TrackedVisualProjectiles.Count - 1; i >= 0; i--)
+        {
+            var proj = TrackedVisualProjectiles[i];
+            if (proj == null || proj.Destroyed || !proj.Spawned || (mapId >= 0 && proj.Map?.uniqueID == mapId))
+            {
+                TrackedVisualProjectiles.RemoveAt(i);
+                if (proj != null)
+                    TrackedVisualProjectileSet.Remove(proj);
+            }
+        }
+
+        if (ClientProgressBars.Count > 0)
+        {
+            List<int>? staleKeys = null;
+            foreach (var kv in ClientProgressBars)
+            {
+                var bar = kv.Value;
+                if (bar == null || bar.Destroyed || !bar.Spawned || (mapId >= 0 && bar.Map?.uniqueID == mapId))
+                    (staleKeys ??= new List<int>()).Add(kv.Key);
+            }
+            if (staleKeys != null)
+            {
+                for (int i = 0; i < staleKeys.Count; i++)
+                {
+                    if (ClientProgressBars.TryGetValue(staleKeys[i], out var bar))
+                    {
+                        ClientProgressBars.Remove(staleKeys[i]);
+                        if (bar != null)
+                            ClientProgressBarSet.Remove(bar);
+                    }
+                }
+            }
+        }
+    }
+
     public static void PruneRemovedMapVisuals(Map? removedMap)
     {
+        if (removedMap != null)
+            MapBuildingCaches.Remove(removedMap.uniqueID);
         for (int i = TrackedVisualProjectiles.Count - 1; i >= 0; i--)
         {
             var proj = TrackedVisualProjectiles[i];
@@ -665,9 +817,9 @@ public static class ClientVisualTicker
             return;
 
         _visualTickAccumulator -= steps;
-        if (steps > 6)
+        if (steps > MaxVisualStepsPerFrame)
         {
-            steps = 6;
+            steps = MaxVisualStepsPerFrame;
             _visualTickAccumulator = 0f;
         }
 
@@ -685,16 +837,19 @@ public static class ClientVisualTicker
             {
                 var liveMap = allMaps[m];
                 if (liveMap != null && !liveMap.Disposed)
-                    StepMapVisuals(liveMap, steps, refreshRecentMemory);
+                    StepMapVisuals(liveMap, steps, refreshRecentMemory, sanitizeProjectiles: false);
             }
         }
         else if (Find.CurrentMap is { } map)
         {
-            StepMapVisuals(map, steps, refreshRecentMemory);
+            StepMapVisuals(map, steps, refreshRecentMemory, sanitizeProjectiles: false);
         }
     }
 
-    public static void StepMapVisuals(Map? map, int steps = 1, bool refreshRecentMemory = false)
+    public static void StepMapVisuals(Map? map, int steps = 1, bool refreshRecentMemory = false) =>
+        StepMapVisuals(map, steps, refreshRecentMemory, sanitizeProjectiles: true);
+
+    private static void StepMapVisuals(Map? map, int steps, bool refreshRecentMemory, bool sanitizeProjectiles)
     {
         if (map == null || steps <= 0)
             return;
@@ -702,8 +857,7 @@ public static class ClientVisualTicker
         MirrorSyncRuntime.RunVisualPlayback(() =>
         {
             bool isCurrentMap = Current.Game == null || ReferenceEquals(map, Find.CurrentMap);
-            StepBuildingVisualsInList(map.listerBuildings?.allBuildingsColonist, steps, refreshRecentMemory, isCurrentMap);
-            StepBuildingVisualsInList(map.listerBuildings?.allBuildingsNonColonist, steps, refreshRecentMemory, isCurrentMap);
+            StepCachedMapBuildingVisuals(map, steps, refreshRecentMemory, isCurrentMap);
             StepSkyfallersAndFlyers(map.listerThings, steps);
             var spawnedPawns = map.mapPawns?.AllPawnsSpawned;
             StepPawnStances(spawnedPawns, steps);
@@ -714,31 +868,39 @@ public static class ClientVisualTicker
             }
             if (refreshRecentMemory)
                 StepPawnRecentMemories(map.mapPawns?.AllHumanlikeSpawned);
-            SanitizeMapProjectiles(map);
+            if (sanitizeProjectiles)
+                SanitizeMapProjectiles(map);
             StepTrackedProjectilesForMap(map, steps);
 
             MoteSnapshotBuffer.Clear();
-            CollectNonRealTimeMotes(map.listerThings, MoteSnapshotBuffer);
-            bool tickWeatherOverlays = Current.Game == null || ReferenceEquals(map, Find.CurrentMap);
-
-            for (int s = 0; s < steps; s++)
+            try
             {
-                try { map.windManager?.WindManagerTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch5", ex); }
-                try { map.flecks?.FleckManagerTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch6", ex); }
-                if (tickWeatherOverlays)
-                    StepWeatherAndConditionOverlays(map);
+                CollectNonRealTimeMotes(map.listerThings, MoteSnapshotBuffer);
+                bool tickWeatherOverlays = Current.Game == null || ReferenceEquals(map, Find.CurrentMap);
 
-                for (int i = 0; i < MoteSnapshotBuffer.Count; i++)
+                int envSteps = Math.Min(steps, MaxVisualStepsPerFrame);
+                for (int s = 0; s < envSteps; s++)
                 {
-                    if (MoteSnapshotBuffer[i] is Mote { Spawned: true, Destroyed: false } mote)
+                    try { map.windManager?.WindManagerTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch5", ex); }
+                    try { map.flecks?.FleckManagerTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch6", ex); }
+                    if (tickWeatherOverlays)
+                        StepWeatherAndConditionOverlays(map);
+
+                    for (int i = 0; i < MoteSnapshotBuffer.Count; i++)
                     {
-                        try { mote.DoTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch7", ex); }
+                        if (MoteSnapshotBuffer[i] is Mote { Spawned: true, Destroyed: false } mote)
+                        {
+                            try { mote.DoTick(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch7", ex); }
+                        }
                     }
                 }
-            }
 
-            StepWeatherAmbientSounds(map);
-            MoteSnapshotBuffer.Clear();
+                StepWeatherAmbientSounds(map);
+            }
+            finally
+            {
+                MoteSnapshotBuffer.Clear();
+            }
         });
     }
 
@@ -748,17 +910,23 @@ public static class ClientVisualTicker
             return;
 
         TickedSkyOverlaysScratch.Clear();
-        var wm = map.weatherManager;
-        if (wm != null)
+        try
         {
-            float curLerp = wm.TransitionLerpFactor;
-            TickWeatherWorkerOverlays(map, wm.curWeather, curLerp);
-            if (curLerp < 1f && wm.lastWeather != null)
-                TickWeatherWorkerOverlays(map, wm.lastWeather, 1f - curLerp);
-        }
+            var wm = map.weatherManager;
+            if (wm != null)
+            {
+                float curLerp = wm.TransitionLerpFactor;
+                TickWeatherWorkerOverlays(map, wm.curWeather, curLerp);
+                if (curLerp < 1f && wm.lastWeather != null)
+                    TickWeatherWorkerOverlays(map, wm.lastWeather, 1f - curLerp);
+            }
 
-        TickConditionManagerOverlays(map, map.gameConditionManager);
-        TickedSkyOverlaysScratch.Clear();
+            TickConditionManagerOverlays(map, map.gameConditionManager);
+        }
+        finally
+        {
+            TickedSkyOverlaysScratch.Clear();
+        }
     }
 
     private static void TickWeatherWorkerOverlays(Map map, WeatherDef? weather, float lerpFactor)
@@ -1100,13 +1268,131 @@ public static class ClientVisualTicker
         }
     }
 
-    private static void StepBuildingVisualsInList(List<Building>? buildings, int steps, bool refreshPeriodic, bool isCurrentMap)
+    private static void StepCachedMapBuildingVisuals(Map map, int steps, bool refreshPeriodic, bool isCurrentMap)
     {
-        if (buildings == null)
+        var lister = map.listerBuildings;
+        if (lister == null)
             return;
+
+        var colonist = lister.allBuildingsColonist;
+        var nonColonist = lister.allBuildingsNonColonist;
+        int colonistCount = colonist?.Count ?? 0;
+        int nonColonistCount = nonColonist?.Count ?? 0;
+        long nowMs = Environment.TickCount64;
+
+        if (!MapBuildingCaches.TryGetValue(map.uniqueID, out var cache))
+        {
+            cache = new MapVisualBuildingCache();
+            MapBuildingCaches[map.uniqueID] = cache;
+        }
+
+        if (cache.LastRefreshMs == 0 ||
+            refreshPeriodic ||
+            cache.LastColonistCount != colonistCount ||
+            cache.LastNonColonistCount != nonColonistCount ||
+            nowMs - cache.LastRefreshMs >= BuildingCacheRefreshIntervalMs)
+        {
+            cache.Clear();
+            CollectAnimatedBuildingsIntoCache(colonist, cache);
+            CollectAnimatedBuildingsIntoCache(nonColonist, cache);
+            cache.LastColonistCount = colonistCount;
+            cache.LastNonColonistCount = nonColonistCount;
+            cache.LastRefreshMs = nowMs;
+        }
 
         int ticksGame = Current.Game?.tickManager?.TicksGame ?? 0;
         bool hasWorldGrid = Current.Game?.tickManager != null && Current.Game.World?.grid != null;
+
+        for (int i = 0; i < cache.Doors.Count; i++)
+        {
+            var door = cache.Doors[i];
+            if (door != null && !door.Destroyed && door.Spawned)
+                StepDoorVisualTicks(door, steps);
+        }
+
+        for (int i = 0; i < cache.Turrets.Count; i++)
+        {
+            var turret = cache.Turrets[i];
+            if (turret != null && !turret.Destroyed && turret.Spawned)
+                StepTurretTopVisual(turret, steps, ticksGame);
+        }
+
+        for (int i = 0; i < cache.Instruments.Count; i++)
+        {
+            var instrument = cache.Instruments[i];
+            if (instrument != null && !instrument.Destroyed && instrument.Spawned)
+                StepMusicalInstrumentVisual(instrument, isCurrentMap);
+        }
+
+        for (int i = 0; i < cache.WindPlants.Count; i++)
+        {
+            var wind = cache.WindPlants[i];
+            if (wind.parent != null && !wind.parent.Destroyed && wind.parent.Spawned)
+                StepWindTurbineSpin(wind, steps);
+        }
+
+        for (int i = 0; i < cache.WaterPlants.Count; i++)
+        {
+            var water = cache.WaterPlants[i];
+            if (water.parent != null && !water.parent.Destroyed && water.parent.Spawned)
+                StepWatermillSpin(water, steps);
+        }
+
+        for (int i = 0; i < cache.Lightballs.Count; i++)
+        {
+            var lb = cache.Lightballs[i];
+            if (lb.parent != null && !lb.parent.Destroyed && lb.parent.Spawned)
+                StepLightballVisual(lb, refreshPeriodic, isCurrentMap);
+        }
+
+        for (int i = 0; i < cache.Loudspeakers.Count; i++)
+        {
+            var sp = cache.Loudspeakers[i];
+            if (sp.parent != null && !sp.parent.Destroyed && sp.parent.Spawned)
+                StepLoudspeakerVisual(sp, refreshPeriodic);
+        }
+
+        if (refreshPeriodic)
+        {
+            for (int i = 0; i < cache.SolarPlants.Count; i++)
+            {
+                var solar = cache.SolarPlants[i];
+                if (solar.parent != null && !solar.parent.Destroyed && solar.parent.Spawned &&
+                    solar.props != null && solar.parent.Map?.skyManager != null && solar.parent.Map.roofGrid != null)
+                {
+                    solar.UpdateDesiredPowerOutput();
+                }
+            }
+
+            for (int i = 0; i < cache.Electroharvesters.Count; i++)
+            {
+                var electro = cache.Electroharvesters[i];
+                if (electro.parent != null && !electro.parent.Destroyed && electro.parent.Spawned &&
+                    electro.props != null && electro.parent.Map != null)
+                {
+                    electro.UpdateDesiredPowerOutput();
+                }
+            }
+
+            if (hasWorldGrid)
+            {
+                for (int i = 0; i < cache.Schedules.Count; i++)
+                {
+                    var schedule = cache.Schedules[i];
+                    if (schedule.parent != null && !schedule.parent.Destroyed && schedule.parent.Spawned &&
+                        schedule.props != null)
+                    {
+                        schedule.RecalculateAllowed();
+                    }
+                }
+            }
+        }
+    }
+
+    private static void CollectAnimatedBuildingsIntoCache(List<Building>? buildings, MapVisualBuildingCache cache)
+    {
+        if (buildings == null)
+            return;
 
         for (int i = 0; i < buildings.Count; i++)
         {
@@ -1115,17 +1401,11 @@ public static class ClientVisualTicker
                 continue;
 
             if (b is Building_Door door)
-            {
-                StepDoorVisualTicks(door, steps);
-            }
+                cache.Doors.Add(door);
             else if (b is Building_TurretGun turret)
-            {
-                StepTurretTopVisual(turret, steps, ticksGame);
-            }
+                cache.Turrets.Add(turret);
             else if (b is Building_MusicalInstrument instrument)
-            {
-                StepMusicalInstrumentVisual(instrument, isCurrentMap);
-            }
+                cache.Instruments.Add(instrument);
 
             var comps = b.AllComps;
             if (comps == null)
@@ -1135,85 +1415,65 @@ public static class ClientVisualTicker
             {
                 ThingComp comp = comps[c];
                 if (comp is CompPowerPlantWind wind)
-                {
-                    StepWindTurbineSpin(wind, steps);
-                }
+                    cache.WindPlants.Add(wind);
                 else if (comp is CompPowerPlantWater water)
-                {
-                    StepWatermillSpin(water, steps);
-                }
+                    cache.WaterPlants.Add(water);
                 else if (comp is CompLightball lightball)
-                {
-                    StepLightballVisual(lightball, refreshPeriodic, isCurrentMap);
-                }
+                    cache.Lightballs.Add(lightball);
                 else if (comp is CompLoudspeaker speaker)
-                {
-                    StepLoudspeakerVisual(speaker, refreshPeriodic);
-                }
-                else if (refreshPeriodic)
-                {
-                    if (comp is CompPowerPlantSolar solar)
-                    {
-                        if (solar.props != null && b.Map?.skyManager != null && b.Map.roofGrid != null)
-                            solar.UpdateDesiredPowerOutput();
-                    }
-                    else if (comp is CompPowerPlantElectroharvester electro)
-                    {
-                        if (electro.props != null && b.Map != null)
-                            electro.UpdateDesiredPowerOutput();
-                    }
-                    else if (comp is CompSchedule schedule && schedule.props != null && hasWorldGrid)
-                    {
-                        schedule.RecalculateAllowed();
-                    }
-                }
+                    cache.Loudspeakers.Add(speaker);
+                else if (comp is CompPowerPlantSolar solar)
+                    cache.SolarPlants.Add(solar);
+                else if (comp is CompPowerPlantElectroharvester electro)
+                    cache.Electroharvesters.Add(electro);
+                else if (comp is CompSchedule schedule)
+                    cache.Schedules.Add(schedule);
             }
         }
     }
 
     internal static void StepWindTurbineSpin(CompPowerPlantWind? wind, int steps)
     {
-        if (wind == null || steps <= 0 || WindPlantSpinPositionField == null)
+        if (wind == null || steps <= 0 || WindPlantSpinPositionRef == null)
             return;
         if (!wind.PowerOn || wind.PowerOutput <= 0.01f || wind.Props == null)
             return;
         float maxOutput = -wind.Props.PowerConsumption * 1.5f;
         if (maxOutput <= 0.001f)
             return;
-        float cur = WindPlantSpinPositionField.GetValue(wind) is float f ? f : 0f;
-        float next = cur + (wind.PowerOutput / maxOutput) * WindTurbineSpinRateFactor * steps;
-        WindPlantSpinPositionField.SetValue(wind, next);
+        ref float cur = ref WindPlantSpinPositionRef(wind);
+        cur += (wind.PowerOutput / maxOutput) * WindTurbineSpinRateFactor * steps;
     }
 
     internal static void StepWatermillSpin(CompPowerPlantWater? water, int steps)
     {
-        if (water == null || steps <= 0 || WaterPlantSpinPositionField == null)
+        if (water == null || steps <= 0 || WaterPlantSpinPositionRef == null)
             return;
         if (water.PowerOutput <= 0.01f)
             return;
         const float TwoPi = MathF.PI * 2f;
-        float cur = WaterPlantSpinPositionField.GetValue(water) is float f ? f : 0f;
-        float rate = WaterPlantSpinRateField?.GetValue(water) is float r ? r : 1f;
+        ref float cur = ref WaterPlantSpinPositionRef(water);
+        float rate = WaterPlantSpinRateRef != null ? WaterPlantSpinRateRef(water) : 1f;
         float next = (cur + WatermillSpinRateFactor * rate * steps) % TwoPi;
         if (next < 0f) next += TwoPi;
-        WaterPlantSpinPositionField.SetValue(water, next);
+        cur = next;
     }
 
     internal static void StepPawnFlightVisual(Pawn? pawn, int steps)
     {
         var flight = pawn?.flight;
-        if (flight == null || steps <= 0 || PawnFlightStateField == null || PawnFlightLerpTickField == null)
+        if (flight == null || steps <= 0 || PawnFlightStateGetter == null || PawnFlightLerpTickRef == null)
             return;
-        int state = PawnFlightStateField.GetValue(flight) is Enum fe ? Convert.ToInt32(fe) : 0;
+        int state = PawnFlightStateGetter(flight);
         if (state is 2 or 3)
         {
-            int cur = PawnFlightLerpTickField.GetValue(flight) is int lt ? lt : 0;
+            ref int cur = ref PawnFlightLerpTickRef(flight);
             if (cur < 50)
-                PawnFlightLerpTickField.SetValue(flight, Math.Min(50, cur + steps));
+                cur = Math.Min(50, cur + steps);
         }
-        if (pawn!.Drawer?.renderer != null)
+        if (pawn!.Drawer?.renderer != null && PawnFlightCheckFlyAnimationDelegate != null)
         {
-            try { PawnFlightCheckFlyAnimationMethod?.Invoke(flight, null); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch8", ex); }
+            try { PawnFlightCheckFlyAnimationDelegate(flight); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ClientVisualTicker.Catch8", ex); }
         }
     }
 

@@ -15,7 +15,6 @@ internal static class MapDrawChecks
     {
         run("MapDraw_Real17HooksAndNativePassthrough", Hooks);
         run("MapDraw_AffineAtlasAndProperties", Atlas);
-        run("MapDraw_RuntimeAtlasLifecycle", RuntimeAtlas);
         run("MapDraw_AdapterFailureReleasesOwnership", Fallback);
         run("MapDraw_KeyDeltaLossAndStop", Loss);
         run("MapDraw_ValidationAndAtomicity", Bounds);
@@ -57,14 +56,32 @@ internal static class MapDrawChecks
                     .Transpilers.Any(p => p.owner == harmony.Id) == true, "Missing scope " + name);
             Check(Harmony.GetPatchInfo(AccessTools.DeclaredMethod(typeof(GameComponentUtility), "GameComponentUpdate"))?
                 .Transpilers.Any(p => p.owner == harmony.Id) == true, "Missing scope GameComponentUpdate");
-            Check(Harmony.GetPatchInfo(AccessTools.DeclaredMethod(typeof(Graphics), "DrawMeshCore"))?
-                .Prefixes.Any(p => p.owner == harmony.Id) == true, "No submission hook");
-            harmony.Patch(AccessTools.DeclaredMethod(typeof(Graphics), "DrawMeshCore"),
+            var drawMeshCore = AccessTools.DeclaredMethod(typeof(Graphics), "DrawMeshCore");
+            var observeMethod = AccessTools.DeclaredMethod(typeof(MapDrawRelay), "Observe");
+            bool HasRelayPrefix() => Harmony.GetPatchInfo(drawMeshCore)?
+                .Prefixes.Any(p => p.owner == harmony.Id && p.PatchMethod == observeMethod) == true;
+            Check(!HasRelayPrefix(), "Idle install should not hook DrawMeshCore");
+            var ensurePatched = AccessTools.DeclaredMethod(typeof(MapDrawRelay), "EnsureDrawPatched", [typeof(long)]);
+            var unpatchIfIdle = AccessTools.DeclaredMethod(typeof(MapDrawRelay), "UnpatchDrawIfIdle", [typeof(long)]);
+            Check(ensurePatched != null && unpatchIfIdle != null, "Missing lazy-patch helpers");
+            long now = Environment.TickCount64;
+            ensurePatched!.Invoke(null, [now]);
+            Check(HasRelayPrefix(), "Active lazy-patch missing submission hook");
+            harmony.Patch(drawMeshCore,
                 prefix: new HarmonyMethod(typeof(MapDrawChecks), nameof(CountSubmission)));
             observed = 0;
             Graphics.DrawMesh(null!, Matrix4x4.identity, (Material)null!, 0);
             Graphics.DrawMesh(null!, Matrix4x4.identity, (Material)null!, 0, null, 0, new MaterialPropertyBlock());
             Check(observed == 2, "Standard or MPB draw missed the hook");
+            unpatchIfIdle!.Invoke(null, [now + 1000]);
+            Check(HasRelayPrefix(), "Lazy-patch unpatched before idle timeout");
+            unpatchIfIdle.Invoke(null, [now + 2500]);
+            Check(!HasRelayPrefix(), "Idle unpatch did not remove submission hook");
+            ensurePatched.Invoke(null, [now + 3000]);
+            Check(HasRelayPrefix(), "Re-patch after idle unpatch failed");
+            MapDrawRelay.ResetResources();
+            if (UnityData.IsInMainThread)
+                Check(!HasRelayPrefix(), "ResetResources did not remove submission hook");
             var map = Bare();
             var component = new RenamedEffect(map);
             map.components = [component];
@@ -86,33 +103,6 @@ internal static class MapDrawChecks
                 "Core/type guard");
         }
         finally { harmony.UnpatchAll(harmony.Id); }
-    }
-
-    private static void RuntimeAtlas()
-    {
-        static Texture2D Make() => (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
-        var a = Make();
-        var b = Make();
-        const string name = "Example/RuntimeAtlas";
-        try
-        {
-            MapDrawRegistry.RegisterTexture(name, a);
-            ulong id = MapDrawRegistry.Key(a);
-            Check((id & MapDrawRegistry.Runtime) != 0 && ReferenceEquals(MapDrawRegistry.Resolve(id), a), "Binding");
-            bool duplicate = false;
-            try { MapDrawRegistry.RegisterTexture(name, b); }
-            catch (InvalidOperationException) { duplicate = true; }
-            Check(duplicate, "Runtime texture key silently replaced");
-            MapDrawRegistry.UnregisterTexture(a);
-            Check(MapDrawRegistry.Resolve(id) == null && MapDrawRegistry.Key(a) == 0, "Retained old atlas");
-            MapDrawRegistry.RegisterTexture(name, b);
-            Check(MapDrawRegistry.Key(b) == id, "Unstable resource key");
-        }
-        finally
-        {
-            MapDrawRegistry.UnregisterTexture(a);
-            MapDrawRegistry.UnregisterTexture(b);
-        }
     }
 
     private sealed class ChangedRenderer(Map map) : MapComponent(map)

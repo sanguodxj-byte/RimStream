@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using RimCoop.Net;
 
@@ -143,13 +144,17 @@ public sealed class SnapshotReceiver
     private int _chunkCount;
     private int _nextChunkIndex;
     private int _receivedBytes;
-    private byte[]? _buffer;
+    private int _totalBytes;
+    private bool _receiving;
+    private byte[]?[]? _rentedChunks;
+    private int[]? _chunkLengths;
+    private IncrementalHash? _incrementalSha256;
     private byte[]? _expectedSha256;
 
-    public bool IsReceiving => _buffer != null;
+    public bool IsReceiving => _receiving;
     public int ReceivedBytes => _receivedBytes;
-    public int TotalBytes => _buffer?.Length ?? 0;
-    public float Progress01 => _buffer is { Length: > 0 } ? (float)_receivedBytes / _buffer.Length : 0f;
+    public int TotalBytes => _receiving ? _totalBytes : 0;
+    public float Progress01 => _receiving && _totalBytes > 0 ? (float)_receivedBytes / _totalBytes : 0f;
     public string? LastError { get; private set; }
 
     public event Action<CompletedSnapshot>? SnapshotCompleted;
@@ -205,7 +210,11 @@ public sealed class SnapshotReceiver
         _chunkCount = begin.ChunkCount;
         _nextChunkIndex = 0;
         _receivedBytes = 0;
-        _buffer = new byte[begin.TotalBytes];
+        _totalBytes = begin.TotalBytes;
+        _receiving = true;
+        _rentedChunks = begin.ChunkCount > 0 ? new byte[]?[begin.ChunkCount] : Array.Empty<byte[]?>();
+        _chunkLengths = begin.ChunkCount > 0 ? new int[begin.ChunkCount] : Array.Empty<int>();
+        _incrementalSha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         _expectedSha256 = begin.Sha256;
     }
 
@@ -216,7 +225,8 @@ public sealed class SnapshotReceiver
             Fail("Malformed WorldSnapshotChunk packet.");
             return;
         }
-        if (_buffer == null || chunk.HostEpoch != _expectedEpoch || chunk.SnapshotId != _activeId)
+        if (!_receiving || _rentedChunks == null || _chunkLengths == null || _incrementalSha256 == null ||
+            chunk.HostEpoch != _expectedEpoch || chunk.SnapshotId != _activeId)
             return;
 
         if (chunk.ChunkIndex != _nextChunkIndex || chunk.ChunkIndex >= _chunkCount)
@@ -226,15 +236,19 @@ public sealed class SnapshotReceiver
         }
 
         int offset = chunk.ChunkIndex * _chunkSize;
-        int expectedLen = Math.Min(_chunkSize, _buffer.Length - offset);
+        int expectedLen = Math.Min(_chunkSize, _totalBytes - offset);
         if (chunk.Data.Length != expectedLen)
         {
             Fail($"Unexpected snapshot chunk length: got {chunk.Data.Length}, expected {expectedLen}.");
             return;
         }
 
-        chunk.Data.CopyTo(_buffer.AsSpan(offset));
-        _receivedBytes += chunk.Data.Length;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(expectedLen);
+        chunk.Data.CopyTo(rented.AsSpan(0, expectedLen));
+        _rentedChunks[chunk.ChunkIndex] = rented;
+        _chunkLengths[chunk.ChunkIndex] = expectedLen;
+        _incrementalSha256.AppendData(chunk.Data);
+        _receivedBytes += expectedLen;
         _nextChunkIndex++;
     }
 
@@ -245,12 +259,13 @@ public sealed class SnapshotReceiver
             Fail("Malformed WorldSnapshotEnd packet.");
             return;
         }
-        if (_buffer == null || _expectedSha256 == null || end.HostEpoch != _expectedEpoch || end.SnapshotId != _activeId)
+        if (!_receiving || _rentedChunks == null || _chunkLengths == null || _incrementalSha256 == null ||
+            _expectedSha256 == null || end.HostEpoch != _expectedEpoch || end.SnapshotId != _activeId)
             return;
 
-        if (_nextChunkIndex != _chunkCount || _receivedBytes != _buffer.Length)
+        if (_nextChunkIndex != _chunkCount || _receivedBytes != _totalBytes)
         {
-            Fail($"Incomplete snapshot: received {_receivedBytes}/{_buffer.Length} bytes ({_nextChunkIndex}/{_chunkCount} chunks).");
+            Fail($"Incomplete snapshot: received {_receivedBytes}/{_totalBytes} bytes ({_nextChunkIndex}/{_chunkCount} chunks).");
             return;
         }
 
@@ -260,14 +275,26 @@ public sealed class SnapshotReceiver
             return;
         }
 
-        byte[] actualSha = SnapshotProtocol.ComputeSha256(_buffer);
+        byte[] actualSha = _incrementalSha256.GetHashAndReset();
         if (!CryptographicOperations.FixedTimeEquals(actualSha, _expectedSha256))
         {
             Fail("Snapshot payload SHA-256 verification failed.");
             return;
         }
 
-        var completed = new CompletedSnapshot(_expectedEpoch, _activeId, end.HostTick, _buffer, actualSha);
+        byte[] assembled = _totalBytes > 0 ? new byte[_totalBytes] : Array.Empty<byte>();
+        int destOffset = 0;
+        for (int i = 0; i < _chunkCount; i++)
+        {
+            int len = _chunkLengths[i];
+            if (len > 0 && _rentedChunks[i] is { } page)
+            {
+                page.AsSpan(0, len).CopyTo(assembled.AsSpan(destOffset, len));
+                destOffset += len;
+            }
+        }
+
+        var completed = new CompletedSnapshot(_expectedEpoch, _activeId, end.HostTick, assembled, actualSha);
         ClearActive();
         SnapshotCompleted?.Invoke(completed);
     }
@@ -281,13 +308,29 @@ public sealed class SnapshotReceiver
 
     private void ClearActive()
     {
+        if (_rentedChunks != null)
+        {
+            for (int i = 0; i < _rentedChunks.Length; i++)
+            {
+                if (_rentedChunks[i] is { } rented)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                    _rentedChunks[i] = null;
+                }
+            }
+        }
+        _incrementalSha256?.Dispose();
+        _incrementalSha256 = null;
+        _rentedChunks = null;
+        _chunkLengths = null;
         _activeId = Guid.Empty;
         _hostTick = 0;
         _chunkSize = 0;
         _chunkCount = 0;
         _nextChunkIndex = 0;
         _receivedBytes = 0;
-        _buffer = null;
+        _totalBytes = 0;
+        _receiving = false;
         _expectedSha256 = null;
     }
 }

@@ -932,9 +932,12 @@ public static class RimCoopAgentServer
             RequiresTestMode = true,
             InputSchema = Schema(new JsonObject
             {
-                ["action"] = StrProp("status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates"),
+                ["action"] = StrProp("status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe"),
                 ["driftKind"] = StrProp("For inject_client_drift (Mirror Client only): pawn_inventory | pawn_health | comp_value | comp_ref | missing_thing"),
-                ["thingId"] = IntProp("Optional target Thing ID for inject_client_drift"),
+                ["thingId"] = IntProp("Optional target Thing ID for inject_client_drift / suppress_inspect / notify_host_refresh"),
+                ["durationMs"] = IntProp("Optional suppression window in ms for suppress_inspect (default 350)"),
+                ["centerX"] = IntProp("Optional X coordinate for gas_probe (default 128)"),
+                ["centerZ"] = IntProp("Optional Z coordinate for gas_probe (default 128)"),
                 ["pawnId"] = IntProp("Optional target Pawn ID alias for inject_client_drift"),
                 ["mapId"] = IntProp("Optional target Map ID"),
                 ["clearSelection"] = BoolProp("Clear local selector before injecting client drift (default true)"),

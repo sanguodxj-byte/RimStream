@@ -63,6 +63,87 @@ public static class UniversalWindowSideEffectRelay
     internal const byte WindowSpawnModeDirectNew = 1;
     internal const byte WindowSpawnModeExistingEntity = 2;
 
+    internal enum ClientSideEffectCaptureKind : byte
+    {
+        InterceptBeforeExecution = 0,
+        ClientConstructedResult = 1
+    }
+
+    internal readonly record struct WindowSideEffectRoute(
+        int Scope,
+        byte? SpawnMode,
+        string OperationKind,
+        string CapturePoint,
+        string CommitPoint,
+        ClientSideEffectCaptureKind CaptureKind,
+        string AuthoritativeCommitter,
+        string Status,
+        string SafetyBehavior);
+
+    /// <summary>
+    /// T6-02a authoritative route table for Scope 6..8 window side-effect paths.
+    /// Explicitly distinguishes pre-execution interception vs. client-constructed Thing payloads
+    /// and documents the single committer and unmigrated safety behavior for each path.
+    /// </summary>
+    internal static readonly IReadOnlyList<WindowSideEffectRoute> SideEffectRoutes =
+    [
+        new(
+            Scope: 6,
+            SpawnMode: null,
+            OperationKind: "Incident",
+            CapturePoint: "IncidentWorker.TryExecute (Prefix)",
+            CommitPoint: "Host IncidentWorker.TryExecute(parms)",
+            CaptureKind: ClientSideEffectCaptureKind.InterceptBeforeExecution,
+            AuthoritativeCommitter: "Host (Scope 6 or WindowSettlementSession when migrated)",
+            Status: "InterceptedPreExec",
+            SafetyBehavior: "Stable defName + IncidentParms only; rejects missing IncidentDef or negative/non-finite points; closes when migrated."),
+        new(
+            Scope: 7,
+            SpawnMode: WindowSpawnModeDropPod,
+            OperationKind: "DropPod",
+            CapturePoint: "DropPodUtility.DropThingsNear / DropThingGroupsNear (Prefix)",
+            CommitPoint: "Host DropPodUtility.DropThingsNear after fresh ThingID reassignment",
+            CaptureKind: ClientSideEffectCaptureKind.ClientConstructedResult,
+            AuthoritativeCommitter: "Host (Scope 7 Mode 0 or WindowSettlementSession when migrated)",
+            Status: "UnmigratedGenericFallback",
+            SafetyBehavior: "Bounded <=64 items / <=384 KiB XML; prevents existing Host Pawn cloning; suppressed and rejected once migrated to WindowSettlementSession."),
+        new(
+            Scope: 7,
+            SpawnMode: WindowSpawnModeDirectNew,
+            OperationKind: "DirectNewSpawn",
+            CapturePoint: "GenSpawn.Spawn (Prefix)",
+            CommitPoint: "Host GenSpawn.Spawn after fresh ThingID reassignment",
+            CaptureKind: ClientSideEffectCaptureKind.ClientConstructedResult,
+            AuthoritativeCommitter: "Host (Scope 7 Mode 1 or WindowSettlementSession when migrated)",
+            Status: "UnmigratedGenericFallback",
+            SafetyBehavior: "Deferred frame flush; cleans up unspawned client Thing; suppressed and rejected once migrated to WindowSettlementSession."),
+        new(
+            Scope: 7,
+            SpawnMode: WindowSpawnModeExistingEntity,
+            OperationKind: "ExistingEntityUncontain",
+            CapturePoint: "ThingOwner.NotifyRemoved (Postfix) + GenSpawn.Spawn / DropPodUtility (Prefix)",
+            CommitPoint: "Host TryUncontainAndSpawnExistingHostEntity",
+            CaptureKind: ClientSideEffectCaptureKind.InterceptBeforeExecution,
+            AuthoritativeCommitter: "Host (Scope 7 Mode 2 via stable EID1 descriptor)",
+            Status: "IdentityPreservingHostCommit",
+            SafetyBehavior: "Sends stable EID1(thingId, holderRootId, holderPath, defName) only; restores client container before diff flush; never clones."),
+        new(
+            Scope: 8,
+            SpawnMode: null,
+            OperationKind: "TradeLaunch",
+            CapturePoint: "TradeUtility.LaunchThingsOfType (Prefix)",
+            CommitPoint: "Host TradeUtility.LaunchThingsOfType(resDef, debt, map, null)",
+            CaptureKind: ClientSideEffectCaptureKind.InterceptBeforeExecution,
+            AuthoritativeCommitter: "Host (Scope 8 or WindowSettlementSession when migrated)",
+            Status: "InterceptedPreExec",
+            SafetyBehavior: "Stable ThingDef defName + debt + mapId only; rejects missing ThingDef or debt <= 0; closes when migrated.")
+    ];
+
+    internal static int RejectedLegacyBypassCount { get; private set; }
+    internal static int RejectedMissingDefCount { get; private set; }
+    internal static int RejectedInvalidPayloadCount { get; private set; }
+    internal static int SuppressedSettledWindowSideEffectCount { get; private set; }
+
     private readonly record struct PendingWindowDirectSpawn(
         Thing NewThing,
         IntVec3 Loc,
@@ -116,6 +197,7 @@ public static class UniversalWindowSideEffectRelay
         WindowLifecycleHub.EnsurePatched(harmony);
         WindowLifecycleHub.RegisterAddPrefix("UniversalWindowSideEffectRelay.UnsafeEditorGuard", WindowStack_Add_UnsafeMirrorEditorGuard_Prefix);
         WindowLifecycleHub.RegisterAddPostfix("UniversalWindowSideEffectRelay.TrackChildPrompt", WindowStack_Add_TrackChildPrompt_Postfix);
+        WindowSettlementSession.EnsureUiWired();
 
         var innerGui = AccessTools.DeclaredMethod(typeof(Window), "InnerWindowOnGUI", new[] { typeof(int) });
         if (innerGui != null && !IsMethodPatchedByThis(innerGui))
@@ -248,6 +330,10 @@ public static class UniversalWindowSideEffectRelay
         _capturedActionThisGuiFrame = false;
         _inDropPodCaptureDepth = 0;
         _restoringContainerOnClient = false;
+        RejectedLegacyBypassCount = 0;
+        RejectedMissingDefCount = 0;
+        RejectedInvalidPayloadCount = 0;
+        SuppressedSettledWindowSideEffectCount = 0;
         _patched = false;
     }
 
@@ -444,17 +530,60 @@ public static class UniversalWindowSideEffectRelay
         return true;
     }
 
+    internal static bool ShouldDisableUnsupportedClientSideEffect(
+        Window? activeWindow,
+        int scope,
+        string? defName,
+        out string reason)
+    {
+        if (WindowSettlementSession.IsLegacyScopeClosedForWindow(activeWindow, scope, defName, out string? closedReason))
+        {
+            reason = closedReason ?? $"Legacy side-effect scope {scope} is closed.";
+            return true;
+        }
+        if (activeWindow != null && IsUnsafeMirrorEditorWindowType(activeWindow.GetType()))
+        {
+            reason = $"Window '{activeWindow.GetType().Name}' mutates host-only definitions or debug state and is disabled on Mirror Clients.";
+            return true;
+        }
+        reason = string.Empty;
+        return false;
+    }
+
     internal static bool TryApplySideEffectScope(in ColonyStateActionPayload act, bool isHost)
     {
+        if (isHost && act.IntParam is >= 6 and <= 8 &&
+            WindowSettlementSession.IsLegacySideEffectScopeClosed(act.IntParam, act.DefName, out string? closedReason))
+        {
+            RejectedLegacyBypassCount++;
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.AuthoritativeExecution,
+                "WindowSettlement.LegacyBypassRejected",
+                new InvalidOperationException(closedReason ?? $"Legacy scope {act.IntParam} is closed."));
+            return false;
+        }
+
         switch (act.IntParam)
         {
             case 6:
             {
                 if (!isHost) return true;
-                if (string.IsNullOrEmpty(act.DefName)) return false;
-                if (!TryDecodeIncidentParmsPayload(act.XmlPayload, out var p)) return false;
+                if (string.IsNullOrEmpty(act.DefName))
+                {
+                    RejectedInvalidPayloadCount++;
+                    return false;
+                }
+                if (!TryDecodeIncidentParmsPayload(act.XmlPayload, out var p) || !float.IsFinite(p.Points) || p.Points < 0f)
+                {
+                    RejectedInvalidPayloadCount++;
+                    return false;
+                }
                 var def = DefDatabase<IncidentDef>.GetNamedSilentFail(act.DefName);
-                if (def?.Worker == null) return false;
+                if (def?.Worker == null)
+                {
+                    RejectedMissingDefCount++;
+                    return false;
+                }
 
                 IIncidentTarget? target = p.TargetKind switch
                 {
@@ -492,7 +621,11 @@ public static class UniversalWindowSideEffectRelay
                 if (!isHost) return true;
                 var map = EntityLookup.FindMap(act.MapId);
                 if (map == null) return false;
-                if (!TryDecodeWindowSpawnBatchPayload(act.XmlPayload, out var batch)) return false;
+                if (!TryDecodeWindowSpawnBatchPayload(act.XmlPayload, out var batch))
+                {
+                    RejectedInvalidPayloadCount++;
+                    return false;
+                }
 
                 var cell = new IntVec3(batch.CellX, 0, batch.CellZ);
                 if (batch.Mode == WindowSpawnModeExistingEntity)
@@ -597,11 +730,19 @@ public static class UniversalWindowSideEffectRelay
             case 8:
             {
                 if (!isHost) return true;
-                if (act.TargetId <= 0 || string.IsNullOrEmpty(act.DefName)) return false;
+                if (act.TargetId <= 0 || string.IsNullOrEmpty(act.DefName))
+                {
+                    RejectedInvalidPayloadCount++;
+                    return false;
+                }
                 var map = EntityLookup.FindMap(act.MapId);
                 if (map == null) return false;
                 var resDef = DefDatabase<ThingDef>.GetNamedSilentFail(act.DefName);
-                if (resDef == null) return false;
+                if (resDef == null)
+                {
+                    RejectedMissingDefCount++;
+                    return false;
+                }
                 TradeUtility.LaunchThingsOfType(resDef, act.TargetId, map, null);
                 return true;
             }
@@ -1277,6 +1418,12 @@ public static class UniversalWindowSideEffectRelay
             return true;
         if (__instance?.def == null || parms == null)
             return true;
+        if (ShouldDisableUnsupportedClientSideEffect(_activeModWindow, 6, __instance.def.defName, out _))
+        {
+            SuppressedSettledWindowSideEffectCount++;
+            __result = false;
+            return false;
+        }
 
         UniversalConfigDialogRelay.FlushTrackedWindowDiffs(_activeModWindow, advanceBaseline: true);
         _capturedActionThisGuiFrame = true;
@@ -1426,6 +1573,12 @@ public static class UniversalWindowSideEffectRelay
         }
         if (map == null || thingList.Count == 0)
             return true;
+        if (ShouldDisableUnsupportedClientSideEffect(_activeModWindow, 7, sourceLabel, out _))
+        {
+            SuppressedSettledWindowSideEffectCount++;
+            CleanupUnspawnedClientThingsSafe(thingList, map);
+            return false;
+        }
 
         _inDropPodCaptureDepth++;
         try
@@ -1597,6 +1750,16 @@ public static class UniversalWindowSideEffectRelay
         {
             return true;
         }
+        if (ShouldDisableUnsupportedClientSideEffect(_activeModWindow, 7, newThing.def.defName, out _))
+        {
+            SuppressedSettledWindowSideEffectCount++;
+            if (TryClassifyExistingHostEntityForSpawn(newThing, map, out var suppressedOrigin))
+                TryRestoreClientContainerOrigin(newThing, suppressedOrigin);
+            else
+                CleanupUnspawnedClientThing(newThing);
+            __result = newThing;
+            return false;
+        }
 
         // M1 (ARCH-U20b): Existing registered Host entity (e.g. passenger ejected from a container/vehicle
         // or WorldPawn) must never be serialized & cloned via ReassignFreshHostThingIds or destroyed on Client.
@@ -1646,6 +1809,11 @@ public static class UniversalWindowSideEffectRelay
             return true;
         if (resDef == null || debt <= 0 || map == null)
             return true;
+        if (ShouldDisableUnsupportedClientSideEffect(_activeModWindow, 8, resDef.defName, out _))
+        {
+            SuppressedSettledWindowSideEffectCount++;
+            return false;
+        }
 
         UniversalConfigDialogRelay.FlushTrackedWindowDiffs(_activeModWindow, advanceBaseline: true);
         _capturedActionThisGuiFrame = true;

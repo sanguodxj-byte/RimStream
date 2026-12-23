@@ -19,6 +19,47 @@ public static class TolerantMirrorScribePatches
 {
     private static int _scopeDepth;
 
+    // Do not replay PostLoadInit. Only retry the presentation lookup on the mirror UI thread.
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<
+        (System.WeakReference<Game> Game, System.WeakReference<Thing> Thing)> PendingGraphics = new();
+    private static readonly FieldInfo? CachedGraphic = AccessTools.Field(typeof(Thing), "graphicInt");
+
+    internal static bool QueueGraphicRecovery(Game? game, IExposable item, string? trace)
+    {
+        if (game == null || item is not Thing thing || trace == null ||
+            !trace.Contains("Verse.Graphic", StringComparison.Ordinal) || PendingGraphics.Count >= 128)
+            return false;
+        PendingGraphics.Enqueue((new(game), new(thing)));
+        return true;
+    }
+
+    internal static void PumpGraphicRecovery()
+    {
+        if (PendingGraphics.IsEmpty || !MirrorWorldBootstrap.IsMirrorWorldReady ||
+            Current.ProgramState != ProgramState.Playing || Scribe.mode != LoadSaveMode.Inactive || !UnityData.IsInMainThread)
+            return;
+        for (int i = 0; i < 4 && PendingGraphics.TryDequeue(out var pending); i++)
+        {
+            if (!pending.Game.TryGetTarget(out var game) || !ReferenceEquals(game, Current.Game) ||
+                !pending.Thing.TryGetTarget(out var thing) || thing.Destroyed || thing.def?.graphicData == null)
+                continue;
+            try
+            {
+                if (ReferenceEquals(CachedGraphic?.GetValue(thing), BaseContent.BadGraphic))
+                    CachedGraphic?.SetValue(thing, null);
+                if (thing.Graphic is { } graphic && !ReferenceEquals(graphic, BaseContent.BadGraphic) &&
+                    thing.Spawned && thing.Map is { Disposed: false } map)
+                    thing.DirtyMapMesh(map);
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback,
+                    "MirrorGraphicRefresh", ex, thing.GetType().Name);
+            }
+            break;
+        }
+    }
+
     [ThreadStatic]
     private static (int MapId, SanitizeHolderKind HolderKind, int HolderId, string HolderDefName) _incrementalSanitizeScope;
 
@@ -176,10 +217,21 @@ public static class TolerantMirrorScribePatches
                 finalizer: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(SuppressMirrorRenderException_Finalizer)));
         }
 
+        var trySetupGraphIfNeeded = AccessTools.Method(typeof(PawnRenderTree), "TrySetupGraphIfNeeded");
+        if (trySetupGraphIfNeeded != null)
+        {
+            harmony.Patch(
+                trySetupGraphIfNeeded,
+                finalizer: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(SuppressPawnRenderTreeException_Finalizer)));
+        }
+
         // 10. Scrub unresolvable Scribe cross-references and isolate PostLoadInit exceptions in tolerant mode
         var resolveRefs = AccessTools.Method(typeof(CrossRefHandler), nameof(CrossRefHandler.ResolveAllCrossReferences));
         if (resolveRefs != null)
-            harmony.Patch(resolveRefs, prefix: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(CrossRefHandler_ResolveAllCrossReferences_Prefix)));
+            harmony.Patch(
+                resolveRefs,
+                prefix: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(CrossRefHandler_ResolveAllCrossReferences_Prefix)),
+                finalizer: new HarmonyMethod(typeof(TolerantMirrorScribePatches), nameof(CrossRefHandler_ResolveAllCrossReferences_Finalizer)));
 
         var postLoadInits = AccessTools.Method(typeof(PostLoadIniter), nameof(PostLoadIniter.DoAllPostLoadInits));
         if (postLoadInits != null)
@@ -422,6 +474,7 @@ public static class TolerantMirrorScribePatches
             MirrorSurrogateDefRegistry.ClearAll();
             MirrorCompatibilityRegistry.ClearClientState();
             UI.MirrorPlaceholderRenderer.ClearAll();
+            LoggedRenderTreeFaultPawns.Clear();
             Commands.MirrorPartialStateGuard.ResetClientState();
             Commands.MirrorInteractionGuard.ResetClientState();
             if (RimCoopSession.IsMirrorClient)
@@ -580,6 +633,24 @@ public static class TolerantMirrorScribePatches
         EnsurePawnSilhouetteDataPopulated(__instance, null, drawLoc);
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> LoggedRenderTreeFaultPawns = new();
+
+    internal static Exception? SuppressPawnRenderTreeException_Finalizer(PawnRenderTree? __instance, Exception? __exception)
+    {
+        if (__exception == null) return null;
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return __exception;
+
+        int pawnId = __instance?.pawn?.thingIDNumber ?? 0;
+        if (LoggedRenderTreeFaultPawns.TryAdd(pawnId, 1))
+        {
+            string pawnLabel = __instance?.pawn?.LabelShort ?? $"pawn#{pawnId}";
+            Log.Warning($"[RimCoop.Mirror] Suppressed PawnRenderTree.TrySetupGraphIfNeeded exception for {pawnLabel}: {__exception.GetType().Name}: {__exception.Message}");
+        }
+
+        return SuppressMirrorRenderException_Finalizer(__exception);
+    }
+
     internal static Exception? SuppressMirrorRenderException_Finalizer(Exception? __exception)
     {
         if (__exception == null) return null;
@@ -618,10 +689,28 @@ public static class TolerantMirrorScribePatches
         if (!IsTolerantMirrorScribeActive || __instance == null)
             return true;
 
+        if (ThingScribeSerializer.IsCrossRefSanitizationCurrent(__instance, requireMirrorPolicies: true))
+        {
+            ThingScribeSerializer.SanitizeCrossRefsBatchBeforeFinalize(
+                __instance,
+                includeMirrorPolicies: true,
+                mode: ThingScribeSerializer.CrossRefBatchMode.StandaloneTolerant);
+            return true;
+        }
+
         ThingScribeSerializer.PrepareCrossReferencingExposablesBeforeFinalize(__instance);
-        ThingScribeSerializer.SanitizeUnresolvedDirectRelationsBeforeFinalize(__instance);
-        ThingScribeSerializer.SanitizeUnresolvedCrossRefsBeforeFinalize(__instance);
+        ThingScribeSerializer.SanitizeCrossRefsBatchBeforeFinalize(
+            __instance,
+            includeMirrorPolicies: true,
+            mode: ThingScribeSerializer.CrossRefBatchMode.StandaloneTolerant);
         return true;
+    }
+
+    private static Exception? CrossRefHandler_ResolveAllCrossReferences_Finalizer(CrossRefHandler? __instance, Exception? __exception)
+    {
+        if (ThingScribeSerializer.IsCrossRefStampedFor(__instance))
+            ThingScribeSerializer.ClearCrossRefSanitizationStamp();
+        return __exception;
     }
 
     private static bool PostLoadIniter_DoAllPostLoadInits_Prefix(PostLoadIniter __instance)
@@ -644,6 +733,7 @@ public static class TolerantMirrorScribePatches
             catch (Exception ex)
             {
                 var itemType = item.GetType();
+                QueueGraphicRecovery(Current.Game, item, ex.StackTrace);
                 if (ThingScribeSerializer.IsNonCoreModType(itemType) &&
                     (UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true))
                 {

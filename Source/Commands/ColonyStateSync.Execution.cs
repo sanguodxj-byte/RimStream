@@ -33,13 +33,26 @@ public static partial class ColonyStateSync
     {
         if (!UnityData.IsInMainThread || ActiveTimeController is not { } tm) return;
         if (!ColonyStateProtocol.TryDecodeTimeControl(payload, out var req)) return;
-        if (req.HostEpoch != RimCoopSession.HostEpoch) return;
 
-        if (req.Action == TimeControlAction.TogglePaused)
-            tm.TogglePaused();
-        else
-            tm.CurTimeSpeed = (TimeSpeed)req.Speed;
+        var decision = TimeControlGuard.EvaluateHostRequest(
+            hostEpoch: RimCoopSession.HostEpoch,
+            requestEpoch: req.HostEpoch,
+            peerId: peerId,
+            sequence: req.Sequence,
+            isAuthorized: PeerPermissionManager.Shared.CanControl(peerId),
+            action: req.Action,
+            requestedSpeed: (TimeSpeed)req.Speed,
+            observedRevision: null,
+            currentlyPaused: tm.Paused,
+            currentSpeed: tm.CurTimeSpeed,
+            prePauseSpeed: ReadPrePauseTimeSpeed(tm),
+            out var resolvedSpeed,
+            out _);
 
+        if (decision != TimeControlDecision.Applied)
+            return;
+
+        tm.CurTimeSpeed = resolvedSpeed;
         MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
     }
 
@@ -93,12 +106,15 @@ public static partial class ColonyStateSync
         }
     }
 
-    public static void HandleColonyStateOnClient(long expectedEpoch, ReadOnlySpan<byte> payload)
+    public static void HandleColonyStateOnClient(long expectedEpoch, ReadOnlySpan<byte> payload) =>
+        ApplyClientAction(expectedEpoch, payload);
+
+    internal static ClientApplyResult ApplyClientAction(long expectedEpoch, ReadOnlySpan<byte> payload)
     {
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || Current.ProgramState != ProgramState.Playing || Current.Game == null)
-            return;
-        if (!ColonyStateProtocol.TryDecodeColonyStateAction(payload, out var act)) return;
-        if (act.HostEpoch != expectedEpoch) return;
+            return new(ClientApplyOutcome.MissingDependency, Reason: "colonyMirrorNotReady");
+        if (!ColonyStateProtocol.TryDecodeColonyStateAction(payload, out var act) || act.HostEpoch != expectedEpoch)
+            return new(ClientApplyOutcome.Failed, Reason: "colonyDecodeOrEpoch");
 
         bool applied = false;
         MirrorSyncRuntime.RunAsRemoteApply(() => applied = ApplyActionLocally(act, isHost: false));
@@ -113,30 +129,46 @@ public static partial class ColonyStateSync
         {
             Task3Session.NotifyColonyActionAppliedOnClient(act);
         }
+        return applied ? new(ClientApplyOutcome.Applied, act.MapId, act.TargetId)
+                       : new(ClientApplyOutcome.Failed, act.MapId, act.TargetId, $"colonyApply:{act.Kind}");
     }
+
+    internal static FeatureFaultKey ActionFaultKey(ColonyStateActionPayload act, bool isHost) =>
+        new FeatureFaultKey(
+            Math.Max(1L, act.HostEpoch).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            isHost ? FeatureFaultRole.Host : FeatureFaultRole.Client,
+            "sanguodxj.rimcoop", "ColonyStateSync", act.Kind.ToString(),
+            isHost ? "host-exec" : "client-apply") { MapId = act.MapId, TargetId = act.TargetId };
 
     internal static bool ApplyActionLocally(ColonyStateActionPayload act, bool isHost, int sourcePeerId = 0)
     {
         try
         {
-            return ApplyActionLocallyCore(act, isHost, sourcePeerId);
+            var faults = FeatureFaultRegistry.Shared;
+            bool check = faults.Count != 0 && (UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true);
+            if (check && isHost && sourcePeerId > 0 && act.MapId >= 0 && act.TargetId > 0 &&
+                faults.Evaluate(ActionFaultKey(act, true), Environment.TickCount64,
+                    FeatureFaultOperation.DefinitelyNotExecuted, out _) == FeatureIsolationAction.Paused)
+                return false;
+            bool applied = ApplyActionLocallyCore(act, isHost, sourcePeerId);
+            // A later successful authoritative update for this target can restore its
+            // client presentation. Sending a digest alone cannot establish recovery.
+            if (applied && check && !isHost)
+                faults.ReportProbeResult(ActionFaultKey(act, false), true, Environment.TickCount64);
+            return applied;
         }
         catch (Exception ex)
         {
             if (UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true)
             {
-                var fk = new FeatureFaultKey(
-                    Math.Max(1L, act.HostEpoch).ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    isHost ? FeatureFaultRole.Host : FeatureFaultRole.Client,
-                    "sanguodxj.rimcoop",
-                    "ColonyStateSync",
-                    act.Kind.ToString(),
-                    isHost ? "host-exec" : "client-apply");
+                var fk = ActionFaultKey(act, isHost);
                 FeatureFaultRegistry.Shared.ReportFailure(
                     fk,
                     ex.GetType().Name + ": " + ex.Message,
                     Environment.TickCount64,
-                    FeatureFaultOperation.MayHaveExecuted);
+                    FeatureFaultOperation.MayHaveExecuted,
+                    isHost ? ShortDisconnectReplayService.Shared.CurrentHostStateSeq : 0);
+                if (isHost) SectorIntegrityReconciler.Shared.RequestImmediateAllSectorsProbe();
             }
             SyncFaultTracker.RecordCritical(
                 isHost ? SyncFaultCategory.AuthoritativeExecution : SyncFaultCategory.RemoteApply,
@@ -858,6 +890,10 @@ public static partial class ColonyStateSync
                 }
                 return true;
             }
+
+            case ColonyStateActionKind.AutoSlaughterScribe:
+            case ColonyStateActionKind.PolicyDatabaseScribe:
+                return UniversalConfigDialogRelay.TryExecuteRestrictedConfig(act, isHost, sourcePeerId, out _, out _);
 
             default:
                 if (isHost && sourcePeerId > 0 && !ValidateDelegatedHostStateAction(act, sourcePeerId))

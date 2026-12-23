@@ -308,6 +308,7 @@ public static class UniversalGizmoInteractionObserver
         if (thingSnaps.Count == 0 && globalSnaps.Count == 0)
             return null;
 
+        XmlCaptureCount++;
         return new InteractionBaseline(thingSnaps, globalSnaps);
     }
 
@@ -328,9 +329,49 @@ public static class UniversalGizmoInteractionObserver
         _gridDepth = 0;
     }
 
+    internal enum GizmoControlFamily : byte
+    {
+        LocalOnlyDisplay = 0,
+        StandardCommand = 1,
+        SliderDrag = 2,
+        StatefulMultiButtonCommand = 3,
+        DirectOnGuiWriter = 4
+    }
+
+    internal static int XmlCaptureCount { get; private set; }
+    internal static int SkippedStandardCommandCount { get; private set; }
+    internal static long LastCapturedXmlBytes { get; private set; }
+
+    internal static void ResetTelemetryForTest()
+    {
+        XmlCaptureCount = 0;
+        SkippedStandardCommandCount = 0;
+        LastCapturedXmlBytes = 0;
+    }
+
+    internal static GizmoControlFamily ClassifyGizmoControl(Gizmo? gizmo)
+    {
+        if (gizmo == null)
+            return GizmoControlFamily.LocalOnlyDisplay;
+        if (gizmo is Gizmo_Slider)
+            return GizmoControlFamily.SliderDrag;
+        if (gizmo is Command cmd)
+        {
+            if (IsStatefulModCommand(cmd) || HasInteractiveModGizmoOnGui(cmd))
+                return GizmoControlFamily.StatefulMultiButtonCommand;
+            if (UniversalIntentPatches.ShouldAllowLocalOnlyGizmo(cmd))
+                return GizmoControlFamily.LocalOnlyDisplay;
+            return GizmoControlFamily.StandardCommand;
+        }
+        return IsObservedDirectGizmo(gizmo)
+            ? GizmoControlFamily.DirectOnGuiWriter
+            : GizmoControlFamily.LocalOnlyDisplay;
+    }
+
     internal static void ResetForTest()
     {
         ResetSessionTracking();
+        ResetTelemetryForTest();
         TestGearTransferOverride = null;
         TestReconcileOverride = null;
         _patched = false;
@@ -779,6 +820,16 @@ public static class UniversalGizmoInteractionObserver
         if (cmd == null || _gridDepth > 0 || MirrorSyncRuntime.IsApplyingRemote)
             return null;
 
+        // T6-12c: Standard host-reconstructible commands travel exclusively via GizmoInvoke intent;
+        // never open a duplicate XML observation scope for them unless they directly hold a non-core
+        // GameComponent/WorldComponent instance whose diff cannot be reconstructed from GizmoInvoke alone.
+        if (ClassifyGizmoControl(cmd) is not GizmoControlFamily.StatefulMultiButtonCommand &&
+            !HasNonCoreGlobalComponentField(cmd))
+        {
+            SkippedStandardCommandCount++;
+            return null;
+        }
+
         InvalidatePendingDragBaseline();
         ObservedGizmosScratch.Clear();
         ObservedGizmosScratch.Add(cmd);
@@ -790,6 +841,27 @@ public static class UniversalGizmoInteractionObserver
         _activeGridBaseline = baseline;
         _gridDepth++;
         return baseline;
+    }
+
+    private static bool HasNonCoreGlobalComponentField(Command cmd)
+    {
+        for (Type? type = cmd.GetType(); type != null && type != typeof(Command) && type != typeof(Gizmo) && type != typeof(object); type = type.BaseType)
+        {
+            if (!ThingScribeSerializer.IsNonCoreModType(type))
+                continue;
+            foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (field.IsStatic || field.FieldType.IsPrimitive || field.FieldType == typeof(string))
+                    continue;
+                object? value = field.GetValue(cmd);
+                if (value is GameComponent or WorldComponent &&
+                    ThingScribeSerializer.IsNonCoreModType(value.GetType()))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     internal static bool EndDirectCommandObservation(object? state)
@@ -959,6 +1031,7 @@ public static class UniversalGizmoInteractionObserver
         if (thingSnaps.Count == 0 && globalSnaps.Count == 0)
             return null;
 
+        XmlCaptureCount++;
         return new InteractionBaseline(thingSnaps, globalSnaps);
     }
 
@@ -982,6 +1055,7 @@ public static class UniversalGizmoInteractionObserver
         {
             var gc = baseline.GlobalComps[i];
             if (!gc.TryBuildEdit(out _, out string encoded)) continue;
+            LastCapturedXmlBytes += encoded.Length * 2L;
 
             if (ColonyStateSync.EmitStateAction(
                     isClient,
@@ -1110,7 +1184,7 @@ public static class UniversalGizmoInteractionObserver
             }
         }
 
-        return slots;
+        return slots ?? new Dictionary<int, PawnGearSlot>();
     }
 
     internal static bool TryBuildPawnGearTransferPayload(

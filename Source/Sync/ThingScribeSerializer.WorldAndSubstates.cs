@@ -110,23 +110,15 @@ public static partial class ThingScribeSerializer
 
         var haulMgr = targetMap.haulDestinationManager;
         var removed = new List<IHaulDestination>();
-        if (haulMgr != null)
-        {
-            var oldZones = zoneManager.AllZones;
-            for (int i = 0; i < oldZones.Count; i++)
-            {
-                if (oldZones[i] is IHaulDestination hd &&
-                    haulMgr.AllHaulDestinationsListForReading.Contains(hd))
-                {
-                    haulMgr.RemoveHaulDestination(hd);
-                    removed.Add(hd);
-                }
-            }
-        }
+        var deregisteredOld = new List<Zone>();
 
         if (TryParseZoneEntries(xml, out var parsedEntries))
         {
             var oldZones = zoneManager.AllZones;
+            var parsedKeys = new HashSet<(int Id, Type Type)>(parsedEntries.Count);
+            for (int i = 0; i < parsedEntries.Count; i++)
+                parsedKeys.Add((parsedEntries[i].Id, parsedEntries[i].ZoneType));
+
             var existingByIdAndType = new Dictionary<(int Id, Type Type), Zone>(oldZones.Count);
             var dirtyCells = new HashSet<IntVec3>();
             for (int i = 0; i < oldZones.Count; i++)
@@ -139,11 +131,35 @@ public static partial class ThingScribeSerializer
                     for (int c = 0; c < oz.cells.Count; c++)
                         dirtyCells.Add(oz.cells[c]);
                 }
+
+                if (!parsedKeys.Contains((oz.ID, oz.GetType())))
+                {
+                    // Deregister deleted zones BEFORE removing retained haul destinations or running
+                    // PostLoadInit on new zones: oz is still registered in HaulDestinationManager so
+                    // Zone.PostDeregister() cleanly removes it (zero "isn't registered" Log.Error)
+                    // and clears groupGrid before any replacement zone claims the same cells.
+                    try
+                    {
+                        oz.PostDeregister();
+                        deregisteredOld.Add(oz);
+                    }
+                    catch (Exception ex)
+                    {
+                        SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch3", ex);
+                    }
+                }
+                else if (haulMgr != null &&
+                         oz is IHaulDestination hd &&
+                         haulMgr.AllHaulDestinationsListForReading.Contains(hd))
+                {
+                    haulMgr.RemoveHaulDestination(hd);
+                    removed.Add(hd);
+                }
             }
 
             var matchedOld = new HashSet<Zone>(ReferenceEqualityComparer.Instance);
             var nextZones = new List<Zone>(parsedEntries.Count);
-            bool structureChanged = false;
+            bool structureChanged = deregisteredOld.Count > 0;
             bool allOk = true;
 
             for (int i = 0; i < parsedEntries.Count; i++)
@@ -188,7 +204,10 @@ public static partial class ThingScribeSerializer
                     var oz = oldZones[i];
                     if (oz == null || matchedOld.Contains(oz)) continue;
                     structureChanged = true;
-                    try { oz.PostDeregister(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch3", ex); }
+                    if (!deregisteredOld.Contains(oz))
+                    {
+                        try { oz.PostDeregister(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch3", ex); }
+                    }
                     if (selector != null && ReferenceEquals(selector.SelectedZone, oz))
                         selector.ClearSelection();
                 }
@@ -239,6 +258,27 @@ public static partial class ThingScribeSerializer
                 }
                 return true;
             }
+
+            // Roll back partial deregistrations before falling back to full ZoneManager refresh.
+            for (int i = 0; i < deregisteredOld.Count; i++)
+            {
+                try { deregisteredOld[i].PostRegister(); } catch { }
+            }
+        }
+
+        if (haulMgr != null)
+        {
+            var oldZones = zoneManager.AllZones;
+            for (int i = 0; i < oldZones.Count; i++)
+            {
+                if (oldZones[i] is IHaulDestination hd &&
+                    haulMgr.AllHaulDestinationsListForReading.Contains(hd))
+                {
+                    haulMgr.RemoveHaulDestination(hd);
+                    if (!removed.Contains(hd))
+                        removed.Add(hd);
+                }
+            }
         }
 
         if (!TryRefreshExposableInPlace(zoneManager, xml, targetMap))
@@ -280,10 +320,73 @@ public static partial class ThingScribeSerializer
     private static readonly FieldInfo? PawnLordField =
         typeof(Pawn).GetField("lord", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
+    internal readonly record struct LordRefreshTimingSnapshot(
+        double UnbindMs,
+        double DeserializeMs,
+        double GraphRebuildMs,
+        double RebindMs,
+        double TotalMs,
+        int GcGen0Delta,
+        int GcGen1Delta,
+        int GcGen2Delta,
+        long AllocBytes,
+        int TotalLords,
+        int KeptUnchangedCount,
+        int ChangedOrAddedCount,
+        int RemovedCount,
+        bool UsedIncrementalPath,
+        bool UsedFullFallback);
+
+    private static System.Runtime.CompilerServices.ConditionalWeakTable<Verse.AI.Group.LordManager, Dictionary<int, (Verse.AI.Group.Lord Lord, string Xml)>> _lordXmlFingerprints = new();
+    internal static LordRefreshTimingSnapshot LastLordRefreshTiming { get; private set; }
+    internal static LordRefreshTimingSnapshot PeakLordRefreshTiming { get; private set; }
+
+    internal static void ResetLordRefreshState()
+    {
+        _lordXmlFingerprints = new();
+        LastLordRefreshTiming = default;
+        PeakLordRefreshTiming = default;
+    }
+
+    private sealed class PartialLordBatchProxy : IExposable
+    {
+        public readonly Verse.AI.Group.LordManager Manager;
+        public List<Verse.AI.Group.Lord>? LoadedLords;
+        public List<StencilDrawerForCells>? LoadedStencilDrawers;
+
+        public PartialLordBatchProxy(Verse.AI.Group.LordManager manager) => Manager = manager;
+
+        public void ExposeData()
+        {
+            Scribe_Collections.Look(ref LoadedLords, "lords", LookMode.Deep);
+            Scribe_Collections.Look(ref LoadedStencilDrawers, "stencilDrawers", LookMode.Deep);
+            if (Scribe.mode == LoadSaveMode.LoadingVars && LoadedLords != null)
+            {
+                for (int i = 0; i < LoadedLords.Count; i++)
+                {
+                    if (LoadedLords[i] != null)
+                        LoadedLords[i].lordManager = Manager;
+                }
+            }
+            if (Scribe.mode == LoadSaveMode.PostLoadInit && LoadedLords != null)
+            {
+                for (int j = 0; j < LoadedLords.Count; j++)
+                {
+                    if (LoadedLords[j] != null)
+                        Find.SignalManager?.RegisterReceiver(LoadedLords[j]);
+                }
+            }
+        }
+    }
+
     public static bool TryRefreshLordManagerInPlace(Verse.AI.Group.LordManager? lordManager, string xml, Map? targetMap)
     {
         if (lordManager == null || targetMap == null || string.IsNullOrWhiteSpace(xml) || Scribe.mode != LoadSaveMode.Inactive)
             return false;
+
+        long totalStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+        int gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2);
 
         // Lord.SetJob recreates the graph during PostLoadInit. A missing faction
         // changes the graph itself, making saved positional trigger data unsafe.
@@ -291,6 +394,348 @@ public static partial class ThingScribeSerializer
         if (xml.Contains("Faction_", StringComparison.Ordinal) &&
             !LordFactionsReady(xml, Find.FactionManager.AllFactionsListForReading)) return false;
 
+        // R5-06: Attempt stable-loadID incremental Lord refresh first so unchanged Lords preserve
+        // their live instance, StateGraph, curLordToil, and SignalManager subscription without teardown.
+        if (TryRefreshLordManagerIncremental(lordManager, xml, targetMap, totalStart, allocStart, gc0, gc1, gc2, out bool incResult))
+            return incResult;
+
+        return RefreshLordManagerFullFallback(lordManager, xml, targetMap, totalStart, allocStart, gc0, gc1, gc2);
+    }
+
+    private static void RecordLordTiming(LordRefreshTimingSnapshot snap)
+    {
+        LastLordRefreshTiming = snap;
+        if (snap.TotalMs >= PeakLordRefreshTiming.TotalMs)
+            PeakLordRefreshTiming = snap;
+    }
+
+    private static bool TryParseIncomingLordsByLoadId(string xml, out List<(int LoadId, string LiOuterXml)> incoming)
+    {
+        incoming = new List<(int, string)>();
+        XmlDocument doc;
+        try { doc = LoadXmlSafe(xml); }
+        catch { return false; }
+
+        var root = doc.DocumentElement;
+        if (root == null) return false;
+        XmlElement? targetEl = root["target"] ?? root;
+        XmlElement? lordsEl = targetEl["lords"];
+        if (lordsEl == null) return false;
+        if (string.Equals(lordsEl.GetAttribute("IsNull"), "True", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var seenIds = new HashSet<int>();
+        for (XmlNode? n = lordsEl.FirstChild; n != null; n = n.NextSibling)
+        {
+            if (n is not XmlElement li || !string.Equals(li.Name, "li", StringComparison.Ordinal))
+                continue;
+            if (string.Equals(li.GetAttribute("IsNull"), "True", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string? idText = li["loadID"]?.InnerText?.Trim();
+            if (string.IsNullOrEmpty(idText) ||
+                !int.TryParse(idText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int loadId) ||
+                loadId < 0 || !seenIds.Add(loadId))
+            {
+                return false;
+            }
+            incoming.Add((loadId, li.OuterXml));
+        }
+        return true;
+    }
+
+    private static bool TryRefreshLordManagerIncremental(
+        Verse.AI.Group.LordManager lordManager,
+        string xml,
+        Map targetMap,
+        long totalStart,
+        long allocStart,
+        int gc0,
+        int gc1,
+        int gc2,
+        out bool result)
+    {
+        result = false;
+        long tParse0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (!TryParseIncomingLordsByLoadId(xml, out var incoming))
+            return false;
+        long tParse1 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        var fpMap = _lordXmlFingerprints.GetOrCreateValue(lordManager);
+        var currentList = lordManager.lords ?? new List<Verse.AI.Group.Lord>();
+        var existingById = new Dictionary<int, Verse.AI.Group.Lord>(currentList.Count);
+        for (int i = 0; i < currentList.Count; i++)
+        {
+            var l = currentList[i];
+            if (l == null || l.loadID < 0 || !existingById.TryAdd(l.loadID, l))
+                return false;
+        }
+
+        // Require at least one prior fingerprinted baseline OR an empty existing manager to do delta comparison;
+        // on the first refresh of a pre-populated snapshot manager with no XML baseline, seed fingerprints via full pass once.
+        if (currentList.Count > 0 && fpMap.Count == 0)
+            return false;
+
+        var incomingIds = new HashSet<int>(incoming.Count);
+        var unchangedIds = new HashSet<int>();
+        var deltaItems = new List<(int LoadId, string LiOuterXml)>();
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            var (id, liXml) = incoming[i];
+            incomingIds.Add(id);
+            if (existingById.TryGetValue(id, out var liveLord) &&
+                fpMap.TryGetValue(id, out var cached) &&
+                ReferenceEquals(cached.Lord, liveLord) &&
+                string.Equals(cached.Xml, liXml, StringComparison.Ordinal))
+            {
+                unchangedIds.Add(id);
+            }
+            else
+            {
+                deltaItems.Add((id, liXml));
+            }
+        }
+
+        var removedLords = new List<Verse.AI.Group.Lord>();
+        var mutatedOldLords = new List<Verse.AI.Group.Lord>();
+        foreach (var (id, oldLord) in existingById)
+        {
+            if (!incomingIds.Contains(id)) removedLords.Add(oldLord);
+            else if (!unchangedIds.Contains(id)) mutatedOldLords.Add(oldLord);
+        }
+
+        // Zero-change fast path: order/content checks only, zero unbind, zero graph rebuild!
+        if (deltaItems.Count == 0 && removedLords.Count == 0)
+        {
+            var reordered = new List<Verse.AI.Group.Lord>(incoming.Count);
+            for (int i = 0; i < incoming.Count; i++)
+                reordered.Add(existingById[incoming[i].LoadId]);
+            lordManager.lords = reordered;
+            double totalZeroMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - totalStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            double parseMs = (double)(tParse1 - tParse0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            RecordLordTiming(new LordRefreshTimingSnapshot(
+                UnbindMs: 0,
+                DeserializeMs: parseMs,
+                GraphRebuildMs: 0,
+                RebindMs: 0,
+                TotalMs: totalZeroMs,
+                GcGen0Delta: GC.CollectionCount(0) - gc0,
+                GcGen1Delta: GC.CollectionCount(1) - gc1,
+                GcGen2Delta: GC.CollectionCount(2) - gc2,
+                AllocBytes: Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocStart),
+                TotalLords: incoming.Count,
+                KeptUnchangedCount: unchangedIds.Count,
+                ChangedOrAddedCount: 0,
+                RemovedCount: 0,
+                UsedIncrementalPath: true,
+                UsedFullFallback: false));
+            result = true;
+            return true;
+        }
+
+        long tUnbind0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var originalOrder = currentList.ToArray();
+        var unboundLords = new List<Verse.AI.Group.Lord>(removedLords.Count + mutatedOldLords.Count);
+        var previousPawnLords = new List<(Pawn Pawn, Verse.AI.Group.Lord Lord)>();
+
+        void UnbindOne(Verse.AI.Group.Lord oldLord)
+        {
+            unboundLords.Add(oldLord);
+            try { Find.SignalManager?.DeregisterReceiver(oldLord); }
+            catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch4", ex); }
+            if (PawnLordField != null && oldLord.ownedPawns != null)
+            {
+                for (int p = 0; p < oldLord.ownedPawns.Count; p++)
+                {
+                    var pawn = oldLord.ownedPawns[p];
+                    if (pawn != null && ReferenceEquals(PawnLordField.GetValue(pawn), oldLord))
+                    {
+                        previousPawnLords.Add((pawn, oldLord));
+                        PawnLordField.SetValue(pawn, null);
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < removedLords.Count; i++) UnbindOne(removedLords[i]);
+        for (int i = 0; i < mutatedOldLords.Count; i++) UnbindOne(mutatedOldLords[i]);
+        long tUnbind1 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        var loadedById = new Dictionary<int, Verse.AI.Group.Lord>(deltaItems.Count);
+        double deserMs = (double)(tParse1 - tParse0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        double graphMs = 0;
+
+        if (deltaItems.Count > 0)
+        {
+            var sb = new StringBuilder(deltaItems.Count * 512 + 64);
+            sb.Append("<RimCoopSave><lords>");
+            for (int i = 0; i < deltaItems.Count; i++)
+                sb.Append(deltaItems[i].LiOuterXml);
+            sb.Append("</lords></RimCoopSave>");
+
+            var proxy = new PartialLordBatchProxy(lordManager);
+            long tDeser0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool ok = TryRefreshExposableInPlace(proxy, sb.ToString(), targetMap);
+            long tDeser1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            double batchLoadMs = (double)(tDeser1 - tDeser0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            var scribeSnap = GetScribeTimingSnapshot();
+            graphMs = Math.Min(batchLoadMs, scribeSnap.LastFinalizeMs);
+            deserMs += Math.Max(0, batchLoadMs - graphMs);
+
+            if (!ok || proxy.LoadedLords == null || proxy.LoadedLords.Count != deltaItems.Count)
+            {
+                if (proxy.LoadedLords != null)
+                {
+                    for (int i = 0; i < proxy.LoadedLords.Count; i++)
+                    {
+                        if (proxy.LoadedLords[i] != null)
+                            try { Find.SignalManager?.DeregisterReceiver(proxy.LoadedLords[i]); } catch { }
+                    }
+                }
+                RollbackUnboundLords(lordManager, originalOrder, unboundLords, previousPawnLords);
+                result = false;
+                return true; // Atomic rollback completed; report failure without leaving half-unbound state
+            }
+
+            for (int i = 0; i < proxy.LoadedLords.Count; i++)
+            {
+                var nl = proxy.LoadedLords[i];
+                if (nl == null || !loadedById.TryAdd(nl.loadID, nl))
+                {
+                    for (int k = 0; k < proxy.LoadedLords.Count; k++)
+                    {
+                        if (proxy.LoadedLords[k] != null)
+                            try { Find.SignalManager?.DeregisterReceiver(proxy.LoadedLords[k]); } catch { }
+                    }
+                    RollbackUnboundLords(lordManager, originalOrder, unboundLords, previousPawnLords);
+                    result = false;
+                    return true;
+                }
+                nl.lordManager = lordManager;
+            }
+            if (proxy.LoadedStencilDrawers != null)
+                lordManager.stencilDrawers = proxy.LoadedStencilDrawers;
+            else if (lordManager.stencilDrawers == null)
+                lordManager.stencilDrawers = new List<StencilDrawerForCells>();
+        }
+
+        // Reconcile ordered list, cross-Lord pawn migrations (preventing dual ownership on unchanged Lords), and fingerprints
+        long tRebind0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var nextList = new List<Verse.AI.Group.Lord>(incoming.Count);
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            int id = incoming[i].LoadId;
+            if (unchangedIds.Contains(id))
+                nextList.Add(existingById[id]);
+            else if (loadedById.TryGetValue(id, out var nl))
+                nextList.Add(nl);
+            else
+            {
+                RollbackUnboundLords(lordManager, originalOrder, unboundLords, previousPawnLords);
+                result = false;
+                return true;
+            }
+        }
+
+        // Cross-Lord pawn migration: if a newly loaded/updated Lord now owns a Pawn that was previously in an unchanged Lord,
+        // remove that Pawn from the unchanged Lord's ownedPawns and bind Pawn.lord uniquely to the new owner.
+        foreach (var nl in loadedById.Values)
+        {
+            if (nl.ownedPawns == null) continue;
+            for (int p = 0; p < nl.ownedPawns.Count; p++)
+            {
+                var pawn = nl.ownedPawns[p];
+                if (pawn == null) continue;
+                foreach (int uId in unchangedIds)
+                {
+                    var uLord = existingById[uId];
+                    uLord.ownedPawns?.Remove(pawn);
+                }
+                PawnLordField?.SetValue(pawn, nl);
+            }
+        }
+
+        lordManager.lords = nextList;
+        var activeSet = new HashSet<Verse.AI.Group.Lord>(nextList);
+        if (PawnLordField != null)
+        {
+            IReadOnlyList<Pawn>? mapPawnsList = null;
+            try { mapPawnsList = targetMap.mapPawns?.AllPawns; }
+            catch { mapPawnsList = targetMap.mapPawns?.AllPawnsSpawned; }
+            if (mapPawnsList != null)
+            {
+                for (int i = 0; i < mapPawnsList.Count; i++)
+                {
+                    var pawn = mapPawnsList[i];
+                    if (pawn != null && PawnLordField.GetValue(pawn) is Verse.AI.Group.Lord curLord && !activeSet.Contains(curLord))
+                        PawnLordField.SetValue(pawn, null);
+                }
+            }
+        }
+
+        fpMap.Clear();
+        for (int i = 0; i < incoming.Count; i++)
+            fpMap[incoming[i].LoadId] = (nextList[i], incoming[i].LiOuterXml);
+
+        long tRebind1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        RecordLordTiming(new LordRefreshTimingSnapshot(
+            UnbindMs: (double)(tUnbind1 - tUnbind0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            DeserializeMs: deserMs,
+            GraphRebuildMs: graphMs,
+            RebindMs: (double)(tRebind1 - tRebind0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            TotalMs: (double)(tRebind1 - totalStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            GcGen0Delta: GC.CollectionCount(0) - gc0,
+            GcGen1Delta: GC.CollectionCount(1) - gc1,
+            GcGen2Delta: GC.CollectionCount(2) - gc2,
+            AllocBytes: Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocStart),
+            TotalLords: nextList.Count,
+            KeptUnchangedCount: unchangedIds.Count,
+            ChangedOrAddedCount: deltaItems.Count,
+            RemovedCount: removedLords.Count,
+            UsedIncrementalPath: true,
+            UsedFullFallback: false));
+
+        result = true;
+        return true;
+    }
+
+    private static void RollbackUnboundLords(
+        Verse.AI.Group.LordManager lordManager,
+        Verse.AI.Group.Lord[] originalOrder,
+        List<Verse.AI.Group.Lord> unboundLords,
+        List<(Pawn Pawn, Verse.AI.Group.Lord Lord)> previousPawnLords)
+    {
+        lordManager.lords = new List<Verse.AI.Group.Lord>(originalOrder);
+        for (int i = 0; i < unboundLords.Count; i++)
+        {
+            var oldLord = unboundLords[i];
+            if (oldLord != null)
+            {
+                try { Find.SignalManager?.RegisterReceiver(oldLord); }
+                catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch5", ex); }
+            }
+        }
+        if (PawnLordField != null)
+        {
+            for (int i = 0; i < previousPawnLords.Count; i++)
+            {
+                var (pawn, oldLord) = previousPawnLords[i];
+                if (PawnLordField.GetValue(pawn) == null)
+                    PawnLordField.SetValue(pawn, oldLord);
+            }
+        }
+    }
+
+    private static bool RefreshLordManagerFullFallback(
+        Verse.AI.Group.LordManager lordManager,
+        string xml,
+        Map targetMap,
+        long totalStart,
+        long allocStart,
+        int gc0,
+        int gc1,
+        int gc2)
+    {
+        long tUnbind0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var oldLords = lordManager.lords != null
             ? lordManager.lords.ToArray()
             : Array.Empty<Verse.AI.Group.Lord>();
@@ -314,28 +759,14 @@ public static partial class ThingScribeSerializer
                 }
             }
         }
+        long tUnbind1 = System.Diagnostics.Stopwatch.GetTimestamp();
 
         if (!TryRefreshExposableInPlace(lordManager, xml, targetMap))
         {
-            for (int i = 0; i < oldLords.Length; i++)
-            {
-                var oldLord = oldLords[i];
-                if (oldLord != null)
-                {
-                    try { Find.SignalManager?.RegisterReceiver(oldLord); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch5", ex); }
-                }
-            }
-            if (PawnLordField != null)
-            {
-                for (int i = 0; i < previousPawnLords.Count; i++)
-                {
-                    var (pawn, oldLord) = previousPawnLords[i];
-                    if (PawnLordField.GetValue(pawn) == null)
-                        PawnLordField.SetValue(pawn, oldLord);
-                }
-            }
+            RollbackUnboundLords(lordManager, oldLords, new List<Verse.AI.Group.Lord>(oldLords), previousPawnLords);
             return false;
         }
+        long tLoad1 = System.Diagnostics.Stopwatch.GetTimestamp();
 
         if (PawnLordField != null)
         {
@@ -353,6 +784,45 @@ public static partial class ThingScribeSerializer
                 }
             }
         }
+
+        // Seed per-loadID XML fingerprints after a clean full pass so subsequent updates take the O(delta) incremental path
+        if (TryParseIncomingLordsByLoadId(xml, out var seeded) && lordManager.lords != null)
+        {
+            var fpMap = _lordXmlFingerprints.GetOrCreateValue(lordManager);
+            fpMap.Clear();
+            var byId = new Dictionary<int, Verse.AI.Group.Lord>(lordManager.lords.Count);
+            for (int i = 0; i < lordManager.lords.Count; i++)
+            {
+                var l = lordManager.lords[i];
+                if (l != null && l.loadID >= 0) byId[l.loadID] = l;
+            }
+            for (int i = 0; i < seeded.Count; i++)
+            {
+                if (byId.TryGetValue(seeded[i].LoadId, out var l))
+                    fpMap[seeded[i].LoadId] = (l, seeded[i].LiOuterXml);
+            }
+        }
+
+        long tRebind1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        double fullLoadMs = (double)(tLoad1 - tUnbind1) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        var scribeSnap = GetScribeTimingSnapshot();
+        double graphMs = Math.Min(fullLoadMs, scribeSnap.LastFinalizeMs);
+        RecordLordTiming(new LordRefreshTimingSnapshot(
+            UnbindMs: (double)(tUnbind1 - tUnbind0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            DeserializeMs: Math.Max(0, fullLoadMs - graphMs),
+            GraphRebuildMs: graphMs,
+            RebindMs: (double)(tRebind1 - tLoad1) * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            TotalMs: (double)(tRebind1 - totalStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            GcGen0Delta: GC.CollectionCount(0) - gc0,
+            GcGen1Delta: GC.CollectionCount(1) - gc1,
+            GcGen2Delta: GC.CollectionCount(2) - gc2,
+            AllocBytes: Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocStart),
+            TotalLords: lordManager.lords?.Count ?? 0,
+            KeptUnchangedCount: 0,
+            ChangedOrAddedCount: lordManager.lords?.Count ?? 0,
+            RemovedCount: oldLords.Length,
+            UsedIncrementalPath: false,
+            UsedFullFallback: true));
 
         return true;
     }

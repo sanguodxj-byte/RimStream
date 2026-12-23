@@ -96,20 +96,20 @@ internal sealed class HostServiceExchange<T>(int maxRequests, long timeoutMs, Ac
     }
 }
 
-public enum AsyncServiceOwnership : byte { HostReadOnly, LocalQuery, HostMutation }
-public enum AsyncServiceOutcome : byte { Success = 1, Rejected = 2, Unknown = 3 }
-public sealed class AsyncServiceUnknownException() : InvalidOperationException("Outcome is unknown; no retry was sent.");
-public readonly record struct AsyncConnectionReceipt(int PeerId, Guid ClientNonce, long AuthenticatedAtMs)
+internal enum AsyncServiceOwnership : byte { HostReadOnly, LocalQuery, HostMutation }
+internal enum AsyncServiceOutcome : byte { Success = 1, Rejected = 2, Unknown = 3 }
+internal sealed class AsyncServiceUnknownException() : InvalidOperationException("Outcome is unknown; no retry was sent.");
+internal readonly record struct AsyncConnectionReceipt(int PeerId, Guid ClientNonce, long AuthenticatedAtMs)
 {
     public bool IsValid => PeerId > 0 && ClientNonce != Guid.Empty && AuthenticatedAtMs >= 0;
 }
-public readonly record struct AsyncClientSession(long HostEpoch, int PeerId, int ConnectionGeneration, long RunId)
+internal readonly record struct AsyncClientSession(long HostEpoch, int PeerId, int ConnectionGeneration, long RunId)
 {
     public bool IsValid => HostEpoch > 0 && PeerId > 0 && ConnectionGeneration > 0 && RunId != 0;
 }
 
 /// <summary>Immutable worker input. Secrets and live World/Map objects never enter this value.</summary>
-public sealed class ImmutableServiceRequest
+internal sealed class ImmutableServiceRequest
 {
     private readonly string payload;
     internal ImmutableServiceRequest(string service, AsyncConnectionReceipt caller, AsyncClientSession session,
@@ -132,7 +132,7 @@ public sealed class ImmutableServiceRequest
     public byte[] CopyPayload() => Convert.FromBase64String(payload);
 }
 
-public readonly record struct AsyncServiceResult
+internal readonly record struct AsyncServiceResult
 {
     private readonly byte[]? data;
     internal AsyncServiceResult(AsyncServiceOutcome outcome, byte[]? data) { Outcome = outcome; this.data = data; }
@@ -140,7 +140,7 @@ public readonly record struct AsyncServiceResult
     public byte[] Data => data ?? Array.Empty<byte>();
 }
 
-public readonly record struct ImmutableServiceResult(AsyncServiceOutcome Outcome, byte[] Data)
+internal readonly record struct ImmutableServiceResult(AsyncServiceOutcome Outcome, byte[] Data)
 {
     internal ImmutableServiceResult Freeze() => new(Outcome, (byte[])(Data ?? Array.Empty<byte>()).Clone());
     public static ImmutableServiceResult Success(byte[]? data = null) => new(AsyncServiceOutcome.Success, data ?? Array.Empty<byte>());
@@ -148,16 +148,13 @@ public readonly record struct ImmutableServiceResult(AsyncServiceOutcome Outcome
     public static ImmutableServiceResult Unknown() => new(AsyncServiceOutcome.Unknown, Array.Empty<byte>());
 }
 
-public sealed record AsyncServiceRegistration(
+internal sealed record AsyncServiceRegistration(
     AsyncServiceOwnership Ownership,
     Func<ImmutableServiceRequest, CancellationToken, Task<ImmutableServiceResult>> Execute,
     byte RequiredPermissionMask = 0, bool Mutating = false, bool MayIncurCost = false,
     bool ExecuteOnMainThread = true)
 {
-    // Internal relay adapter, not a public service/permission API. The trusted raw Task
-    // is completed only after the relay's main-thread permission/target recheck.
     internal Func<ImmutableServiceRequest, CancellationToken, (bool Accepted, Task<ImmutableServiceResult>? Result)>? MainThreadDispatch { get; init; }
-    // Optional immutable envelope correlation across concurrent deduplicated callers.
     internal Func<byte[], int, byte[]>? ResultForRequest { get; init; }
 
     public bool IsValid => Enum.IsDefined(Ownership) && Execute != null &&
@@ -167,10 +164,9 @@ public sealed record AsyncServiceRegistration(
         (!MayIncurCost || RequiredPermissionMask != 0) &&
         (MainThreadDispatch == null || ExecuteOnMainThread);
 }
-public sealed record AsyncServiceCall(Task<ImmutableServiceResult> Task, int RequestId, Guid RequestNonce, string BusinessKey);
+internal sealed record AsyncServiceCall(Task<ImmutableServiceResult> Task, int RequestId, Guid RequestNonce, string BusinessKey);
 
-/// <summary>Private versioned envelope; the legacy AsyncRpc wire remains unchanged.</summary>
-public static class AsyncServiceWire
+internal static class AsyncServiceWire
 {
     public const string RequestChannel = "rc-scoped-async";
     private const string ResponseChannelName = "rc-scoped-async-response";
@@ -254,7 +250,7 @@ public static class AsyncServiceWire
 /// Main-thread admission and delivery. A business execution is shared, but every client
 /// caller owns its own task and cancellation. Worker continuations only freeze bytes.
 /// </summary>
-public sealed class AsyncServiceDispatcher
+internal sealed class AsyncServiceDispatcher
 {
     private sealed record Policy(AsyncServiceRegistration Registration)
     {
@@ -330,7 +326,7 @@ public sealed class AsyncServiceDispatcher
     internal int QueuedReplyCount { get { lock (gate) return replies.Count; } }
     internal int HistoryCount { get { lock (gate) return hostHistory.Count; } }
 
-    public bool RegisterHostService(string service, AsyncServiceRegistration registration)
+    internal bool RegisterHostService(string service, AsyncServiceRegistration registration)
     {
         ArgumentNullException.ThrowIfNull(registration);
         if (!ValidServiceId(service) || !registration.IsValid || registration.Ownership == AsyncServiceOwnership.LocalQuery)
@@ -338,7 +334,7 @@ public sealed class AsyncServiceDispatcher
         lock (gate) return hostServices.TryAdd(service, new(registration));
     }
 
-    public void RegisterLocalService(string service, Func<ImmutableServiceRequest, Task<ImmutableServiceResult>> execute)
+    internal void RegisterLocalService(string service, Func<ImmutableServiceRequest, Task<ImmutableServiceResult>> execute)
     {
         ArgumentNullException.ThrowIfNull(execute);
         if (!ValidServiceId(service) || hostServices.ContainsKey(service)) throw new ArgumentException("Invalid local service id.", nameof(service));

@@ -294,8 +294,10 @@ internal static class GenericRelayAndPlayLogChecks
         var prevHostServer = RimCoopSession.HostServer;
         var prevClientHs = typeof(RimCoopSession).GetField("_clientHandshake", AllStatic)!.GetValue(null);
         var prevHostHs = typeof(RimCoopSession).GetField("_hostHandshake", AllStatic)!.GetValue(null);
-        var prevClientSend = UniversalActionRelay.AsyncClientSendOverrideForTest;
-        var prevHostSend = UniversalActionRelay.AsyncHostSendOverrideForTest;
+        var prevClientSession = UniversalActionRelay.ScopedAsyncSessionForTest;
+        var prevReceipt = UniversalActionRelay.ScopedReceiptForTest;
+        var prevClientSend = UniversalActionRelay.ScopedClientSendForTest;
+        var prevHostSend = UniversalActionRelay.ScopedHostSendForTest;
         var prevSpectator = CoopPresenceManager.LocalSpectatorOverrideForTest;
         var asyncTestHarmony = new HarmonyLib.Harmony("rimcoop.tests.async.hostservice");
         var asyncPrefix = new HarmonyLib.HarmonyMethod(typeof(UniversalActionRelay), "AsyncHostService_Prefix") { priority = HarmonyLib.Priority.First };
@@ -304,10 +306,18 @@ internal static class GenericRelayAndPlayLogChecks
         try
         {
             const long epoch = 919L;
+            var serverId = Guid.NewGuid();
+            var clientNonce = Guid.NewGuid();
+            var runIdBytes = System.Security.Cryptography.SHA256.HashData(
+                serverId.ToByteArray().Concat(BitConverter.GetBytes(epoch)).Concat(clientNonce.ToByteArray()).ToArray());
+            long runId = BitConverter.ToInt64(runIdBytes);
+            if (runId == 0) runId = 1;
             var sentToHost = new List<(string Channel, byte[] Data)>();
             var sentToPeer = new List<(int Peer, long Epoch, string Channel, byte[] Data)>();
-            UniversalActionRelay.AsyncClientSendOverrideForTest = (ch, data) => sentToHost.Add((ch, data));
-            UniversalActionRelay.AsyncHostSendOverrideForTest = (peer, ep, ch, data) => sentToPeer.Add((peer, ep, ch, data));
+            UniversalActionRelay.ScopedAsyncSessionForTest = () => new(epoch, 2, 1, runId);
+            UniversalActionRelay.ScopedReceiptForTest = pid => pid == 2 ? new AsyncConnectionReceipt(2, clientNonce, 0) : default;
+            UniversalActionRelay.ScopedClientSendForTest = (ch, data) => { sentToHost.Add((ch, data)); return true; };
+            UniversalActionRelay.ScopedHostSendForTest = (peer, ch, data) => sentToPeer.Add((peer, epoch, ch, data));
 
             var fakeGame = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
             typeof(Game).GetField("maps", AllInstance)!.SetValue(fakeGame, new List<Map>());
@@ -328,7 +338,14 @@ internal static class GenericRelayAndPlayLogChecks
             typeof(ClientHandshakeCoordinator).GetProperty("CurrentWelcome", AllInstance)!.SetValue(clientHs,
                 new WelcomePayload(HandshakeCodec.CurrentProtocolVersion, Guid.NewGuid(), epoch, 2, "1.7", 1, Guid.NewGuid(), new string('0', 64)));
 
-            var hostHs = new HostHandshakeCoordinator(Guid.NewGuid(), epoch, testManifest);
+            var hostHs = new HostHandshakeCoordinator(serverId, epoch, testManifest);
+            var authPeers = (Dictionary<int, AuthenticatedPeer>)typeof(HostHandshakeCoordinator).GetField("_authenticated", AllInstance)!.GetValue(hostHs)!;
+            authPeers[2] = new AuthenticatedPeer(2, clientNonce, "test-peer-2", 0, Guid.NewGuid());
+            var readyPeers = (HashSet<int>)typeof(MirrorWorldBootstrap).GetField("ReadyPeers", AllStatic)!.GetValue(null)!;
+            var startedPeers = (HashSet<int>)typeof(MirrorWorldBootstrap).GetField("SnapshotStartedPeers", AllStatic)!.GetValue(null)!;
+            readyPeers.Add(2);
+            startedPeers.Add(2);
+            PeerPermissionManager.Shared.RegisterPeer(2, PeerPermissions.Default);
 
             void EnterClientMode()
             {
@@ -347,6 +364,7 @@ internal static class GenericRelayAndPlayLogChecks
                 typeof(RimCoopSession).GetProperty("Role", AllStatic)!.SetValue(null, RimCoopRole.Host);
                 typeof(RimCoopSession).GetProperty("HostServer", AllStatic)!.SetValue(null, fakeHostServer);
                 typeof(RimCoopSession).GetField("_hostHandshake", AllStatic)!.SetValue(null, hostHs);
+                UniversalIntentRouter.Shared.BindHostEpoch(epoch);
             }
 
             // 1. Success round-trip
@@ -355,11 +373,12 @@ internal static class GenericRelayAndPlayLogChecks
             Task<FakeAsyncPersona?> clientTask = FakeAsyncPersonaService.GenerateAsync("alice");
             Require(!clientTask.IsCompleted && FakeAsyncPersonaService.HostInvocations == 0,
                 "Mirror Client call must intercept locally without invoking host service");
-            Require(sentToHost.Count == 1 && sentToHost[0].Channel == UniversalActionRelay.ChannelAsyncRpcReq,
-                "Mirror Client must emit one async RPC request");
+            Require(sentToHost.Count == 1 && sentToHost[0].Channel == AsyncServiceWire.RequestChannel,
+                "Mirror Client must emit one scoped async RPC request");
 
             EnterHostMode();
-            UniversalActionRelay.HandleAsyncRpcRequestOnHost(2, new CustomModSyncPayload(epoch, 0, sentToHost[0].Channel, sentToHost[0].Data));
+            UniversalIntentRouter.Shared.HandleHostPacket(2, PacketType.CustomModSync,
+                UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch, 1, sentToHost[0].Channel, sentToHost[0].Data)));
             // Wait briefly for Task.FromResult continuation to enqueue response
             var deadline = Environment.TickCount64 + 3000;
             while (sentToPeer.Count == 0 && Environment.TickCount64 < deadline)
@@ -370,16 +389,23 @@ internal static class GenericRelayAndPlayLogChecks
             Require(FakeAsyncPersonaService.HostInvocations == 1 &&
                     sentToPeer.Count == 1 &&
                     sentToPeer[0].Peer == 2 &&
-                    sentToPeer[0].Channel == UniversalActionRelay.ChannelAsyncRpcResp,
+                    sentToPeer[0].Channel == AsyncServiceWire.ResponseChannel,
                 "Host must execute async method and drain response packet to peer");
 
             EnterClientMode();
-            UniversalActionRelay.HandleAsyncRpcResponseOnClient(new CustomModSyncPayload(epoch, 0, sentToPeer[0].Channel, sentToPeer[0].Data));
+            UniversalIntentRouter.Shared.HandleClientPacket(epoch, PacketType.CustomModSync,
+                UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch, 1, sentToPeer[0].Channel, sentToPeer[0].Data)));
+            var clientDeadline = Environment.TickCount64 + 3000;
+            while (!clientTask.IsCompleted && Environment.TickCount64 < clientDeadline)
+            {
+                UniversalActionRelay.PumpAsyncExchange();
+                if (!clientTask.IsCompleted) Thread.Sleep(5);
+            }
             Require(clientTask.IsCompletedSuccessfully &&
                     clientTask.Result != null &&
                     clientTask.Result.Persona == "Persona:alice" &&
                     MathF.Abs(clientTask.Result.Chattiness - 0.65f) < 1e-5f,
-                "Client Task<FakeAsyncPersona?> must complete with Host result");
+                $"Client Task<FakeAsyncPersona?> must complete with Host result (done={clientTask.IsCompletedSuccessfully}, persona={clientTask.Result?.Persona}, chat={clientTask.Result?.Chattiness})");
 
             // 2. CallGuard rejection completes immediately with null without sending
             sentToHost.Clear();
@@ -393,7 +419,8 @@ internal static class GenericRelayAndPlayLogChecks
             Task<FakeAsyncPersona?> faultTask = FakeAsyncPersonaService.GenerateAsync("fault");
             Require(!faultTask.IsCompleted && sentToHost.Count == 1, "Fault test request must be sent");
             EnterHostMode();
-            UniversalActionRelay.HandleAsyncRpcRequestOnHost(2, new CustomModSyncPayload(epoch, 0, sentToHost[0].Channel, sentToHost[0].Data));
+            UniversalIntentRouter.Shared.HandleHostPacket(2, PacketType.CustomModSync,
+                UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch, 2, sentToHost[0].Channel, sentToHost[0].Data)));
             deadline = Environment.TickCount64 + 3000;
             while (sentToPeer.Count == 0 && Environment.TickCount64 < deadline)
             {
@@ -402,7 +429,14 @@ internal static class GenericRelayAndPlayLogChecks
             }
             Require(sentToPeer.Count == 1, "Host fault must enqueue failure response");
             EnterClientMode();
-            UniversalActionRelay.HandleAsyncRpcResponseOnClient(new CustomModSyncPayload(epoch, 0, sentToPeer[0].Channel, sentToPeer[0].Data));
+            UniversalIntentRouter.Shared.HandleClientPacket(epoch, PacketType.CustomModSync,
+                UniversalIntentProtocol.EncodeCustomModSync(new CustomModSyncPayload(epoch, 2, sentToPeer[0].Channel, sentToPeer[0].Data)));
+            var faultDeadline = Environment.TickCount64 + 3000;
+            while (!faultTask.IsCompleted && Environment.TickCount64 < faultDeadline)
+            {
+                UniversalActionRelay.PumpAsyncExchange();
+                if (!faultTask.IsCompleted) Thread.Sleep(5);
+            }
             Require(faultTask.IsCompletedSuccessfully && faultTask.Result == null,
                 "Host task fault must complete client task cleanly with null");
 
@@ -415,7 +449,7 @@ internal static class GenericRelayAndPlayLogChecks
                 "ResetAsyncExchange must complete pending client tasks with default value");
 
             // 5. #199-R2: Transport send failure must immediately cancel pending TCS (no 60s hang/leak)
-            UniversalActionRelay.AsyncClientSendOverrideForTest = null;
+            UniversalActionRelay.ScopedClientSendForTest = null;
             typeof(StreamClientConnection).GetField("_inboxOverflowed", AllInstance)!.SetValue(fakeClientConn, 1);
             EnterClientMode();
             Require(!CommandSessionBridge.SendCustomModToHost(UniversalActionRelay.ChannelAsyncRpcReq, new byte[] { 1 }),
@@ -423,23 +457,28 @@ internal static class GenericRelayAndPlayLogChecks
             Task<FakeAsyncPersona?> sendFailTask = FakeAsyncPersonaService.GenerateAsync("sendfail");
             Require(sendFailTask.IsCompletedSuccessfully && sendFailTask.Result == null,
                 "AsyncHostService_Prefix must complete immediately with default result on transport send failure");
-            var asyncExchangeObj = typeof(UniversalActionRelay).GetField("AsyncExchange", AllStatic)!.GetValue(null)!;
-            var pendingDict = (System.Collections.IDictionary)asyncExchangeObj.GetType().GetField("pending", AllInstance)!.GetValue(asyncExchangeObj)!;
-            Require(pendingDict.Count == 0, $"Failed send must not leak pending async RPC entry; pending={pendingDict.Count}");
+            var scopedCallsDict = (System.Collections.IDictionary)typeof(UniversalActionRelay).GetField("ScopedClientCalls", AllStatic)!.GetValue(null)!;
+            Require(scopedCallsDict.Count == 0, $"Failed send must not leak pending async RPC entry; pending={scopedCallsDict.Count}");
 
-            // 6. EDGE-20: A spectator must finish locally without creating an AsyncExchange entry or sending.
+            // 6. EDGE-20: A spectator must finish locally without creating a ScopedClientCalls entry or sending.
             sentToHost.Clear();
-            UniversalActionRelay.AsyncClientSendOverrideForTest = (ch, data) => sentToHost.Add((ch, data));
+            UniversalActionRelay.ScopedClientSendForTest = (ch, data) => { sentToHost.Add((ch, data)); return true; };
             CoopPresenceManager.LocalSpectatorOverrideForTest = true;
             Task<FakeAsyncPersona?> spectatorTask = FakeAsyncPersonaService.GenerateAsync("spectator");
-            Require(spectatorTask.IsCompletedSuccessfully && spectatorTask.Result == null && sentToHost.Count == 0 && pendingDict.Count == 0,
+            Require(spectatorTask.IsCompletedSuccessfully && spectatorTask.Result == null && sentToHost.Count == 0 && scopedCallsDict.Count == 0,
                 "Spectator AsyncRpc must return its default result immediately without network send or pending timeout");
         }
         finally
         {
+            var readyPeersClean = (HashSet<int>)typeof(MirrorWorldBootstrap).GetField("ReadyPeers", AllStatic)!.GetValue(null)!;
+            var startedPeersClean = (HashSet<int>)typeof(MirrorWorldBootstrap).GetField("SnapshotStartedPeers", AllStatic)!.GetValue(null)!;
+            readyPeersClean.Remove(2);
+            startedPeersClean.Remove(2);
             UniversalActionRelay.ResetAsyncExchange();
-            UniversalActionRelay.AsyncClientSendOverrideForTest = prevClientSend;
-            UniversalActionRelay.AsyncHostSendOverrideForTest = prevHostSend;
+            UniversalActionRelay.ScopedAsyncSessionForTest = prevClientSession;
+            UniversalActionRelay.ScopedReceiptForTest = prevReceipt;
+            UniversalActionRelay.ScopedClientSendForTest = prevClientSend;
+            UniversalActionRelay.ScopedHostSendForTest = prevHostSend;
             MirrorWorldBootstrap.ClearMirrorGameBinding();
             typeof(RimCoopSession).GetProperty("Role", AllStatic)!.SetValue(null, prevRole);
             typeof(RimCoopSession).GetProperty("ClientConnection", AllStatic)!.SetValue(null, prevClientConn);

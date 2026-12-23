@@ -15,6 +15,11 @@ internal sealed class MapDrawSender
     internal int Frame = -1;
     internal long NextSample;
     internal bool Pending;
+    private readonly HashSet<int> deferredPeers = new();
+
+    internal void MarkPeerDeferred(int peerId) => deferredPeers.Add(peerId);
+
+    internal bool ConsumePeerDeferred(int peerId) => deferredPeers.Remove(peerId);
 
     internal byte[]? Sample(long epoch, int map, int tick, ushort channel, ref long sequence, long now)
     {
@@ -52,13 +57,26 @@ internal sealed class MapDrawSender
 internal sealed class MapDrawPublisher
 {
     private readonly Dictionary<(Map Map, ushort Channel), MapDrawSender> streams = new();
+    internal long SampleIntervalMs { get; set; } = 50;
+    internal long ViewportDeferredDrawBytes { get; private set; }
 
     internal void Invalidate()
     {
         foreach (var stream in streams.Values) stream.Force = true;
     }
 
-    internal void Reset() => streams.Clear();
+    internal void Reset()
+    {
+        streams.Clear();
+        SampleIntervalMs = 50;
+        ViewportDeferredDrawBytes = 0;
+    }
+
+    internal void RemoveMap(int mapId)
+    {
+        foreach (var key in streams.Keys.Where(k => k.Map == null || k.Map.uniqueID == mapId).ToArray())
+            streams.Remove(key);
+    }
 
     internal MapDrawSender? Begin(Map map, ushort channel, int frame, long now)
     {
@@ -89,12 +107,30 @@ internal sealed class MapDrawPublisher
             if (!stream.Pending && now - stream.NextSample < 500) continue;
             if (!stream.Pending) stream.Commands.Clear();
             stream.Pending = false;
-            stream.NextSample = now + 50;
+            stream.NextSample = now + Math.Max(50L, SampleIntervalMs);
             var packet = stream.Sample(epoch, map.uniqueID, tick, channel, ref sequence, now);
             if (packet != null)
+            {
+                var presences = CoopPresenceManager.Presences;
                 foreach (var peer in peers)
+                {
+                    if (presences.TryGetValue(peer.PeerId, out var pres) &&
+                        pres.LastSeenMs > 0 &&
+                        now - pres.LastSeenMs <= CoopPresenceManager.PresenceTtlMs &&
+                        pres.MapId >= 0 && pres.MapId != map.uniqueID)
+                    {
+                        ViewportDeferredDrawBytes += packet.Length;
+                        stream.MarkPeerDeferred(peer.PeerId);
+                        continue;
+                    }
+                    if (stream.ConsumePeerDeferred(peer.PeerId))
+                    {
+                        stream.Force = true;
+                    }
                     if (!RimCoopSession.TrySendToPeer(peer.PeerId, PacketType.MapVisualFrame, packet, dropIfFull: true))
                         stream.Force = true;
+                }
+            }
             if (stream.Idle && map != Find.CurrentMap) streams.Remove(key);
         }
     }
@@ -129,7 +165,8 @@ internal sealed class MapDrawPlayer
     // Track multiplicity. One local draw can satisfy at most one remote draw.
     internal ulong Match(in MapDraw local, ulong matched)
     {
-        for (int i = 0; i < Commands.Length; i++)
+        int limit = Math.Min(Commands.Length, 64);
+        for (int i = 0; i < limit; i++)
             if ((matched & (1UL << i)) == 0 && Commands[i].MatchesLocal(local))
                 return matched | (1UL << i);
         return matched;
@@ -157,7 +194,13 @@ internal sealed class MapDrawReceiver
     internal void Expire(long now)
     {
         foreach (var (key, player) in streams)
-            if (key.Map.Disposed || now - player.LastSeen >= 3000) streams.Remove(key);
+            if (key.Map == null || key.Map.Disposed || now - player.LastSeen >= 3000) streams.Remove(key);
+    }
+
+    internal void RemoveMap(int mapId)
+    {
+        foreach (var key in streams.Keys.Where(k => k.Map == null || k.Map.uniqueID == mapId).ToArray())
+            streams.Remove(key);
     }
 
     internal void Reset() => streams.Clear();

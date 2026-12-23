@@ -213,7 +213,7 @@ public sealed partial class ClientSyncApplier
         });
     }
 
-    private void ApplyThingSpawn(ThingScribeMessage msg)
+    private ClientApplyResult ApplyThingSpawn(ThingScribeMessage msg)
     {
         SpawnsReceived++;
         Map? map = FindMapById(msg.MapId);
@@ -222,7 +222,7 @@ public sealed partial class ClientSyncApplier
             SpawnsDropped++;
             RecordRecentSpawn($"noMap:#{msg.ThingId}@({msg.PosX},{msg.PosZ})map={msg.MapId}");
             Log.Warning($"[RimCoop.Sync.Client] ApplyThingSpawn map not found: mapId={msg.MapId} thingId={msg.ThingId}");
-            return;
+            return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, msg.ThingId, "spawnMissingMap");
         }
 
         var pos = new IntVec3(msg.PosX, 0, msg.PosZ);
@@ -231,24 +231,25 @@ public sealed partial class ClientSyncApplier
             SpawnsDropped++;
             RecordRecentSpawn($"oob:#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
             Log.Warning($"[RimCoop.Sync.Client] ApplyThingSpawn out of bounds: ({msg.PosX},{msg.PosZ}) thingId={msg.ThingId}");
-            return;
+            return new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "spawnOutOfBounds");
         }
 
         Thing? existing = FindThingById(map, msg.ThingId);
         _stagedArrivals.Remove(msg.ThingId, out var arrival);
-        if (_deferredSuppressedRefreshes.Remove(msg.ThingId))
-            RefreshesDeferredDiscarded++;
         if (existing?.def?.saveCompressible == true)
         {
-            // Full snapshot records are already indexed. A duplicate spawn may refresh
-            // the same object, but must never renumber or replace a different resident.
-            if (existing.Position != pos)
+            // Full snapshot records are already indexed. Reject a true ThingID/def identity
+            // collision, refresh in place when stationary, and fall through to DeSpawn + Spawn
+            // when the same saveCompressible stack (e.g. hauled resource) relocated to a new cell.
+            if (!HasMatchingIdentity(existing, msg.XmlPayload))
             {
                 RimCoopSession.ClientConnection?.Reconnect();
-                return;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "compressibleIdentityMismatch");
             }
-            ApplyThingRefreshImmediate(msg, map, existing);
-            return;
+            if (existing.Position == pos)
+            {
+                return ApplyThingRefreshImmediate(msg, map, existing);
+            }
         }
         if (existing is Pawn existingPawn)
         {
@@ -261,7 +262,8 @@ public sealed partial class ClientSyncApplier
                 string defName = existingPawn.def?.defName ?? "?";
                 RecordRecentSpawn($"refreshPawn:{defName}#{msg.ThingId}@({existingPawn.Position.x},{existingPawn.Position.z})");
             });
-            return;
+            TargetedIntegrityRepairer.Shared.NotifyTargetThingArrived(msg.HostEpoch, map, msg.ThingId, Math.Max(0L, Environment.TickCount64));
+            return new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId, msg.ThingId);
         }
 
         if (existing == null &&
@@ -284,7 +286,7 @@ public sealed partial class ClientSyncApplier
                 existingMarker.SourcePackageName,
                 allowReplaceTombstoneOnFreshSpawn: true);
             RecordRecentSpawn($"updateMarker:{existingMarker.DefName}#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
-            return;
+            return new ClientApplyResult(ClientApplyOutcome.DegradedPlaceholder, msg.MapId, msg.ThingId, "activePlaceholderUpdated");
         }
 
         Thing? thing = arrival;
@@ -317,14 +319,15 @@ public sealed partial class ClientSyncApplier
             if (existing == null && TryDegradeFailedSpawnToPlaceholder(msg, null, null))
             {
                 RecordRecentSpawn($"placeholder:#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
-                return;
+                return new ClientApplyResult(ClientApplyOutcome.DegradedPlaceholder, msg.MapId, msg.ThingId, "spawnDeserPlaceholder");
             }
             SpawnsDeserializeFailed++;
             RecordRecentSpawn($"deserFail:#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
             Log.Warning($"[RimCoop.Sync] ApplyThingSpawn deserialize failed for thingId={msg.ThingId} at ({msg.PosX},{msg.PosZ})");
-            return;
+            return new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "spawnDeserializeFailed");
         }
 
+        ClientApplyResult spawnOutcome = new(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "spawnNotCompleted");
         MirrorSyncRuntime.RunAsRemoteApply(() =>
         {
             try
@@ -337,6 +340,7 @@ public sealed partial class ClientSyncApplier
                         // Never renumber a live hash key or delete an unrelated entity.
                         Log.Warning($"[RimCoop.Sync] Conflicting ThingID {msg.ThingId} on map {msg.MapId} (existing={existing.def?.defName ?? "?"}, incoming={thing.def?.defName ?? "?"}), reloading mirror.");
                         RimCoopSession.ClientConnection?.Reconnect();
+                        spawnOutcome = new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "conflictingThingIdDef");
                         return;
                     }
                     replaceNote = $" replaced={existing.def?.defName ?? "?"}({existing.GetType().Name})@({existing.Position.x},{existing.Position.z})";
@@ -379,8 +383,10 @@ public sealed partial class ClientSyncApplier
                         if (spawned is Corpse)
                             ReconcileMapTooltipGiverList(map);
                     }
+                    TargetedIntegrityRepairer.Shared.NotifyTargetThingArrived(msg.HostEpoch, map, spawned.thingIDNumber, Math.Max(0L, Environment.TickCount64));
                     string defName = spawned.def?.defName ?? "?";
                     RecordRecentSpawn($"spawn:{defName}#{spawned.thingIDNumber}x{spawned.stackCount}@({spawned.Position.x},{spawned.Position.z})");
+                    spawnOutcome = new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId, spawned.thingIDNumber);
                 }
                 else
                 {
@@ -388,11 +394,13 @@ public sealed partial class ClientSyncApplier
                     if (TryDegradeFailedSpawnToPlaceholder(msg, thing, null))
                     {
                         RecordRecentSpawn($"placeholderNull:{thing.def?.defName ?? "?"}#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
+                        spawnOutcome = new ClientApplyResult(ClientApplyOutcome.DegradedPlaceholder, msg.MapId, msg.ThingId, "spawnNullPlaceholder");
                         return;
                     }
                     SpawnsDeserializeFailed++;
                     RecordRecentSpawn($"spawnNull:{thing.def?.defName ?? "?"}#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
                     Log.Warning($"[RimCoop.Sync.Client] ApplyThingSpawn GenSpawn.Spawn returned null for def={thing.def?.defName ?? "?"} id={msg.ThingId} at ({msg.PosX},{msg.PosZ}){replaceNote}");
+                    spawnOutcome = new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "genSpawnReturnedNull");
                 }
             }
             catch (Exception ex)
@@ -401,13 +409,16 @@ public sealed partial class ClientSyncApplier
                 if (TryDegradeFailedSpawnToPlaceholder(msg, thing, ex))
                 {
                     RecordRecentSpawn($"placeholderEx:{thing.def?.defName ?? "?"}#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
+                    spawnOutcome = new ClientApplyResult(ClientApplyOutcome.DegradedPlaceholder, msg.MapId, msg.ThingId, "spawnExceptionPlaceholder");
                     return;
                 }
                 SpawnsDeserializeFailed++;
                 RecordRecentSpawn($"spawnEx:{thing.def?.defName ?? "?"}#{msg.ThingId}@({msg.PosX},{msg.PosZ})");
                 Log.Warning($"[RimCoop.Sync] ApplyThingSpawn GenSpawn.Spawn failed for thingId={msg.ThingId}: {ex.Message}");
+                spawnOutcome = new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "genSpawnException");
             }
         });
+        return spawnOutcome;
     }
 
     /// <summary>
@@ -660,7 +671,14 @@ public sealed partial class ClientSyncApplier
 
     private readonly Dictionary<(long HostEpoch, int PawnId), ulong> _lastPawnImmunityHash = new();
 
-    private void ApplyThingDespawn(ThingDespawnMessage msg)
+    private ClientApplyResult ApplyThingDespawn(ThingDespawnMessage msg)
+    {
+        var outcome = ApplyThingDespawnCore(msg);
+        CompleteSupersededRefresh(msg.MapId, msg.ThingId, outcome);
+        return outcome;
+    }
+
+    private ClientApplyResult ApplyThingDespawnCore(ThingDespawnMessage msg)
     {
         _stagedArrivals.Remove(msg.ThingId);
         _lastPawnInspectXml.Remove(msg.ThingId);
@@ -670,14 +688,16 @@ public sealed partial class ClientSyncApplier
         PurgePawnCustomCompHash(msg.ThingId);
         _poseInterpolator.Remove(msg.ThingId);
         _inspectSuppressUntilMs.Remove(msg.ThingId);
-        if (_deferredSuppressedRefreshes.Remove(msg.ThingId))
-            RefreshesDeferredDiscarded++;
         UI.MirrorPlaceholderRenderer.RecordDespawn(msg.MapId, msg.ThingId);
+        TargetedIntegrityRepairer.Shared.NotifyTargetThingDestroyed(msg.HostEpoch, msg.MapId, msg.ThingId);
+        ComponentScalarDeltaSync.NotifyEntityDespawned(msg.MapId, msg.ThingId);
         Map? map = FindMapById(msg.MapId);
-        if (map == null) return;
+        if (map == null)
+            return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, msg.ThingId, "despawnMissingMap");
 
         Thing? existing = FindThingById(map, msg.ThingId);
-        if (existing == null || !existing.Spawned) return;
+        if (existing == null || !existing.Spawned)
+            return new ClientApplyResult(ClientApplyOutcome.AlreadyAtTarget, msg.MapId, msg.ThingId);
 
         MirrorSyncRuntime.RunAsRemoteApply(() =>
         {
@@ -710,6 +730,7 @@ public sealed partial class ClientSyncApplier
                 ThingScribeSerializer.TryRecacheIdeoBelieverCount(despawnedHumanlikeIdeo, isHost: false);
             if (wasPawnOrCorpse) Find.ColonistBar?.MarkColonistsDirty();
         });
+        return new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId, msg.ThingId);
     }
 
     internal static bool ClearGravshipLandingConfirmationIfMatching(
@@ -735,21 +756,21 @@ public sealed partial class ClientSyncApplier
         return true;
     }
 
-    private void ApplyThingRefresh(ThingScribeMessage msg)
+    private ClientApplyResult ApplyThingRefresh(ThingScribeMessage msg)
     {
         long nowMs = Environment.TickCount64;
-        if (IsInspectSuppressed(msg.ThingId, nowMs))
+        if (!ShortDisconnectReplayService.Shared.IsClientCatchingUp && IsInspectSuppressed(msg.ThingId, nowMs))
         {
             Map? deferredMap = FindMapById(msg.MapId);
             Thing? capturedTarget = deferredMap != null ? FindThingById(deferredMap, msg.ThingId) : null;
             _deferredSuppressedRefreshes[msg.ThingId] = (msg, capturedTarget, null);
             RefreshesDeferred++;
-            return;
+            return new ClientApplyResult(ClientApplyOutcome.Deferred, msg.MapId, msg.ThingId, "inspectSuppressed");
         }
 
-        _deferredSuppressedRefreshes.Remove(msg.ThingId);
         Map? map = FindMapById(msg.MapId);
-        if (map == null) return;
+        if (map == null)
+            return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, msg.ThingId, "refreshMissingMap");
 
         Thing? existing = FindThingById(map, msg.ThingId);
         if (existing == null)
@@ -771,19 +792,18 @@ public sealed partial class ClientSyncApplier
                         marker.DefName,
                         marker.Label,
                         marker.SourcePackageName);
-                    return;
+                    return new ClientApplyResult(ClientApplyOutcome.DegradedPlaceholder, msg.MapId, msg.ThingId, "refreshActivePlaceholder");
                 }
             }
             else if (UI.MirrorPlaceholderRenderer.HasTombstone(msg.MapId, msg.ThingId))
             {
                 // Stale ThingRefresh after explicit ThingDespawn must not resurrect a removed entity.
-                return;
+                return new ClientApplyResult(ClientApplyOutcome.AlreadyAtTarget, msg.MapId, msg.ThingId, "tombstoned");
             }
-            ApplyThingSpawn(msg);
-            return;
+            return ApplyThingSpawn(msg);
         }
 
-        ApplyThingRefreshImmediate(msg, map, existing);
+        return ApplyThingRefreshImmediate(msg, map, existing);
     }
 
     private void TryApplyDeferredRefresh(ThingScribeMessage msg, Thing? capturedTarget, PawnInspectSyncMessage? patient)
@@ -791,6 +811,7 @@ public sealed partial class ClientSyncApplier
         if (Current.ProgramState != ProgramState.Playing || Current.Game == null)
         {
             RefreshesDeferredDiscarded++;
+            ResolveDeferredEntitySeq(msg.MapId, msg.ThingId, new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, msg.ThingId, "notPlaying"));
             return;
         }
 
@@ -799,12 +820,41 @@ public sealed partial class ClientSyncApplier
         if (current == null || !current.Spawned || (capturedTarget != null && !ReferenceEquals(current, capturedTarget)))
         {
             RefreshesDeferredDiscarded++;
+            ResolveDeferredEntitySeq(
+                msg.MapId,
+                msg.ThingId,
+                new ClientApplyResult(
+                    current == null ? ClientApplyOutcome.AlreadyAtTarget : ClientApplyOutcome.Failed,
+                    msg.MapId,
+                    msg.ThingId,
+                    "deferredTargetReplacedOrRemoved"));
             return;
         }
 
-        ApplyThingRefreshImmediate(msg, map!, current);
-        if (patient != null) ApplyPawnInspectSync(patient);
-        RefreshesDeferredApplied++;
+        var res = ApplyThingRefreshImmediate(msg, map!, current);
+        if (patient != null)
+        {
+            var patientRes = ApplyPawnInspectSync(patient);
+            if (res.IsLiveSuccess && !patientRes.CanAdvanceWatermark)
+                res = patientRes;
+        }
+        ResolveDeferredEntitySeq(msg.MapId, msg.ThingId, res);
+        if (res.IsLiveSuccess)
+        {
+            RefreshesDeferredApplied++;
+            if (res.CanRecordEntitySequence)
+            {
+                long safeSeq = UnresolvedStateSeqCount == 0
+                    ? Math.Max(LastContiguousAppliedStateSeq, ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq)
+                    : LastContiguousAppliedStateSeq;
+                if (safeSeq > 0)
+                    TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(msg.MapId, msg.ThingId, safeSeq);
+            }
+        }
+        else
+        {
+            RefreshesDeferredDiscarded++;
+        }
     }
 
     internal static bool HasMatchingIdentity(Thing existing, string xml)
@@ -841,22 +891,25 @@ public sealed partial class ClientSyncApplier
         return false;
     }
 
-    private void ApplyThingRefreshImmediate(ThingScribeMessage msg, Map map, Thing existing)
+    private ClientApplyResult ApplyThingRefreshImmediate(ThingScribeMessage msg, Map map, Thing existing)
     {
         if (existing.def?.saveCompressible == true && !HasMatchingIdentity(existing, msg.XmlPayload))
         {
             RimCoopSession.ClientConnection?.Reconnect();
-            return;
+            return new ClientApplyResult(ClientApplyOutcome.Failed, map.uniqueID, msg.ThingId, "compressibleIdentityMismatch");
         }
+
+        ClientApplyResult outcome = new(ClientApplyOutcome.Failed, map.uniqueID, msg.ThingId, "refreshNotCompleted");
         MirrorSyncRuntime.RunAsRemoteApply(() =>
         {
             if (existing is Pawn existingPawn)
             {
                 SanitizeReport? pawnReport;
+                bool pawnOk;
                 using (new TolerantMirrorScribePatches.IncrementalSanitizeScope(
                            map.uniqueID, SanitizeHolderKind.Pawn, existingPawn.thingIDNumber, existingPawn.def?.defName))
                 {
-                    ThingScribeSerializer.TryRefreshPawnAllegianceInPlace(existingPawn, msg.XmlPayload, map);
+                    pawnOk = ThingScribeSerializer.TryRefreshPawnAllegianceInPlace(existingPawn, msg.XmlPayload, map);
                     pawnReport = TolerantMirrorScribePatches.ConsumeLastIncrementalSanitizeReport();
                 }
                 if (pawnReport != null)
@@ -870,8 +923,14 @@ public sealed partial class ClientSyncApplier
                         MirrorDataDomain.AllWritable,
                         out _);
                 }
-                if (!TargetedIntegrityRepairer.TryRebindUnresolvedThingReferences(map, existingPawn, msg.XmlPayload)) return;
-                CaptureEntityConfirmedBaselines(map.uniqueID, existingPawn);
+                if (!TargetedIntegrityRepairer.TryRebindUnresolvedThingReferences(map, existingPawn, msg.XmlPayload))
+                {
+                    outcome = new ClientApplyResult(ClientApplyOutcome.MissingDependency, map.uniqueID, msg.ThingId, "unresolvedPawnCompRef");
+                    return;
+                }
+                if (pawnOk)
+                    CaptureEntityConfirmedBaselines(map.uniqueID, existingPawn);
+                outcome = new ClientApplyResult(pawnOk ? ClientApplyOutcome.Applied : ClientApplyOutcome.Failed, map.uniqueID, msg.ThingId);
                 return;
             }
 
@@ -898,14 +957,20 @@ public sealed partial class ClientSyncApplier
             }
             if (refreshed)
             {
-                if (!TargetedIntegrityRepairer.TryRebindUnresolvedThingReferences(map, existing, msg.XmlPayload)) return;
+                if (!TargetedIntegrityRepairer.TryRebindUnresolvedThingReferences(map, existing, msg.XmlPayload))
+                {
+                    outcome = new ClientApplyResult(ClientApplyOutcome.MissingDependency, map.uniqueID, msg.ThingId, "unresolvedThingCompRef");
+                    return;
+                }
                 CaptureEntityConfirmedBaselines(map.uniqueID, existing);
                 if (AffectsResourceCounter(existing))
                     _dirtyResourceMapIds.Add(map.uniqueID);
                 if (existing is IBillGiver refreshedGiver)
                     ReconcileOpenBillDialogs(refreshedGiver);
+                outcome = new ClientApplyResult(ClientApplyOutcome.Applied, map.uniqueID, msg.ThingId);
             }
         });
+        return outcome;
     }
 
     private static bool IsCompatibleDefTransition(Thing existing, Thing incoming)
@@ -1108,10 +1173,11 @@ public sealed partial class ClientSyncApplier
         return thing is MinifiedThing minified && minified.InnerThing?.def?.CountAsResource == true;
     }
 
-    private static void ApplyGridDeltaBatch(GridDeltaBatchMessage msg)
+    private static ClientApplyResult ApplyGridDeltaBatch(GridDeltaBatchMessage msg)
     {
         Map? map = FindMapById(msg.MapId);
-        if (map == null) return;
+        if (map == null)
+            return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, Reason: "gridMissingMap");
 
         MirrorSyncRuntime.RunAsRemoteApply(() =>
         {
@@ -1251,14 +1317,16 @@ public sealed partial class ClientSyncApplier
                 ThingScribeSerializer.RefreshMapGravshipFacilities(map);
             }
         });
+        return new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId);
     }
 
     private static readonly Dictionary<int, Thing> DesignationThingIndexScratch = new(64);
 
-    private static void ApplyDesignationDeltaBatch(DesignationDeltaBatchMessage msg)
+    private static ClientApplyResult ApplyDesignationDeltaBatch(DesignationDeltaBatchMessage msg)
     {
         Map? map = FindMapById(msg.MapId);
-        if (map?.designationManager == null) return;
+        if (map?.designationManager == null)
+            return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, Reason: "designationMissingMap");
 
         int thingTargetCount = 0;
         for (int i = 0; i < msg.Changes.Count; i++)
@@ -1347,12 +1415,14 @@ public sealed partial class ClientSyncApplier
                     DesignationThingIndexScratch.Clear();
             }
         });
+        return new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId);
     }
 
-    private static void ApplyVisualEventBatch(VisualEventBatchMessage msg)
+    private static ClientApplyResult ApplyVisualEventBatch(VisualEventBatchMessage msg)
     {
         Map? map = FindMapById(msg.MapId);
-        if (map == null) return;
+        if (map == null)
+            return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, Reason: "visualEventMissingMap");
 
         MirrorSyncRuntime.RunVisualPlayback(() =>
         {
@@ -1599,6 +1669,7 @@ public sealed partial class ClientSyncApplier
                 }
             }
         });
+        return new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId);
     }
 
     private static Pawn? FindSpawnedPawnById(Map map, int pawnId)
@@ -1713,10 +1784,11 @@ public sealed partial class ClientSyncApplier
         return match;
     }
 
-    private void ApplyPawnInspectSync(PawnInspectSyncMessage msg)
+    private ClientApplyResult ApplyPawnInspectSync(PawnInspectSyncMessage msg)
     {
         Map? map = FindMapById(msg.MapId);
-        if (map == null) return;
+        if (map == null)
+            return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, msg.PawnId, "inspectMissingMap");
         Pawn pawn;
         if (msg.HealthOnlyCarrierId is int carrier)
         {
@@ -1724,14 +1796,16 @@ public sealed partial class ClientSyncApplier
                 && deferred.Msg.MapId == msg.MapId)
             {
                 _deferredSuppressedRefreshes[carrier] = (deferred.Msg, deferred.CapturedTarget, msg);
-                return;
+                return new ClientApplyResult(ClientApplyOutcome.Deferred, msg.MapId, msg.PawnId, "carrierDeferred");
             }
-            if (ResolvePatient(map, msg.PawnId, carrier) is not { } patient) return;
+            if (ResolvePatient(map, msg.PawnId, carrier) is not { } patient)
+                return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, msg.PawnId, "patientMissing");
             pawn = patient;
         }
         else
         {
-            if (FindThingById(map, msg.PawnId) is not Pawn spawned || !spawned.Spawned) return;
+            if (FindThingById(map, msg.PawnId) is not Pawn spawned || !spawned.Spawned)
+                return new ClientApplyResult(ClientApplyOutcome.MissingDependency, msg.MapId, msg.PawnId, "pawnNotSpawned");
             pawn = spawned;
             bool isCustomCompDeltaOnly = msg.Needs.Count == 0 &&
                 string.IsNullOrEmpty(msg.JobReport) &&
@@ -1922,5 +1996,6 @@ public sealed partial class ClientSyncApplier
                 pawn.Drawer?.renderer?.SetAllGraphicsDirty();
             }
         });
+        return new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId, msg.PawnId);
     }
 }

@@ -338,6 +338,8 @@ public sealed partial class HostSyncPublisher
 
 	private readonly Dictionary<(int MapId, int ThingId), CachedThingXmlEntry> _cachedDirtyScanXml = new Dictionary<(int, int), CachedThingXmlEntry>();
 
+	private readonly Dictionary<(int MapId, int ThingId), ulong> _lastDirtyScanFastDigest = new Dictionary<(int, int), ulong>();
+
 	private readonly Dictionary<(int MapId, int ThingId), CachedThingXmlEntry> _inspectSerializeCache = new Dictionary<(int, int), CachedThingXmlEntry>();
 
 	private readonly Dictionary<(int MapId, int ThingId), long> _lastDirtyScanMsByThing = new Dictionary<(int, int), long>();
@@ -349,6 +351,35 @@ public sealed partial class HostSyncPublisher
 	private readonly List<AuthenticatedPeer> _publishPeersScratch = new List<AuthenticatedPeer>(8);
 
 	private readonly List<AuthenticatedPeer> _readyPeersScratch = new List<AuthenticatedPeer>(8);
+
+	private readonly LoadAdaptiveBudgetController _budgetController = new LoadAdaptiveBudgetController();
+
+	private readonly PeerViewportScheduler _viewportScheduler = new PeerViewportScheduler();
+
+	private readonly List<PawnPoseEntry> _peerPoseFilterScratch = new List<PawnPoseEntry>(64);
+
+	private readonly HashSet<int> _combatPawnIdsScratch = new HashSet<int>();
+
+	public LoadAdaptiveBudgetController BudgetController => _budgetController;
+
+	public PeerViewportScheduler ViewportScheduler => _viewportScheduler;
+
+	public SyncBudgetSnapshot CurrentBudget { get; private set; } = new SyncBudgetSnapshot(
+		SyncLoadTier.Normal,
+		IsFallbackFixedBudget: true,
+		SingleSlowPeerOnly: false,
+		PoseIntervalMs: 33L,
+		DistantPoseIntervalMs: 150L,
+		MapDrawIntervalMs: 50L,
+		DirtyScanMaxEntitiesPerFrame: 12,
+		DirtyScanBudgetMs: 1.0,
+		RefreshBatchLimit: 32,
+		RefreshBudgetMs: 1.5,
+		MinReliableRefreshesPerFrame: LoadAdaptiveBudgetController.HardMinReliableRefreshesPerFrame,
+		MinTargetedRepairsPerCycle: LoadAdaptiveBudgetController.HardMinTargetedRepairsPerCycle,
+		MaxReliableWaitMs: LoadAdaptiveBudgetController.HardMaxReliableWaitMs,
+		MaxRepairWaitMs: LoadAdaptiveBudgetController.HardMaxRepairWaitMs,
+		MaxVerifyWaitMs: LoadAdaptiveBudgetController.HardMaxVerifyWaitMs);
 
 	private const int MaxRecentSpawnLogs = 16;
 
@@ -511,6 +542,10 @@ public sealed partial class HostSyncPublisher
 	public int DirtyScanEvaluated { get; private set; }
 
 	public int DirtyScanTriggered { get; private set; }
+
+	public int DirtyScanFastDigestSkips { get; private set; }
+
+	public int DirtyScanXmlSerializations { get; private set; }
 
 	public int DirtyScanXmlReused { get; private set; }
 
@@ -682,6 +717,7 @@ public sealed partial class HostSyncPublisher
 		_latestPolledPassiveModHuds = string.Empty;
 		_lastCoreSubstatePollMs = 0L;
 		_cachedDirtyScanXml.Clear();
+		_lastDirtyScanFastDigest.Clear();
 		EndInspectBatch();
 		_inspectSerializeCache.Clear();
 		_lastDirtyScanMsByThing.Clear();
@@ -708,6 +744,8 @@ public sealed partial class HostSyncPublisher
 		_forcePoseFlush = false;
 		_hadMovingWorldObjectsLastPulse = false;
 		_publishPeersScratch.Clear();
+		_budgetController.Reset();
+		_viewportScheduler.Reset();
 		SpawnsEnqueued = 0;
 		SpawnsSent = 0;
 		SpawnsSkipped = 0;
@@ -722,6 +760,8 @@ public sealed partial class HostSyncPublisher
 		RefreshesDeduplicated = 0;
 		DirtyScanEvaluated = 0;
 		DirtyScanTriggered = 0;
+		DirtyScanFastDigestSkips = 0;
+		DirtyScanXmlSerializations = 0;
 		DirtyScanXmlReused = 0;
 		InspectSerializeCacheHits = 0;
 		WorldObjectMoveChecks = 0;
@@ -840,6 +880,7 @@ public sealed partial class HostSyncPublisher
 		RemoveMapDictEntries(_lastPolledCoreSubstateSig, ((int MapId, MapSubstateKind Kind) k) => k.MapId == mapId);
 		RemoveMapDictEntries(_lastSubstateSentMs, ((int MapId, MapSubstateKind Kind) k) => k.MapId == mapId);
 		RemoveMapDictEntries(_cachedDirtyScanXml, ((int MapId, int ThingId) k) => k.MapId == mapId);
+			RemoveMapDictEntries(_lastDirtyScanFastDigest, ((int MapId, int ThingId) k) => k.MapId == mapId);
 		RemoveMapDictEntries(_inspectSerializeCache, ((int MapId, int ThingId) k) => k.MapId == mapId);
 		RemoveMapDictEntries(_lastDirtyScanMsByThing, ((int MapId, int ThingId) k) => k.MapId == mapId);
 		RemoveMapDictEntries(_failedSubstates, ((int, MapSubstateKind) k) => k.Item1 == mapId);
@@ -960,33 +1001,24 @@ public sealed partial class HostSyncPublisher
 			}
 
 			SyncHostReplayWorldBinding();
-			int totalWireBytes = 0;
 			for (int i = 0; i < rawPayloads.Count; i++)
 			{
-			var item = rawPayloads[i];
-			long seq = ShortDisconnectReplayService.Shared.AppendHostStateFrame(
-			PacketType.ThingRefreshScribe,
-			hostMap.uniqueID,
-			item.Raw,
-			nowMs);
-			SectorIntegrityReconciler.Shared.RecordAuthoritativeEntityMutation(hostMap.uniqueID, item.ThingId, seq);
-			_lastRefreshHash[(hostMap.uniqueID, item.ThingId)] = item.Hash;
-			byte[] wire = ShortDisconnectReplayService.EncodeReplayFrameForPeer(
-			new ReplayJournalFrame(seq, nowMs, hostMap.uniqueID, PacketType.ThingRefreshScribe, item.Raw));
-			framesToSend.Add(wire);
-			totalWireBytes += wire.Length;
-			}
-
-			for (int i = 0; i < framesToSend.Count; i++)
-			{
-			if (!RimCoopSession.TrySendToPeer(peerId, PacketType.ReplayResumeSync, framesToSend[i], dropIfFull: false))
-			{
-			return (false, totalWireBytes);
-			}
+				var item = rawPayloads[i];
+				long seq = ShortDisconnectReplayService.Shared.AppendHostStateFrame(
+					PacketType.ThingRefreshScribe,
+					hostMap.uniqueID,
+					item.Raw,
+					nowMs);
+				SectorIntegrityReconciler.Shared.RecordAuthoritativeEntityMutation(hostMap.uniqueID, item.ThingId, seq);
+				// Do NOT overwrite shared _lastRefreshHash during a single-peer catchup repair:
+				// other already-ready peers have not received this targeted ResumeFrame, so preserving
+				// the shared dirty baseline ensures normal multi-peer refreshes are never suppressed.
 			}
 
 			// Advance contiguous watermark on any other already-ready peers so their sequence baseline stays current.
-			if (framesToSend.Count > 0)
+			// The catching-up peer itself receives these contiguous journal frames via CatchupPhase.SendingRepairFrames
+			// inside ShortDisconnectReplayService.PumpSingleSession before EncodeVerifyRequest(isRepairReverify: true).
+			if (rawPayloads.Count > 0)
 			{
 				var peersSnapshot = RimCoopSession.GetAuthenticatedPeersSnapshot();
 				if (peersSnapshot.Count > 1)
@@ -1002,7 +1034,7 @@ public sealed partial class HostSyncPublisher
 					}
 				}
 			}
-			return (true, totalWireBytes);
+			return (rawPayloads.Count > 0, 0);
 	}
 
 	internal void NotifySnapshotStarted()
@@ -1031,15 +1063,20 @@ public sealed partial class HostSyncPublisher
 
 	internal void RequestImmediateFlushAt(long nowMs)
 	{
-		if (ShouldPublish)
-		{
-			if ((Current.Game?.tickManager?.TicksGame).GetValueOrDefault() != _lastImmediatePoseHostTick || nowMs - _lastImmediatePoseFlushMs >= CurrentPoseIntervalMs)
-			{
-				_forcePoseFlush = true;
-			}
-			FlushFrame(nowMs, drainLifecycle: false);
-		}
+	if (ShouldPublish)
+	{
+	_lastReferenceSigPollMs = 0L;
+	if ((Current.Game?.tickManager?.TicksGame).GetValueOrDefault() != _lastImmediatePoseHostTick || nowMs - _lastImmediatePoseFlushMs >= CurrentPoseIntervalMs)
+	{
+	 _forcePoseFlush = true;
 	}
+	 FlushFrame(nowMs, drainLifecycle: false);
+	 }
+		}
+
+	private const int MaxLifecycleDespawnsPerWorldEvent = 64;
+	private const int MaxLifecycleSpawnsPerWorldEvent = 16;
+	private const int MaxLifecycleRefreshesPerWorldEvent = 32;
 
 	internal void FlushPendingLifecycleBeforeWorldEvent()
 	{
@@ -1066,17 +1103,62 @@ public sealed partial class HostSyncPublisher
 			if (list.Count != 0)
 			{
 				long hostEpoch = RimCoopSession.HostEpoch;
-				FlushThingDespawns(list, _pendingDespawns.Count);
+				long started = Stopwatch.GetTimestamp();
+				CoalescePendingRefreshesForWorldEvent();
+				FlushThingDespawns(list, Math.Min(_pendingDespawns.Count, MaxLifecycleDespawnsPerWorldEvent));
 				if (PublishReferences(list, hostEpoch))
 				{
-					FlushThingSpawns(list, hostEpoch, _pendingSpawns.Count);
-					FlushThingRefreshes(list, hostEpoch, _pendingRefreshes.Count);
+					FlushThingSpawns(list, hostEpoch, Math.Min(_pendingSpawns.Count, MaxLifecycleSpawnsPerWorldEvent));
+					if (_pendingRefreshes.Count > 0)
+					{
+						DrainRefreshes(list, hostEpoch, Math.Min(_pendingRefreshes.Count, MaxLifecycleRefreshesPerWorldEvent), started);
+					}
 				}
 			}
 		}
 		finally
 		{
 			_isFlushingLifecycle = false;
+		}
+	}
+
+	private void CoalescePendingRefreshesForWorldEvent()
+	{
+		if (_pendingRefreshes.Count == 0 || (_pendingDespawns.Count == 0 && _pendingSpawns.Count == 0))
+		{
+			return;
+		}
+
+		HashSet<(int MapId, int ThingId)>? superseded = null;
+		foreach (var despawn in _pendingDespawns)
+		{
+			(superseded ??= new HashSet<(int, int)>()).Add((despawn.MapId, despawn.ThingId));
+		}
+		foreach (var spawn in _pendingSpawns)
+		{
+			if (spawn.Thing != null)
+			{
+				(superseded ??= new HashSet<(int, int)>()).Add((spawn.MapId, spawn.Thing.thingIDNumber));
+			}
+		}
+		if (superseded == null || superseded.Count == 0)
+		{
+			return;
+		}
+
+		int originalCount = _pendingRefreshes.Count;
+		for (int i = 0; i < originalCount; i++)
+		{
+			var item = _pendingRefreshes.Dequeue();
+			var key = (item.MapId, item.Thing?.thingIDNumber ?? -1);
+			if (superseded.Contains(key))
+			{
+				_pendingRefreshKeys.Remove(key);
+				_cachedDirtyScanXml.Remove(key);
+				RefreshesDeduplicated++;
+				continue;
+			}
+			_pendingRefreshes.Enqueue(item);
 		}
 	}
 
@@ -1113,65 +1195,77 @@ public sealed partial class HostSyncPublisher
 		}
 		long timestamp = Stopwatch.GetTimestamp();
 		long hostEpoch = RimCoopSession.HostEpoch;
+		int pawnCountForBudget = CountSpawnedPawns();
+		CurrentBudget = _budgetController.Evaluate(new LoadTelemetrySample(
+		NowMs: nowMs,
+		 PawnCount: pawnCountForBudget,
+		 MainThreadSyncMs: LastPublishMs,
+		 ActualTps: double.NaN,
+		 TargetTps: double.NaN,
+		OldestBacklogAgeMs: _pendingRefreshes.Count > 0 ? Math.Min(2000L, _pendingRefreshes.Count * 15L) : 0L,
+		MaxHealthyPeerQueuedBytes: -1L,
+		SlowPeerCount: _lastFlushCongestedPeerCount,
+		TotalPeerCount: _publishPeersScratch.Count,
+		HasMetrics: LastPublishMs > 0.0));
+		_mapVisuals.Draws.SampleIntervalMs = CurrentBudget.MapDrawIntervalMs;
 		if (_publishPeersScratch.Count > 0)
 		{
-			FlushTickSync(_publishPeersScratch, hostEpoch, nowMs);
+		FlushTickSync(_publishPeersScratch, hostEpoch, nowMs);
 		}
 		FlushThingDespawns(_publishPeersScratch, drainLifecycle ? _pendingDespawns.Count : 64);
-		if (PublishReferences(_publishPeersScratch, hostEpoch))
+		if (PublishReferences(_publishPeersScratch, hostEpoch, nowMs, drainLifecycle))
 		{
-			FlushThingSpawns(_publishPeersScratch, hostEpoch, drainLifecycle ? _pendingSpawns.Count : 16);
-			if (!drainLifecycle)
-			{
-				ScanModThingsForDirtyState(nowMs);
-				ScanCoreVisualThingsForDirtyState(nowMs);
-			}
-			if (drainLifecycle)
-			{
-				FlushThingRefreshes(_publishPeersScratch, hostEpoch, _pendingRefreshes.Count);
-			}
-			else if (_pendingRefreshes.Count != 0)
-			{
-				long timestamp2 = Stopwatch.GetTimestamp();
-				DrainRefreshes(_publishPeersScratch, hostEpoch, 32, timestamp2);
-				LastRefreshMs = Stopwatch.GetElapsedTime(timestamp2).TotalMilliseconds;
-			}
-			long timestamp3 = Stopwatch.GetTimestamp();
-			PollCoreSubstateVersions(nowMs, _publishPeersScratch, drainLifecycle);
-			CheckMovingWorldObjects(nowMs);
-			CheckStatefulModComponents(nowMs, drainLifecycle);
-			FlushMapSubstates(_publishPeersScratch, hostEpoch, nowMs, drainLifecycle);
-			LastSubstateMs = Stopwatch.GetElapsedTime(timestamp3).TotalMilliseconds;
-			if (!drainLifecycle && _caravanPoseBaselinePending && _publishPeersScratch.Count > 0)
-			{
-				FlushCaravanPoseBaseline(_publishPeersScratch, hostEpoch);
-			}
-			FlushGridDeltas(_publishPeersScratch, hostEpoch);
-			FlushDesignationDeltas(_publishPeersScratch, hostEpoch);
-			if (_publishPeersScratch.Count > 0)
-			{
-				int pawnCount = CountSpawnedPawns();
-				CurrentPoseIntervalMs = ComputeAdaptivePoseIntervalMs(pawnCount);
-				if (_forcePoseFlush || nowMs - _lastPoseFlushMs >= CurrentPoseIntervalMs)
-				{
-					_forcePoseFlush = false;
-					_lastPoseFlushMs = nowMs;
-					_lastImmediatePoseFlushMs = nowMs;
-					_lastImmediatePoseHostTick = Current.Game.tickManager?.TicksGame ?? 0;
-					long timestamp4 = Stopwatch.GetTimestamp();
-					FlushPawnPoses(_publishPeersScratch, hostEpoch);
-					LastPoseMs = Stopwatch.GetElapsedTime(timestamp4).TotalMilliseconds;
+		FlushThingSpawns(_publishPeersScratch, hostEpoch, drainLifecycle ? _pendingSpawns.Count : 16);
+		if (!drainLifecycle)
+		{
+		 ScanModThingsForDirtyState(nowMs);
+		 ScanCoreVisualThingsForDirtyState(nowMs);
+		}
+		if (drainLifecycle)
+		{
+		 FlushThingRefreshes(_publishPeersScratch, hostEpoch, _pendingRefreshes.Count);
+		}
+		else if (_pendingRefreshes.Count != 0)
+		{
+		 long timestamp2 = Stopwatch.GetTimestamp();
+		 DrainRefreshes(_publishPeersScratch, hostEpoch, CurrentBudget.RefreshBatchLimit, timestamp2);
+		 LastRefreshMs = Stopwatch.GetElapsedTime(timestamp2).TotalMilliseconds;
+		}
+		long timestamp3 = Stopwatch.GetTimestamp();
+		PollCoreSubstateVersions(nowMs, _publishPeersScratch, drainLifecycle);
+		CheckMovingWorldObjects(nowMs);
+		CheckStatefulModComponents(nowMs, drainLifecycle);
+		FlushMapSubstates(_publishPeersScratch, hostEpoch, nowMs, drainLifecycle);
+		LastSubstateMs = Stopwatch.GetElapsedTime(timestamp3).TotalMilliseconds;
+		if (!drainLifecycle && _caravanPoseBaselinePending && _publishPeersScratch.Count > 0)
+		{
+		FlushCaravanPoseBaseline(_publishPeersScratch, hostEpoch);
+		}
+		FlushGridDeltas(_publishPeersScratch, hostEpoch);
+		FlushDesignationDeltas(_publishPeersScratch, hostEpoch);
+		if (_publishPeersScratch.Count > 0)
+		{
+		CurrentPoseIntervalMs = CurrentBudget.PoseIntervalMs;
+		if (_forcePoseFlush || nowMs - _lastPoseFlushMs >= CurrentPoseIntervalMs)
+		{
+		 _forcePoseFlush = false;
+		 _lastPoseFlushMs = nowMs;
+		 _lastImmediatePoseFlushMs = nowMs;
+		_lastImmediatePoseHostTick = Current.Game.tickManager?.TicksGame ?? 0;
+		 long timestamp4 = Stopwatch.GetTimestamp();
+		  FlushPawnPoses(_publishPeersScratch, hostEpoch);
+						LastPoseMs = Stopwatch.GetElapsedTime(timestamp4).TotalMilliseconds;
+					}
+					if (!drainLifecycle)
+					{
+						PollWorkProgressBars(nowMs);
+					}
+					FlushVisualEvents(_publishPeersScratch, hostEpoch);
+					if (!drainLifecycle)
+					{
+						_mapVisuals.Flush(_publishPeersScratch, hostEpoch, nowMs);
+					}
 				}
-				if (!drainLifecycle)
-				{
-					PollWorkProgressBars(nowMs);
-				}
-				FlushVisualEvents(_publishPeersScratch, hostEpoch);
-				if (!drainLifecycle)
-				{
-					_mapVisuals.Flush(_publishPeersScratch, hostEpoch, nowMs);
-				}
-			}
 			if (!drainLifecycle && _readyPeersScratch.Count > 0)
 			{
 				SectorIntegrityReconciler.Shared.TickHostProbes(

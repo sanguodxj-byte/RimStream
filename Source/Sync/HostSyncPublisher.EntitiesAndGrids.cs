@@ -27,6 +27,7 @@ namespace RimCoop.Sync;
 /// </summary>
 public sealed partial class HostSyncPublisher
 {
+	internal event Action<Thing, Map>? ThingRefreshedQueuedForTest;
 
 	private readonly record struct CachedThingXmlEntry(string Xml, ulong Hash, int HostTick, long CapturedMs, short PosX, short PosZ, byte Rot4, int StackCount);
 
@@ -79,10 +80,11 @@ public sealed partial class HostSyncPublisher
 		(int, int) tuple = (map.uniqueID, thing.thingIDNumber);
 		if (!preserveDirtyScanCache)
 		{
-			_cachedDirtyScanXml.Remove(tuple);
-			EndInspectBatch();
-			_inspectSerializeCache.Remove(tuple);
-		}
+		_cachedDirtyScanXml.Remove(tuple);
+		_lastDirtyScanFastDigest.Remove(tuple);
+		EndInspectBatch();
+		 _inspectSerializeCache.Remove(tuple);
+			}
 		if (!_pendingRefreshKeys.Contains(tuple))
 		{
 			if (_pendingRefreshes.Count >= 8192)
@@ -93,6 +95,7 @@ public sealed partial class HostSyncPublisher
 			else if (_pendingRefreshKeys.Add(tuple))
 			{
 				_pendingRefreshes.Enqueue((map.uniqueID, thing));
+				ThingRefreshedQueuedForTest?.Invoke(thing, map);
 			}
 		}
 	}
@@ -110,6 +113,7 @@ public sealed partial class HostSyncPublisher
 		RemovePawnFromMissedPoses(map.uniqueID, thing.thingIDNumber);
 		_lastRefreshHash.Remove((map.uniqueID, thing.thingIDNumber));
 		_cachedDirtyScanXml.Remove((map.uniqueID, thing.thingIDNumber));
+			_lastDirtyScanFastDigest.Remove((map.uniqueID, thing.thingIDNumber));
 		EndInspectBatch();
 		_inspectSerializeCache.Remove((map.uniqueID, thing.thingIDNumber));
 		_lastCoreStructSig.Remove((map.uniqueID, thing.thingIDNumber));
@@ -343,9 +347,10 @@ public sealed partial class HostSyncPublisher
 	{
 		bool flag = false;
 		int valueOrDefault = (Current.Game?.tickManager?.TicksGame).GetValueOrDefault();
+		double refreshBudgetMs = Math.Max(0.5, CurrentBudget.RefreshBudgetMs);
 		while (budget-- > 0 && _pendingRefreshes.Count > 0)
 		{
-			if (flag && started != 0L && Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 1.5)
+			if (flag && started != 0L && Stopwatch.GetElapsedTime(started).TotalMilliseconds >= refreshBudgetMs)
 			{
 				RefreshYields++;
 				break;
@@ -425,7 +430,47 @@ public sealed partial class HostSyncPublisher
 			for (int i = 0; i < allComps.Count; i++)
 			{
 				ThingComp thingComp = allComps[i];
-				if (thingComp != null && (thingComp is CompHibernatable || thingComp is IThingHolder || thingComp is CompAssignableToPawn || ThingScribeSerializer.IsNonCoreModType(thingComp.GetType())))
+				if (thingComp == null)
+				{
+					continue;
+				}
+				if (thingComp is CompHibernatable || thingComp is IThingHolder || thingComp is CompAssignableToPawn)
+				{
+					return true;
+				}
+				Type compType = thingComp.GetType();
+				if (ThingScribeSerializer.IsNonCoreModType(compType) &&
+					SectorIntegrityReconciler.GetPersistedDigestFields(compType).Length > 0)
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	internal static bool HasStatefulNonCoreModTypeOrComp(Thing? thing)
+	{
+		if (thing == null)
+		{
+			return false;
+		}
+		if (ThingScribeSerializer.IsNonCoreModType(thing.GetType()))
+		{
+			return true;
+		}
+		if (thing is ThingWithComps { AllComps: { } allComps })
+		{
+			for (int i = 0; i < allComps.Count; i++)
+			{
+				ThingComp thingComp = allComps[i];
+				if (thingComp == null)
+				{
+					continue;
+				}
+				Type compType = thingComp.GetType();
+				if (ThingScribeSerializer.IsNonCoreModType(compType) &&
+					(thingComp is IThingHolder || SectorIntegrityReconciler.GetPersistedDigestFields(compType).Length > 0))
 				{
 					return true;
 				}
@@ -559,7 +604,9 @@ public sealed partial class HostSyncPublisher
 			_coreVisualScanFrameTriggered = 0;
 			_dirtyScanFrameElapsedMs = 0.0;
 		}
-		if (_dirtyScanFrameEvaluated >= 12 || _dirtyScanFrameElapsedMs >= 1.0)
+		int maxDirtyEntities = Math.Max(4, CurrentBudget.DirtyScanMaxEntitiesPerFrame);
+		double maxDirtyBudgetMs = Math.Max(0.5, CurrentBudget.DirtyScanBudgetMs);
+		if (_dirtyScanFrameEvaluated >= maxDirtyEntities || _dirtyScanFrameElapsedMs >= maxDirtyBudgetMs)
 		{
 			return;
 		}
@@ -568,7 +615,7 @@ public sealed partial class HostSyncPublisher
 		int num = 0;
 		try
 		{
-			while (_dirtyScanFrameEvaluated < 12 && num < 256 && _dirtyScanFrameElapsedMs + stopwatch.Elapsed.TotalMilliseconds < 1.0)
+			while (_dirtyScanFrameEvaluated < maxDirtyEntities && num < 256 && _dirtyScanFrameElapsedMs + stopwatch.Elapsed.TotalMilliseconds < maxDirtyBudgetMs)
 			{
 				if (_dirtyScanMapIndex >= list.Count)
 				{
@@ -601,7 +648,7 @@ public sealed partial class HostSyncPublisher
 				{
 					continue;
 				}
-				long num2 = ((thing is Building_Casket && HasNonCoreModTypeOrComp(thing)) ? 6000 : 750);
+				long num2 = ((thing is Building_Casket && HasStatefulNonCoreModTypeOrComp(thing)) ? 6000 : 750);
 				if (_lastDirtyScanMsByThing.TryGetValue(tuple, out var value) && nowMs - value < num2)
 				{
 					continue;
@@ -609,7 +656,7 @@ public sealed partial class HostSyncPublisher
 				_lastDirtyScanMsByThing[tuple] = nowMs;
 				_dirtyScanFrameEvaluated++;
 				DirtyScanEvaluated++;
-				if (!HasNonCoreModTypeOrComp(thing))
+				if (!HasStatefulNonCoreModTypeOrComp(thing))
 				{
 					ulong num3 = ComputeCoreContainerAndHibernatableSignature(thing);
 					if (_lastCoreStructSig.TryGetValue(tuple, out var value2))
@@ -628,25 +675,44 @@ public sealed partial class HostSyncPublisher
 				}
 				else
 				{
-					if (!ThingScribeSerializer.TrySerializeThing(thing, out string xml))
-					{
-						continue;
-					}
-					ulong num4 = ComputeFnv1a64(xml);
-					if (_lastRefreshHash.TryGetValue(tuple, out var value3))
-					{
-						if (value3 != num4)
+				bool hasFastDigest = SectorIntegrityReconciler.TryComputeFastDirtyScanDigest(thing, out ulong fastDigest);
+				if (hasFastDigest &&
+				   _lastRefreshHash.ContainsKey(tuple) &&
+				    _lastDirtyScanFastDigest.TryGetValue(tuple, out ulong prevFastDigest) &&
+				    prevFastDigest == fastDigest)
+				{
+				 DirtyScanFastDigestSkips++;
+				continue;
+				}
+
+				DirtyScanXmlSerializations++;
+				if (!ThingScribeSerializer.TrySerializeThing(thing, out string xml))
+				{
+				 continue;
+				}
+				if (hasFastDigest)
+				{
+				 _lastDirtyScanFastDigest[tuple] = fastDigest;
+				 }
+						else
 						{
-							_cachedDirtyScanXml[tuple] = new CachedThingXmlEntry(xml, num4, valueOrDefault, nowMs, (short)thing.Position.x, (short)thing.Position.z, thing.Rotation.AsByte, thing.stackCount);
-							NotifyThingRefreshedInternal(thing, map, preserveDirtyScanCache: true);
-							DirtyScanTriggered++;
+							_lastDirtyScanFastDigest.Remove(tuple);
+						}
+						ulong num4 = ComputeFnv1a64(xml);
+						if (_lastRefreshHash.TryGetValue(tuple, out var value3))
+						{
+							if (value3 != num4)
+							{
+								_cachedDirtyScanXml[tuple] = new CachedThingXmlEntry(xml, num4, valueOrDefault, nowMs, (short)thing.Position.x, (short)thing.Position.z, thing.Rotation.AsByte, thing.stackCount);
+								NotifyThingRefreshedInternal(thing, map, preserveDirtyScanCache: true);
+								DirtyScanTriggered++;
+							}
+						}
+						else
+						{
+							_lastRefreshHash[tuple] = num4;
 						}
 					}
-					else
-					{
-						_lastRefreshHash[tuple] = num4;
-					}
-				}
 			}
 		}
 		finally
@@ -658,10 +724,6 @@ public sealed partial class HostSyncPublisher
 	internal static bool IsCoreVisualScanCandidate(Thing? thing)
 	{
 		if (thing == null || thing is Pawn || !thing.Spawned || !IsSyncableThing(thing))
-		{
-			return false;
-		}
-		if (HasNonCoreModTypeOrComp(thing))
 		{
 			return false;
 		}

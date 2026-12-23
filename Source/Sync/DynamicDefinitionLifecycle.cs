@@ -117,7 +117,21 @@ namespace RimCoop.Sync
                     try
                     {
                         if (component == null) return true;
-                        bool readback = ReadAndCheck(component, binding);
+                        Entry[] before = PendingBefore.TryGetValue(component, out var saved) ? saved : [];
+                        Entry[] after = Entries(component, binding, out bool afterValid);
+                        if (!afterValid) return false;
+                        Reconcile(before, after, binding.Rebind, def =>
+                        {
+                            binding.Drain(def);
+                            if (FindStableKey(def) is { } oldKey)
+                            {
+                                if (Native.TryGetValue(oldKey, out var n) && ReferenceEquals(n, def)) Native.Remove(oldKey);
+                                if (Active.TryGetValue(oldKey, out var a) && ReferenceEquals(a, def)) Active.Remove(oldKey);
+                            }
+                            Keys.Remove(def);
+                            Owned.Remove(def);
+                        });
+                        bool readback = ReadAndCheck(after);
                         if (readback && Core.RimCoopSession.IsHost) DynamicDefinitionProvider.PublishComponent(component);
                         return readback;
                     }
@@ -131,8 +145,18 @@ namespace RimCoop.Sync
         internal static bool Rebase(object component, Func<bool> apply)
         {
             if (apply == null || !TryBefore(component, out var finish)) return false;
-            try { return apply() && (finish?.Invoke() ?? true); }
+            bool ok = false;
+            try
+            {
+                ok = apply();
+                if (!ok) return false;
+                return finish?.Invoke() ?? true;
+            }
             catch (Exception ex) { LogFault("Rebase", ex.Message); return false; }
+            finally
+            {
+                if (!ok && component != null) PendingBefore.Remove(component);
+            }
         }
 
         // Compatibility with the verified comparison helper. Materialize and key all inputs
@@ -161,11 +185,12 @@ namespace RimCoop.Sync
             }
         }
 
-        private static bool ReadAndCheck(object component, Binding binding)
+        private static bool ReadAndCheck(Entry[] found)
         {
-            foreach (Entry entry in Entries(component, binding, out bool valid))
+            foreach (Entry entry in found)
             {
-                if (!valid || !Valid(entry.Definition)) return false;
+                if (entry.Definition == null || !DynamicDefinitionProvider.ValidIdentity(entry.Definition.defName)) return false;
+                if (!DynamicDefinitionProvider.IsRegisteredType(entry.Definition.GetType())) continue;
                 string key = DetermineStableKey(entry.Definition)!;
                 if (!ReferenceEquals(FindByStableKey(key), entry.Definition))
                 {
@@ -174,8 +199,8 @@ namespace RimCoop.Sync
                     Keys[entry.Definition] = key;
                 }
             }
-            var found = Entries(component, binding, out _);
-            return found.Length == 0 || found.All(e => e.Definition != null && FindStableKey(e.Definition) != null);
+            return found.Length == 0 || found.All(e => e.Definition != null &&
+                (!DynamicDefinitionProvider.IsRegisteredType(e.Definition.GetType()) || FindStableKey(e.Definition) != null));
         }
 
         internal static void ObserveCandidate(Def definition, string key, string owner)

@@ -128,7 +128,7 @@ public static class UniversalIntentPatches
     /// Registers a predicate identifying third-party Gizmos that open pure client-side custom windows
     /// (not FloatMenu or Dialog_Slider) so they run locally on the client and submit via CustomModSync.
     /// </summary>
-    public static void RegisterLocalOnlyGizmoPredicate(Func<Command, bool> predicate)
+    internal static void RegisterLocalOnlyGizmoPredicate(Func<Command, bool> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         if (!LocalOnlyGizmoPredicates.Contains(predicate))
@@ -533,7 +533,7 @@ public static class UniversalIntentPatches
     /// Registers a predicate identifying third-party FloatMenuOptions that run pure client-side UI
     /// (e.g., opening a local dialogue window) so they run locally on the client without FloatMenuInvoke (33).
     /// </summary>
-    public static void RegisterLocalOnlyFloatMenuPredicate(Func<FloatMenuOption, bool> predicate)
+    internal static void RegisterLocalOnlyFloatMenuPredicate(Func<FloatMenuOption, bool> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         if (!LocalOnlyFloatMenuPredicates.Contains(predicate))
@@ -549,7 +549,7 @@ public static class UniversalIntentPatches
         return false;
     }
 
-    public static void RegisterLocalOnlyDesignatorPredicate(Func<Designator, bool> predicate)
+    internal static void RegisterLocalOnlyDesignatorPredicate(Func<Designator, bool> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         if (!LocalOnlyDesignatorPredicates.Contains(predicate))
@@ -565,6 +565,32 @@ public static class UniversalIntentPatches
             harmony.Patch(
                 getOptions,
                 postfix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(FloatMenuMakerMap_GetOptions_Postfix)));
+        }
+
+        // 1b. T6-12a: Guard mirror-client FloatMenuOptionProvider_Trade option generation so missing
+        // mindState/trader/Lord context during arrive/leave/disband/reconnect restricts only the trade
+        // action instead of faulting FloatMenuMakerMap.GetProviderOptions.
+        var tradeOptionsFor = AccessTools.Method(
+            typeof(FloatMenuOptionProvider_Trade),
+            "GetOptionsFor",
+            new[] { typeof(Pawn), typeof(FloatMenuContext) });
+        if (tradeOptionsFor != null)
+        {
+            harmony.Patch(
+                tradeOptionsFor,
+                prefix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(FloatMenuOptionProvider_Trade_GetOptionsFor_Prefix)) { priority = Priority.First },
+                finalizer: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(FloatMenuOptionProvider_Trade_GetOptionsFor_Finalizer)) { priority = Priority.Last });
+        }
+
+        var getProviderOptions = AccessTools.Method(
+            typeof(FloatMenuMakerMap),
+            "GetProviderOptions",
+            new[] { typeof(FloatMenuContext), typeof(List<FloatMenuOption>) });
+        if (getProviderOptions != null)
+        {
+            harmony.Patch(
+                getProviderOptions,
+                finalizer: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(FloatMenuMakerMap_GetProviderOptions_Finalizer)) { priority = Priority.Last });
         }
 
         // 2. FloatMenuOption.Chosen -> unified single patch site for mirror-client FloatMenuInvoke (33)
@@ -709,6 +735,146 @@ public static class UniversalIntentPatches
         return -1;
     }
 
+    internal static string LastClientFloatMenuDiagnostic { get; private set; } = string.Empty;
+    internal static int LastClientTradeGuardSkipCount { get; private set; }
+
+    internal static void ResetFloatMenuDiagnosticsForTest()
+    {
+        LastClientFloatMenuDiagnostic = string.Empty;
+        LastClientTradeGuardSkipCount = 0;
+    }
+
+    internal static bool HasCompleteFloatMenuTradeContext(
+        Pawn? clickedPawn,
+        IReadOnlyList<Pawn>? selectedPawns,
+        out string missingReason)
+    {
+        if (clickedPawn == null)
+        {
+            missingReason = "missing_target_pawn";
+            return false;
+        }
+        if (clickedPawn.mindState == null)
+        {
+            missingReason = "missing_mindState";
+            return false;
+        }
+        if (clickedPawn.trader == null)
+        {
+            missingReason = "missing_trader";
+            return false;
+        }
+        if (selectedPawns != null && selectedPawns.Count > 0)
+        {
+            bool hasAnyValidSelector = false;
+            for (int i = 0; i < selectedPawns.Count; i++)
+            {
+                var p = selectedPawns[i];
+                if (p != null && p.Faction != null)
+                {
+                    hasAnyValidSelector = true;
+                    break;
+                }
+            }
+            if (!hasAnyValidSelector)
+            {
+                missingReason = "missing_selector_faction";
+                return false;
+            }
+        }
+        missingReason = string.Empty;
+        return true;
+    }
+
+    internal static string DescribeFloatMenuDiagnosticContext(IReadOnlyList<Pawn>? selectedPawns, Thing? target)
+    {
+        var selectedParts = selectedPawns is { Count: > 0 }
+            ? string.Join(",", selectedPawns.Take(4).Select(p =>
+            {
+                if (p == null) return "null";
+                int? social = null;
+                try { social = p.skills?.GetSkill(SkillDefOf.Social)?.Level; } catch { /* partial mirror state */ }
+                return $"{p.thingIDNumber}(social={social?.ToString() ?? "na"})";
+            }))
+            : "none";
+
+        if (target is Pawn tp)
+        {
+            string traderKind = "none";
+            try { traderKind = tp.trader?.traderKind?.defName ?? "none"; } catch { }
+            bool hasMindState = false;
+            try { hasMindState = tp.mindState != null; } catch { }
+            string lordInfo = "none";
+            try
+            {
+                var lord = tp.Map != null ? Verse.AI.Group.LordUtility.GetLord(tp) : null;
+                if (lord != null)
+                    lordInfo = $"{lord.loadID}:{lord.LordJob?.GetType().Name ?? "null"}";
+            }
+            catch { }
+            return $"selected=[{selectedParts}] target={tp.thingIDNumber} trader={traderKind} mindState={hasMindState} lord={lordInfo}";
+        }
+
+        return $"selected=[{selectedParts}] target={(target?.thingIDNumber.ToString() ?? "none")}";
+    }
+
+    private static bool FloatMenuOptionProvider_Trade_GetOptionsFor_Prefix(
+        Pawn? clickedPawn,
+        FloatMenuContext? context,
+        ref IEnumerable<FloatMenuOption> __result)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+        if (HasCompleteFloatMenuTradeContext(clickedPawn, context?.allSelectedPawns, out string missing))
+            return true;
+
+        LastClientTradeGuardSkipCount++;
+        LastClientFloatMenuDiagnostic =
+            $"trade_skip:{missing} {DescribeFloatMenuDiagnosticContext(context?.allSelectedPawns, clickedPawn)}";
+        __result = Array.Empty<FloatMenuOption>();
+        return false;
+    }
+
+    private static Exception? FloatMenuOptionProvider_Trade_GetOptionsFor_Finalizer(
+        Pawn? clickedPawn,
+        FloatMenuContext? context,
+        Exception? __exception)
+    {
+        if (__exception == null || !MirrorWorldBootstrap.IsCurrentGameMirror)
+            return __exception;
+        if (__exception is NullReferenceException)
+        {
+            LastClientTradeGuardSkipCount++;
+            LastClientFloatMenuDiagnostic =
+                $"trade_nre {DescribeFloatMenuDiagnosticContext(context?.allSelectedPawns, clickedPawn)}";
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.AuthoritativeExecution,
+                "UniversalIntentPatches.FloatMenuTradeProvider",
+                __exception);
+            return null;
+        }
+        return __exception;
+    }
+
+    private static Exception? FloatMenuMakerMap_GetProviderOptions_Finalizer(
+        FloatMenuContext? context,
+        Exception? __exception)
+    {
+        if (__exception == null || !MirrorWorldBootstrap.IsCurrentGameMirror)
+            return __exception;
+        if (__exception is NullReferenceException)
+        {
+            LastClientFloatMenuDiagnostic =
+                $"provider_nre {DescribeFloatMenuDiagnosticContext(context?.allSelectedPawns, null)}";
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.AuthoritativeExecution,
+                "UniversalIntentPatches.FloatMenuProviderOptions",
+                __exception);
+            return null;
+        }
+        return __exception;
+    }
+
     private static void FloatMenuMakerMap_GetOptions_Postfix(
         List<Pawn> selectedPawns,
         Vector3 clickPos,
@@ -719,6 +885,16 @@ public static class UniversalIntentPatches
         if (map == null || selectedPawns == null || selectedPawns.Count == 0) return;
 
         var cell = IntVec3.FromVector3(clickPos);
+        Thing? targetForDiag = null;
+        for (int i = 0; i < __result.Count; i++)
+        {
+            if (__result[i]?.revalidateClickTarget != null)
+            {
+                targetForDiag = __result[i].revalidateClickTarget;
+                break;
+            }
+        }
+        LastClientFloatMenuDiagnostic = DescribeFloatMenuDiagnosticContext(selectedPawns, targetForDiag);
         int count = Math.Min(selectedPawns.Count, UniversalIntentProtocol.MaxSelectedIds);
         int[] pawnIds = new int[count];
         int valid = 0;
@@ -935,124 +1111,164 @@ public static class UniversalIntentPatches
         if (_localReplayDepth > 0) return true;
         if (__instance is Designator) return true;
         if (__instance == null) return false;
-        if (__instance is MirrorInteractionGuard.ReadOnlyCommandProxy readOnlyProxy)
+        if (Current.Game == null) return false;
+
+        try
         {
-            MirrorInteractionGuard.NotifyBlockedOnce(readOnlyProxy.disabledReason);
-            return false;
-        }
-        if (HostInteractionBus.HandleTargetCommand(__instance)) return false;
-        if (ShouldAllowLocalOnlyGizmo(__instance))
-            return true;
-        if (UniversalGizmoInteractionObserver.IsStatefulModCommand(__instance))
-        {
-            if (CoopPresenceManager.IsLocalSpectator) return false;
+            if (__instance is MirrorInteractionGuard.ReadOnlyCommandProxy readOnlyProxy)
+            {
+                MirrorInteractionGuard.NotifyBlockedOnce(readOnlyProxy.disabledReason);
+                return false;
+            }
+            if (HostInteractionBus.HandleTargetCommand(__instance)) return false;
+            if (ShouldAllowLocalOnlyGizmo(__instance))
+                return true;
+            if (UniversalGizmoInteractionObserver.IsStatefulModCommand(__instance))
+            {
+                if (CoopPresenceManager.IsLocalSpectator) return false;
+                if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+                if (!MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, Find.CurrentMap, CaptureSelectedThingIds(), out _))
+                    return false;
+                __state = UniversalGizmoInteractionObserver.BeginDirectCommandObservation(__instance);
+                return true;
+            }
             if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
-            if (!MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, Find.CurrentMap, CaptureSelectedThingIds(), out _))
+            if (!TryReadMirrorCommandMetadata(__instance, out string typeName, out string label, out float order, out bool disabled) || disabled)
                 return false;
-            __state = UniversalGizmoInteractionObserver.BeginDirectCommandObservation(__instance);
-            return true;
-        }
-        if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
-        if (__instance.Disabled) return false;
-        if (!Agent.AgentGameplayActions.IsDirectlyInvokableCommand(__instance)) return false;
+            if (!Agent.AgentGameplayActions.IsDirectlyInvokableCommand(__instance)) return false;
 
-        bool isDirectRightClick = __0?.button == 1;
-        string typeName = __instance.GetType().FullName ?? __instance.GetType().Name;
-        string label = __instance.Label ?? __instance.defaultLabel ?? string.Empty;
+            bool isDirectRightClick = __0?.button == 1;
 
-        // World Map / Caravan gizmos (#7 item 24): branch on WorldRendererUtility.WorldSelected
-        // so WorldObject gizmos resolve Find.WorldSelector.SelectedObjects (MapId = -1) instead of
-        // leaking to empty/stale map Thing selections.
-        if (WorldRendererUtility.WorldSelected)
-        {
-            if (IsLocalWorldGizmo(__instance))
+            // World Map / Caravan gizmos (#7 item 24): branch on WorldRendererUtility.WorldSelected
+            // so WorldObject gizmos resolve Find.WorldSelector.SelectedObjects (MapId = -1) instead of
+            // leaking to empty/stale map Thing selections.
+            if (WorldRendererUtility.WorldSelected)
+            {
+                if (IsLocalWorldGizmo(__instance))
+                    return true;
+
+                int[] worldIds = CaptureSelectedWorldObjectIds();
+                if (worldIds.Length == 0 || !SelectedWorldObjectsContainCommand(__instance))
+                    return true;
+
+                if (CoopPresenceManager.IsLocalSpectator) return false;
+                if (!MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, null, worldIds, out worldIds))
+                    return false;
+                long worldEpoch = RimCoopSession.HostEpoch;
+                if (worldEpoch <= 0) return false;
+
+                int worldFrame = RealTime.frameCount;
+                string worldDedupKey = $"W|{typeName}|{label}|{order}|{(isDirectRightClick ? 1 : 0)}|{string.Join(",", worldIds)}";
+                if (worldFrame == _lastGizmoFrame && string.Equals(worldDedupKey, _lastGizmoKey, StringComparison.Ordinal))
+                    return false;
+                _lastGizmoFrame = worldFrame;
+                _lastGizmoKey = worldDedupKey;
+
+                int worldSeq = UniversalIntentRouter.Shared.NextClientSequence();
+                var worldPayload = new GizmoInvokePayload(
+                    worldEpoch, -1, worldSeq, worldIds, typeName, label, order,
+                    HasTarget: false, TargetCellX: 0, TargetCellZ: 0, TargetThingId: -1,
+                    IsRightClick: isDirectRightClick, RightClickOptionIndex: -1, RightClickOptionLabel: string.Empty,
+                    SelectedZoneId: -1, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
+                RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, UniversalIntentProtocol.EncodeGizmo(worldPayload));
+                return false;
+            }
+
+            var map = Find.CurrentMap;
+            if (map == null) return false;
+
+            int[] selectedIds = CaptureSelectedThingIds();
+            int selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
+            if (selectedIds.Length == 0 && selectedZoneId < 0) return true;
+            if (selectedIds.Length > 0 &&
+                !MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, map, selectedIds, out selectedIds))
+            {
+                return false;
+            }
+
+            // All Command_Ability inputs (local 1-step, 2-step DestinationSelector like Skip, self-cast,
+            // and world-map targeting like Farskip), Command_Ritual setup dialogs (Ideology rituals and
+            // Odyssey Precept_GravshipLaunch / Dialog_BeginGravshipLaunch), and BuildCopyCommandUtility
+            // local designator selectors run directly on the Mirror Client.
+            if (IsDirectLocalClientCommand(__instance))
                 return true;
-
-            int[] worldIds = CaptureSelectedWorldObjectIds();
-            if (worldIds.Length == 0 || !SelectedWorldObjectsContainCommand(__instance))
+            if (!isDirectRightClick && __instance is Command_VerbTarget { verb.Targetable: true } or Command_Target)
+            {
+                _pendingTargetedGizmo = new PendingTargetedGizmo
+                {
+                    MapId = map.uniqueID,
+                    SelectedThingIds = selectedIds,
+                    SelectedZoneId = selectedZoneId,
+                    GizmoTypeName = typeName,
+                    GizmoLabel = label,
+                    GizmoOrder = order,
+                    CommandKey = IntentIdentity.CommandKey(__instance)
+                };
                 return true;
+            }
 
             if (CoopPresenceManager.IsLocalSpectator) return false;
-            if (!MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, null, worldIds, out worldIds))
-                return false;
-            long worldEpoch = RimCoopSession.HostEpoch;
-            if (worldEpoch <= 0) return false;
+            long epoch = RimCoopSession.HostEpoch;
+            if (epoch <= 0) return false;
 
-            int worldFrame = RealTime.frameCount;
-            string worldDedupKey = $"W|{typeName}|{label}|{__instance.Order}|{(isDirectRightClick ? 1 : 0)}|{string.Join(",", worldIds)}";
-            if (worldFrame == _lastGizmoFrame && string.Equals(worldDedupKey, _lastGizmoKey, StringComparison.Ordinal))
+            // GizmoGridDrawer invokes ProcessInput once per grouped gizmo on multi-select in the same frame.
+            // Deduplicate per frame so the host receives a single GizmoInvoke for the full selection.
+            int frame = RealTime.frameCount;
+            string dedupKey = $"{typeName}|{label}|{order}|{(isDirectRightClick ? 1 : 0)}|{selectedZoneId}|{string.Join(",", selectedIds)}";
+            if (frame == _lastGizmoFrame && string.Equals(dedupKey, _lastGizmoKey, StringComparison.Ordinal))
                 return false;
-            _lastGizmoFrame = worldFrame;
-            _lastGizmoKey = worldDedupKey;
+            _lastGizmoFrame = frame;
+            _lastGizmoKey = dedupKey;
 
-            int worldSeq = UniversalIntentRouter.Shared.NextClientSequence();
-            var worldPayload = new GizmoInvokePayload(
-                worldEpoch, -1, worldSeq, worldIds, typeName, label, __instance.Order,
+            int seq = UniversalIntentRouter.Shared.NextClientSequence();
+            var payload = new GizmoInvokePayload(
+                epoch, map.uniqueID, seq, selectedIds, typeName, label, order,
                 HasTarget: false, TargetCellX: 0, TargetCellZ: 0, TargetThingId: -1,
                 IsRightClick: isDirectRightClick, RightClickOptionIndex: -1, RightClickOptionLabel: string.Empty,
-                SelectedZoneId: -1, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
-            RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, UniversalIntentProtocol.EncodeGizmo(worldPayload));
+                SelectedZoneId: selectedZoneId, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
+            ClearInspectSuppressionFor(selectedIds);
+            byte[] bytes = UniversalIntentProtocol.EncodeGizmo(payload);
+            RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
+            if (!isDirectRightClick && IsNonCoreCopySettingsCommand(__instance))
+                return true;
             return false;
         }
-
-        var map = Find.CurrentMap;
-        if (map == null) return false;
-
-        int[] selectedIds = CaptureSelectedThingIds();
-        int selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
-        if (selectedIds.Length == 0 && selectedZoneId < 0) return true;
-        if (selectedIds.Length > 0 &&
-            !MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, map, selectedIds, out selectedIds))
+        catch (Exception ex)
         {
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.AuthoritativeExecution,
+                "UniversalIntentPatches.Command_ProcessInput_Prefix",
+                ex);
             return false;
         }
+    }
 
-        // All Command_Ability inputs (local 1-step, 2-step DestinationSelector like Skip, self-cast,
-        // and world-map targeting like Farskip), Command_Ritual setup dialogs (Ideology rituals and
-        // Odyssey Precept_GravshipLaunch / Dialog_BeginGravshipLaunch), and BuildCopyCommandUtility
-        // local designator selectors run directly on the Mirror Client.
-        if (IsDirectLocalClientCommand(__instance))
-            return true;
-        if (!isDirectRightClick && __instance is Command_VerbTarget { verb.Targetable: true } or Command_Target)
+    private static bool TryReadMirrorCommandMetadata(
+        Command command,
+        out string typeName,
+        out string label,
+        out float order,
+        out bool disabled)
+    {
+        typeName = command.GetType().FullName ?? command.GetType().Name;
+        label = string.Empty;
+        order = 0f;
+        disabled = true;
+        try
         {
-            _pendingTargetedGizmo = new PendingTargetedGizmo
-            {
-                MapId = map.uniqueID,
-                SelectedThingIds = selectedIds,
-                SelectedZoneId = selectedZoneId,
-                GizmoTypeName = typeName,
-                GizmoLabel = label,
-                GizmoOrder = __instance.Order,
-                CommandKey = IntentIdentity.CommandKey(__instance)
-            };
+            disabled = command.Disabled;
+            label = command.Label ?? command.defaultLabel ?? string.Empty;
+            order = command.Order;
             return true;
         }
-
-        if (CoopPresenceManager.IsLocalSpectator) return false;
-        long epoch = RimCoopSession.HostEpoch;
-        if (epoch <= 0) return false;
-
-        // GizmoGridDrawer invokes ProcessInput once per grouped gizmo on multi-select in the same frame.
-        // Deduplicate per frame so the host receives a single GizmoInvoke for the full selection.
-        int frame = RealTime.frameCount;
-        string dedupKey = $"{typeName}|{label}|{__instance.Order}|{(isDirectRightClick ? 1 : 0)}|{selectedZoneId}|{string.Join(",", selectedIds)}";
-        if (frame == _lastGizmoFrame && string.Equals(dedupKey, _lastGizmoKey, StringComparison.Ordinal))
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.AuthoritativeExecution,
+                $"UniversalIntentPatches.ReadCommandMetadata:{typeName}",
+                ex);
             return false;
-        _lastGizmoFrame = frame;
-        _lastGizmoKey = dedupKey;
-
-        int seq = UniversalIntentRouter.Shared.NextClientSequence();
-        var payload = new GizmoInvokePayload(
-            epoch, map.uniqueID, seq, selectedIds, typeName, label, __instance.Order,
-            HasTarget: false, TargetCellX: 0, TargetCellZ: 0, TargetThingId: -1,
-            IsRightClick: isDirectRightClick, RightClickOptionIndex: -1, RightClickOptionLabel: string.Empty,
-            SelectedZoneId: selectedZoneId, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
-        ClearInspectSuppressionFor(selectedIds);
-        byte[] bytes = UniversalIntentProtocol.EncodeGizmo(payload);
-        RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, bytes);
-        if (!isDirectRightClick && IsNonCoreCopySettingsCommand(__instance))
-            return true;
-        return false;
+        }
     }
 
     private static Exception? Command_ProcessInput_Finalizer(object? __state, Exception? __exception)

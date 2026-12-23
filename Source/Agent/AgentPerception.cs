@@ -1560,6 +1560,7 @@ internal static class AgentPerception
         var reconciler = SectorIntegrityReconciler.Shared;
         var repairer = TargetedIntegrityRepairer.Shared;
         var replay = ShortDisconnectReplayService.Shared;
+        var applier = MirrorSyncRuntime.ClientApplier;
         var compat = MirrorCompatibilityRegistry.GetSessionMetricsSnapshot(isHost: RimCoopSession.IsHost);
 
         var faultArr = new JsonArray();
@@ -1670,7 +1671,10 @@ internal static class AgentPerception
                 ["lastFallbackReason"] = replay.LastFallbackReason.ToString(),
                 ["lastResumeTransferredBytes"] = replay.LastResumeTransferredBytes,
                 ["lastResumeDurationMs"] = Math.Round(replay.LastResumeDurationMs, 3),
-                ["lastVerificationFailureDetail"] = replay.LastVerificationFailureDetail
+                ["lastVerificationFailureDetail"] = replay.LastVerificationFailureDetail,
+                ["lastPendingOpsUnackedCommands"] = replay.LastPendingOpsUnackedCommands,
+                ["lastPendingOpsActiveTrade"] = replay.LastPendingOpsActiveTrade,
+                ["lastPendingOpsInterruptedUnresolvedTrade"] = replay.LastPendingOpsInterruptedUnresolvedTrade
             },
             ["task3"] = new JsonObject
             {
@@ -1694,6 +1698,61 @@ internal static class AgentPerception
                 ["catalogRetryCount"] = compat.CatalogRetryCount,
                 ["singlePeerRecoveryCount"] = compat.SinglePeerRecoveryCount,
                 ["lastRecoveryOutcome"] = compat.LastRecoveryOutcome
+            },
+            ["clientApplier"] = new JsonObject
+            {
+                ["lastReceivedStateSeq"] = applier.LastReceivedStateSeq,
+                ["lastContiguousAppliedStateSeq"] = applier.LastContiguousAppliedStateSeq,
+                ["unresolvedStateSeqCount"] = applier.UnresolvedStateSeqCount,
+                ["deferredSuppressedCount"] = applier.DeferredSuppressedCount,
+                ["deferredRefreshEntitySeqCount"] = applier.DeferredRefreshEntitySeqCount,
+                ["refreshesDeferred"] = applier.RefreshesDeferred,
+                ["refreshesDeferredApplied"] = applier.RefreshesDeferredApplied,
+                ["refreshesDeferredDiscarded"] = applier.RefreshesDeferredDiscarded,
+                ["stagedArrivalsCount"] = applier.StagedArrivalsCount,
+                ["pendingWorkReservationsCount"] = applier.PendingWorkReservationsCount,
+                ["deferredBindingsWaiting"] = repairer.DeferredBindingsWaiting,
+                ["gasGridApplies"] = ClientSyncApplier.GasGridApplies,
+                ["lastGasGridScribeMs"] = Math.Round(ClientSyncApplier.LastGasGridScribeMs, 3),
+                ["maxGasGridScribeMs"] = Math.Round(ClientSyncApplier.MaxGasGridScribeMs, 3),
+                ["lastGasGridMeshMs"] = Math.Round(ClientSyncApplier.LastGasGridMeshMs, 3),
+                ["maxGasGridMeshMs"] = Math.Round(ClientSyncApplier.MaxGasGridMeshMs, 3),
+                ["lastGasGridDirtyCells"] = ClientSyncApplier.LastGasGridDirtyCells,
+                ["referenceBatchesApplied"] = applier.ReferenceBatchesApplied,
+                ["lastWorldRefsApplyMs"] = Math.Round(applier.LastWorldRefsApplyMs, 3),
+                ["maxWorldRefsApplyMs"] = Math.Round(applier.MaxWorldRefsApplyMs, 3),
+                ["lordRefreshesApplied"] = applier.LordRefreshesApplied,
+                ["lastLordsApplyMs"] = Math.Round(applier.LastLordsApplyMs, 3),
+                ["maxLordsApplyMs"] = Math.Round(applier.MaxLordsApplyMs, 3),
+                ["peakSubstateApplyMs"] = Math.Round(applier.PeakSubstateApplyMs, 3),
+                ["peakSubstateApplyKind"] = applier.PeakSubstateApplyKind,
+                ["scribeTiming"] = new JsonObject
+                {
+                    ["loadCalls"] = ThingScribeSerializer.GetScribeTimingSnapshot().LoadCalls,
+                    ["elementRefreshCalls"] = ThingScribeSerializer.GetScribeTimingSnapshot().ElementRefreshCalls,
+                    ["directoryBuildCount"] = ThingScribeSerializer.GetScribeTimingSnapshot().DirectoryBuildCount,
+                    ["cacheHitCount"] = ThingScribeSerializer.LiveCrossRefCacheHitCount,
+                    ["zeroSkipCount"] = ThingScribeSerializer.LiveCrossRefZeroSkipCount,
+                    ["dirSeedP95Ms"] = Math.Round(ThingScribeSerializer.GetScribeTimingSnapshot().DirSeedP95Ms, 3),
+                    ["dirSeedMaxMs"] = Math.Round(ThingScribeSerializer.GetScribeTimingSnapshot().DirSeedMaxMs, 3),
+                    ["totalP95Ms"] = Math.Round(ThingScribeSerializer.GetScribeTimingSnapshot().TotalP95Ms, 3),
+                    ["totalMaxMs"] = Math.Round(ThingScribeSerializer.GetScribeTimingSnapshot().TotalMaxMs, 3),
+                    ["peakAllocBytes"] = ThingScribeSerializer.GetScribeTimingSnapshot().PeakAllocBytes
+                },
+                ["lordTimingLast"] = new JsonObject
+                {
+                    ["unbindMs"] = Math.Round(ThingScribeSerializer.LastLordRefreshTiming.UnbindMs, 3),
+                    ["deserializeMs"] = Math.Round(ThingScribeSerializer.LastLordRefreshTiming.DeserializeMs, 3),
+                    ["graphRebuildMs"] = Math.Round(ThingScribeSerializer.LastLordRefreshTiming.GraphRebuildMs, 3),
+                    ["rebindMs"] = Math.Round(ThingScribeSerializer.LastLordRefreshTiming.RebindMs, 3),
+                    ["totalMs"] = Math.Round(ThingScribeSerializer.LastLordRefreshTiming.TotalMs, 3),
+                    ["allocBytes"] = ThingScribeSerializer.LastLordRefreshTiming.AllocBytes,
+                    ["totalLords"] = ThingScribeSerializer.LastLordRefreshTiming.TotalLords,
+                    ["keptUnchanged"] = ThingScribeSerializer.LastLordRefreshTiming.KeptUnchangedCount,
+                    ["changedOrAdded"] = ThingScribeSerializer.LastLordRefreshTiming.ChangedOrAddedCount,
+                    ["removed"] = ThingScribeSerializer.LastLordRefreshTiming.RemovedCount,
+                    ["usedIncrementalPath"] = ThingScribeSerializer.LastLordRefreshTiming.UsedIncrementalPath
+                }
             },
             ["verseErrors"] = verseErrors,
             ["verseWarnings"] = verseWarnings,

@@ -438,16 +438,23 @@ public static partial class ColonyStateSync
         GlobalAndDlcDialogSync.ApplyAll(harmony);
 
         // ---- Unified Engine-Level Relays (Colorable, Method Relay, ThingFilter, Cargo Windows, 0MultiplayerAPI, Generic ITab, Slider, PawnTable) ----
+        // Skip broadcasting CompColorable mutations on unspawned/newly-created things (e.g. ThingMaker.MakeThing ->
+        // CompColorable.Initialize -> SetColor during pawn generation), which otherwise floods the peer send queue.
+        static bool IsLiveColorableTarget(object? target, object?[]? _) =>
+            target is CompColorable { parent: { Destroyed: false } parent } &&
+            (parent.Spawned || parent is Apparel { Wearer: { Spawned: true, Destroyed: false } });
+
         var setColor = AccessTools.Method(typeof(CompColorable), nameof(CompColorable.SetColor), new[] { typeof(Color) });
-        if (setColor != null) UniversalActionRelay.Register(setColor, RelayMode.HostAndBroadcast);
+        if (setColor != null) UniversalActionRelay.Register(setColor, RelayMode.HostAndBroadcast, callGuard: IsLiveColorableTarget);
         var disableColor = AccessTools.Method(typeof(CompColorable), nameof(CompColorable.Disable), Type.EmptyTypes);
-        if (disableColor != null) UniversalActionRelay.Register(disableColor, RelayMode.HostAndBroadcast);
+        if (disableColor != null) UniversalActionRelay.Register(disableColor, RelayMode.HostAndBroadcast, callGuard: IsLiveColorableTarget);
         var setDesiredColor = AccessTools.PropertySetter(typeof(CompColorable), nameof(CompColorable.DesiredColor));
         if (setDesiredColor != null)
         {
             UniversalActionRelay.Register(
                 setDesiredColor,
                 RelayMode.HostAndBroadcast,
+                callGuard: IsLiveColorableTarget,
                 afterRemoteApply: static (target, _) =>
                 {
                     if (target is CompColorable colorable && colorable.parent is Apparel apparel)
@@ -472,7 +479,215 @@ public static partial class ColonyStateSync
         RemotePromptBridge.ApplyHostIsolationPatches(harmony);
     }
 
-    // ---- Harmony Hooks: Item 7 ----
+    // ---- Harmony Hooks: Item 7 (T7-07a: explicit target state & revision guard) ----
+
+    private static readonly FieldInfo? PrePauseTimeSpeedField =
+        typeof(TickManager).GetField("prePauseTimeSpeed", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    internal enum TimeControlDecision : byte
+    {
+        Applied = 0,
+        IdempotentNoOp = 1,
+        DuplicateIgnored = 2,
+        StaleRevisionRejected = 3,
+        UnauthorizedRejected = 4,
+        WrongEpochRejected = 5
+    }
+
+    /// <summary>
+    /// Converts a local pause-toggle intent into an explicit desired <see cref="TimeSpeed"/>
+    /// so concurrent Space presses from multiple peers are idempotent instead of flipping state.
+    /// </summary>
+    internal static TimeSpeed ResolveDesiredSpeedForPauseToggle(
+        bool currentlyPaused,
+        TimeSpeed prePauseSpeed,
+        TimeSpeed currentSpeed)
+    {
+        if (!currentlyPaused)
+            return TimeSpeed.Paused;
+
+        if (prePauseSpeed > TimeSpeed.Paused && prePauseSpeed <= TimeSpeed.Ultrafast)
+            return prePauseSpeed;
+        if (currentSpeed > TimeSpeed.Paused && currentSpeed <= TimeSpeed.Ultrafast)
+            return currentSpeed;
+        return TimeSpeed.Normal;
+    }
+
+    internal static TimeSpeed ReadPrePauseTimeSpeed(TickManager? tm)
+    {
+        if (tm != null && PrePauseTimeSpeedField?.GetValue(tm) is TimeSpeed speed &&
+            speed > TimeSpeed.Paused && speed <= TimeSpeed.Ultrafast)
+        {
+            return speed;
+        }
+        return TimeSpeed.Normal;
+    }
+
+    /// <summary>
+    /// Tracks observed time-control revisions, request deduplication, and host-local vs remote
+    /// collision decisions. Host execution wires into <see cref="EvaluateHostRequest"/>.
+    /// </summary>
+    internal static class TimeControlGuard
+    {
+        private const int MaxDedupEntries = 256;
+        private static readonly object SyncRoot = new();
+        private static long _hostEpoch;
+        private static long _hostRevision;
+        private static long _clientObservedRevision;
+        private static int _clientLastSeq;
+        private static TimeSpeed _clientLastRequestedSpeed = TimeSpeed.Normal;
+        private static readonly HashSet<(int PeerId, int Sequence)> SeenHostRequests = new();
+        private static readonly Queue<(int PeerId, int Sequence)> SeenHostOrder = new();
+
+        public static long HostRevision
+        {
+            get { lock (SyncRoot) return _hostRevision; }
+        }
+
+        public static long ClientObservedRevision
+        {
+            get { lock (SyncRoot) return _clientObservedRevision; }
+        }
+
+        public static int ClientLastSequence
+        {
+            get { lock (SyncRoot) return _clientLastSeq; }
+        }
+
+        public static TimeSpeed ClientLastRequestedSpeed
+        {
+            get { lock (SyncRoot) return _clientLastRequestedSpeed; }
+        }
+
+        public static void Reset()
+        {
+            lock (SyncRoot)
+            {
+                _hostEpoch = 0;
+                _hostRevision = 0;
+                _clientObservedRevision = 0;
+                _clientLastSeq = 0;
+                _clientLastRequestedSpeed = TimeSpeed.Normal;
+                SeenHostRequests.Clear();
+                SeenHostOrder.Clear();
+            }
+        }
+
+        public static void RecordClientOutbound(int sequence, TimeSpeed desiredSpeed)
+        {
+            lock (SyncRoot)
+            {
+                _clientLastSeq = sequence;
+                _clientLastRequestedSpeed = desiredSpeed;
+            }
+        }
+
+        public static void ObserveAuthoritativeRevision(long revision)
+        {
+            if (revision <= 0) return;
+            lock (SyncRoot)
+            {
+                if (revision > _clientObservedRevision)
+                    _clientObservedRevision = revision;
+            }
+        }
+
+        public static long RecordHostLocalInput(long hostEpoch, TimeSpeed newSpeed)
+        {
+            _ = newSpeed;
+            lock (SyncRoot)
+            {
+                EnsureHostEpochLocked(hostEpoch);
+                return ++_hostRevision;
+            }
+        }
+
+        public static TimeControlDecision EvaluateHostRequest(
+            long hostEpoch,
+            long requestEpoch,
+            int peerId,
+            int sequence,
+            bool isAuthorized,
+            TimeControlAction action,
+            TimeSpeed requestedSpeed,
+            long? observedRevision,
+            bool currentlyPaused,
+            TimeSpeed currentSpeed,
+            TimeSpeed prePauseSpeed,
+            out TimeSpeed resolvedSpeed,
+            out long authoritativeRevision)
+        {
+            resolvedSpeed = currentSpeed;
+            lock (SyncRoot)
+            {
+                if (hostEpoch <= 0 || requestEpoch != hostEpoch)
+                {
+                    authoritativeRevision = _hostRevision;
+                    return TimeControlDecision.WrongEpochRejected;
+                }
+
+                EnsureHostEpochLocked(hostEpoch);
+                authoritativeRevision = _hostRevision;
+
+                if (!isAuthorized)
+                    return TimeControlDecision.UnauthorizedRejected;
+
+                if (sequence <= 0)
+                    return TimeControlDecision.DuplicateIgnored;
+
+                var dedupKey = (peerId, sequence);
+                if (SeenHostRequests.Contains(dedupKey))
+                    return TimeControlDecision.DuplicateIgnored;
+
+                TimeSpeed desired = action == TimeControlAction.TogglePaused
+                    ? ResolveDesiredSpeedForPauseToggle(currentlyPaused, prePauseSpeed, currentSpeed)
+                    : requestedSpeed;
+
+                if (desired > TimeSpeed.Ultrafast)
+                    return TimeControlDecision.UnauthorizedRejected;
+
+                // Record processed key once validated so retries never re-apply.
+                RecordSeenLocked(dedupKey);
+
+                if (desired == currentSpeed)
+                {
+                    resolvedSpeed = currentSpeed;
+                    return TimeControlDecision.IdempotentNoOp;
+                }
+
+                if (observedRevision.HasValue && observedRevision.Value < _hostRevision)
+                {
+                    // Host-local or newer remote input already advanced the revision; reject stale overwrite.
+                    resolvedSpeed = currentSpeed;
+                    return TimeControlDecision.StaleRevisionRejected;
+                }
+
+                resolvedSpeed = desired;
+                authoritativeRevision = ++_hostRevision;
+                return TimeControlDecision.Applied;
+            }
+        }
+
+        private static void EnsureHostEpochLocked(long hostEpoch)
+        {
+            if (_hostEpoch == hostEpoch) return;
+            _hostEpoch = hostEpoch;
+            _hostRevision = 0;
+            SeenHostRequests.Clear();
+            SeenHostOrder.Clear();
+        }
+
+        private static void RecordSeenLocked((int PeerId, int Sequence) key)
+        {
+            if (!SeenHostRequests.Add(key)) return;
+            SeenHostOrder.Enqueue(key);
+            while (SeenHostOrder.Count > MaxDedupEntries)
+            {
+                var evicted = SeenHostOrder.Dequeue();
+                SeenHostRequests.Remove(evicted);
+            }
+        }
+    }
 
     private static bool TickManager_SetCurTimeSpeed_Prefix(TimeSpeed value)
     {
@@ -481,6 +696,7 @@ public static partial class ColonyStateSync
         if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch <= 0) return false;
 
         int seq = UniversalIntentRouter.Shared.NextClientSequence();
+        TimeControlGuard.RecordClientOutbound(seq, value);
         var msg = new TimeControlPayload(RimCoopSession.HostEpoch, seq, TimeControlAction.SetSpeed, (byte)value);
         RimCoopSession.TrySendToHost(PacketType.TimeControlRequest, ColonyStateProtocol.EncodeTimeControl(msg));
         return false;
@@ -494,14 +710,19 @@ public static partial class ColonyStateSync
             __result = false;
     }
 
-    private static bool TickManager_TogglePaused_Prefix()
+    private static bool TickManager_TogglePaused_Prefix(TickManager __instance)
     {
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote) return true;
         if (CoopPresenceManager.IsLocalSpectator) return false;
         if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch <= 0) return false;
 
+        TimeSpeed desired = __instance != null
+            ? ResolveDesiredSpeedForPauseToggle(__instance.Paused, ReadPrePauseTimeSpeed(__instance), __instance.CurTimeSpeed)
+            : TimeSpeed.Paused;
+
         int seq = UniversalIntentRouter.Shared.NextClientSequence();
-        var msg = new TimeControlPayload(RimCoopSession.HostEpoch, seq, TimeControlAction.TogglePaused, 0);
+        TimeControlGuard.RecordClientOutbound(seq, desired);
+        var msg = new TimeControlPayload(RimCoopSession.HostEpoch, seq, TimeControlAction.SetSpeed, (byte)desired);
         RimCoopSession.TrySendToHost(PacketType.TimeControlRequest, ColonyStateProtocol.EncodeTimeControl(msg));
         return false;
     }

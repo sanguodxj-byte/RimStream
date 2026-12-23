@@ -35,7 +35,7 @@ internal static class InteractionSixChecks
             Require(map == Find.CurrentMap, "wrong host map context");
             return o.Expected == 19;
         }, (_, _, _) => { commits++; return true; });
-        WithHost(f =>
+        WithHostQueue(f =>
         {
             var rootField = typeof(Current).GetField("rootInt", All)!;
             var old = rootField.GetValue(null);
@@ -46,6 +46,9 @@ internal static class InteractionSixChecks
             string detail = "";
             try
             {
+                MirrorSyncRuntime.HostPublisher.Reset();
+                SectorIntegrityReconciler.Shared.Reset();
+                TargetedIntegrityRepairer.Shared.Reset();
                 SyncFaultTracker.LogSinkOverrideForTest = s => detail = s;
                 var root = Bare<Root_Play>();
                 var ui = Bare<UIRoot_Play>();
@@ -62,9 +65,17 @@ internal static class InteractionSixChecks
                     var command = HostInteractionBus.Encode(id, new InteractionOrder("tests.payment", f.Map.uniqueID, Expected: price));
                     var packet = UniversalIntentProtocol.EncodeCustomModSync(new(708, seq, "rimcoop.interaction.v1", command));
                     Require(router.HandleHostPacket(1, PacketType.CustomModSync, packet) == IntentDispatchOutcome.Executed, "not dispatched");
-                    Require(f.Queue.TryTake(out var bytes) && bytes[4] == (byte)PacketType.CustomModSync, "receipt absent");
-                    var raw = decoder.DecodeBody(bytes![5], bytes.AsSpan(FrameCodec.HeaderSize));
-                    Require(UniversalIntentProtocol.TryDecodeCustomModSync(raw, out var reply) &&
+                    byte[]? raw = null;
+                    PacketType? receivedType = null;
+                    while (f.Queue.TryDequeue(out var next))
+                    {
+                        if (next.Type == PacketType.StateIntegritySync) continue;
+                        receivedType = next.Type;
+                        raw = next.Payload;
+                        break;
+                    }
+                    Require(raw != null && receivedType == PacketType.CustomModSync, "receipt absent");
+                    Require(UniversalIntentProtocol.TryDecodeCustomModSync(raw!, out var reply) &&
                         reply.ChannelId == "rimcoop.interaction.result.v1" && reply.Data.Length == 9 &&
                         BitConverter.ToInt64(reply.Data, 0) == id, "unrelated receipt");
                     return (InteractionResult)reply.Data[8];
@@ -186,11 +197,16 @@ internal static class InteractionSixChecks
         Require(responses == 2 && refreshes == 1 && !ledger.IsBusy(unit), "cancelled timer blocked later work");
     }
 
+    private sealed class TestOuterDef : Def { }
     private sealed class Provider { internal Def? Live; }
     private static void OuterRebase()
     {
         var pawn = Bare<Pawn>();
-        var provider = new Provider { Live = new ThingDef() };
+        DynamicDefinitionProvider.RegisterProvider(typeof(TestOuterDef), () => new TestOuterDef());
+        var stableDef = new TestOuterDef { defName = "Test_OuterRebase_Def" };
+        if (DefDatabase<TestOuterDef>.GetNamedSilentFail(stableDef.defName) == null)
+            DefDatabase<TestOuterDef>.Add(stableDef);
+        var provider = new Provider { Live = stableDef };
         int reads = 0, writes = 0, retired = 0;
         DynamicDefinitionLifecycle.Register(typeof(Provider), obj =>
         {
@@ -201,10 +217,10 @@ internal static class InteractionSixChecks
         {
             provider.Live = null;
             Require(DynamicDefinitionLifecycle.TryBefore(provider, out var inner) && inner == null, "nested cleanup");
-            provider.Live = new ThingDef();
+            provider.Live = stableDef;
             return true;
         }), "rebase failed");
-        Require(reads == 2 && writes == 1 && retired == 0, "intermediate retirement");
+        Require(reads == 2 && writes == 0 && retired == 0, "intermediate retirement");
         Require(!DynamicDefinitionLifecycle.Rebase(provider, () => false) &&
             DynamicDefinitionLifecycle.TryBefore(provider, out var next) && next != null, "leaked rebase scope");
     }
@@ -227,11 +243,13 @@ internal static class InteractionSixChecks
     private static void Definitions()
     {
         var owner = Bare<Pawn>();
-        var one = Bare<ThingDef>(); var next = Bare<ThingDef>(); var removed = Bare<ThingDef>();
+        var one = Bare<ThingDef>(); one.defName = "Test_DynDef_One";
+        var next = Bare<ThingDef>(); next.defName = "Test_DynDef_Next";
+        var removed = Bare<ThingDef>(); removed.defName = "Test_DynDef_Removed";
         var before = new DynamicDefinitionLifecycle.Entry[] { new("same", one, owner), new("gone", removed, owner) };
         var after = new DynamicDefinitionLifecycle.Entry[] { new("same", next, owner) };
         var order = new List<string>();
-        void Bind(Pawn p, Def old, Def? replacement)
+        void Bind(Pawn? p, Def old, Def? replacement)
         {
             Require(ReferenceEquals(owner, p), "owner mismatch");
             Require(ReferenceEquals(old, one) ? ReferenceEquals(next, replacement) : replacement == null, "wrong replacement");

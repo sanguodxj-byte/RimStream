@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using HarmonyLib;
 using LudeonTK;
@@ -22,6 +23,8 @@ public static class MirrorClientPatches
     internal const int MaxConsecutiveMirrorUpdateFaults = 3;
     private const double SlowMirrorComponentThresholdMs = 4.0;
     private const long SlowMirrorComponentLogThrottleMs = 5000;
+    private const long TooltipReconcileFallbackIntervalMs = 2000;
+    private const long PassiveCurDriverIntervalMs = 300;
 
     private static readonly Dictionary<Type, int> MirrorUpdateFaultCounts = new();
     private static readonly HashSet<Type> FaultedMirrorUpdateTypes = new();
@@ -29,6 +32,12 @@ public static class MirrorClientPatches
     private static readonly HashSet<Type> FaultedMirrorOnGuiTypes = new();
     private static readonly Dictionary<Type, long> LastSlowMirrorUpdateLogTicks = new();
     private static readonly Dictionary<Type, long> LastSlowMirrorOnGuiLogTicks = new();
+    private static readonly ConcurrentDictionary<(Type, string), FeatureFaultKey> ComponentFaultKeyCache = new();
+    private static long _cachedFaultKeyEpoch = long.MinValue;
+    private static int _cachedFaultKeyRole;
+    private static string _cachedFaultKeySessionId = string.Empty;
+    private static long _lastTooltipReconcileMs;
+    private static long _lastPassiveCurDriverMs;
     private static int _mirrorModComponentUpdateDepth;
     private static int _suppressMirrorSignalDepth;
     [ThreadStatic]
@@ -217,18 +226,29 @@ public static class MirrorClientPatches
 
     internal static bool ShouldRunMirrorComponentUpdate(Type? compType)
     {
+        return ShouldRunMirrorComponentUpdate(compType, out _, out _);
+    }
+
+    private static bool ShouldRunMirrorComponentUpdate(Type? compType, out FeatureFaultKey faultKey, out bool wasProbe)
+    {
+        faultKey = default;
+        wasProbe = false;
         if (compType == null || !ThingScribeSerializer.IsNonCoreModType(compType)) return false;
         if (!(UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true))
             return !FaultedMirrorUpdateTypes.Contains(compType);
-        var decision = FeatureFaultRegistry.Shared.Evaluate(ComponentFaultKey(compType, "ComponentUpdate"),
+        if (FeatureFaultRegistry.Shared.Count == 0)
+            return !FaultedMirrorUpdateTypes.Contains(compType);
+        faultKey = ComponentFaultKey(compType, "ComponentUpdate");
+        var decision = FeatureFaultRegistry.Shared.Evaluate(faultKey,
             Environment.TickCount64, FeatureFaultOperation.ReadOnlyOrLocal, out _);
         if (decision == FeatureIsolationAction.Paused) return false;
         if (decision == FeatureIsolationAction.ProbeAllowed)
         {
+            wasProbe = true;
             FaultedMirrorUpdateTypes.Remove(compType);
             MirrorUpdateFaultCounts.Remove(compType);
         }
-        return !FaultedMirrorUpdateTypes.Contains(compType) || decision == FeatureIsolationAction.ProbeAllowed;
+        return !FaultedMirrorUpdateTypes.Contains(compType) || wasProbe;
     }
 
     internal static bool IsMirrorComponentUpdateFaulted(Type compType)
@@ -485,6 +505,12 @@ public static class MirrorClientPatches
         FaultedMirrorOnGuiTypes.Clear();
         LastSlowMirrorUpdateLogTicks.Clear();
         LastSlowMirrorOnGuiLogTicks.Clear();
+        ComponentFaultKeyCache.Clear();
+        Volatile.Write(ref _cachedFaultKeyEpoch, long.MinValue);
+        Volatile.Write(ref _cachedFaultKeyRole, 0);
+        Volatile.Write(ref _cachedFaultKeySessionId, string.Empty);
+        _lastTooltipReconcileMs = 0;
+        _lastPassiveCurDriverMs = 0;
     }
 
     private static void LogIfSlowMirrorComponent(Type compType, string phase, long startTs, Dictionary<Type, long> lastLogTicks)
@@ -505,14 +531,25 @@ public static class MirrorClientPatches
 
     internal static bool ShouldRunMirrorComponentOnGui(Type? compType)
     {
+        return ShouldRunMirrorComponentOnGui(compType, out _, out _);
+    }
+
+    private static bool ShouldRunMirrorComponentOnGui(Type? compType, out FeatureFaultKey faultKey, out bool wasProbe)
+    {
+        faultKey = default;
+        wasProbe = false;
         if (compType == null) return false;
         if (!(UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true))
             return !FaultedMirrorOnGuiTypes.Contains(compType);
-        var decision = FeatureFaultRegistry.Shared.Evaluate(ComponentFaultKey(compType, "ComponentOnGUI"),
+        if (FeatureFaultRegistry.Shared.Count == 0)
+            return !FaultedMirrorOnGuiTypes.Contains(compType);
+        faultKey = ComponentFaultKey(compType, "ComponentOnGUI");
+        var decision = FeatureFaultRegistry.Shared.Evaluate(faultKey,
             Environment.TickCount64, FeatureFaultOperation.ReadOnlyOrLocal, out _);
         if (decision == FeatureIsolationAction.Paused) return false;
         if (decision == FeatureIsolationAction.ProbeAllowed)
         {
+            wasProbe = true;
             FaultedMirrorOnGuiTypes.Remove(compType);
             MirrorOnGuiFaultCounts.Remove(compType);
         }
@@ -534,11 +571,10 @@ public static class MirrorClientPatches
         TTarget target,
         Action<TTarget> staticInvoker)
     {
-        if (!MirrorUpdatePolicy.ShouldExecute(compType, ComponentEntryKind.OnGui) || !ShouldRunMirrorComponentOnGui(compType))
+        if (!MirrorUpdatePolicy.ShouldExecute(compType, ComponentEntryKind.OnGui) ||
+            !ShouldRunMirrorComponentOnGui(compType, out var faultKey, out bool wasProbe))
             return false;
 
-        var faultKey = ComponentFaultKey(compType, "ComponentOnGUI");
-        bool wasProbe = FeatureFaultRegistry.Shared.IsProbeInFlight(faultKey);
         long startTs = Stopwatch.GetTimestamp();
         try
         {
@@ -546,12 +582,18 @@ public static class MirrorClientPatches
             staticInvoker(target);
             bool hadLocalFaults = MirrorOnGuiFaultCounts.Remove(compType);
             if (wasProbe || hadLocalFaults)
+            {
+                if (faultKey.SessionId == null)
+                    faultKey = ComponentFaultKey(compType, "ComponentOnGUI");
                 FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, true, Environment.TickCount64);
+            }
             return true;
         }
         catch (Exception ex)
         {
             long nowMs = Environment.TickCount64;
+            if (faultKey.SessionId == null)
+                faultKey = ComponentFaultKey(compType, "ComponentOnGUI");
             if (wasProbe)
             {
                 FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, false, nowMs, ex.GetType().Name + ": " + ex.Message);
@@ -578,10 +620,39 @@ public static class MirrorClientPatches
         }
     }
 
-    private static FeatureFaultKey ComponentFaultKey(Type compType, string capability) => new(
-        RimCoopSession.HostEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
-        RimCoopSession.IsHost ? FeatureFaultRole.Host : FeatureFaultRole.Client,
-        compType.Assembly.GetName().Name ?? "unknown", compType.FullName ?? compType.Name, capability, "mirror-ui");
+    private static FeatureFaultKey ComponentFaultKey(Type compType, string capability)
+    {
+        long epoch = RimCoopSession.HostEpoch;
+        var role = RimCoopSession.IsHost ? FeatureFaultRole.Host : FeatureFaultRole.Client;
+        int roleVal = (int)role;
+        string sessionId;
+        if (Volatile.Read(ref _cachedFaultKeyEpoch) != epoch || Volatile.Read(ref _cachedFaultKeyRole) != roleVal)
+        {
+            ComponentFaultKeyCache.Clear();
+            sessionId = epoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Volatile.Write(ref _cachedFaultKeySessionId, sessionId);
+            Volatile.Write(ref _cachedFaultKeyRole, roleVal);
+            Volatile.Write(ref _cachedFaultKeyEpoch, epoch);
+        }
+        else
+        {
+            sessionId = Volatile.Read(ref _cachedFaultKeySessionId);
+        }
+
+        var cacheKey = (compType, capability);
+        if (ComponentFaultKeyCache.TryGetValue(cacheKey, out var cached))
+            return cached;
+
+        var created = new FeatureFaultKey(
+            sessionId,
+            role,
+            compType.Assembly.GetName().Name ?? "unknown",
+            compType.FullName ?? compType.Name,
+            capability,
+            "mirror-ui");
+        ComponentFaultKeyCache[cacheKey] = created;
+        return created;
+    }
 
     private static bool EvaluateComponentProbe(Type compType, string capability) =>
         FeatureFaultRegistry.Shared.Evaluate(ComponentFaultKey(compType, capability), Environment.TickCount64,
@@ -609,11 +680,10 @@ public static class MirrorClientPatches
         TTarget target,
         Action<TTarget> staticInvoker)
     {
-        if (!MirrorUpdatePolicy.ShouldExecute(compType, ComponentEntryKind.Update) || !ShouldRunMirrorComponentUpdate(compType))
+        if (!MirrorUpdatePolicy.ShouldExecute(compType, ComponentEntryKind.Update) ||
+            !ShouldRunMirrorComponentUpdate(compType, out var faultKey, out bool wasProbe))
             return false;
 
-        var faultKey = ComponentFaultKey(compType, "ComponentUpdate");
-        bool wasProbe = FeatureFaultRegistry.Shared.IsProbeInFlight(faultKey);
         _mirrorModComponentUpdateDepth++;
         long startTs = Stopwatch.GetTimestamp();
         try
@@ -622,12 +692,18 @@ public static class MirrorClientPatches
             staticInvoker(target);
             bool hadLocalFaults = MirrorUpdateFaultCounts.Remove(compType);
             if (wasProbe || hadLocalFaults)
+            {
+                if (faultKey.SessionId == null)
+                    faultKey = ComponentFaultKey(compType, "ComponentUpdate");
                 FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, true, Environment.TickCount64);
+            }
             return true;
         }
         catch (Exception ex)
         {
             long nowMs = Environment.TickCount64;
+            if (faultKey.SessionId == null)
+                faultKey = ComponentFaultKey(compType, "ComponentUpdate");
             if (wasProbe)
             {
                 FeatureFaultRegistry.Shared.ReportProbeResult(faultKey, false, nowMs, ex.GetType().Name + ": " + ex.Message);
@@ -924,16 +1000,30 @@ public static class MirrorClientPatches
                 Log.WarningOnce("[RimCoop.Mirror] Disabled host-only DebugSettings.godMode on Mirror Client.", 7841313);
             }
             var maps = Current.Game?.Maps;
-            if (maps != null)
+            if (maps != null && UnityEngine.Event.current?.type == UnityEngine.EventType.Repaint)
             {
-                for (int m = 0; m < maps.Count; m++)
+                long nowMs = Environment.TickCount64;
+                bool runTooltipFallback = nowMs - _lastTooltipReconcileMs >= TooltipReconcileFallbackIntervalMs;
+                bool runPassiveDriver = nowMs - _lastPassiveCurDriverMs >= PassiveCurDriverIntervalMs;
+                if (runTooltipFallback || runPassiveDriver)
                 {
-                    RimCoop.Sync.ClientSyncApplier.ReconcileMapTooltipGiverList(maps[m]);
-                    var pawns = maps[m]?.mapPawns?.AllPawnsSpawned;
-                    if (pawns == null) continue;
-                    for (int i = 0; i < pawns.Count; i++)
+                    if (runTooltipFallback)
+                        _lastTooltipReconcileMs = nowMs;
+                    if (runPassiveDriver)
+                        _lastPassiveCurDriverMs = nowMs;
+                    for (int m = 0; m < maps.Count; m++)
                     {
-                        RimCoop.Sync.WorkReservationSync.EnsurePassiveCurDriver(pawns[i]);
+                        if (runTooltipFallback)
+                            RimCoop.Sync.ClientSyncApplier.ReconcileMapTooltipGiverList(maps[m]);
+                        if (runPassiveDriver)
+                        {
+                            var pawns = maps[m]?.mapPawns?.AllPawnsSpawned;
+                            if (pawns == null) continue;
+                            for (int i = 0; i < pawns.Count; i++)
+                            {
+                                RimCoop.Sync.WorkReservationSync.EnsurePassiveCurDriver(pawns[i]);
+                            }
+                        }
                     }
                 }
             }

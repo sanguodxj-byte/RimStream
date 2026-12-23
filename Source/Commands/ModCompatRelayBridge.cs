@@ -57,6 +57,174 @@ public static class ModCompatRelayBridge
     private static readonly FieldInfo? VanillaCaravanPatherCaravanField =
         AccessTools.Field(typeof(Caravan_PathFollower), "caravan");
 
+    internal const string AManaOdysseyAdapterId = "AManaOdyssey";
+    private const string DisableAdaptersEnvVar = "RIMCOOP_DISABLE_ADAPTERS";
+
+    internal enum OptionalAdapterState { NotPresent, Disabled, Active }
+
+    internal sealed record OptionalAdapterRegistration(
+        string AdapterId,
+        string TargetAssembly,
+        string OwnerBridge,
+        string[] Dependencies,
+        string[] FallbackBehavior,
+        string MigrationCondition);
+
+    // Registry of all dedicated soft-reflection bridges and their isolation / migration metadata (T6-10b).
+    internal static readonly OptionalAdapterRegistration[] OptionalAdapters =
+    [
+        new(
+            AManaOdysseyAdapterId,
+            "AManaOdyssey",
+            "ManaInteractionBridge / ManaRecipeCodec / ManaTargetPreview / ManaPresentationAdapter / ManaVisualAdapter",
+            ["HostInteractionBus", "DynamicDefinitionLifecycle", "UniversalConfigDialogRelay", "MapVisualRegistry", "TargetVisualBridge"],
+            ["Skip AManaOdyssey previews/visuals/transactions", "Keep generic action, scribe, and map sync active", "Degrade unsupported custom windows and commands safely"],
+            "Physically move ManaTargetPreview.cs and ManaVisualAdapter.cs alongside Mana* files into Source/Adapters/AManaOdyssey/ once outside-lock window opens; keep zero reverse dependencies and zero dedicated Harmony hooks"),
+        new(
+            "VehicleFramework",
+            "Vehicles",
+            "ModCompatRelayBridge.ApplyVehicleFrameworkBridge",
+            ["UniversalActionRelay", "ColonyDialogAndCaravanSync", "ThingSubObject codec"],
+            ["Skip VehiclePawn/VehicleTurret/VehicleCaravan specialized hooks", "Fall back to generic Thing/Pawn sync"],
+            "Migrate remaining VehicleCaravan formation/exit reflection once generic CaravanFormation transaction hook covers custom seat assignment"),
+        new(
+            "GiantCreatureFramework",
+            "GiantCreatureFramework",
+            "ModCompatRelayBridge.ApplyGiantCreatureFrameworkBridge",
+            ["UniversalActionRelay", "RigPoseBridge"],
+            ["Skip cockpit/provisions direct actions and rig pose replication", "Keep base Pawn rendering and inventory sync"],
+            "Retire direct action entries when ITab/Comp actions are fully covered by generic ThingComp intent relay"),
+        new(
+            "NivarianStarryRoad",
+            "NivarianStarryRoad",
+            "ModCompatRelayBridge.ApplyNivarianStarryRoadBridge",
+            ["UniversalActionRelay"],
+            ["Skip subtitle broadcast relay; keep local dialogue playback"],
+            "Replace with generic narrator broadcast capability tag when declared by mod or SDK"),
+        new(
+            "CharacterStudio",
+            "CharacterStudio",
+            "ModCompatRelayBridge.ApplyCharacterStudioHotkeyBridge",
+            ["UniversalActionRelay.RegisterSelectedPawnSlotAction"],
+            ["Skip Q/E/T/F/Z/X/C/V slot cast relay"],
+            "Retire when generic selected-pawn hotkey registration moves to ModCapabilityScanner/SDK"),
+        new(
+            "FluffyWorkTab",
+            "WorkTab",
+            "ModCompatRelayBridge.ApplyFluffyWorkTabBridge",
+            ["UniversalActionRelay"],
+            ["Fall back to periodic Pawn_WorkSettings sync"],
+            "Retire once generic WorkGiver priority delta covers hourly schedules"),
+        new(
+            "VanillaExpanded",
+            "VFECore / VanillaPsycastsExpanded / PipeSystem",
+            "VanillaExpandedCompatBridge",
+            ["UniversalActionRelay", "WindowAction"],
+            ["Skip specialized ability/pipe/psyring hooks; keep generic comp sync"],
+            "Split per-framework adapters into optional adapter directory once T6-10a physical move is unlocked"),
+        new(
+            "RimTalk",
+            "RimTalk",
+            "RimTalkCompatBridge",
+            ["UniversalActionRelay", "HostServiceExchange"],
+            ["Skip RimTalk dialogue/LLM bridge; keep standard colonist interaction"],
+            "Isolate into optional adapter folder behind the same enable/disable toggle"),
+        new(
+            "SustainedSound",
+            "Engine / Mod Sustainers",
+            "SustainedSoundMirrorBridge",
+            ["Harmony", "MapVisualRegistry"],
+            ["Skip mirrored sustained sound lifecycles"],
+            "Keep as shared presentation bridge once generic audio channel lifecycle (T6-09) completes"),
+        new(
+            "IsekaiVfx",
+            "IsekaiCreatures / IsekaiLeveling",
+            "BurstVisualAdapter via MapVisualRegistry",
+            ["MapVisualRegistry", "ClientVisualTicker"],
+            ["Skip optional burst/aura VFX projection"],
+            "Declaratively register via generic BurstVisualAdapter config instead of hardcoded assembly strings")
+    ];
+
+    private static readonly Dictionary<string, bool> AdapterOverridesForTest = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, OptionalAdapterState> AdapterStates = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object AdapterStateLock = new();
+
+    internal static bool IsOptionalAdapterEnabled(string adapterId)
+    {
+        if (string.IsNullOrWhiteSpace(adapterId)) return true;
+        lock (AdapterStateLock)
+        {
+            if (AdapterOverridesForTest.TryGetValue(adapterId, out bool over))
+                return over;
+        }
+        string? raw = Environment.GetEnvironmentVariable(DisableAdaptersEnvVar);
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        foreach (string part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part == "*" || string.Equals(part, adapterId, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
+
+    internal static void SetOptionalAdapterEnabledForTest(string adapterId, bool? enabled)
+    {
+        lock (AdapterStateLock)
+        {
+            if (enabled.HasValue) AdapterOverridesForTest[adapterId] = enabled.Value;
+            else AdapterOverridesForTest.Remove(adapterId);
+        }
+    }
+
+    internal static void ResetOptionalAdapterStateForTest()
+    {
+        lock (AdapterStateLock)
+        {
+            AdapterOverridesForTest.Clear();
+            AdapterStates.Clear();
+        }
+    }
+
+    internal static OptionalAdapterState GetOptionalAdapterState(string adapterId)
+    {
+        lock (AdapterStateLock)
+            return AdapterStates.TryGetValue(adapterId, out var state) ? state : OptionalAdapterState.NotPresent;
+    }
+
+    private static void SetAdapterState(string adapterId, OptionalAdapterState state)
+    {
+        lock (AdapterStateLock)
+            AdapterStates[adapterId] = state;
+    }
+
+    internal static OptionalAdapterState ApplyAManaOdysseyAdapter(Assembly? mana)
+    {
+        if (mana == null)
+        {
+            SetAdapterState(AManaOdysseyAdapterId, OptionalAdapterState.NotPresent);
+            return OptionalAdapterState.NotPresent;
+        }
+        if (!IsOptionalAdapterEnabled(AManaOdysseyAdapterId))
+        {
+            SetAdapterState(AManaOdysseyAdapterId, OptionalAdapterState.Disabled);
+            Log.Message("[RimCoop.ModCompat] Optional adapter 'AManaOdyssey' is disabled; generic sync remains active and Mana-specific operations will degrade safely.");
+            return OptionalAdapterState.Disabled;
+        }
+
+        if (!TargetVisualBridge.Register(new ManaTargetPreview(mana)))
+            Log.Warning("[RimCoop.ModCompat] Duplicate target preview provider or channel for AManaOdyssey.");
+        MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.Vfx.MapComponent_Vfx", type => new ManaVisualAdapter(type));
+        ManaInteractionBridge.Bind(mana);
+        MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.MapComponent_ManaCast", type =>
+        {
+            var adapter = new ManaPresentationAdapter(type);
+            adapter.BindControls();
+            return adapter;
+        });
+        SetAdapterState(AManaOdysseyAdapterId, OptionalAdapterState.Active);
+        return OptionalAdapterState.Active;
+    }
+
     public static void ApplyAll(Harmony harmony)
     {
         if (_patched) return;
@@ -65,21 +233,10 @@ public static class ModCompatRelayBridge
         ApplyVehicleFrameworkBridge(harmony);
         ApplyGiantCreatureFrameworkBridge();
         var mana = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "AManaOdyssey");
-        if (mana != null && !TargetVisualBridge.Register(new ManaTargetPreview(mana)))
-            Log.Warning("[RimCoop.ModCompat] Duplicate target preview provider or channel for AManaOdyssey.");
-        MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.Vfx.MapComponent_Vfx", type => new ManaVisualAdapter(type));
-        if (mana != null)
-        {
-            ManaInteractionBridge.Bind(mana);
-            MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.MapComponent_ManaCast", type =>
-            {
-                var adapter = new ManaPresentationAdapter(type);
-                adapter.BindControls();
-                return adapter;
-            });
-        }
+        ApplyAManaOdysseyAdapter(mana);
         MapVisualRegistry.Bind("IsekaiCreatures", "IsekaiCreatures.Vfx.IsekaiVfxRenderer", type => new BurstVisualAdapter(type, false));
         MapVisualRegistry.Bind("IsekaiLeveling", "IsekaiLeveling.Effects.AuraPressureFxManager", type => new BurstVisualAdapter(type, true));
+        SustainedSoundMirrorBridge.ApplyAll(harmony);
         ApplyNivarianStarryRoadBridge();
         ApplyCharacterStudioHotkeyBridge();
         ApplyFluffyWorkTabBridge();

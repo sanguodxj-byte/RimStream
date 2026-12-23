@@ -53,7 +53,7 @@ internal sealed class MapDrawResources
             var content = mod.GetContentHolder<Texture2D>()?.contentList;
             if (content == null) continue;
             foreach (var (path, texture) in content)
-                Add(Token(mod.PackageId, path) & ~MapDrawRegistry.Runtime, texture);
+                Add(Token(mod.PackageId, path), texture);
         }
         indexed = true;
     }
@@ -112,12 +112,8 @@ internal sealed class MapDrawResources
             if (!FlattenQuad(vertices, uv, triangles, ref matrix, ref tiling)) return false;
             kind = 1;
         }
-        ulong id = MapDrawRegistry.Key(tex);
-        if (id == 0)
-        {
-            Index();
-            if (!keys.TryGetValue(tex, out id)) return false;
-        }
+        Index();
+        if (!keys.TryGetValue(tex, out ulong id)) return false;
         draw = new(owner, id, kind, shaderId, queue == 0 ? material.renderQueue : queue, matrix, tint, tiling);
         return draw.Valid();
     }
@@ -140,9 +136,8 @@ internal sealed class MapDrawResources
 
     internal bool Replay(in MapDraw draw)
     {
-        bool runtime = (draw.Texture & MapDrawRegistry.Runtime) != 0;
-        if (!runtime) Index();
-        var texture = runtime ? MapDrawRegistry.Resolve(draw.Texture) : textures.GetValueOrDefault(draw.Texture);
+        Index();
+        var texture = textures.GetValueOrDefault(draw.Texture);
         if (texture == null || !texture || ShaderFor(draw.Shader) is not { } shader) return false;
         var mesh = draw.Mesh switch
         {
@@ -150,10 +145,8 @@ internal sealed class MapDrawResources
             3 => MeshPool.plane10Back, 4 => MeshPool.circle, _ => null
         };
         if (mesh == null) return false;
-        // Keep short-lived atlases out of the game's permanent material pool.
-        var material = MaterialPool.MatFrom(runtime ? Texture2D.whiteTexture : texture, shader, Color.white);
+        var material = MaterialPool.MatFrom(texture, shader, Color.white);
         block.Clear();
-        if (runtime) block.SetTexture("_MainTex", texture);
         block.SetColor("_Color", draw.Tint);
         block.SetVector("_MainTex_ST", draw.UV);
         try

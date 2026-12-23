@@ -173,6 +173,19 @@ public static class MirrorWorldBootstrap
                 for (int i = 0; i < expiredResumeOffers.Count; i++)
                     FallbackToFullSnapshotForPeer(expiredResumeOffers[i], "ResumeOfferTimeout");
             }
+            var expiredDigestPeers = ShortDisconnectReplayService.Shared.CollectExpiredDigestChunkPeers(Environment.TickCount64);
+            if (expiredDigestPeers != null)
+            {
+                for (int i = 0; i < expiredDigestPeers.Count; i++)
+                    FallbackToFullSnapshotForPeer(expiredDigestPeers[i], "DigestChunkAssemblyTimeout");
+            }
+            ShortDisconnectReplayService.Shared.PumpCatchups(
+                Environment.TickCount64,
+                static (pid, pt, bytes) => RimCoopSession.TrySendToPeer(pid, pt, bytes, dropIfFull: false),
+                PromoteResumedPeerReady,
+                static (pid, reason) => FallbackToFullSnapshotForPeer(pid, reason.ToString()),
+                ProbeReplayQueueSnapshot,
+                IsHostPeerConnected);
             RetryApprovedSnapshots();
             PumpTransfers();
         }
@@ -302,6 +315,7 @@ public static class MirrorWorldBootstrap
         var peer = RimCoopSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p => p.PeerId == peerId);
         if (peer == null) return false;
         PendingDisclosurePeers.Remove(peerId);
+        RimCoopSession.RememberApproval(peer);
         StartApprovedSnapshot(peer);
         return true;
     }
@@ -599,6 +613,11 @@ public static class MirrorWorldBootstrap
         public void Dispose() => Scribe.saver.savingForDebug = _previous;
     }
 
+    private static bool IsPeerAuthorizedForSnapshotDisclosure(AuthenticatedPeer peer) =>
+        AllowAutomaticSnapshotDisclosure ||
+        RimCoopSession.HasResumeApproval(peer) ||
+        (SnapshotDisclosureAuthorizer?.Invoke(peer) == true);
+
     private static void OnHostPeerAuthenticated(AuthenticatedPeer peer)
     {
         if (!RimCoopSession.IsHost || RimCoopSession.HostEpoch <= 0) return;
@@ -606,9 +625,7 @@ public static class MirrorWorldBootstrap
         ShortDisconnectReplayService.Shared.NotifyHostPeerAuthenticated(peer.PeerId, peer.ResumeKey);
 
         bool hasResumeApproval = RimCoopSession.HasResumeApproval(peer);
-        bool disclosed = AllowAutomaticSnapshotDisclosure ||
-                         hasResumeApproval ||
-                         (SnapshotDisclosureAuthorizer?.Invoke(peer) == true);
+        bool disclosed = IsPeerAuthorizedForSnapshotDisclosure(peer);
 
         string displayName = string.IsNullOrWhiteSpace(peer.PlayerName) ? $"#{peer.PeerId}" : peer.PlayerName;
         if (disclosed)
@@ -640,6 +657,12 @@ public static class MirrorWorldBootstrap
 
     private static void StartApprovedSnapshot(AuthenticatedPeer peer)
     {
+        if (!IsPeerAuthorizedForSnapshotDisclosure(peer))
+        {
+            ApprovedWaitingPeers.Remove(peer.PeerId);
+            PendingDisclosurePeers.Add(peer.PeerId);
+            return;
+        }
         RimCoopSession.RememberApproval(peer);
         if (!TryQueueSnapshotForPeer(peer.PeerId))
             ApprovedWaitingPeers.Add(peer.PeerId);
@@ -805,7 +828,9 @@ public static class MirrorWorldBootstrap
 
         long nowMs = Environment.TickCount64;
         if (payload.Length > 0 &&
-            (ReplayResumeWireKind)payload[0] is ReplayResumeWireKind.ResumeOffer or ReplayResumeWireKind.ResumeVerifyReport)
+            (ReplayResumeWireKind)payload[0] is ReplayResumeWireKind.ResumeOffer
+                or ReplayResumeWireKind.ResumeVerifyReport
+                or ReplayResumeWireKind.ResumeVerifyReportChunk)
         {
             MirrorSyncRuntime.HostPublisher.FlushForReplayResume(nowMs);
         }
@@ -814,9 +839,7 @@ public static class MirrorWorldBootstrap
         var maps = Current.Game?.Maps;
         int mapCount = maps?.Count ?? 0;
         Map? singleMap = mapCount == 1 ? maps![0] : null;
-        bool isApproved = AllowAutomaticSnapshotDisclosure ||
-                          RimCoopSession.HasResumeApproval(peer) ||
-                          (SnapshotDisclosureAuthorizer?.Invoke(peer) == true);
+        bool isApproved = IsPeerAuthorizedForSnapshotDisclosure(peer);
         byte perms = (byte)PeerPermissionManager.Shared.GetPermissions(peer.PeerId);
 
         ShortDisconnectReplayService.Shared.HandlePacketOnHost(
@@ -831,7 +854,80 @@ public static class MirrorWorldBootstrap
             static (pid, pt, bytes) => RimCoopSession.TrySendToPeer(pid, pt, bytes, dropIfFull: false),
             PromoteResumedPeerReady,
             static (pid, reason) => FallbackToFullSnapshotForPeer(pid, reason.ToString()),
-            (map, diffs) => MirrorSyncRuntime.HostPublisher.TrySendOnePassCatchupRepairs(peer.PeerId, map, diffs, nowMs));
+            (map, diffs) => MirrorSyncRuntime.HostPublisher.TrySendOnePassCatchupRepairs(peer.PeerId, map, diffs, nowMs),
+            static (map, residualDiffs) =>
+            {
+                for (int i = 0; i < residualDiffs.Count; i++)
+                {
+                    if (residualDiffs[i].HostThing is { Spawned: true } ht)
+                        MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(ht, map);
+                }
+            },
+            ProbeReplayQueueSnapshot,
+            IsHostPeerConnected);
+    }
+
+    private static readonly System.Reflection.FieldInfo? StreamPeerHighQueueField =
+        typeof(StreamPeer).GetField("_highPriorityQueue", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? StreamPeerNormalQueueField =
+        typeof(StreamPeer).GetField("_normalQueue", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo? StreamPeerQueuedBytesField =
+        typeof(StreamPeer).GetField("_queuedWireBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+    private static StreamPeer? FindHostStreamPeer(int peerId)
+    {
+        var server = RimCoopSession.HostServer;
+        if (server == null) return null;
+        foreach (var p in server.GetPeersSnapshot())
+        {
+            if (p.PeerId == peerId)
+                return p;
+        }
+        return null;
+    }
+
+    private static bool IsHostPeerConnected(int peerId)
+    {
+        var peer = FindHostStreamPeer(peerId);
+        return peer != null && peer.IsConnected;
+    }
+
+    private static ReplayQueueSnapshot ProbeReplayQueueSnapshot(int peerId)
+    {
+        var peer = FindHostStreamPeer(peerId);
+        if (peer == null)
+            return new ReplayQueueSnapshot(0, 0, 0, IsConnected: false, CanEnqueueReliable: false, Known: true);
+
+        bool connected = peer.IsConnected;
+        bool canEnqueue = connected && peer.CanEnqueue(dropIfFull: false);
+        int hiDepth = 0;
+        int normDepth = 0;
+        long queuedBytes = 0;
+        bool known = false;
+        try
+        {
+            if (StreamPeerHighQueueField?.GetValue(peer) is System.Collections.ICollection hi)
+            {
+                hiDepth = hi.Count;
+                known = true;
+            }
+            if (StreamPeerNormalQueueField?.GetValue(peer) is System.Collections.ICollection norm)
+            {
+                normDepth = norm.Count;
+                known = true;
+            }
+            if (StreamPeerQueuedBytesField?.GetValue(peer) is long qb)
+            {
+                queuedBytes = qb;
+                known = true;
+            }
+        }
+        catch
+        {
+            known = false;
+        }
+
+        return new ReplayQueueSnapshot(hiDepth, normDepth, queuedBytes, connected, canEnqueue, known);
     }
 
     internal static void PromoteResumedPeerReady(int peerId)
@@ -839,6 +935,13 @@ public static class MirrorWorldBootstrap
         if (!RimCoopSession.IsHost) return;
         var peer = RimCoopSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p => p.PeerId == peerId);
         if (peer == null) return;
+        if (!IsPeerAuthorizedForSnapshotDisclosure(peer))
+        {
+            ApprovedWaitingPeers.Remove(peerId);
+            ReadyPeers.Remove(peerId);
+            PendingDisclosurePeers.Add(peerId);
+            return;
+        }
 
         PendingDisclosurePeers.Remove(peerId);
         ApprovedWaitingPeers.Remove(peerId);
@@ -865,12 +968,21 @@ public static class MirrorWorldBootstrap
         var peer = RimCoopSession.GetAuthenticatedPeersSnapshot().FirstOrDefault(p => p.PeerId == peerId);
         if (peer == null) return;
 
-        Log.Message($"[RimCoop.Mirror] Peer {peerId} falling back to full world snapshot ({reason}).");
         ShortDisconnectReplayService.Shared.RemovePeer(peerId);
         Sender.CancelPeer(peerId);
         Snapshots.Remove(peerId);
         SnapshotStartedPeers.Remove(peerId);
         ReadyPeers.Remove(peerId);
+
+        if (!IsPeerAuthorizedForSnapshotDisclosure(peer))
+        {
+            ApprovedWaitingPeers.Remove(peerId);
+            PendingDisclosurePeers.Add(peerId);
+            Log.Message($"[RimCoop.Mirror] Peer {peerId} snapshot fallback blocked ({reason}); awaiting explicit full-world snapshot disclosure approval.");
+            return;
+        }
+
+        Log.Message($"[RimCoop.Mirror] Peer {peerId} falling back to full world snapshot ({reason}).");
         StartApprovedSnapshot(peer);
     }
 
@@ -1356,14 +1468,37 @@ public static class MirrorWorldBootstrap
         _deferredBytes = retainedBytes;
     }
 
+    private static long _lastFinishCatchupDiagMs;
+
+    private static void LogFinishCatchupDiag(string reason, SnapshotEndPayload snapshot)
+    {
+        long nowMs = Environment.TickCount64;
+        if (_lastFinishCatchupDiagMs != 0 && nowMs - _lastFinishCatchupDiagMs < 5_000)
+            return;
+        _lastFinishCatchupDiagMs = nowMs;
+        int activeGen = RimCoopSession.ClientConnection?.ActiveGeneration ?? -1;
+        Log.Message(
+            $"[RimCoop.Mirror] FinishClientCatchup blocked ({reason}): " +
+            $"isLoadingMirror={_isLoadingMirror}, AnyEventNowOrWaiting={LongEventHandler.AnyEventNowOrWaiting}, " +
+            $"IsReceiving={Receiver.IsReceiving}, hasQueuedSnapshot={_queuedSnapshotToLoad != null}, " +
+            $"ProgramState={Current.ProgramState}, DeferredDeltas={DeferredDeltas.Count}, " +
+            $"snapshotGen={_snapshotGeneration}, ActiveGen={activeGen}, " +
+            $"snapshotEpoch={snapshot.HostEpoch}, sessionEpoch={RimCoopSession.HostEpoch}, " +
+            $"isMirror={IsCurrentGameMirror}, auth={RimCoopSession.IsClientAuthenticated}");
+    }
+
     private static void FinishClientCatchup(SnapshotEndPayload snapshot)
     {
         if (ShouldHoldClientCatchup(_isLoadingMirror, LongEventHandler.AnyEventNowOrWaiting, Receiver.IsReceiving, _queuedSnapshotToLoad != null)
             || Current.ProgramState != ProgramState.Playing)
+        {
+            LogFinishCatchupDiag("hold_or_not_playing", snapshot);
             return;
+        }
         if (!IsCurrentGameMirror || !RimCoopSession.IsClientAuthenticated ||
             _snapshotGeneration != RimCoopSession.ClientConnection?.ActiveGeneration || snapshot.HostEpoch != RimCoopSession.HostEpoch)
         {
+            LogFinishCatchupDiag("context_or_generation_mismatch_reset", snapshot);
             ResetClientTransfer();
             return;
         }
@@ -1384,10 +1519,15 @@ public static class MirrorWorldBootstrap
         {
             IsReplayingDeferredUpdates = false;
         }
-        if (DeferredDeltas.Count > 0) return;
+        if (DeferredDeltas.Count > 0)
+        {
+            LogFinishCatchupDiag("draining_deferred_deltas", snapshot);
+            return;
+        }
 
         if (!RimCoopSession.TrySendToHost(PacketType.WorldSnapshotReady, SnapshotProtocol.EncodeEnd(snapshot)))
         {
+            LogFinishCatchupDiag("send_ready_failed_retry", snapshot);
             RetrySnapshot("Could not acknowledge snapshot.");
             return;
         }

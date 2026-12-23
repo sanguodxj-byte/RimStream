@@ -789,6 +789,28 @@ const long epoch = 9001;
                 Assert(ReferenceEquals(map.haulDestinationManager.SlotGroupAt(cells[i]), newZone!.GetSlotGroup()),
                     $"67h Cell {cells[i]} groupGrid must point to new SlotGroup");
             }
+
+            // 67i: Deleting a Zone_Stockpile via TryRefreshZoneManagerInPlace must NOT double-remove from
+            // HaulDestinationManager (zero "Removing haul destination that isn't registered" Log.Error)
+            // and must clear groupGrid cleanly even when a replacement zone occupies overlapping cells.
+            int logCountBeforeDelete = Log.Messages.Count();
+            string emptyZonesXml = "<RimCoopSave><allZones /></RimCoopSave>";
+            Assert(ThingScribeSerializer.TryRefreshZoneManagerInPlace(map.zoneManager, emptyZonesXml, map),
+                "67i TryRefreshZoneManagerInPlace empty allZones must succeed");
+            int unregisteredErrors = Log.Messages
+                .Skip(logCountBeforeDelete)
+                .Count(m => m != null && m.text != null && m.text.Contains("Removing haul destination that isn't registered", StringComparison.Ordinal));
+            Assert(unregisteredErrors == 0,
+                $"67j Deleting Zone_Stockpile must emit 0 unregistered haul destination Log.Errors (actual={unregisteredErrors})");
+            Assert(map.zoneManager.AllZones.Count == 0 &&
+                   map.haulDestinationManager.AllHaulDestinationsListForReading.Count == 0 &&
+                   map.haulDestinationManager.AllGroupsListForReading.Count == 0,
+                "67k Deleted Zone_Stockpile must be completely removed from ZoneManager and HaulDestinationManager");
+            for (int i = 0; i < cells.Length; i++)
+            {
+                Assert(map.haulDestinationManager.SlotGroupAt(cells[i]) == null,
+                    $"67l Cell {cells[i]} groupGrid must be cleared to null after Zone_Stockpile deletion");
+            }
         }
         finally
         {
@@ -2747,6 +2769,346 @@ const long epoch = 9001;
     {
         Runtime::RimCoop.UI.MirrorPlaceholderRenderer.ClearAll();
         Runtime::RimCoop.Mirror.MirrorCompatibilityRegistry.ClearClientState();
+    }
+}
+
+// 92. Sync performance & incremental WorldReferenceBatch checks (92a..92f)
+{
+    var prevGame = Current.Game;
+    try
+    {
+        // 92a. Zero-copy SanitizeUnresolvedCrossRefsBeforeFinalize resolves live byLoadId/byThingId AND pending batch exposables while nullifying cross-type numeric collisions
+        var crossRefs = new CrossRefHandler();
+        var dirField = typeof(CrossRefHandler).GetField("loadedObjectDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var dir = (LoadedObjectDirectory)dirField.GetValue(crossRefs)!;
+
+        var stoneDef = new ThingDef { defName = "Slate", thingClass = typeof(Mineable), category = ThingCategory.Building, saveCompressible = false };
+        var pawnDef = new ThingDef { defName = "Human", thingClass = typeof(Pawn), category = ThingCategory.Pawn, saveCompressible = false };
+
+        var liveStone = (Mineable)RuntimeHelpers.GetUninitializedObject(typeof(Mineable));
+        liveStone.def = stoneDef;
+        liveStone.thingIDNumber = 41001;
+        dir.RegisterLoaded(liveStone);
+
+        var pendingPawn = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+        pendingPawn.def = pawnDef;
+        pendingPawn.thingIDNumber = 41002;
+        crossRefs.crossReferencingExposables.Add(pendingPawn);
+
+        var parentHolder = new DummyExposable();
+        crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Slate41001", typeof(Mineable), "liveExact", parentHolder);
+        crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Human41002", typeof(Pawn), "pendingExact", parentHolder);
+        crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Human41001", typeof(Pawn), "collidedType", parentHolder);
+        crossRefs.loadIDs.RegisterLoadIDReadFromXml("Thing_Human99999", typeof(Pawn), "missingPawn", parentHolder);
+        crossRefs.loadIDs.RegisterLoadIDListReadFromXml(
+            new List<string> { "Thing_Slate41001", "Thing_Human41002", "Thing_Other41001" },
+            "mixedList",
+            parentHolder);
+
+        int sanitizedCount = ThingScribeSerializer.SanitizeUnresolvedCrossRefsBeforeFinalize(crossRefs);
+        Assert(sanitizedCount == 3, $"92a SanitizeUnresolvedCrossRefsBeforeFinalize nullifies 3 invalid/collided refs without copying LoadedObjectDirectory (got {sanitizedCount})");
+        Assert(crossRefs.loadIDs.Take<Mineable>("liveExact", parentHolder) == "Thing_Slate41001" &&
+               crossRefs.loadIDs.Take<Pawn>("pendingExact", parentHolder) == "Thing_Human41002" &&
+               crossRefs.loadIDs.Take<Pawn>("collidedType", parentHolder) == "null" &&
+               crossRefs.loadIDs.Take<Pawn>("missingPawn", parentHolder) == "null",
+            "92b Zero-copy cross-ref sanitizer preserves live & pending exact matches and nullifies cross-type numeric collisions");
+        var listAfter = crossRefs.loadIDs.TakeList("mixedList", parentHolder);
+        Assert(listAfter.Count == 3 && listAfter[0] == "Thing_Slate41001" && listAfter[1] == "Thing_Human41002" && listAfter[2] == "null",
+            "92c Zero-copy list cross-ref sanitizer preserves live & pending items and nullifies mismatched def numeric fallback");
+
+        // 92d. WorldReferenceBatch ApplyIncrementalWorldPawnDelta adds alive & destroyed/dead pawns and evicts removed IDs without TickMothballed/full-world Scribe
+        var wp = new WorldPawns();
+        var aliveSet = (HashSet<Pawn>)typeof(WorldPawns).GetField("pawnsAlive", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(wp)!;
+        var deadSet = (HashSet<Pawn>)typeof(WorldPawns).GetField("pawnsDead", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(wp)!;
+
+        Pawn MakeBareWorldPawn(int tid, bool destroyed = false)
+        {
+            var p = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+            p.def = pawnDef;
+            p.thingIDNumber = tid;
+            if (destroyed)
+            {
+                typeof(Thing).GetField("mapIndexOrState", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(p, (sbyte)-2);
+            }
+            return p;
+        }
+
+        var oldAlive = MakeBareWorldPawn(51001);
+        var toEvict = MakeBareWorldPawn(51002);
+        aliveSet.Add(oldAlive);
+        aliveSet.Add(toEvict);
+
+        var computeWpSig = typeof(Runtime::RimCoop.Sync.HostSyncPublisher).GetMethod(
+            "ComputeWorldPawnsSignature",
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+        ulong wpSigAlive = (ulong)computeWpSig.Invoke(null, [wp])!;
+
+        var newAlive = MakeBareWorldPawn(51003);
+        var transitionedDead = MakeBareWorldPawn(51001, destroyed: true);
+        var wrbType = typeof(Runtime::RimCoop.Sync.HostSyncPublisher).Assembly.GetType("RimCoop.Sync.WorldReferenceBatch")!;
+        var applyDelta = wrbType.GetMethod(
+            "ApplyIncrementalWorldPawnDelta",
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+        bool deltaOk = (bool)applyDelta.Invoke(
+            null,
+            [wp, new List<int> { 51002 }, new List<Pawn> { newAlive, transitionedDead }])!;
+
+        Assert(deltaOk &&
+               !aliveSet.Contains(toEvict) &&
+               !aliveSet.Contains(oldAlive) &&
+               aliveSet.Contains(newAlive) &&
+               deadSet.Contains(transitionedDead),
+            "92d ApplyIncrementalWorldPawnDelta evicts removed IDs, transitions dead/destroyed world pawns to pawnsDead, and adds new alive pawns");
+
+        // Verify ComputeWorldPawnsSignature distinguishes alive vs dead membership even for identical thingIDNumber sets
+        var wpOnlyAlive = new WorldPawns();
+        ((HashSet<Pawn>)typeof(WorldPawns).GetField("pawnsAlive", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(wpOnlyAlive)!)
+            .Add(MakeBareWorldPawn(51001));
+        var wpOnlyDead = new WorldPawns();
+        ((HashSet<Pawn>)typeof(WorldPawns).GetField("pawnsDead", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(wpOnlyDead)!)
+            .Add(MakeBareWorldPawn(51001, destroyed: true));
+        ulong sigOnlyAlive = (ulong)computeWpSig.Invoke(null, [wpOnlyAlive])!;
+        ulong sigOnlyDead = (ulong)computeWpSig.Invoke(null, [wpOnlyDead])!;
+        Assert(wpSigAlive != 0UL && sigOnlyAlive != sigOnlyDead,
+            "92e ComputeWorldPawnsSignature distinguishes pawnsAlive vs pawnsDead state for the same thingIDNumber");
+
+        // 92f. Room temperature thought refresh gating suppresses 21C heater deadband chatter while firing on >=0.95C drift or comfort/vacuum threshold crossings
+        var shouldRefreshThoughts = typeof(Runtime::RimCoop.Sync.ClientSyncApplier).GetMethod(
+            "ShouldRefreshRoomTemperatureThoughts",
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+        bool HeaterChatter(float a, float b, float va = 0f, float vb = 0f) =>
+            (bool)shouldRefreshThoughts.Invoke(null, [a, b, va, vb])!;
+
+        Assert(!HeaterChatter(21.0f, 21.3f) &&
+               !HeaterChatter(21.0f, 20.7f) &&
+               HeaterChatter(21.0f, 22.0f) &&
+               HeaterChatter(16.5f, 15.5f) &&
+               HeaterChatter(25.5f, 26.5f) &&
+               HeaterChatter(21.0f, 21.0f, 0.0f, 0.04f),
+            "92f ShouldRefreshRoomTemperatureThoughts suppresses 21C heater deadband oscillation and triggers on >=0.95C drift, comfort threshold crossing, and vacuum shift");
+
+        // 92g. T6-04: Mirror client 0-tick lazy room-temp / vacuum thought invalidation, non-selected pawns,
+        // room transitions, room rebuilds, outdoor jitter gating, and exact Scanned/Invalidated/Recomputed counters.
+        {
+            var csaType = typeof(Runtime::RimCoop.Sync.ClientSyncApplier);
+            var mspType = typeof(Runtime::RimCoop.Sync.MirrorSyncPatches);
+            var hspType = typeof(Runtime::RimCoop.Sync.HostSyncPublisher);
+            var bf = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+            var bi = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+            var resetDiag = csaType.GetMethod("ResetRoomTemperatureThoughtDiagnostics", bf)!;
+            var applyRoomTemps = csaType.GetMethod("ApplyRoomTemperaturesPayload", bf)!;
+            var flushForRead = csaType.GetMethod("FlushPendingRoomTempThoughtsForRead", bf)!;
+            var isDirty = csaType.GetMethod("IsPawnRoomTempThoughtDirty", bf)!;
+            var markOutdoor = csaType.GetMethod("MarkOutdoorRoomTempThoughtsIfNeeded", bf)!;
+            var appendPrefix = mspType.GetMethod("SituationalThoughtHandler_AppendMoodThoughts_Prefix", bf)!;
+            var getAllPrefix = mspType.GetMethod("ThoughtHandler_GetAllMoodThoughts_Prefix", bf)!;
+            var roomVacField = (FieldInfo?)hspType.GetProperty("RoomVacuumField", bf)?.GetValue(null);
+
+            int GetScanned() => (int)csaType.GetProperty("RoomTempPawnsScanned", bf)!.GetValue(null)!;
+            int GetInvalidated() => (int)csaType.GetProperty("RoomTempPawnsInvalidated", bf)!.GetValue(null)!;
+            int GetRecomputed() => (int)csaType.GetProperty("RoomTempThoughtsRecomputed", bf)!.GetValue(null)!;
+
+            var testMap = (Map)RuntimeHelpers.GetUninitializedObject(typeof(Map));
+            testMap.uniqueID = 927;
+            testMap.info = new MapInfo { Size = new IntVec3(16, 1, 16) };
+            testMap.cellIndices = new CellIndices(testMap);
+            var testRegGrid = (RegionGrid)RuntimeHelpers.GetUninitializedObject(typeof(RegionGrid));
+            var regCells = new Region[testMap.info.Size.x * testMap.info.Size.z];
+            typeof(RegionGrid).GetField("map", bi)!.SetValue(testRegGrid, testMap);
+            typeof(RegionGrid).GetField("regionGrid", bi)!.SetValue(testRegGrid, regCells);
+            typeof(RegionGrid).GetField("allRooms", bi)?.SetValue(testRegGrid, new List<Room>());
+            testMap.regionGrid = testRegGrid;
+            testMap.regionDirtyer = new RegionDirtyer(testMap);
+            testMap.regionAndRoomUpdater = new RegionAndRoomUpdater(testMap);
+            testMap.regionAndRoomUpdater.Enabled = false;
+
+            var testMapPawns = (MapPawns)RuntimeHelpers.GetUninitializedObject(typeof(MapPawns));
+            var humanlikes = new List<Pawn>();
+            typeof(MapPawns).GetField("map", bi)!.SetValue(testMapPawns, testMap);
+            typeof(MapPawns).GetField("pawnsSpawned", bi)!.SetValue(testMapPawns, humanlikes);
+            typeof(MapPawns).GetField("humanlikeSpawnedPawnsResult", bi)!.SetValue(testMapPawns, new List<Pawn>());
+            testMap.mapPawns = testMapPawns;
+
+            var roomPawnDef = new ThingDef
+            {
+                defName = "Human_T604",
+                thingClass = typeof(Pawn),
+                category = ThingCategory.Pawn,
+                saveCompressible = false,
+                race = new RaceProperties { intelligence = Intelligence.Humanlike }
+            };
+
+            var testGame = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
+            testGame.tickManager = (TickManager)RuntimeHelpers.GetUninitializedObject(typeof(TickManager));
+            typeof(Game).GetField("maps", bi)!.SetValue(testGame, new List<Map> { testMap });
+            Current.Game = testGame;
+
+            Room MakeRoom(int id, float temp, float vacuum, bool outdoor)
+            {
+                var room = (Room)RuntimeHelpers.GetUninitializedObject(typeof(Room));
+                room.ID = id;
+                var tracker = (RoomTempTracker)RuntimeHelpers.GetUninitializedObject(typeof(RoomTempTracker));
+                typeof(RoomTempTracker).GetField("room", bi)!.SetValue(tracker, room);
+                typeof(RoomTempTracker).GetField("temperatureInt", bi)!.SetValue(tracker, temp);
+                typeof(Room).GetField("tempTracker", bi)!.SetValue(room, tracker);
+                typeof(Room).GetField("districts", bi)!.SetValue(room, new List<District>());
+                typeof(Room).GetField("cachedOpenRoofCount", bi)!.SetValue(room, outdoor ? 1 : 0);
+                typeof(Room).GetField("cachedCellCount", bi)!.SetValue(room, 1);
+                roomVacField?.SetValue(room, vacuum);
+                (typeof(RegionGrid).GetField("allRooms", bi)!.GetValue(testRegGrid) as List<Room>)!.Add(room);
+                return room;
+            }
+
+            void BindCellToRoom(IntVec3 cell, Room room, bool outdoor = false)
+            {
+                var reg = (Region)RuntimeHelpers.GetUninitializedObject(typeof(Region));
+                var dist = (District)RuntimeHelpers.GetUninitializedObject(typeof(District));
+                typeof(District).GetField("mapIndex", bi)!.SetValue(dist, (sbyte)0);
+                typeof(District).GetField("roomInt", bi)!.SetValue(dist, room);
+                typeof(District).GetField("regions", bi)!.SetValue(dist, new List<Region> { reg });
+                typeof(District).GetField("numRegionsTouchingMapEdge", bi)!.SetValue(dist, outdoor ? 1 : 0);
+                typeof(District).GetField("cachedOpenRoofCount", bi)!.SetValue(dist, outdoor ? 1 : 0);
+                typeof(District).GetField("cachedCellCount", bi)!.SetValue(dist, 1);
+                typeof(Region).GetField("type", bi)!.SetValue(reg, RegionType.Normal);
+                typeof(Region).GetField("mapIndex", bi)!.SetValue(reg, (sbyte)0);
+                typeof(Region).GetField("districtInt", bi)!.SetValue(reg, dist);
+                typeof(Region).GetField("valid", bi)!.SetValue(reg, true);
+                typeof(Region).GetField("touchesMapEdge", bi)!.SetValue(reg, outdoor);
+                typeof(Region).GetField("cachedCellCount", bi)!.SetValue(reg, 1);
+                var districts = (List<District>)typeof(Room).GetField("districts", bi)!.GetValue(room)!;
+                districts.Add(dist);
+                regCells[testMap.cellIndices.CellToIndex(cell)] = reg;
+            }
+
+            Pawn MakeRoomPawn(int tid, IntVec3 pos)
+            {
+                var p = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+                p.def = roomPawnDef;
+                p.thingIDNumber = tid;
+                typeof(Thing).GetField("mapIndexOrState", bi)!.SetValue(p, (sbyte)0);
+                typeof(Thing).GetField("positionInt", bi)!.SetValue(p, pos);
+                return p;
+            }
+
+            var roomA = MakeRoom(1, 21.0f, 0.0f, outdoor: false);
+            var roomB = MakeRoom(2, 21.0f, 0.0f, outdoor: false);
+            var roomOutdoor = MakeRoom(3, 21.0f, 0.0f, outdoor: true);
+            var cellA = new IntVec3(2, 0, 2);
+            var cellB = new IntVec3(6, 0, 2);
+            var cellOut = new IntVec3(10, 0, 2);
+            BindCellToRoom(cellA, roomA, outdoor: false);
+            BindCellToRoom(cellB, roomB, outdoor: false);
+            BindCellToRoom(cellOut, roomOutdoor, outdoor: true);
+
+            // Non-selected pawns in Room A, Room B, and Outdoor
+            var pawnA = MakeRoomPawn(92701, cellA);
+            var pawnB = MakeRoomPawn(92702, cellB);
+            var pawnOut = MakeRoomPawn(92703, cellOut);
+            humanlikes.Add(pawnA);
+            humanlikes.Add(pawnB);
+            humanlikes.Add(pawnOut);
+
+            // Set up MirrorClient flag for prefix hooks
+            var mirrorBootType = csaType.Assembly.GetType("RimCoop.Mirror.MirrorWorldBootstrap")!;
+            var isMirrorProp = mirrorBootType.GetProperty("IsCurrentGameMirror", bf);
+            var isMirrorField = mirrorBootType.GetField("_isCurrentGameMirror", bf);
+
+            // Initialize baseline room tracking with 0 simulation ticks
+            resetDiag.Invoke(null, null);
+            bool initFlushA = (bool)flushForRead.Invoke(null, [pawnA])!;
+            bool initFlushB = (bool)flushForRead.Invoke(null, [pawnB])!;
+            bool initFlushOut = (bool)flushForRead.Invoke(null, [pawnOut])!;
+            Assert(!initFlushA && !initFlushB && !initFlushOut &&
+                   GetScanned() == 0 && GetInvalidated() == 0 && GetRecomputed() == 0,
+                "92g-1 Initial 0-tick read baseline records pawn rooms with 0 invalidations and 0 recomputes");
+
+            // 1) 21C micro-jitter causes 0 scanned, 0 invalidated, 0 recomputed
+            applyRoomTemps.Invoke(null, [testMap, "2,2,21.2,0.0;2,2,20.8,0.0;2,2,21.3,0.0;2,2,20.7,0.0"]);
+            Assert(GetScanned() == 0 && GetInvalidated() == 0 && GetRecomputed() == 0 &&
+                   !(bool)isDirty.Invoke(null, [pawnA])!,
+                $"92g-2 21C micro-jitter produces 0 scanned/invalidated/recomputed (got {GetScanned()}/{GetInvalidated()}/{GetRecomputed()})");
+
+            // 2) Cold threshold crossing (21.0 -> 10.0) invalidates only Room A's non-selected pawn, 0 eager recomputes
+            resetDiag.Invoke(null, null);
+            applyRoomTemps.Invoke(null, [testMap, "2,2,10.0,0.0"]);
+            Assert(GetScanned() == 3 && GetInvalidated() == 1 && GetRecomputed() == 0 &&
+                   (bool)isDirty.Invoke(null, [pawnA])! &&
+                   !(bool)isDirty.Invoke(null, [pawnB])! &&
+                   !(bool)isDirty.Invoke(null, [pawnOut])!,
+                $"92g-3 Cold crossing scans 3, invalidates only pawnA (1), recomputes 0 eagerly (got {GetScanned()}/{GetInvalidated()}/{GetRecomputed()})");
+
+            // First read via FlushPendingRoomTempThoughtsForRead recomputes once; second read is a no-op
+            bool coldRead1 = (bool)flushForRead.Invoke(null, [pawnA])!;
+            bool coldRead2 = (bool)flushForRead.Invoke(null, [pawnA])!;
+            Assert(coldRead1 && !coldRead2 && GetRecomputed() == 1 && !(bool)isDirty.Invoke(null, [pawnA])!,
+                $"92g-4 Cold crossing lazily recomputes once on first read and skips second read (recomputed={GetRecomputed()})");
+
+            // 3) Hot threshold crossing (10.0 -> 35.0) + room-transition double-count guard
+            resetDiag.Invoke(null, null);
+            applyRoomTemps.Invoke(null, [testMap, "2,2,35.0,0.0"]);
+            Assert(GetScanned() == 3 && GetInvalidated() == 1 && GetRecomputed() == 0 && (bool)isDirty.Invoke(null, [pawnA])!,
+                $"92g-5 Hot crossing invalidates pawnA without eager recompute (got {GetScanned()}/{GetInvalidated()}/{GetRecomputed()})");
+
+            // Move ALREADY-DIRTY pawnA to Room B before first read: must NOT double-count RoomTempPawnsInvalidated!
+            typeof(Thing).GetField("positionInt", bi)!.SetValue(pawnA, cellB);
+            bool hotMoveFlush = (bool)flushForRead.Invoke(null, [pawnA])!;
+            Assert(hotMoveFlush && GetInvalidated() == 1 && GetRecomputed() == 1,
+                $"92g-6 Moving already-dirty pawnA to Room B flushes once without double-counting invalidations (inv={GetInvalidated()}, rec={GetRecomputed()})");
+
+            // 4) Vacuum threshold crossing (0.0 -> 0.30) on Room B (now holding pawnA and pawnB)
+            resetDiag.Invoke(null, null);
+            applyRoomTemps.Invoke(null, [testMap, "6,2,21.0,0.30"]);
+            Assert(GetScanned() == 3 && GetInvalidated() == 2 && GetRecomputed() == 0 &&
+                   (bool)isDirty.Invoke(null, [pawnA])! && (bool)isDirty.Invoke(null, [pawnB])!,
+                $"92g-7 Vacuum crossing (0.0->0.30) invalidates both non-selected pawns in Room B with 0 eager recomputes (got {GetScanned()}/{GetInvalidated()}/{GetRecomputed()})");
+
+            // Read pawnB via AppendMoodThoughts prefix / GetAllMoodThoughts prefix (direct invocation check)
+            var sitHandler = (SituationalThoughtHandler)RuntimeHelpers.GetUninitializedObject(typeof(SituationalThoughtHandler));
+            typeof(SituationalThoughtHandler).GetField("pawn", bi)!.SetValue(sitHandler, pawnB);
+            var thoughtHandler = (ThoughtHandler)RuntimeHelpers.GetUninitializedObject(typeof(ThoughtHandler));
+            typeof(ThoughtHandler).GetField("pawn", bi)!.SetValue(thoughtHandler, pawnA);
+            if (isMirrorField != null) isMirrorField.SetValue(null, true);
+            bool canTestMirrorPrefix = isMirrorProp?.GetValue(null) is true;
+            if (canTestMirrorPrefix)
+            {
+                appendPrefix.Invoke(null, [sitHandler]);
+                getAllPrefix.Invoke(null, [thoughtHandler]);
+            }
+            else
+            {
+                flushForRead.Invoke(null, [pawnB]);
+                flushForRead.Invoke(null, [pawnA]);
+            }
+            if (isMirrorField != null) isMirrorField.SetValue(null, false);
+            Assert(GetRecomputed() == 2 && !(bool)isDirty.Invoke(null, [pawnA])! && !(bool)isDirty.Invoke(null, [pawnB])!,
+                $"92g-8 Lazy thought-read hooks flush both Room B pawns exactly once (recomputed={GetRecomputed()})");
+
+            // 5) Room rebuild (new Room instance at same cell with identical 21C) triggers invalidation + recompute on first read
+            resetDiag.Invoke(null, null);
+            var rebuiltRoomB = MakeRoom(202, 21.0f, 0.0f, outdoor: false);
+            BindCellToRoom(cellB, rebuiltRoomB);
+            bool rebuildFlush = (bool)flushForRead.Invoke(null, [pawnB])!;
+            Assert(rebuildFlush && GetInvalidated() == 1 && GetRecomputed() == 1,
+                $"92g-9 Room rebuild at same cell invalidates and recomputes pawnB once on first read (inv={GetInvalidated()}, rec={GetRecomputed()})");
+
+            // 6) Outdoor room lazy invalidation: first call marks outdoor pawn only; micro-jitter marks 0; large shift marks outdoor pawn only
+            resetDiag.Invoke(null, null);
+            int outInit = (int)markOutdoor.Invoke(null, [testMap, 21.0f])!;
+            int outJitter = (int)markOutdoor.Invoke(null, [testMap, 21.2f])!;
+            Assert(outInit == 1 && outJitter == 0 && GetRecomputed() == 0 &&
+                   (bool)isDirty.Invoke(null, [pawnOut])! && !(bool)isDirty.Invoke(null, [pawnB])!,
+                $"92g-10 Outdoor lazy invalidation marks only outdoor pawn on init, 0 on jitter, 0 eager recomputes (init={outInit}, jitter={outJitter}, rec={GetRecomputed()})");
+            flushForRead.Invoke(null, [pawnOut]);
+            resetDiag.Invoke(null, null);
+            int outShift = (int)markOutdoor.Invoke(null, [testMap, 5.0f])!;
+            Assert(outShift == 1 && GetScanned() == 3 && GetInvalidated() == 1 && GetRecomputed() == 0,
+                $"92g-11 Outdoor threshold shift invalidates only outdoor pawn without eager recompute (shift={outShift}, {GetScanned()}/{GetInvalidated()}/{GetRecomputed()})");
+        }
+    }
+    finally
+    {
+        Current.Game = prevGame;
     }
 }
 

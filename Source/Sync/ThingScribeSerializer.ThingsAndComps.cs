@@ -365,6 +365,17 @@ public static partial class ThingScribeSerializer
                             break;
                         }
                     }
+                    if (twcAfter is not Building_Bed)
+                    {
+                        if (comp is CompFacility keptFacility)
+                        {
+                            try { keptFacility.Notify_ThingChanged(); } catch (Exception faultExKeepFac) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.KeepFacilityRelink", faultExKeepFac); }
+                        }
+                        else if (comp is CompAffectedByFacilities keptAffected)
+                        {
+                            try { keptAffected.Notify_ThingChanged(); } catch (Exception faultExKeepAff) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.KeepAffectedRelink", faultExKeepAff); }
+                        }
+                    }
                     InvokeCompUpdateOverlaysIfPresent(comp);
                 }
             }
@@ -1047,6 +1058,11 @@ public static partial class ThingScribeSerializer
             ? twcSnap.AllComps.ToArray()
             : null;
 
+        long totalStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+        long buildsBefore = LiveCrossRefFullRebuildCount;
+        double xmlParseMs = 0, loadVarsMs = 0, dirSeedMs = 0, sanitizeMs = 0, finalizeMs = 0;
+
         var prevHookState = _activeRefreshHookState;
         _activeRefreshHookState = new RefreshHookState();
         if (spawnedMap != null)
@@ -1070,9 +1086,12 @@ public static partial class ThingScribeSerializer
             using var mirrorScope = ClientScribeScopeHook?.Invoke();
             try
             {
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 xml = ClientXmlSanitizerHook?.Invoke(xml) ?? xml;
                 var doc = LoadXmlSafe(xml);
-                XmlNode? thingNode = doc.DocumentElement?["thing"];
+                xmlParseMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                XmlNode? thingNode = doc.DocumentElement?["thing"] ??
+                    (doc.DocumentElement?.Name == "thing" ? doc.DocumentElement : null);
                 if (thingNode == null) return false;
 
                 Scribe.loader.curXmlParent = thingNode;
@@ -1092,7 +1111,9 @@ public static partial class ThingScribeSerializer
                     if (prevProgramState == ProgramState.Playing)
                         Current.ProgramState = ProgramState.MapInitializing;
 
+                    long tLoad = System.Diagnostics.Stopwatch.GetTimestamp();
                     existing.ExposeData();
+                    loadVarsMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - tLoad) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     if (strippedForReuse.Count > 0)
                         RebindReusedHeldPawnsBeforeFinalize(existing, strippedForReuse);
 
@@ -1103,17 +1124,28 @@ public static partial class ThingScribeSerializer
                     Scribe.loader.crossRefs.RegisterForCrossRefResolve(existing);
                     Scribe.loader.initer.RegisterForPostLoadInit(existing);
 
+                    long tSeed = System.Diagnostics.Stopwatch.GetTimestamp();
                     SeedLiveCrossReferenceDirectory(targetMap);
+                    dirSeedMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - tSeed) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    long tSan = System.Diagnostics.Stopwatch.GetTimestamp();
                     PrepareCrossReferencingExposablesBeforeFinalize(Scribe.loader.crossRefs);
+                    sanitizeMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - tSan) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     ReconcileAssignableBuildingPawnOwnershipBeforeFinalize(
                         existing,
                         thingNode,
                         spawnedMap ?? targetMap,
                         _activeRefreshHookState?.PriorAssignedPawns);
+                    long tFin = System.Diagnostics.Stopwatch.GetTimestamp();
                     Scribe.loader.FinalizeLoading();
+                    finalizeMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - tFin) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     if ((spawnedMap ?? targetMap) is { } refBindMap && existing is ThingWithComps)
                     {
-                        TryRebindUnresolvedCompThingReferences(refBindMap, existing, xml, out _);
+                        TryRebindUnresolvedCompThingReferences(
+                            refBindMap,
+                            existing,
+                            xml,
+                            out _,
+                            clearOmittedNullPersistedRefs: keepComps);
                     }
                     WarmUpDeserializedPawnLifeStages(existing);
                 }
@@ -1198,6 +1230,7 @@ public static partial class ThingScribeSerializer
             }
             catch (Exception ex)
             {
+                InvalidateLiveCrossReferenceCache();
                 if (existing.def == null && savedDef != null)
                     existing.def = savedDef;
                 Log.Warning($"[RimCoop.Sync] Failed to refresh Thing {existing.ThingID} in place: {ex.Message}");
@@ -1225,6 +1258,18 @@ public static partial class ThingScribeSerializer
         }
         finally
         {
+            double totalMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - totalStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            long allocDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocStart);
+            RecordScribeTiming(
+                isElementRefresh: false,
+                xmlParseMs,
+                loadVarsMs,
+                dirSeedMs,
+                sanitizeMs,
+                finalizeMs,
+                totalMs,
+                allocDelta,
+                LiveCrossRefFullRebuildCount - buildsBefore);
             _activeRefreshHookState = prevHookState;
         }
     }
@@ -1272,33 +1317,368 @@ public static partial class ThingScribeSerializer
     }
 
     public static bool TryRebindUnresolvedCompThingReferences(Map? map, Thing? existing, string xml, out string diagnostic)
+        => TryRebindUnresolvedCompThingReferences(map, existing, xml, out diagnostic, clearOmittedNullPersistedRefs: false);
+
+    public static bool TryRebindUnresolvedCompThingReferences(
+        Map? map,
+        Thing? existing,
+        string xml,
+        out string diagnostic,
+        bool clearOmittedNullPersistedRefs)
+        => TryRebindUnresolvedCompThingReferences(
+            map,
+            existing,
+            xml,
+            out diagnostic,
+            clearOmittedNullPersistedRefs,
+            out _);
+
+    public static bool TryRebindUnresolvedCompThingReferences(
+        Map? map,
+        Thing? existing,
+        string xml,
+        out string diagnostic,
+        bool clearOmittedNullPersistedRefs,
+        out int unresolvedReferenceCount)
     {
         diagnostic = string.Empty;
+        unresolvedReferenceCount = 0;
         if (map == null || existing is not ThingWithComps { AllComps: { Count: > 0 } components } || string.IsNullOrWhiteSpace(xml))
             return true;
 
         var document = LoadXmlSafe(xml);
         var thingNode = document.DocumentElement?["thing"] ?? document.DocumentElement;
-        if (thingNode == null) return false;
+        if (thingNode == null)
+        {
+            unresolvedReferenceCount = 1;
+            return false;
+        }
 
         bool complete = true;
-        int requested = 0, repaired = 0, rejected = 0;
+        int requested = 0, repaired = 0, cleared = 0, rejected = 0, unprovableOmitted = 0;
         string lastBound = string.Empty;
+        HashSet<XmlNode>? matchedFieldNodes = null;
         for (int cIdx = 0; cIdx < components.Count; cIdx++)
         {
             var comp = components[cIdx];
             if (comp == null) continue;
+            Type compType = comp.GetType();
+            bool isAlienComp = string.Equals(compType.FullName, "AlienRace.AlienPartGenerator+AlienComp", StringComparison.Ordinal);
+            HashSet<FieldInfo>? persistedRefFields = null;
+            FieldInfo[]? persistedFields = null;
+            if (clearOmittedNullPersistedRefs)
+            {
+                persistedFields = ResolvePersistedCompDigestFields(compType);
+                for (int pIdx = 0; pIdx < persistedFields.Length; pIdx++)
+                {
+                    var pf = persistedFields[pIdx];
+                    if (pf.Name == "parent") continue;
+                    bool isPersistedLoadRef =
+                        typeof(ILoadReferenceable).IsAssignableFrom(pf.FieldType) &&
+                        !typeof(Def).IsAssignableFrom(pf.FieldType);
+                    if (typeof(Thing).IsAssignableFrom(pf.FieldType) ||
+                        isPersistedLoadRef ||
+                        IsThingReferenceListFieldType(pf.FieldType))
+                        (persistedRefFields ??= new HashSet<FieldInfo>()).Add(pf);
+                }
+
+                // General omitted-node reset for non-ref persisted fields (scalars, Enum, IntRange,
+                // FloatRange, plain non-Nullable structs, string, Def) so Host=default (omitted by Scribe)
+                // symmetrically resets Client's stale non-default value during KeepComps in-place refresh.
+                // T6-05a: Match by Scribe XML label alias when provable, reset to the provable Scribe default
+                // (e.g. -1 rather than CLR 0), and fail safe (preserve known value) if unprovable/ambiguous.
+                if (!isAlienComp)
+                {
+                    var scribeBindings = SectorIntegrityReconciler.GetCachedCompScribeFieldBindings(compType);
+                    for (int pIdx = 0; pIdx < persistedFields.Length; pIdx++)
+                    {
+                        var pf = persistedFields[pIdx];
+                        if (pf.Name == "parent") continue;
+                        if (persistedRefFields != null && persistedRefFields.Contains(pf)) continue;
+                        if (!IsOmittedDefaultResetEligibleFieldType(pf.FieldType)) continue;
+
+                        CompScribeFieldBinding binding = default;
+                        bool hasBinding = scribeBindings != null &&
+                                          scribeBindings.TryGetValue((pf.Module, pf.MetadataToken), out binding);
+                        if (hasBinding && (binding.IsAmbiguous || !binding.HasProvableLabel))
+                        {
+                            // Dynamic/ambiguous Scribe label: preserve known value and signal full refresh.
+                            unprovableOmitted++;
+                            complete = false;
+                            lastBound = $"{pf.Name}: preserved(unprovableLabel)";
+                            continue;
+                        }
+
+                        string xmlTag = (hasBinding && binding.HasProvableLabel && !string.IsNullOrEmpty(binding.XmlLabel))
+                            ? binding.XmlLabel!
+                            : pf.Name;
+                        if (FindCompFieldXmlNodeForRebind(thingNode, xmlTag) != null)
+                            continue;
+                        if (!string.Equals(xmlTag, pf.Name, StringComparison.Ordinal) &&
+                            FindCompFieldXmlNodeForRebind(thingNode, pf.Name) != null)
+                            continue;
+                        if (!hasBinding || !binding.HasProvableDefault)
+                        {
+                            // Unprovable Scribe default: preserve known value and signal full refresh rather than corrupting with CLR zero.
+                            unprovableOmitted++;
+                            complete = false;
+                            lastBound = $"{pf.Name}: preserved(unprovableDefault:{xmlTag})";
+                            continue;
+                        }
+
+                        object? defaultVal = binding.DefaultValue;
+                        object? currentVal;
+                        try { currentVal = pf.GetValue(comp); }
+                        catch { continue; }
+                        if (Equals(currentVal, defaultVal)) continue;
+
+                        try
+                        {
+                            pf.SetValue(comp, defaultVal);
+                            cleared++;
+                            lastBound = $"{pf.Name}: reset->{defaultVal?.ToString() ?? "null"}(omitted:{xmlTag})";
+                        }
+                        catch (Exception ex)
+                        {
+                            rejected++;
+                            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.ResetOmittedCompValue", ex);
+                            complete = false;
+                        }
+                    }
+                }
+            }
+
+            var refScribeBindings = SectorIntegrityReconciler.GetCachedCompScribeFieldBindings(compType);
             for (Type? t = comp.GetType(); t != null && t != typeof(ThingComp) && t != typeof(object); t = t.BaseType)
             {
                 var fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
                 for (int fIdx = 0; fIdx < fields.Length; fIdx++)
                 {
                     var field = fields[fIdx];
-                    if (field.Name == "parent" || !typeof(Thing).IsAssignableFrom(field.FieldType)) continue;
+                    if (field.Name == "parent") continue;
+                    bool isDirectThingField = typeof(Thing).IsAssignableFrom(field.FieldType);
+                    bool isNonThingLoadRefField =
+                        !isDirectThingField &&
+                        typeof(ILoadReferenceable).IsAssignableFrom(field.FieldType) &&
+                        !typeof(Def).IsAssignableFrom(field.FieldType);
+                    bool isThingListField = !isDirectThingField && !isNonThingLoadRefField && IsThingReferenceListFieldType(field.FieldType);
+                    if (!isDirectThingField && !isNonThingLoadRefField && !isThingListField) continue;
+
                     var node = FindCompFieldXmlNodeForRebind(thingNode, field.Name);
-                    if (node == null || (node.HasChildNodes && node.FirstChild is XmlElement)) continue;
+                    if (node == null &&
+                        refScribeBindings != null &&
+                        refScribeBindings.TryGetValue((field.Module, field.MetadataToken), out var refBinding) &&
+                        !refBinding.IsAmbiguous &&
+                        refBinding.HasProvableLabel &&
+                        !string.IsNullOrEmpty(refBinding.XmlLabel))
+                    {
+                        node = FindCompFieldXmlNodeForRebind(thingNode, refBinding.XmlLabel!);
+                    }
+                    bool isPersistedRef = persistedRefFields != null && persistedRefFields.Contains(field);
+
+                    if (isThingListField)
+                    {
+                        if (comp is CompAffectedByFacilities or CompAssignableToPawn)
+                            continue;
+
+                        if (node == null)
+                        {
+                            if (isPersistedRef &&
+                                field.GetValue(comp) is System.Collections.IList { Count: > 0 } staleList)
+                            {
+                                matchedFieldNodes ??= BuildMatchedThingAndCompFieldNodes(thingNode, (ThingWithComps)existing, components);
+                                if (!HasUnmatchedContainerListReference(thingNode, matchedFieldNodes, staleList))
+                                {
+                                    try
+                                    {
+                                        staleList.Clear();
+                                        cleared++;
+                                        lastBound = $"{field.Name}: clearedList->empty(omitted)";
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        rejected++;
+                                        SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.ClearCompRefList", ex);
+                                        complete = false;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        bool listExplicitNull = string.Equals(node.Attributes?["IsNull"]?.Value, "true", StringComparison.OrdinalIgnoreCase);
+                        if (listExplicitNull)
+                        {
+                            if (isPersistedRef && field.GetValue(comp) is System.Collections.IList { Count: > 0 } nullList)
+                            {
+                                try
+                                {
+                                    nullList.Clear();
+                                    cleared++;
+                                    lastBound = $"{field.Name}: clearedList->null";
+                                }
+                                catch (Exception ex)
+                                {
+                                    rejected++;
+                                    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.ClearCompRefList", ex);
+                                    complete = false;
+                                }
+                            }
+                            continue;
+                        }
+
+                        Type elemType = field.FieldType.GetGenericArguments()[0];
+                        List<Thing>? desiredList = null;
+                        bool sawRefElement = false;
+                        bool sawNonRefElement = false;
+                        bool listAllResolved = true;
+                        foreach (XmlNode child in node.ChildNodes)
+                        {
+                            if (child is not XmlElement liEl) continue;
+                            if (liEl.HasChildNodes && liEl.FirstChild is XmlElement)
+                            {
+                                // Deep-serialized inner Thing list rather than LookMode.Reference IDs
+                                sawNonRefElement = true;
+                                break;
+                            }
+                            string liText = liEl.InnerText.Trim();
+                            if (string.IsNullOrEmpty(liText) || liText.Equals("null", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            if (!liText.StartsWith("Thing_", StringComparison.Ordinal))
+                            {
+                                sawNonRefElement = true;
+                                break;
+                            }
+
+                            sawRefElement = true;
+                            requested++;
+                            int liTargetId;
+                            try { liTargetId = Thing.IDNumberFromThingID(liText); }
+                            catch (FormatException) { rejected++; complete = false; listAllResolved = false; continue; }
+                            if (liTargetId <= 0)
+                            {
+                                rejected++;
+                                complete = false;
+                                listAllResolved = false;
+                                continue;
+                            }
+
+                            var liCandidate = FindLiveThingOnMapById(map, liTargetId);
+                            bool liOnSameMap = liCandidate != null && !liCandidate.Destroyed &&
+                                               (ReferenceEquals(liCandidate.Map, map) || map.listerThings?.Contains(liCandidate) == true);
+                            if (liCandidate == null || !liOnSameMap || !elemType.IsInstanceOfType(liCandidate))
+                            {
+                                rejected++;
+                                complete = false;
+                                listAllResolved = false;
+                                continue;
+                            }
+                            (desiredList ??= new List<Thing>()).Add(liCandidate);
+                        }
+
+                        if (!sawNonRefElement && (sawRefElement || !node.HasChildNodes))
+                        {
+                            int desiredCount = desiredList?.Count ?? 0;
+                            var curList = field.GetValue(comp) as System.Collections.IList;
+                            bool matches = curList != null && curList.Count == desiredCount;
+                            if (matches && desiredCount > 0)
+                            {
+                                for (int k = 0; k < desiredCount; k++)
+                                {
+                                    if (!ReferenceEquals(curList![k], desiredList![k]))
+                                    {
+                                        matches = false;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (!matches && (desiredCount > 0 || (isPersistedRef && listAllResolved)))
+                            {
+                                try
+                                {
+                                    if (curList == null)
+                                    {
+                                        curList = Activator.CreateInstance(field.FieldType) as System.Collections.IList;
+                                        if (curList != null)
+                                            field.SetValue(comp, curList);
+                                    }
+                                    if (curList != null)
+                                    {
+                                        curList.Clear();
+                                        for (int k = 0; k < desiredCount; k++)
+                                            curList.Add(desiredList![k]);
+                                        if (desiredCount > 0)
+                                            repaired += desiredCount;
+                                        else
+                                            cleared++;
+                                        lastBound = $"{field.Name}: boundList[{desiredCount}]";
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    rejected++;
+                                    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.BindCompRefList", ex);
+                                    complete = false;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (node == null)
+                    {
+                        if (isPersistedRef && field.GetValue(comp) is ILoadReferenceable staleRef && staleRef is not Def)
+                        {
+                            string? staleLoadId = null;
+                            try { staleLoadId = staleRef.GetUniqueLoadID(); } catch { }
+                            matchedFieldNodes ??= BuildMatchedThingAndCompFieldNodes(thingNode, (ThingWithComps)existing, components);
+                            bool presentUnderCustomLeafTag =
+                                !string.IsNullOrEmpty(staleLoadId) &&
+                                HasUnmatchedDirectLeafReference(thingNode, matchedFieldNodes, staleLoadId);
+                            if (!presentUnderCustomLeafTag)
+                            {
+                                try
+                                {
+                                    field.SetValue(comp, null);
+                                    cleared++;
+                                    lastBound = $"{field.Name}: cleared->null(omitted)";
+                                }
+                                catch (Exception ex)
+                                {
+                                    rejected++;
+                                    SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.ClearCompReference", ex);
+                                    complete = false;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (node.HasChildNodes && node.FirstChild is XmlElement) continue;
                     string id = node.InnerText.Trim();
-                    if (id.Equals("null", StringComparison.Ordinal) || string.IsNullOrEmpty(id) || !id.StartsWith("Thing_", StringComparison.Ordinal))
+                    bool explicitNullAttr = string.Equals(node.Attributes?["IsNull"]?.Value, "true", StringComparison.OrdinalIgnoreCase);
+                    if (explicitNullAttr || id.Equals("null", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(id))
+                    {
+                        if (isPersistedRef && field.GetValue(comp) != null)
+                        {
+                            try
+                            {
+                                field.SetValue(comp, null);
+                                cleared++;
+                                lastBound = $"{field.Name}: cleared->null";
+                            }
+                            catch (Exception ex)
+                            {
+                                rejected++;
+                                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.ClearCompReference", ex);
+                                complete = false;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (!id.StartsWith("Thing_", StringComparison.Ordinal))
                         continue;
                     requested++;
                     int targetId;
@@ -1343,8 +1723,150 @@ public static partial class ThingScribeSerializer
                 }
             }
         }
-        diagnostic = $"{lastBound}; net complete={complete}, requested={requested}, repaired={repaired}, rejected={rejected}";
+        unresolvedReferenceCount = rejected;
+        diagnostic = $"{lastBound}; net complete={complete}, requested={requested}, repaired={repaired}, cleared={cleared}, rejected={rejected}, unprovableOmitted={unprovableOmitted}";
         return complete;
+    }
+
+    private static bool IsThingReferenceListFieldType(Type fieldType) =>
+        fieldType.IsGenericType &&
+        fieldType.GetGenericTypeDefinition() == typeof(List<>) &&
+        typeof(Thing).IsAssignableFrom(fieldType.GetGenericArguments()[0]);
+
+    private static bool IsOmittedDefaultResetEligibleFieldType(Type fieldType)
+    {
+        if (fieldType == typeof(string) || typeof(Def).IsAssignableFrom(fieldType))
+            return true;
+        if (!fieldType.IsValueType)
+            return false;
+        // Skip Nullable<T> so omitted optional structs like Color? are not unexpectedly nulled out
+        // when a comp expects a non-null fallback (e.g., color channels).
+        if (Nullable.GetUnderlyingType(fieldType) != null)
+            return false;
+        if (fieldType.IsPrimitive || fieldType.IsEnum)
+            return true;
+        return fieldType == typeof(IntRange) || fieldType == typeof(FloatRange);
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, object?> DefaultCompInstanceCache = new();
+
+    private static object? GetPersistedFieldDefaultValue(Type compType, FieldInfo field)
+    {
+        var defaultInstance = DefaultCompInstanceCache.GetOrAdd(compType, static t =>
+        {
+            try { return Activator.CreateInstance(t); }
+            catch { return null; }
+        });
+        if (defaultInstance != null)
+        {
+            try { return field.GetValue(defaultInstance); }
+            catch { }
+        }
+        return GetPersistedFieldDefaultValue(field.FieldType);
+    }
+
+    private static object? GetPersistedFieldDefaultValue(Type fieldType)
+    {
+        if (!fieldType.IsValueType)
+            return null;
+        if (fieldType.IsEnum)
+            return Enum.ToObject(fieldType, 0);
+        return Activator.CreateInstance(fieldType);
+    }
+
+    private static HashSet<XmlNode> BuildMatchedThingAndCompFieldNodes(
+        XmlNode thingNode,
+        ThingWithComps existing,
+        IReadOnlyList<ThingComp> components)
+    {
+        var matched = new HashSet<XmlNode>(ReferenceEqualityComparer.Instance);
+        for (Type? t = existing.GetType(); t != null && t != typeof(object); t = t.BaseType)
+        {
+            var fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                var n = FindCompFieldXmlNodeForRebind(thingNode, fields[i].Name);
+                if (n != null) matched.Add(n);
+            }
+        }
+        for (int c = 0; c < components.Count; c++)
+        {
+            var comp = components[c];
+            if (comp == null) continue;
+            var scribeBindings = SectorIntegrityReconciler.GetCachedCompScribeFieldBindings(comp.GetType());
+            for (Type? t = comp.GetType(); t != null && t != typeof(ThingComp) && t != typeof(object); t = t.BaseType)
+            {
+                var fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    var n = FindCompFieldXmlNodeForRebind(thingNode, fields[i].Name);
+                    if (n != null) matched.Add(n);
+                    if (scribeBindings != null &&
+                        scribeBindings.TryGetValue((fields[i].Module, fields[i].MetadataToken), out var b) &&
+                        !b.IsAmbiguous && b.HasProvableLabel && !string.IsNullOrEmpty(b.XmlLabel))
+                    {
+                        var aliasedNode = FindCompFieldXmlNodeForRebind(thingNode, b.XmlLabel!);
+                        if (aliasedNode != null) matched.Add(aliasedNode);
+                    }
+                }
+            }
+        }
+        return matched;
+    }
+
+    private static bool HasUnmatchedDirectLeafReference(
+        XmlNode thingNode,
+        HashSet<XmlNode> matchedFieldNodes,
+        string staleLoadId)
+    {
+        for (XmlNode? child = thingNode.FirstChild; child != null; child = child.NextSibling)
+        {
+            if (child.NodeType != XmlNodeType.Element) continue;
+            if (child.HasChildNodes && child.FirstChild is XmlElement) continue;
+            if (matchedFieldNodes.Contains(child)) continue;
+            if (string.Equals(child.InnerText.Trim(), staleLoadId, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasUnmatchedContainerListReference(
+        XmlNode thingNode,
+        HashSet<XmlNode> matchedFieldNodes,
+        System.Collections.IList staleList)
+    {
+        HashSet<string>? ids = null;
+        for (int i = 0; i < staleList.Count; i++)
+        {
+            if (staleList[i] is Thing t)
+            {
+                try
+                {
+                    string id = t.GetUniqueLoadID();
+                    if (!string.IsNullOrEmpty(id))
+                        (ids ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+                }
+                catch { }
+            }
+        }
+        if (ids == null || ids.Count == 0)
+            return false;
+
+        for (XmlNode? child = thingNode.FirstChild; child != null; child = child.NextSibling)
+        {
+            if (child.NodeType != XmlNodeType.Element || matchedFieldNodes.Contains(child))
+                continue;
+            for (XmlNode? li = child.FirstChild; li != null; li = li.NextSibling)
+            {
+                if (li.NodeType == XmlNodeType.Element &&
+                    string.Equals(li.Name, "li", StringComparison.Ordinal) &&
+                    ids.Contains(li.InnerText.Trim()))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -1959,7 +2481,14 @@ public static partial class ThingScribeSerializer
     {
         Faction? newFaction = existing.Faction;
         if (ReferenceEquals(newFaction, prevFaction))
+        {
+            if (existing is Building sameFacBuilding && sameFacBuilding.Spawned)
+            {
+                try { spawnedMap.listerBuildingsRepairable?.Notify_BuildingSpawned(sameFacBuilding); }
+                catch (Exception faultEx45) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch45", faultEx45); }
+            }
             return;
+        }
 
         if (existing is Building b)
         {
@@ -2657,6 +3186,389 @@ public static partial class ThingScribeSerializer
         return TryRefreshExposableInPlace(new ThingCompExposableProxy(comp!), xml, targetMap);
     }
 
+    /// <summary>
+    /// R5-04: Serializes or refreshes a single uniquely-identified <see cref="ThingComp"/> on any <see cref="ThingWithComps"/>
+    /// (Building, Item, or Pawn) without touching <c>Pawn.health.hediffSet</c> or sibling components.
+    /// Returns false if <paramref name="compKey"/> matches 0 or >= 2 components on <paramref name="owner"/> (ambiguous identity).
+    /// </summary>
+    internal static bool TryResolveUniqueCompByKey(Thing? owner, string compKey, out ThingComp? resolvedComp, out bool isAmbiguous)
+    {
+        resolvedComp = null;
+        isAmbiguous = false;
+        if (owner is not ThingWithComps { AllComps: { Count: > 0 } comps } || string.IsNullOrWhiteSpace(compKey))
+            return false;
+
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var c = comps[i];
+            if (c == null) continue;
+            if (!string.Equals(ComponentIdentity.Key(c), compKey, StringComparison.Ordinal))
+                continue;
+            if (resolvedComp != null)
+            {
+                resolvedComp = null;
+                isAmbiguous = true;
+                return false;
+            }
+            resolvedComp = c;
+        }
+        return resolvedComp != null;
+    }
+
+    internal static bool TrySerializeSingleComp(Thing owner, string compKey, out string xml)
+    {
+        xml = string.Empty;
+        if (!TryResolveUniqueCompByKey(owner, compKey, out var comp, out _) || comp == null)
+            return false;
+        if (owner is Pawn && !IsSyncablePawnInspectComp(comp))
+            return false;
+        return TrySerializeExposable(new ThingCompExposableProxy(comp), out xml);
+    }
+
+    internal static bool TryRefreshSingleCompInPlace(
+        Thing owner,
+        string compKey,
+        string compXml,
+        Map? targetMap) =>
+        TryRefreshSingleCompInPlace(owner, compKey, compXml, targetMap, out _, out _, out _);
+
+    internal static bool TryRefreshSingleCompInPlace(
+        Thing owner,
+        string compKey,
+        string compXml,
+        Map? targetMap,
+        out int unresolvedRefCount,
+        out string firstMissingField,
+        out int firstMissingTargetId)
+    {
+        unresolvedRefCount = 0;
+        firstMissingField = string.Empty;
+        firstMissingTargetId = -1;
+        if (!TryResolveUniqueCompByKey(owner, compKey, out var comp, out _) || comp == null ||
+            string.IsNullOrWhiteSpace(compXml) || Scribe.mode != LoadSaveMode.Inactive)
+        {
+            return false;
+        }
+        if (owner is Pawn && !IsSyncablePawnInspectComp(comp))
+            return false;
+
+        bool ok = TryRefreshExposableInPlace(new ThingCompExposableProxy(comp), compXml, targetMap);
+        if (!ok) return false;
+
+        if (targetMap != null)
+        {
+            // Rebind/clear omitted null persisted Thing references strictly on this single ThingComp
+            XmlElement? targetNode = null;
+            try
+            {
+                var doc = LoadXmlSafe(compXml);
+                targetNode = doc.DocumentElement?["target"] ?? doc.DocumentElement;
+            }
+            catch { }
+            if (targetNode != null)
+            {
+                var fields = ResolvePersistedCompDigestFields(comp.GetType());
+                var bindings = SectorIntegrityReconciler.GetCachedCompScribeFieldBindings(comp.GetType());
+                for (int f = 0; f < fields.Length; f++)
+                {
+                    var fi = fields[f];
+                    string xmlLabel = fi.Name;
+                    bool hasNonZeroDefault = false;
+                    object? defaultVal = null;
+                    if (bindings != null &&
+                        bindings.TryGetValue((fi.Module, fi.MetadataToken), out var b))
+                    {
+                        if (!b.IsAmbiguous && b.HasProvableLabel && !string.IsNullOrEmpty(b.XmlLabel))
+                            xmlLabel = b.XmlLabel!;
+                        if (b.HasProvableDefault)
+                        {
+                            hasNonZeroDefault = true;
+                            defaultVal = b.DefaultValue;
+                        }
+                    }
+                    var childEl = targetNode[xmlLabel] ?? targetNode[fi.Name];
+                    if (typeof(Thing).IsAssignableFrom(fi.FieldType))
+                    {
+                        string rawRef = (childEl?.InnerText ?? string.Empty).Trim();
+                        if (childEl == null ||
+                            string.Equals(childEl.GetAttribute("IsNull"), "True", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(rawRef, "null", StringComparison.OrdinalIgnoreCase))
+                        {
+                            fi.SetValue(comp, null);
+                        }
+                        else if (rawRef.StartsWith("Thing_", StringComparison.Ordinal))
+                        {
+                            int tid = 0;
+                            try { tid = Thing.IDNumberFromThingID(rawRef); }
+                            catch (FormatException) { tid = 0; }
+                            if (tid > 0)
+                            {
+                                var resolved = FindLiveThingOnMapById(targetMap, tid);
+                                if (resolved != null && !resolved.Destroyed && fi.FieldType.IsInstanceOfType(resolved))
+                                {
+                                    fi.SetValue(comp, resolved);
+                                }
+                                else
+                                {
+                                    unresolvedRefCount++;
+                                    if (firstMissingTargetId < 0)
+                                    {
+                                        firstMissingField = xmlLabel;
+                                        firstMissingTargetId = tid;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (childEl == null && hasNonZeroDefault && IsOmittedDefaultResetEligibleFieldType(fi.FieldType))
+                    {
+                        try { fi.SetValue(comp, defaultVal); } catch { }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static readonly FieldInfo? PawnDrawerBackingField =
+        typeof(Pawn).GetField("drawer", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    /// <summary>
+    /// Refreshes all syncable persisted <see cref="ThingComp"/> instances attached to a <see cref="Pawn"/>
+    /// directly from a <c>&lt;thing&gt;</c> XML element (covering <see cref="TryRefreshPawnAllegianceInPlace"/>,
+    /// short-disconnect catchup <c>ThingRefreshScribe</c>, and <see cref="TargetedIntegrityRepairer"/>),
+    /// while skipping local visual render-node comps and clearing omitted <c>null</c> persisted <see cref="Thing"/> references.
+    /// </summary>
+    internal static void RefreshSyncablePawnCompsFromThingElement(
+        Pawn? existingPawn,
+        XmlElement? thingEl,
+        string fullXml,
+        Map? map)
+    {
+        if (existingPawn?.AllComps is not { Count: > 0 } comps || thingEl == null)
+            return;
+
+        WarmUpDeserializedPawnLifeStages(existingPawn);
+        bool hasLiveRenderer = PawnDrawerBackingField?.GetValue(existingPawn) is Pawn_DrawTracker { renderer: not null };
+
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var comp = comps[i];
+            if (!IsSyncablePawnInspectComp(comp))
+                continue;
+
+            Type compType = comp!.GetType();
+            if (ResolvePersistedCompDigestFields(compType).Length == 0)
+                continue;
+
+            if (!hasLiveRenderer && IsAlienCompType(compType))
+            {
+                EnsureAlienCompCoreStateFromXml(comp, thingEl);
+                continue;
+            }
+
+            TryRefreshExposableElementInPlace(new ThingCompExposableProxy(comp), thingEl, map);
+            if (IsAlienCompType(compType))
+            {
+                EnsureAlienCompNullableColorsInitialized(comp, thingEl);
+            }
+        }
+
+        if (map != null)
+        {
+            TryRebindUnresolvedCompThingReferences(
+                map,
+                existingPawn,
+                fullXml,
+                out _,
+                clearOmittedNullPersistedRefs: true);
+        }
+    }
+
+    private static void EnsureAlienCompCoreStateFromXml(ThingComp comp, XmlElement thingEl)
+    {
+        try
+        {
+            Type compType = comp.GetType();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+            // Populate non-renderer persisted scalar/Color/Color?/Vector2/string fields directly from XML
+            // when the pawn does not yet have a live PawnRenderer.
+            foreach (var field in compType.GetFields(flags))
+            {
+                if (field.IsInitOnly || field.IsLiteral || field.Name == "parent")
+                    continue;
+                var node = FindCompFieldXmlNodeForRebind(thingEl, field.Name);
+                if (node == null ||
+                    (node.HasChildNodes && node.FirstChild is XmlElement) ||
+                    string.Equals(node.Attributes?["IsNull"]?.Value, "true", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string raw = node.InnerText?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(raw))
+                    continue;
+
+                Type ft = field.FieldType;
+                Type underlying = Nullable.GetUnderlyingType(ft) ?? ft;
+                if (underlying == typeof(UnityEngine.Color))
+                {
+                    try
+                    {
+                        var parsed = ParseHelper.FromString<UnityEngine.Color>(raw);
+                        field.SetValue(comp, parsed);
+                    }
+                    catch { }
+                }
+                else if (underlying == typeof(UnityEngine.Vector2))
+                {
+                    try
+                    {
+                        var parsed = ParseHelper.FromString<UnityEngine.Vector2>(raw);
+                        field.SetValue(comp, parsed);
+                    }
+                    catch { }
+                }
+                else if (underlying == typeof(float) && float.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float fv))
+                {
+                    field.SetValue(comp, fv);
+                }
+                else if (underlying == typeof(int) && int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int iv))
+                {
+                    field.SetValue(comp, iv);
+                }
+                else if (underlying == typeof(bool) && bool.TryParse(raw, out bool bv))
+                {
+                    field.SetValue(comp, bv);
+                }
+                else if (ft == typeof(string))
+                {
+                    field.SetValue(comp, raw);
+                }
+            }
+
+            EnsureAlienCompNullableColorsInitialized(comp, thingEl);
+        }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.OptionalReflection,
+                "ThingScribeSerializer.EnsureAlienCompCoreStateFromXml",
+                ex);
+        }
+    }
+
+    private const string AlienCompTypeFullName = "AlienRace.AlienPartGenerator+AlienComp";
+
+    private static bool IsAlienCompType(Type? type) =>
+        type != null && string.Equals(type.FullName, AlienCompTypeFullName, StringComparison.Ordinal);
+
+    private static bool HasAlienComp(Pawn pawn)
+    {
+        if (pawn.AllComps is not { Count: > 0 } comps)
+            return false;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            if (IsAlienCompType(comps[i]?.GetType()))
+                return true;
+        }
+        return false;
+    }
+
+    private static void EnsureAlienCompNullableColorsInitialized(ThingComp comp, XmlElement? thingEl)
+    {
+        try
+        {
+            Type compType = comp.GetType();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+            // T7-03b: Hydrate top-level Nullable<Color> fields strictly from authoritative XML when currently null.
+            // Legal null values are preserved when XML omits the field or marks IsNull="true" instead of forcing white.
+            foreach (var field in compType.GetFields(flags))
+            {
+                if (field.IsInitOnly || field.IsLiteral || field.FieldType != typeof(UnityEngine.Color?))
+                    continue;
+                if (field.GetValue(comp) != null || thingEl == null)
+                    continue;
+
+                var node = FindCompFieldXmlNodeForRebind(thingEl, field.Name);
+                if (node == null || string.IsNullOrWhiteSpace(node.InnerText))
+                    continue;
+                if (string.Equals(node.Attributes?["IsNull"]?.Value, "true", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                try
+                {
+                    var parsed = ParseHelper.FromString<UnityEngine.Color>(node.InnerText.Trim());
+                    field.SetValue(comp, (UnityEngine.Color?)parsed);
+                }
+                catch { }
+            }
+
+            // Audit AlienComp.addonColors (List<Color?>): distinct from colorChannels
+            // (Dictionary<string, ExposableValueTuple<Color, Color>>, non-nullable Color).
+            // Hydrate null slots only from matching XML entries when present; preserve legal nulls otherwise.
+            var addonColorsField = compType.GetField("addonColors", flags);
+            if (addonColorsField?.GetValue(comp) is System.Collections.IList addonColors && thingEl != null)
+            {
+                var addonNode = FindCompFieldXmlNodeForRebind(thingEl, "addonColors");
+                if (addonNode != null)
+                {
+                    int idx = 0;
+                    foreach (XmlNode child in addonNode.ChildNodes)
+                    {
+                        if (child is not XmlElement liEl || idx >= addonColors.Count)
+                            continue;
+                        if (addonColors[idx] == null &&
+                            !string.Equals(liEl.GetAttribute("IsNull"), "true", StringComparison.OrdinalIgnoreCase) &&
+                            !string.IsNullOrWhiteSpace(liEl.InnerText))
+                        {
+                            try
+                            {
+                                var parsed = ParseHelper.FromString<UnityEngine.Color>(liEl.InnerText.Trim());
+                                addonColors[idx] = (UnityEngine.Color?)parsed;
+                            }
+                            catch { }
+                        }
+                        idx++;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.OptionalReflection,
+                "ThingScribeSerializer.EnsureAlienCompNullableColorsInitialized",
+                ex);
+        }
+    }
+
+    private static readonly Func<Type, FieldInfo[]>? SameAssemblyGetPersistedDigestFields =
+        typeof(ThingScribeSerializer).Assembly
+            .GetType("RimCoop.Sync.SectorIntegrityReconciler")
+            ?.GetMethod("GetPersistedDigestFields", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            ?.CreateDelegate<Func<Type, FieldInfo[]>>();
+
+    private static FieldInfo[] ResolvePersistedCompDigestFields(Type compType)
+    {
+        if (SameAssemblyGetPersistedDigestFields != null)
+            return SameAssemblyGetPersistedDigestFields(compType);
+
+        var fallback = new List<FieldInfo>();
+        for (Type? t = compType; t != null && t != typeof(ThingComp) && t != typeof(object); t = t.BaseType)
+        {
+            var fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                var f = fields[i];
+                if (f.IsInitOnly || f.IsLiteral || f.IsDefined(typeof(UnsavedAttribute), inherit: true))
+                    continue;
+                fallback.Add(f);
+            }
+        }
+        return fallback.ToArray();
+    }
+
     public static bool TrySerializeJob(Job job, out string xml)
     {
         if (job?.def == null)
@@ -3018,18 +3930,54 @@ public static partial class ThingScribeSerializer
         return pawn;
     }
 
-    public static bool TryRefreshPawnAllegianceInPlace(Pawn existingPawn, string xml, Map? targetMap)
+    [Flags]
+    internal enum PawnRefreshStepFlags : byte
+    {
+        None = 0,
+        XmlParsed = 1 << 0,
+        HealthApplied = 1 << 1,
+        HoldingsApplied = 1 << 2,
+        CompsApplied = 1 << 3,
+        GraphicsInvalidated = 1 << 4,
+        Initialized = 1 << 5
+    }
+
+    internal readonly record struct PawnRefreshResult(
+        bool Succeeded,
+        PawnRefreshStepFlags CompletedSteps,
+        PawnRefreshStepFlags FailedSteps,
+        PawnRefreshStepFlags RetryableSteps,
+        int XmlParseCount,
+        int HealthLoadCount,
+        int CacheInvalidationCount,
+        int InitCount,
+        string Diagnostic = "");
+
+    public static bool TryRefreshPawnAllegianceInPlace(Pawn existingPawn, string xml, Map? targetMap) =>
+        TryRefreshPawnAllegianceInPlaceDetailed(existingPawn, xml, targetMap).Succeeded;
+
+    internal static PawnRefreshResult TryRefreshPawnAllegianceInPlaceDetailed(Pawn existingPawn, string xml, Map? targetMap)
     {
         if (existingPawn == null || string.IsNullOrWhiteSpace(xml) || Scribe.mode != LoadSaveMode.Inactive)
-            return false;
+            return new PawnRefreshResult(false, PawnRefreshStepFlags.None, PawnRefreshStepFlags.XmlParsed, PawnRefreshStepFlags.None, 0, 0, 0, 0, "InvalidInputOrScribeBusy");
+
+        PawnRefreshStepFlags completed = PawnRefreshStepFlags.None;
+        PawnRefreshStepFlags failed = PawnRefreshStepFlags.None;
+        PawnRefreshStepFlags retryable = PawnRefreshStepFlags.None;
+        int xmlParseCount = 0;
+        int healthLoadCount = 0;
+        int cacheInvalidationCount = 0;
+        int initCount = 0;
 
         using var mirrorScope = ClientScribeScopeHook?.Invoke();
         try
         {
             xml = ClientXmlSanitizerHook?.Invoke(xml) ?? xml;
+            xmlParseCount++;
             var doc = LoadXmlSafe(xml);
             if (doc.DocumentElement?["thing"] is not XmlElement thingEl)
-                return false;
+                return new PawnRefreshResult(false, completed, PawnRefreshStepFlags.XmlParsed, PawnRefreshStepFlags.None, xmlParseCount, healthLoadCount, cacheInvalidationCount, initCount, "MissingThingElement");
+            completed |= PawnRefreshStepFlags.XmlParsed | PawnRefreshStepFlags.HoldingsApplied;
 
             Map? map = existingPawn.Spawned ? existingPawn.Map : targetMap;
             Faction? prevFaction = existingPawn.Faction;
@@ -3063,7 +4011,7 @@ public static partial class ThingScribeSerializer
             {
                 TryRefreshExposableElementInPlace(existingPawn.mindState?.mentalStateHandler, mentalHandlerEl, map);
             }
-            else if (existingPawn.MentalStateDef != null)
+            else if (existingPawn.mindState?.mentalStateHandler?.CurStateDef != null)
             {
                 try { existingPawn.mindState?.mentalStateHandler?.Reset(); } catch (Exception faultEx64) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch64", faultEx64); }
             }
@@ -3369,17 +4317,35 @@ public static partial class ThingScribeSerializer
                 }
             }
 
+            bool hasAlienComp = HasAlienComp(existingPawn);
+            object? previousSkinColorBase = existingPawn.story != null
+                ? PawnStoryTrackerSkinColorBaseField?.GetValue(existingPawn.story)
+                : null;
+            bool genesRefreshed = false;
+            bool storyRefreshed = false;
+            bool storyNodePresent = existingPawn.story != null && thingEl["story"] is XmlElement;
+            bool appearanceNeedsTargetedRefresh = false;
+
             if (existingPawn.genes != null && thingEl["genes"] is XmlElement genesEl)
             {
                 ResetPawnGeneTrackerCaches(existingPawn.genes);
                 if (TryRefreshExposableElementInPlace(existingPawn.genes, genesEl, map))
                 {
+                    genesRefreshed = true;
                     ResetPawnGeneTrackerCaches(existingPawn.genes);
-                    if (existingPawn.story != null)
+                    if (existingPawn.story != null && !hasAlienComp)
                         PawnStoryTrackerSkinColorBaseField?.SetValue(existingPawn.story, null);
-                    existingPawn.health?.hediffSet?.DirtyCache();
+                    if (existingPawn.RaceProps?.body != null)
+                    {
+                        try { existingPawn.health?.hediffSet?.DirtyCache(); }
+                        catch (Exception faultExGenesDirty) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.GenesDirtyCache", faultExGenesDirty); }
+                    }
                     if (_cachedLiveValid)
                         TryRefreshLiveCrossRefDomainInPlace(existingPawn.genes);
+                }
+                else
+                {
+                    appearanceNeedsTargetedRefresh = true;
                 }
             }
 
@@ -3389,9 +4355,52 @@ public static partial class ThingScribeSerializer
                 PawnStoryTrackerSkinColorBaseField?.SetValue(existingPawn.story, null);
                 if (TryRefreshExposableElementInPlace(existingPawn.story, storyEl, map))
                 {
+                    storyRefreshed = true;
                     PawnStoryTrackerBackstoriesCacheField?.SetValue(existingPawn.story, null);
-                    PawnStoryTrackerSkinColorBaseField?.SetValue(existingPawn.story, null);
+                    if (PawnStoryTrackerSkinColorBaseField?.GetValue(existingPawn.story) == null &&
+                        hasAlienComp)
+                    {
+                        // T7-03a: For HAR pawns whose skinColorBase is missing, IsNull, or unparseable after story refresh,
+                        // preserve prior valid appearance first, then authoritative melanin gene skin color.
+                        // Never fabricate genes or force Color.white.
+                        // Vanilla/Biotech non-HAR pawns intentionally stay null for lazy recompute (#436-R1).
+                        object? recoveredSkin = previousSkinColorBase
+                            ?? existingPawn.genes?.GetMelaninGene()?.skinColorBase;
+                        if (recoveredSkin != null)
+                            PawnStoryTrackerSkinColorBaseField?.SetValue(existingPawn.story, recoveredSkin);
+                        else
+                            appearanceNeedsTargetedRefresh = true;
+                    }
                 }
+                else
+                {
+                    if (previousSkinColorBase != null)
+                        PawnStoryTrackerSkinColorBaseField?.SetValue(existingPawn.story, previousSkinColorBase);
+                    appearanceNeedsTargetedRefresh = true;
+                }
+            }
+            else if (hasAlienComp && genesRefreshed && existingPawn.story != null && !storyNodePresent)
+            {
+                object? recoveredSkin = previousSkinColorBase
+                    ?? existingPawn.genes?.GetMelaninGene()?.skinColorBase;
+                if (recoveredSkin != null)
+                    PawnStoryTrackerSkinColorBaseField?.SetValue(existingPawn.story, recoveredSkin);
+                else
+                    appearanceNeedsTargetedRefresh = true;
+            }
+
+            if (hasAlienComp && (genesRefreshed || storyRefreshed))
+            {
+                try { existingPawn.Drawer?.renderer?.SetAllGraphicsDirty(); }
+                catch (Exception faultExStoryDirty) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ThingScribeSerializer.Things.StoryGraphicsDirty", faultExStoryDirty); }
+            }
+            if (appearanceNeedsTargetedRefresh)
+            {
+                SyncFaultTracker.RecordRecoverable(
+                    SyncFaultCategory.VisualFallback,
+                    "ThingScribeSerializer.Things.AppearancePartialRefresh",
+                    new InvalidOperationException(
+                        $"Partial pawn appearance refresh for {existingPawn.ThingID} (alien={hasAlienComp}, genes={genesRefreshed}, story={storyRefreshed}, hasPriorSkin={previousSkinColorBase != null})."));
             }
 
             if (existingPawn.style != null && thingEl["style"] is XmlElement styleEl)
@@ -3458,6 +4467,53 @@ public static partial class ThingScribeSerializer
                 TryRefreshExposableElementInPlace(existingPawn.creepjoiner, creepEl, map);
             }
 
+            if (existingPawn.health != null && thingEl["healthTracker"] is XmlElement healthEl &&
+                !string.Equals(healthEl.GetAttribute("IsNull"), "True", StringComparison.OrdinalIgnoreCase))
+            {
+                // R5-02: Missing/unparseable <healthState> must preserve the existing value rather than forcing Mobile.
+                string? hsText = healthEl["healthState"]?.InnerText?.Trim();
+                if (!string.IsNullOrEmpty(hsText) &&
+                    Enum.TryParse<PawnHealthState>(hsText, ignoreCase: true, out var parsedHs))
+                {
+                    PawnAllegianceHealthStateField?.SetValue(existingPawn.health, parsedHs);
+                }
+
+                if (existingPawn.health.hediffSet != null &&
+                    healthEl["hediffSet"] is XmlElement hediffSetEl &&
+                    !string.Equals(hediffSetEl.GetAttribute("IsNull"), "True", StringComparison.OrdinalIgnoreCase))
+                {
+                    healthLoadCount++;
+                    if (TryRefreshExposableElementInPlace(existingPawn.health.hediffSet, hediffSetEl, map))
+                    {
+                        completed |= PawnRefreshStepFlags.HealthApplied;
+                        if (existingPawn.RaceProps?.body != null)
+                        {
+                            cacheInvalidationCount++;
+                            try { existingPawn.health.hediffSet.DirtyCache(); }
+                            catch (Exception faultExHealthDirty) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.RemoteApply, "ThingScribeSerializer.Things.PawnHealthDirtyCache", faultExHealthDirty); }
+                        }
+                    }
+                    else
+                    {
+                        failed |= PawnRefreshStepFlags.HealthApplied;
+                        retryable |= PawnRefreshStepFlags.HealthApplied;
+                    }
+                }
+                else
+                {
+                    completed |= PawnRefreshStepFlags.HealthApplied;
+                }
+            }
+            else
+            {
+                completed |= PawnRefreshStepFlags.HealthApplied;
+            }
+
+            RefreshSyncablePawnCompsFromThingElement(existingPawn, thingEl, xml, map);
+            completed |= PawnRefreshStepFlags.CompsApplied;
+            initCount++;
+            completed |= PawnRefreshStepFlags.Initialized;
+
             RefreshSituationalThoughts(existingPawn);
 
             try { existingPawn.Notify_DisabledWorkTypesChanged(); } catch (Exception faultEx74) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch74", faultEx74); }
@@ -3486,7 +4542,10 @@ public static partial class ThingScribeSerializer
 
             if (!ReferenceEquals(prevFaction, existingPawn.Faction) || !ReferenceEquals(prevKind, existingPawn.kindDef))
             {
-                try { existingPawn.Drawer?.renderer?.SetAllGraphicsDirty(); } catch (Exception faultEx81) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch81", faultEx81); }
+                if (PawnDrawerBackingField?.GetValue(existingPawn) is Pawn_DrawTracker { renderer: { } changedRenderer })
+                {
+                    try { changedRenderer.SetAllGraphicsDirty(); } catch (Exception faultEx81) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch81", faultEx81); }
+                }
             }
 
             InvalidateAllMainButtonCaches();
@@ -3497,15 +4556,21 @@ public static partial class ThingScribeSerializer
                     Find.ColonistBar?.MarkColonistsDirty();
             }
             catch (Exception faultEx83) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch83", faultEx83); }
-            existingPawn.Drawer?.renderer?.SetAllGraphicsDirty();
+            if (PawnDrawerBackingField?.GetValue(existingPawn) is Pawn_DrawTracker { renderer: { } liveRenderer })
+            {
+                try { liveRenderer.SetAllGraphicsDirty(); } catch (Exception faultEx81b) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch81b", faultEx81b); }
+            }
+            cacheInvalidationCount++;
+            completed |= PawnRefreshStepFlags.GraphicsInvalidated;
             try { PortraitsCache.SetDirty(existingPawn); } catch (Exception faultEx84) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch84", faultEx84); }
-            return true;
+            bool ok = failed == PawnRefreshStepFlags.None;
+            return new PawnRefreshResult(ok, completed, failed, retryable, xmlParseCount, healthLoadCount, cacheInvalidationCount, initCount);
         }
         catch (Exception ex)
         {
             Log.Warning($"[RimCoop.Sync] Failed to refresh Pawn allegiance for {existingPawn.ThingID}: {ex.Message}");
             Scribe.ForceStop();
-            return false;
+            return new PawnRefreshResult(false, completed, failed | PawnRefreshStepFlags.Initialized, retryable, xmlParseCount, healthLoadCount, cacheInvalidationCount, initCount, ex.Message);
         }
     }
 
@@ -3571,6 +4636,9 @@ public static partial class ThingScribeSerializer
         (PawnGeneTrackerCachedAddictionFactorsField?.GetValue(genes) as System.Collections.IDictionary)?.Clear();
     }
 
+    private static readonly System.Reflection.FieldInfo? PawnAllegianceHealthStateField =
+        typeof(Pawn_HealthTracker).GetField("healthState", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
     private static bool EquipmentMatchesXml(Pawn_EquipmentTracker eq, XmlElement eqEl)
     {
         var inner = eqEl["equipment"]?["innerList"];
@@ -3618,6 +4686,15 @@ public static partial class ThingScribeSerializer
                 xmlHp != item.HitPoints)
             {
                 return false;
+            }
+            if (item.def is { stackLimit: > 1 })
+            {
+                int xmlStack = li["stackCount"] is XmlElement stackEl &&
+                               int.TryParse(stackEl.InnerText?.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedStack)
+                    ? parsedStack
+                    : 1;
+                if (xmlStack != item.stackCount)
+                    return false;
             }
             if (HasStatefulGearComp(item))
                 return false;

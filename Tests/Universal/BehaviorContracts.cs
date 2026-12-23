@@ -55,7 +55,7 @@ internal static class BehaviorContracts
 
     private static void WithLink(Action<Link> exercise)
     {
-        OfflineSession.WithHost(f => { using var link = new Link(f); exercise(link); });
+        OfflineSession.WithHostQueue(f => { using var link = new Link(f); exercise(link); });
     }
 
     private class Meter(Map map, Layout layout) : MapComponent(map)

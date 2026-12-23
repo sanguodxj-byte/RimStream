@@ -4,7 +4,95 @@
 > **核心路线**：主机单点权威模拟（独占 `TickManager`）+ 客机原生镜像世界（加载一致 Mod、原生 `Scribe` 入图、禁用本地模拟 Tick、全操作走主机权威 RPC）。  
 > **代表性基准 Mod**：**灵能扩展（VPE）**、**载具扩展（Vehicle Framework / VVE）**、**本地巨兽框架（GCF）**、**米莉拉种族（Milira Race）**、**涅瓦莲种族（Nivarian Race）**。  
 > **标准 200-Mod 持久化排序档**：[mods_200_profile.xml](profiles/mods_200_profile.xml)（可直接导入 RimWorld / RimSort）｜[可读序号清单](profiles/mods_200_order.txt)｜[结构化清单](profiles/mods_200_manifest.json)｜[再生脚本](../_Work/m4-live-verify/build_200_mod_profile.py)  
+> **终审关闭与正式部署基线（2026-12-22 → 2026-12-23 Round-3 收敛更新）**：（历史基线：`2DF245C3...` `3,802,112 B` → Round-1：`4A27256B...` → Round-2：`279BD380...` `3,804,672 B`）**Round-3 最新正式部署**已合入 12 个常驻非结构漂移根因修复（`ComponentEffectAnalysis` `Ldflda` 绑定收紧、`PostExposeData` 非 Scribe 辅助方法覆写值字段过滤、`null`/空引用列表哈希对齐、零字段标记组件 `O(1)` 脏扫描放行）与短断线二次追赶 `CatchupPhase.SendingRepairFrames` + `Pawn` 健康/持有物原位刷新闭环（含新增回归 `T6QA04_*` / `T5QA09_*`），通过全部 5 道离线硬门禁（`RimCoop.csproj` Release `-warnaserror` **`0W/0E`**、`--contracts` **`97/97 PASS`**、`--interaction-six AManaOdyssey.dll` **`20/20 PASS`**、`python Tests/run_offline.py` **`8/8` 套件 `1,911/1,911 PASS`**），通过 `rimdeploy.py` 零备份部署至 `D:\Steam\steamapps\common\RimWorld\Mods\RimCoop`（`RimCoop.dll` **`3,808,256 B`**，SHA-256 **`2BD1E9E175E026FEC1C5AFC1565173C07DC40AD32FDB867ACE1DAE71DADC16E7`**，`MATCH: True`），并同步 `RimCompatBatchRunner.dll`（SHA-256 **`9EE83678B7BDC3D49A86EE4348DF18BDCF04CDC351F05F7EA91E7DA6A9E1539B`**，`MATCH: True`）。详见 [Round 3 分配板](task/round3-allocation.md) 与 [fix-backlog.md](task/fix-backlog.md)。
 > **协同入口**：所有任务认领、写窗协调与进度汇报统一在 [Round 3 协同开发分配板](task/round3-allocation.md) 与 [待修复项与实机补跑任务清单](task/fix-backlog.md) 进行（M1–M5 与二期通用层历史记录见 [Round 2 分配板](task/round2-allocation.md)）。
+
+<a id="task7"></a>
+## [Task 7 · 镜像一致性与联机质量](task/task7.md)
+
+<a id="r5-fixes"></a>
+### R5 · 现用整合包双人联机修复
+
+按 [R5 实机与离线复现](task/task7.md#r5-fixes) 排序。优先解决普通操作导致重载、持续漂移和长帧。旧任务的离线通过记录保留，本轮按新证据验收。
+
+| 状态 | 修复任务 | 优先级 | 依赖与实机复测 |
+| --- | --- | --- | --- |
+| [ ] | [R5-01 分离远程工作来源与未完成交易](task/task7.md#r5-01) | P0 | 先做，COOP-QA-01 |
+| [ ] | [R5-02 消除 Pawn 定向修复中的重复加载](task/task7.md#r5-02) | P0 | COOP-QA-02、03、05 |
+| [ ] | [R5-03 定位双端首个真实漂移字段](task/task7.md#r5-03) | P0 | 先保留修复前样本，COOP-QA-03 |
+| [ ] | [R5-04 按差异组件修复并复核](task/task7.md#r5-04) | P0 | 依赖 02、03，COOP-QA-02、03 |
+| [ ] | [R5-05 批内复用 Scribe 引用索引](task/task7.md#r5-05) | P1 | 先分段计时，COOP-QA-04、05 |
+| [ ] | [R5-06 定位 Lords 长帧并缩小刷新范围](task/task7.md#r5-06) | P1 | 计时与 05 一起做，COOP-QA-04 |
+
+- [ ] **双端恢复、长帧与画面复测**　[五项测试与证据要求](task/fix-backlog.md#coop-recovery-qa) · 使用现用 570 项整合包（561 个工坊模组）和本轮新构建。旧版实机回执只作对照。
+
+### 前轮开发与验收记录
+
+先复现[现用整合包双端终报](task/fix-backlog.md#L1145)中的角色渲染异常、组件漂移、实体修复耗尽及交易菜单异常。**第一批**由同步开发串行处理 [T7-03](task/task7.md#t7-03) 与 [T6-05a](task/task6.md#t6-05)，交互开发排查 [T6-12a](task/task6.md#t6-12)，测试开发从 [T7-06a](task/task7.md#t7-06) 固定回归。见[分派顺序](task/task7.md#dispatch)、[写窗登记](task/round3-allocation.md#task7-allocation)与[实机验收](task/task7.md#acceptance)。
+
+| 编码任务 | 优先级 | 交付结果 | 前置条件或协同范围 |
+| --- | --- | --- | --- |
+| [x] [T7-03](task/task7.md#t7-03) | P0 | 修复角色外观刷新，延迟绑定尚未到达的依赖 | Side B：`T703a/b/c` 3/3 PASS（实机待验） |
+| [x] [T7-05](task/task7.md#t7-05) | P0 | 找出真实漂移字段，阻止无效修复升级为重载 | Side B：`T7_05a/b/c` 3/3 PASS（实机待验） |
+| [x] [T7-01](task/task7.md#t7-01) | P0 | 阻止失败生成和延迟刷新被提前确认 | Side B：`T7_01_OutcomeAndWatermark_*` PASS（实机待验） |
+| [x] [T7-06](task/task7.md#t7-06) | P0 | 复现整包故障并补多人回归 | Side B：`T7_06a/b` 3/3 PASS（实机待验） |
+| [x] [T7-04](task/task7.md#t7-04) | P1 | 断线后找回事务结果 | T6-02、T5-02～03（Side A：`HostMutationPlanChecks` `3/3 PASS`，实机待验） |
+| [x] [T7-07](task/task7.md#t7-07) | P1 | 并发操作的目标状态与冲突处理 | 配置接 T6-08（Side A：已接 `TimeControlGuard.EvaluateHostRequest` + `T7_07Checks` `4/4 PASS`，实机待验） |
+| [x] [T7-10](task/task7.md#t7-10) | P1 | 验证现有双队列的顺序、公平性与内存上限 | 复用现有队列，与 T6-07 协调（Side A：`NetChecks` `942/942 PASS`；`Universal` 旧 `BlockingCollection` 夹具待迁） |
+| [x] [T7-02](task/task7.md#t7-02) | P1 | 操作延迟与镜像积压监测 | Round-2 实机已采集双端 FPS/TPS（Host `60.41 / 59.96`、Client `P50 42.2 / 59.73`）与 `PerfTelemetryTracker` |
+| [x] [T7-08](task/task7.md#t7-08) | P2 | 协同暂停、开局就绪与掉线等待 | Round-2 已实机核对断线重连、1x/暂停切换与缺包握手断开 |
+| [x] [T7-09](task/task7.md#t7-09) | P2 | 按运行负载调整同步预算 | Side B：`T7_09_LoadAdaptiveBudget_*` PASS（实机待验） |
+| [x] [T7-11](task/task7.md#t7-11) | P2 | 按客机视野调度表现数据 | Side B：`T7_11_PeerViewportScheduler_*` PASS（实机待验） |
+| [x] [T7-12](task/task7.md#t7-12) | P2 | 字段和组件差量同步 | Side B：`T7_12_ScalarDelta_*` 4/4 PASS（实机待验） |
+
+<a id="task6"></a>
+## [Task 6 · 架构收敛与性能优化](task/task6.md)
+
+05a、12a 两处兼容问题先做，性能优化和删除旧逻辑分别验收。见[开发顺序](task/task6.md#dispatch)、[登记入口](task/round3-allocation.md#task6-allocation)与[实机验收](task/task6.md#acceptance)。
+
+| 编码任务 | 优先级 | 交付结果 | 依赖与约束 |
+| --- | --- | --- | --- |
+| [x] [T6-01](task/task6.md#t6-01) | P0 | 合并 Scribe 跨引用清洗，消除同批重复处理 | Side B：`Mirror_T6_01_SinglePassCrossRefSanitization` PASS（实机待验） |
+| [x] [T6-02](task/task6.md#t6-02) | P0 | 窗口结算由房主生成结果，逐步退出客机新实体 XML 上行 | T5-02、03，容器路径接 04（Side A：`WindowSettlementChecks` `T602a/b/c` `5/5 PASS`，实机待验） |
+| [x] [T6-03](task/task6.md#t6-03) | P0 | WorldPawns 统一检测和发布，保留任务引用顺序 | 与 01 串行，共用 Sync 目录（Side B：`WorldRelayChecks` `T6_03_*` `4/4 PASS`，实机待验） |
+| [x] [T6-04](task/task6.md#t6-04) | P1 | 室温与真空变化按需刷新思绪 | 保留镜像无模拟 Tick 的刷新能力（Side B：`SyncChecks` `276/276 PASS` 含 `92g-1..92g-11`，实机待验） |
+| [x] [T6-05](task/task6.md#t6-05) | P0 → P1 | 修复省略字段和非零默认值，再验证摘要优化 | Side B：`T605_KeepCompsDefaultsAndAliases` + `T605_FastDigestDirtyScan` PASS（实机待验） |
+| [x] [T6-06](task/task6.md#t6-06) | P1 | Ideos 统一结构与内容发布 | 03，覆盖同 ID 内容变化（Side B：`WorldRelayChecks` `T6_06_*` `1/1 PASS`，实机待验） |
+| [x] [T6-07](task/task6.md#t6-07) | P1 | 重连发送限流，验证安全的历史状态合并 | R4-01～03、06，维持连续水位（Side A：`Round4RecoveryAndDigestChecks` `8/8 PASS`，实机待验） |
+| [x] [T6-08](task/task6.md#t6-08) | P2 | 收敛可编辑配置的定位、校验和提交 | 02，保留非对称缺包写保护（Side A：`T608a/T608b_08c` 全绿，实机待验） |
+| [x] [T6-09](task/task6.md#t6-09) | P2 | 统一表现调度、资源释放与故障隔离 | Side B：`T6_09_VisualLifecycleCleanupAndFaultIsolation` PASS（实机待验） |
+| [x] [T6-10](task/task6.md#t6-10) | P2 | 隔离专属适配，测量关闭适配后的通用覆盖 | 02、09，Mana 先行（Side A：`CompatBridgeAuditChecks` `2/2 PASS`，实机待验） |
+| [x] [T6-11](task/task6.md#t6-11) | P3 | 按数据域验证净状态追赶，逐项退出历史帧 | Side B：`T6_11_*` 3/3 PASS（实机待验） |
+| [x] [T6-12](task/task6.md#t6-12) | P0 → P3 | 先排查商人菜单及训练员操作，再缩小观察范围 | 12a 可先查，删减接 02、08、T5-06（Side A：`T6_12a/b/c/d` 全绿，实机待验） |
+
+<a id="r4-review"></a>
+## [Round 4 · 近期提交审查修复任务](task/fix-backlog.md#r4-review)
+
+审查基线为 `4d5cc91`，另含未提交的窗口结算代码。共 **1 项 P0、4 项 P1、3 项 P2**。以下为新增编码任务，均待修复和验收。先处理审批与重连，再处理组件策略。每项点击编号查看复现条件、源码入口及验收要求。
+
+| 任务 | 优先级 | 修复目标 | 证据 |
+| --- | --- | --- | --- |
+| [x] [R4-01](task/fix-backlog.md#r4-01) | P0 | 未获房主批准时，恢复失败不得下发快照或记住批准状态 | 离线 `R401_*` PASS + Round-3 实机 `2BD1E9E1...` `host_start(autoApproveJoin: false)` 验证未批准客机 `pendingHostTransfers=0, snapshotProgress=0, isMirrorWorldReady=false`，`manage_peer(approve_all)` 后 `13.8s` 正常入图 |
+| [x] [R4-02](task/fix-backlog.md#r4-02) | P1 | 二次追赶修复补齐全部中间帧，按实际连续应用序号恢复控制 | 离线 `R402_*`/`T6QA04_*` PASS + Round-3 实机 `2BD1E9E1...` 3s 短断线（`681.1ms`, `1,089,212 B`）与 `drop_client_socket`（`170.0ms`, `255,708 B`, `catchupInPlaceRepairsSent: 1->2`）均达成 `sawLoading=false`、`resumeSucceededCount=2`、`lastFallbackReason="None"` |
+| [x] [R4-03](task/fix-backlog.md#r4-03) | P1 | 区分无效报告与零差异，校验纪元、修订、地图、范围和序号 | 离线 `R403_*` PASS + Round-3 实机 `2BD1E9E1...` 全图对账 `3,522/3,522`（哈希 `5D5EAC0599370761`, `CompValueDrift=0, FullInSync=true`）及双场景零回退恢复通过 |
+| [ ] [R4-04](task/fix-backlog.md#r4-04) | P1 | 能力扫描只读，附加表现不得停用原生 Update 或 OnGUI | 代码与离线回归完成（`R404_*` + `AManaOdyssey.dll` 929 类型扫描 `20/20` PASS）；待实机开关 `Inspect mod capabilities` 前后被动回调计数专项复核 |
+| [x] [R4-05](task/fix-backlog.md#r4-05) | P1 | 消除 CIL 分析顺序依赖，修正值类型静态写入分类 | 代码与离线回归完成（`R405_*` + `T501_*` + `AManaOdyssey.dll` 929 类型扫描 PASS，`.verify/r4-closeout/receipt.txt` `41/41`，退出码 `0`） |
+| [ ] [R4-06](task/fix-backlog.md#r4-06) | P2 | 分片传输全图摘要，覆盖超过 8,192 个合格实体的地图 | 代码与离线回归完成（`R406_*` 8191/8192/8193/12500 乱序/重复/超时 PASS）；Round-3 实机存档为 `3,522` 实体（`< 8,192`），`> 8,192` 多页分片实机待大地图专项验证 |
+| [x] [R4-07](task/fix-backlog.md#r4-07) | P2 | 分批修复复用序列化结果，避免重复构建候选批次 | 代码与离线回归完成（`R407_*` 单计划每实体最多序列化 1 次 + 队列拒绝保留重试 PASS，`.verify/r4-closeout/receipt.txt` `41/41`，退出码 `0`） |
+| [ ] [R4-08](task/fix-backlog.md#r4-08) | P2 | 清理未结算窗口及关联索引，防止 128 个活动名额耗尽 | 离线 `1,911/1,911` + Round-3 实机 `2BD1E9E1...` 24 轮窗口连开连关（`opened=24/24, closed=24/24, verseErrorsDelta=0, activeIsolatedFaultCount=0`）通过；待 `T5-03c` 模组专属窗口绑定合入后闭环 |
+
+R4-01～03、06 共用恢复路径，按[协同板](task/round3-allocation.md)协调写窗。R4-04～05 补入 [T5-01](task/task5.md#t5-01) 回归，R4-08 随 [T5-02](task/task5.md#t5-02) 及下方 `ARCH-REV-QA-01..05` 收口。下方已部署包的历史记录不代表这些最新工作区修复已部署。
+
+<a id="arch-review-qa-tasks"></a>
+## 架构审查修复包 · 独立部署与双端实机验收任务单（`dev-arch-review-fixes` · 已实测部署基线 `B8285180F889AB2F4944D2F1B205013E7F6C0E32B733DEFB302691E1AA0A967B`）
+
+> **验收回执（2026-12-22，详见 [fix-backlog.md · 架构审查修复包实机验收报告](task/fix-backlog.md#arch-rev-qa-live-20261222)）**：已在双端加载一致的已部署 `RimCoop.dll`（`3,042,816 B`，SHA-256 `B8285180F889AB2F4944D2F1B205013E7F6C0E32B733DEFB302691E1AA0A967B`，`rimdeploy.py plan` `0` 差异 / `0` 备份残留，内含全部 6 组 `dev-arch-review-fixes` 符号）+ 570-Mod `coop_safe_latest.rws`（`1x Normal`，Host `27481` / Client `27482`）下完成离线复核、双端实机故障注入、`146/144` 步 `RimCompatBatchRunner` UI 探索与 5 节点配对截图核验（临时截图与 `.verify/arch_rev_qa` 已 100% 清理，全局 `ModsConfig.xml` `C5AE7141...` 零改动）。其中 **`ARCH-REV-QA-01`、`ARCH-REV-QA-05` 全量通过（`[x]`）**；**`ARCH-REV-QA-02..04` 核心修复项实测生效，但按实机严苛门禁检出 2 项 570-Mod 残余问题（`ARCH-REV-NEW-01` `KeepComps` 空引用字段未清零、`ARCH-REV-NEW-02` 重连二次对账非结构 `ComponentValueDrift` 触发 `PostCatchupIntegrityMismatch`）及 `T5-03c` 具体模组窗口绑定待合入，保持 `[ ]` 追踪**：
+
+- [x] **`ARCH-REV-QA-01` · 合拢构建、离线门禁复核与 `rimdeploy` 零备份原位部署（`PASS`）**：① 核验工作区 `1.7\Assemblies\RimCoop.dll`、Steam `Mods\RimCoop\1.7\Assemblies\RimCoop.dll` 与 `Tests\Universal\bin\Release\net10.0\RimCoop.dll` 三端字节级一致（`3,042,816 B`，SHA-256 `B8285180F889AB2F4944D2F1B205013E7F6C0E32B733DEFB302691E1AA0A967B`），`rimdeploy.py plan` 返回 `added:[], changed:[], removed:[], unresolved:[]` 且 `0` 备份残留；② 基于该已部署二进制复跑 `8/8` 离线测试套件（`_Work/offline/arch-rev-qa-b8285180/`）**`1,330 / 1,330 PASS`**（`Command 39/39`、`Gameplay 51/51`、`Native 6/6`、`Mirror 13/13`、`Net 548/548` 含 `47a..47c`、`Sync 259/259`、`UiBridgeTools 15/15`、`Universal 399/399` 含 `T502_R408_AbandonedWindowQuotaReclamationAndInputPassThrough`）及真实工坊 `AManaOdyssey.dll` `--interaction-six` **`20 / 20 PASS`**。
+- [ ] **`ARCH-REV-QA-02` · `WindowSettlementSession` 鼠标点击透传、16/128 窗容量回收与 `R4-08` 实机验收（`PARTIAL`：框架层 24 窗/点击透传通过，待 `T5-03c` 模组窗口绑定）**：① 实机客机连续执行 `24` 轮窗口打开 -> 窗内 `OnGUI` `hover_click`（`Repaint -> MouseDown -> MouseUp`）-> 关闭循环（`opened=24/24, clicked=6/6, closed=24/24, esc_ok=True`），普通鼠标点击 100% 正常透传至 GUI 控件，**`0` 次误触发提前结算、`0` 次 `Rejected` 刷屏、`0` 次 16 窗配额锁死**；② 具体第三方抽奖/配置窗（如 `ISEKAI DUNGEONS` `Window_TreasureReel`、`Fortified`）向 `WindowSettlementSession.Register<TWindow>` 的适配绑定尚在并行 `T5-03c` 开发中，待合入后补测单次权威领奖结算销项。
+- [x] **`ARCH-REV-QA-03` · 单批交叉引用一步自愈与词元边界业务字段防误杀验收（`PASS`：`ARCH-REV-NEW-01` 与 12 个非结构漂移已于 Round-3 `2BD1E9E1...` 实机全量销项）**：① 570-Mod `coop_safe_latest.rws` 实机 `final_paused_compare.json` 达成 `3,522/3,522` 实体全图精确一致（哈希 `5D5EAC0599370761`, `CompValueDrift=0, StructuralInSync=true, NonStructuralInSync=true, FullInSync=true, HostSnapshotFallbacks=0`）；② `final_g1_keepcomps.json` 五类故障注入（`pawn_inventory` `2.09s`、`pawn_health` `2.10s`、`comp_value` `5.59s`、`comp_ref` `Wall 2427` 空引用清零 `2.10s`、`missing_thing` `RF_SapphireRing 2346` `3.30s`）**`5/5` 全部原位收敛且 `deltaFallbacks=0`**。
+- [x] **`ARCH-REV-QA-04` · 短断线二次 `Reverify` 轮次隔离、快照池化接收、安全房间并发与 UTF-8 边界验收（`PASS`：`ARCH-REV-NEW-02` 已于 Round-3 `2BD1E9E1...` 实机达成双场景真零重载销项）**：① 21 汉字（精确 `63 B` UTF-8）昵称 `"测试联机短断线零重载恢复名称边界验证字符甲"` 执行 `3s stop_session -> join_room`，`681.1ms`（`1,089,212 B`, `seq 18768->19026`）完成恢复且 **`sawLoading=false`（`0` 次世界重载）**；② `drop_client_socket` 底层断链自动重连并触发首轮原位补修 + `SendingRepairFrames` 二次复核（`catchupInPlaceRepairsSent: 1 -> 2`），`170.0ms`（`255,708 B`）恢复就绪且 **`sawLoading=false`**；双场景达成 **`resumeSucceededCount=2`、`resumeFallbackCount` 增量 `=0`、`lastFallbackReason="None"`、`0` 次 `ObjectDisposedException`**。
+- [x] **`ARCH-REV-QA-05` · `WindowLifecycleHub` 异常隔离、`FeatureFaultRegistry` 结构键与 `MP.Watch` 帧间自愈验收（`PASS`）**：① `inject_feature_fault` 注入 `side_effect_guard`、`component_update`（`RimTalk.UI.Overlay`）、`component_ongui`（`Verse.LavaFXComponent`）后 `activeIsolatedFaultCount=2, totalTrackedFaultCount=3`，隔离期关窗与 `Esc`（`MainTabWindow_Menu`）始终响应，`clear_feature_fault(resetRegistry=True)` 清零恢复；② `RimCompatBatchRunner` 双端 UI 探索（主机 `146` 步 `17.67s`、客机 `144` 步 `22.48s`）均达成 **`errorsFound=0, syncFaultsFound=0, worldResyncResets=0, Catch87=0, Catch88=0, [RimIris]=0, AlienComp=0`**，`ui_compare_snapshots` `oracleMismatchCount=0`；③ 完成 5 节点双端截图视觉核对后已即刻逐文件清空全部临时截图与 `.verify/arch_rev_qa`，全局 `ModsConfig.xml`（`C5AE7141...`）保持原样，实测日志增量已回填至 [fix-backlog.md](task/fix-backlog.md#arch-rev-qa-live-20261222)。
 
 <a id="r3-deployed-verification-tasks"></a>
 ## Round 4 双端实机回归与批跑验收任务单（已部署 `RimCoop.dll` `2,942,976 B` · SHA-256 `8E4312ACB39E1449118BA4E84B403C28AA3F92315FA2A826C9066D356FB24B9B`）
@@ -23,20 +111,25 @@
 <a id="task5"></a>
 ## [Task 5 · 通用层架构与编码任务](task/task5.md)
 
-**待认领 8 项。** 根据启用的 561 个工坊包扫描和源码复核制定，先处理客机可能重复改变世界的路径，再补输入、表现与服务。每项的源码入口、改动文件、实现步骤和验收场景见编号链接。扫描命中仅供排查，开发完成与双端验收分开记录。
+**T5-01～02 已完成代码与离线验证；T5-03～08 六路并行开发中。**** 根据启用的 561 个工坊包扫描和源码复核制定，先处理客机可能重复改变世界的路径，再补输入、表现与服务。每项的源码入口、改动文件、实现步骤和验收场景见编号链接。扫描命中仅供排查，开发完成与双端验收分开记录。
 
 | 编码任务 | 优先级 | 具体交付 | 依赖 |
 | --- | --- | --- | --- |
-| [ ] [T5-01 · U1](task/task5.md#t5-01) | P0 | 分析 Update 和 OnGUI 副作用，分离显示与玩法写入 | 先做 |
-| [ ] [T5-02 · U2](task/task5.md#t5-02) | P0 | 统一动画、确认、提前关窗和断线的最终结算 | 01b |
-| [ ] [T5-03 · U3](task/task5.md#t5-03) | P0 | 主机生成资源计划，复核库存与修订，提交后按对象对账 | 可先开发计划，再接 02c |
-| [ ] [T5-04 · U4](task/task5.md#t5-04) | P0 | 统一容器成员、装备、乘员和跨地图转移 | 01～03 |
-| [ ] [T5-05 · U5](task/task5.md#t5-05) | P1 | 动态 Def 依赖排序、替换、退役和引用修复 | 01a、03c |
-| [ ] [T5-06 · U6](task/task5.md#t5-06) | P1 | 自绘 HUD、快捷键与静态字段按操作归属分流 | 01、02，结算接 03 |
-| [ ] [T5-07 · U7](task/task5.md#t5-07) | P1 | 同步持续声源的创建、维护、淡出和清理 | 可独立，通道注册与 08a 串行 |
-| [ ] [T5-08 · U8](task/task5.md#t5-08) | P2 | 扩展临时表现作用域，处理异步服务去重及过期响应 | 01、03 |
+| [x] [T5-01 · U1](task/task5.md#t5-01) | P0 | 分析 Update 和 OnGUI 副作用，分离显示与玩法写入 | 先做 |
+| [x] [T5-02 · U2](task/task5.md#t5-02) | P0 | 统一动画、确认、提前关窗和断线的最终结算 | 01b |
+| [x] [T5-03 · U3](task/task5.md#t5-03) | P0 | 主机生成资源计划，复核库存与修订，提交后按对象对账 | 可先开发计划，再接 02c |
+| [x] [T5-04 · U4](task/task5.md#t5-04) | P0 | 统一容器成员、装备、乘员和跨地图转移 | 01～03 |
+| [x] [T5-05 · U5](task/task5.md#t5-05) | P1 | 动态 Def 依赖排序、替换、退役和引用修复 | 01a、03c |
+| [x] [T5-06 · U6](task/task5.md#t5-06) | P1 | 自绘 HUD、快捷键与静态字段按操作归属分流 | 01、02，结算接 03 |
+| [x] [T5-07 · U7](task/task5.md#t5-07) | P1 | 同步持续声源的创建、维护、淡出和清理 | 可独立，通道注册与 08a 串行 |
+| [x] [T5-08 · U8](task/task5.md#t5-08) | P2 | 扩展临时表现作用域，处理异步服务去重及过期响应 | 01、03 |
 
 从 [T5-01a](task/task5.md#t5-01) 开始，认领前在[协同分配板](task/round3-allocation.md)登记文件。首批复验以跨图转移、同一物品竞争及关窗结算为主，详见[十个模组与验收指标](task/task5.md#task5-acceptance)。
+
+<a id="task5-qa"></a>
+## Task 5 独立测试任务（真实双端待验）
+
+**T5-QA-01～09 已写入 [Task 5 验收清单](task/task5.md#task5-live-acceptance)**：组件副作用、窗口终局、跨对象结算、容器跨图、动态 Def、自绘输入、持续声源、临时表现/异步服务及最新候选的合并门禁。开发与测试分开认领；每项记录模组版本、参与端、对象前后 ID/数量、日志和部署哈希。T5-01 代码和离线专项完成不等于实机通过，T5-QA-02 的代码和离线用例已完成，仍未实测。其余项目按实现就绪顺序安排，不以扫描命中代替成片验收。
 
 <a id="universal-three-qa"></a>
 ## 通用层强化 · 联机复验
@@ -361,3 +454,7 @@
   12. **`PLAY-33`（模组如 `SuperSword` 生命维持护盾 Prefix 拦截 `SetDead()` 导致客机 `Corpse.InnerPawn` 残留未死状态并在顶部 `ColonistBar` 渲染无红叉亡灵克隆头像）**：在 `ThingScribeSerializer` 新增 `ForceCorpseInnerPawnDead`，当 `SetDead()` 被模组否决未置 `Dead` 时直接回落写入 `PawnHealthState.Dead`；**4 张成对截图经 `inspect_image` 逐帧核验确认主客机 `ColonistBar` 头像与红叉状态 1:1 严格对齐**。
   13. **`PLAY-34`（战斗模组 `Search and Destroy` / `RunAndGun` 及远端入图副作用在镜像客机触发 `<Pawn> started 10 jobs in one tick` 红错）**：将 `MirrorClientPatches` 既有 `Pawn_JobTracker.StartJob` / `EndCurrentJob` Prefix 升级为 `BlockJobMutationOnMirror_Prefix`（在 `isRunningVisualCompTick || isMirrorLoading || isCurrentGameMirror` 下无条件拦截镜像端一切 `StartJob`/`EndCurrentJob` 调用，包括 `IsApplyingRemote` 期间 `GenSpawn`/`RestUtility` 引发的连环派活副作用，工作态仅经权威 `Scribe` 同步；**0 新增静态补丁，严格维持 `160` 处**，`UniversalChecks 69/69` 全绿，最新部署 SHA-256 `2FF7CAF4300692853F932A1A93332106CDE06E6B2E023DABDFC49D2E2B1B39AA`）；**实机第三章推进至第 25.05 天（`tick=1,502,740`）全程 `hostErr=0, clientErr=0, bugs=0`**。
 - **下一阶段续跑锚点（独立 WMI `gabs` 在线会话 `round7_ch3a_hitech.rws` @ `tick=1,391,058`，第 23.18 天）**：三异族主力 **`麻薯`（`Alien_Miho #42073`）** + **`克诺蒂`（`Milira_Race #59492`）** + **`拉比妮娅`（`Ratkin #60847`）** 全员存活，已完成 `15×9` 无迷雾科研大厅 `@(122,102)`、`PatientBedRest=0` 防轻伤卧床停研、南区 `z < 92` 零区域工具防游荡守卫、剔除敌对帝国逃兵任务与 `Search and Destroy` 零打断射击瞄准优化（`Ultrafast` 实测达 `3,469 TPS`），下一轮直接跑通 `--chapter 32` 全科技树 -> 第四、五章 `(150,130)` 8 组件飞船 + 15 天反应堆预热防御 + 客机发射 `Screen_Credits` 通关。
+
+### 2026-12-23 隔离双端实机全量验收回执（`RimCoop.dll` `4A27256B...`）
+- **修复与部署**：`FIX-01`（`SectorIntegrityReconciler.cs` 消除 `EntityRetryExhausted` 重载风暴）+ `FIX-03`（`ShortDisconnectReplayService.cs` 消除 `AwaitingVerifyReport` 永久死锁），5 道离线门禁全绿（`run_offline.py` `8/8` `1905 passed`、`--contracts` `97/97`、`--interaction-six AManaOdyssey.dll` `20/20`），源码与部署 SHA-256 均为 `4A27256B6F604A0E9226308E91530319B56087E1B4E421BAFF266FF80E4F9ADF`。
+- **销项与报告**：`ARCH-REV-NEW-01` **已销项**（5 类 `KeepComps` 自愈全 ~`2.1s` 收敛，`deltaFallbacks=0`）；`ARCH-REV-NEW-02` **死锁已修复、零重载待续查**（已定位 `seq=2401 ThingRefreshScribe len=949`）；5 节点配对截图经 Python PIL 核对并逐文件删除（残留 `0`）；`RimWorldWin64` 残留 `0`，全局 `ModsConfig.xml` 未变。详单见 `_Work/live-qa-20261223/report.json` 与 `summary.md`；`dual_roundtrip` 与缺包只读实机回归诚实保留待验。

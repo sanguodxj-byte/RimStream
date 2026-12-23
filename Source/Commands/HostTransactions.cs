@@ -3,17 +3,16 @@ using Verse;
 namespace RimCoop.Commands;
 
 /// <summary>Stable host-side identity. Use the same domain across operations touching the same resource.</summary>
-public readonly record struct TransactionResource(string Domain, int Id, bool Shared = false)
+internal readonly record struct TransactionResource(string Domain, int Id, bool Shared = false)
 {
-    public static TransactionResource Entity(int thingId, bool shared = false) => new("thing", thingId, shared);
+    internal static TransactionResource Entity(int thingId, bool shared = false) => new("thing", thingId, shared);
     internal bool Valid => !string.IsNullOrWhiteSpace(Domain) && Domain.Length <= 128 &&
         (Domain == "thing" ? Id > 0 : Id >= 0);
 }
 
-/// <summary>Register on both ends at startup. Delegates execute only on the host game thread.</summary>
-public static class HostTransactions
+internal static class HostTransactions
 {
-    public static void Register(string action, Func<int, Map, InteractionOrder, TransactionResource[]> resources,
+    internal static void Register(string action, Func<int, Map, InteractionOrder, TransactionResource[]> resources,
         Func<int, Map, InteractionOrder, bool> validate, Func<int, Map, InteractionOrder, bool> commit,
         Action<int, Map, InteractionOrder>? refresh = null,
         Func<int, Map, InteractionOrder, bool>? settled = null, int maxGameTicks = 0)
@@ -23,19 +22,23 @@ public static class HostTransactions
         ArgumentNullException.ThrowIfNull(commit);
         if ((settled == null && maxGameTicks != 0) || (settled != null && maxGameTicks is < 1 or > 60000))
             throw new ArgumentOutOfRangeException(nameof(maxGameTicks));
-        HostInteractionBus.Register(action, (peer, map, order) =>
-        {
-            if (!validate(peer, map, order)) return HostInteractionBus.Outcome.Denied;
-            int? deadline = settled == null ? null : checked(Find.TickManager.TicksGame + maxGameTicks);
-            if (!commit(peer, map, order)) return HostInteractionBus.Outcome.Denied;
-            return new(true, settled == null ? null : () => settled(peer, map, order),
-                refresh == null ? null : () => refresh(peer, map, order),
-                ReleaseTick: deadline, Invalidated: () => map.Disposed);
-        }, resources: resources, provider: commit.Method.DeclaringType);
+        HostInteractionBus.RegisterPlanned(action, (peer, map, order) => HostMutationPlan.Legacy(
+            () => resources(peer, map, order),
+            () => validate(peer, map, order),
+            () => commit(peer, map, order),
+            refresh == null ? null : () => new HostMutationChangeSet { CustomRefresh = () => refresh(peer, map, order) },
+            settled == null ? null : () => settled(peer, map, order),
+            maxGameTicks,
+            () => map.Disposed), provider: commit.Method.DeclaringType, deduplicate: false);
     }
 
-    /// <summary>True means queued. Only the authenticated host's completion runs onSuccess.</summary>
-    public static bool Submit(InteractionOrder order, Action? onSuccess = null) =>
+    internal static void Register(string action, Func<int, Map, InteractionOrder, HostMutationPlan> prepare, bool largeKey = false)
+    {
+        ArgumentNullException.ThrowIfNull(prepare);
+        HostInteractionBus.RegisterPlanned(action, prepare, provider: prepare.Method.DeclaringType, deduplicate: true, draft: largeKey);
+    }
+
+    internal static bool Submit(InteractionOrder order, Action? onSuccess = null) =>
         HostInteractionBus.Submit(order, onSuccess);
 }
 

@@ -17,6 +17,28 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
     private readonly ConstructorInfo speechCtor;
     private readonly MethodInfo context, pick, check, stop, redirect;
 
+    private const BindingFlags AllStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+    private static MethodInfo Static(Type type, string name, params Type[] args) =>
+        type.GetMethod(name, AllStatic, null, args, null) ?? throw new MissingMethodException(type.FullName, name);
+
+    private static ThingComp? UniqueComp(ThingWithComps owner, Type type)
+    {
+        ThingComp? result = null;
+        if (owner.AllComps == null) return null;
+        foreach (var candidate in owner.AllComps)
+        {
+            if (!type.IsInstanceOfType(candidate)) continue;
+            if (result != null) return null;
+            result = candidate;
+        }
+        return result;
+    }
+
+    private static Pawn? ControlledPawn(int peer, Map map, int id) =>
+        id > 0 && EntityLookup.FindThingOnMap(map, id) is Pawn { Spawned: true, Dead: false } p &&
+        p.Map == map && p.Faction == Faction.OfPlayerSilentFail && p.Faction != null &&
+        MirrorInteractionGuard.CanPeerMutateEntityOnHost(peer, p) ? p : null;
+
     internal ManaPresentationAdapter(Type type) : base(7, type, "speeches")
     {
         Type Lookup(string name) => type.Assembly.GetType("ManaOdyssey." + name, true)!;
@@ -46,13 +68,18 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
         redirect = Method(run, "Steer", [typeof(LocalTargetInfo)]);
         var ctx = Lookup("SpellContext");
         var aim = Lookup("ManaAim");
-        context = ManaInteractionBridge.Static(Lookup("ManaCastUtility"), "ContextFor", typeof(Pawn), spell);
-        check = ManaInteractionBridge.Static(aim, "CanAim", ctx, typeof(LocalTargetInfo));
-        pick = ManaInteractionBridge.Static(aim, "Pick", ctx, typeof(Action<LocalTargetInfo>), typeof(bool));
+        context = Static(Lookup("ManaCastUtility"), "ContextFor", typeof(Pawn), spell);
+        check = Static(aim, "CanAim", ctx, typeof(LocalTargetInfo));
+        pick = Static(aim, "Pick", ctx, typeof(Action<LocalTargetInfo>), typeof(bool));
     }
 
     internal void BindControls()
     {
+        if (!ModCompatRelayBridge.IsOptionalAdapterEnabled(ModCompatRelayBridge.AManaOdysseyAdapterId))
+        {
+            Log.Message("[RimCoop.ModCompat] ManaPresentationAdapter controls skipped because optional adapter 'AManaOdyssey' is disabled.");
+            return;
+        }
         static TransactionResource[] Resources(int peer, Map map, InteractionOrder order) =>
             [TransactionResource.Entity(order.OwnerId)];
         HostInteractionBus.Register("runtime.stop", Execute, resources: Resources, provider: castComp);
@@ -61,7 +88,7 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
 
     private object? Active(Pawn pawn)
     {
-        var comp = ManaInteractionBridge.UniqueComp(pawn, castComp);
+        var comp = UniqueComp(pawn, castComp);
         var value = comp == null ? null : current.GetValue(comp);
         return value != null && holding.GetValue(value) is true && cancelled.GetValue(value) is false &&
             ReferenceEquals(caster.GetValue(value), pawn) ? value : null;
@@ -71,7 +98,7 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
 
     private HostInteractionBus.Outcome Execute(int peer, Map map, InteractionOrder order)
     {
-        var pawn = ManaInteractionBridge.ControlledPawn(peer, map, order.OwnerId);
+        var pawn = ControlledPawn(peer, map, order.OwnerId);
         if (pawn == null || pawn.Downed || pawn.CurJob?.loadID != order.Expected ||
             MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(peer, castComp) != Mirror.DefDegradationReason.None ||
             Active(pawn) is not { } active || (int)start.GetValue(active)! != order.SourceId ||

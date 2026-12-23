@@ -55,6 +55,10 @@ public static class NativeUniversalExecutors
         return fallbackCell.ToVector3Shifted();
     }
 
+    internal static string LastHostFloatMenuDiagnostic { get; private set; } = string.Empty;
+
+    internal static void ResetFloatMenuDiagnosticForTest() => LastHostFloatMenuDiagnostic = string.Empty;
+
     internal static FloatMenuOption? ResolveFloatMenuOptionWithFallback(
         Map map,
         List<Pawn> pawns,
@@ -67,6 +71,9 @@ public static class NativeUniversalExecutors
         long languageKey,
         int optionIndex)
     {
+        var diagTarget = targetThingId >= 0 ? FindThingOnMap(map, targetThingId) : null;
+        LastHostFloatMenuDiagnostic = UniversalIntentPatches.DescribeFloatMenuDiagnosticContext(pawns, diagTarget);
+
         var primaryPos = ResolveFloatMenuProbePosition(map, cell, targetThingId, clickX, clickZ);
         var options = FloatMenuMakerMap.GetOptions(pawns, primaryPos, out _);
         var matched = options is { Count: > 0 }

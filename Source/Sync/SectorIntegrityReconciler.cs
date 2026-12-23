@@ -28,8 +28,83 @@ public enum StateIntegrityWireKind : byte
 {
     ProbeRequest = 1,
     DigestReport = 2,
-    RepairBatch = 3
+    RepairBatch = 3,
+    DigestReportChunk = 4,
+    SubstateDigestReport = 5,
+    CompFieldForensicsRequest = 6,
+    CompFieldForensicsReport = 7
 }
+
+public enum FieldDriftCause : byte
+{
+    PendingConfirmation = 0,
+    MissingComponent = 1,
+    AmbiguousDuplicateIdentity = 2,
+    OmittedDefault = 3,
+    UnreadyReference = 4,
+    PostLoadOverwrite = 5
+}
+
+public sealed record CompFieldForensicsRequest(
+    long HostEpoch,
+    long WorldRevision,
+    int MapId,
+    int ThingId,
+    long RequiredStateSeq,
+    bool NonCoreOnly);
+
+public readonly record struct CompFieldSnapshotEntry(
+    string CompKey,
+    string CompTypeName,
+    bool IsDuplicateIdentity,
+    string FieldName,
+    string NormalizedValue,
+    bool IsDefaultOrNull,
+    bool IsUnreadyRef);
+
+public sealed record CompFieldForensicsReport(
+    long HostEpoch,
+    long WorldRevision,
+    int MapId,
+    int ThingId,
+    long AppliedStateSeq,
+    IReadOnlyList<CompFieldSnapshotEntry> Entries,
+    bool Truncated);
+
+public sealed record FieldDiffForensicsResult(
+    FieldDriftCause Cause,
+    string CompKey,
+    string FieldPath,
+    string HostValue,
+    string ClientValue,
+    bool IsComparable,
+    string Note = "");
+
+public enum DigestReportEvaluationStatus : byte
+{
+    ValidMatch = 0,
+    ValidWithDiffs = 1,
+    InvalidReport = 2,
+    IncomparableContext = 3
+}
+
+public sealed record DigestReportEvaluationResult(
+    DigestReportEvaluationStatus Status,
+    List<EntityIntegrityDiff> Diffs,
+    string Reason = "");
+
+public sealed record SectorDigestReportChunk(
+    long HostEpoch,
+    long WorldRevision,
+    int MapId,
+    int SectorIndex,
+    long AppliedStateSeq,
+    bool IsReverify,
+    long ReportRoundId,
+    int PageIndex,
+    int PageCount,
+    IReadOnlyList<EntityIntegrityDigest> Entities,
+    IReadOnlySet<int>? SuppressedLocalThingIds = null);
 
 public readonly record struct EntityIntegrityDigest(
     int ThingId,
@@ -58,11 +133,32 @@ public sealed record SectorDigestReport(
     IReadOnlyList<EntityIntegrityDigest> Entities,
     IReadOnlySet<int>? SuppressedLocalThingIds = null);
 
+public sealed record MapSubstateIntegrityReport(
+    long HostEpoch,
+    long WorldRevision,
+    int MapId,
+    int SectorIndex,
+    long AppliedStateSeq,
+    bool HasTerrain,
+    ulong TerrainHash,
+    uint[]? TerrainMicroTiles,
+    bool HasRoof,
+    ulong RoofHash,
+    uint[]? RoofMicroTiles,
+    bool HasZones,
+    ulong ZonesHash,
+    bool HasAreas,
+    ulong AreasHash,
+    bool HasGameConditions,
+    ulong GameConditionsHash);
+
 public readonly record struct EntityIntegrityDiff(
     int ThingId,
     string HostDefName,
     IntegrityMismatchFlags Flags,
-    Thing? HostThing);
+    Thing? HostThing,
+    ulong HostCompValueHash = 0,
+    ulong ClientCompValueHash = 0);
 
 /// <summary>
 /// T2-01: Sector-partitioned proactive Host/Client state integrity reconciler.
@@ -70,17 +166,35 @@ public readonly record struct EntityIntegrityDiff(
 /// Building/ThingWithComps stable component values (keyed via ComponentIdentity), and cross-references,
 /// while strictly excluding pure animations, camera, local UI fields, inspect-suppressed edits, and in-flight unapplied sequences.
 /// </summary>
+internal readonly record struct CompScribeFieldBinding(
+    string? XmlLabel,
+    bool HasProvableLabel,
+    bool HasProvableDefault,
+    object? DefaultValue,
+    bool IsAmbiguous)
+{
+    internal static CompScribeFieldBinding Ambiguous => new(null, false, false, null, true);
+}
+
 public sealed class SectorIntegrityReconciler
 {
     public const int GridDim = 4;
     public const int SectorCount = GridDim * GridDim; // 16 spatial sectors (0..15); -1 means full map
     public const int AllSectorsIndex = -1;
+    public const int MaxEntitiesPerDigestPage = 4_096;
+    public const int MaxDigestPageWireBytes = 256 * 1024;
+    public const int MaxDigestChunkReassemblyBytes = 32 * 1024 * 1024;
+    public const int MaxDigestChunkPages = 256;
+    public const long DigestChunkTimeoutMs = 10_000;
     public const long DefaultSectorProbeIntervalMs = 250;
     public const long MaxDeferredProbeWaitMs = 1_500;
     private const ulong FnvOffset = 14695981039346656037UL;
     private const ulong FnvPrime = 1099511628211UL;
 
     private static readonly Dictionary<Type, FieldInfo[]> CompDigestFieldsCache = new();
+    private static readonly Dictionary<Type, bool> CompDigestUsedFallbackCache = new();
+    private static readonly Dictionary<Type, (FieldInfo[] Fields, bool IsProvablyCovered)> CompDirtyScanFieldsCache = new();
+    private static readonly Dictionary<Type, Dictionary<(Module Module, int MetadataToken), CompScribeFieldBinding>?> CompScribeBindingsCache = new();
     private static readonly object FieldCacheGate = new();
     private static readonly OpCode[] SingleByteOpCodes = new OpCode[256];
     private static readonly OpCode[] MultiByteOpCodes = new OpCode[256];
@@ -106,12 +220,1308 @@ public sealed class SectorIntegrityReconciler
     public static long TickAccumulatorFieldsExcluded => Interlocked.Read(ref _tickAccumulatorFieldsExcluded);
     internal static FieldInfo[] GetPersistedDigestFields(Type compType) => GetDigestFields(compType);
 
+    internal static Dictionary<(Module Module, int MetadataToken), CompScribeFieldBinding>? GetCachedCompScribeFieldBindings(Type compType)
+    {
+        lock (FieldCacheGate)
+        {
+            if (CompScribeBindingsCache.TryGetValue(compType, out var cached))
+                return cached;
+            var computed = TryCollectCompScribeFieldBindings(compType, out var bindings) ? bindings : null;
+            CompScribeBindingsCache[compType] = computed;
+            return computed;
+        }
+    }
+
+    internal static FieldInfo[] GetDirtyScanDigestFields(Type compType, out bool isProvablyCovered)
+    {
+        lock (FieldCacheGate)
+        {
+            if (CompDirtyScanFieldsCache.TryGetValue(compType, out var cached))
+            {
+                isProvablyCovered = cached.IsProvablyCovered;
+                return cached.Fields;
+            }
+
+            if (!OverridesPostExposeData(compType))
+            {
+                var empty = Array.Empty<FieldInfo>();
+                CompDirtyScanFieldsCache[compType] = (empty, true);
+                isProvablyCovered = true;
+                return empty;
+            }
+
+            bool hasExactScribeSet = TryCollectPostExposeDataFields(compType, out var scribeFieldTokens);
+            if (!hasExactScribeSet)
+            {
+                var empty = Array.Empty<FieldInfo>();
+                CompDirtyScanFieldsCache[compType] = (empty, false);
+                isProvablyCovered = false;
+                return empty;
+            }
+
+            var list = new List<FieldInfo>();
+            bool allTypesCovered = true;
+            for (Type? cur = compType; cur != null && cur != typeof(ThingComp) && cur != typeof(object); cur = cur.BaseType)
+            {
+                var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    var f = fields[i];
+                    if (f.IsStatic || f.Name is "parent" or "props")
+                        continue;
+                    if (f.IsInitOnly && (f.FieldType.IsValueType || f.FieldType == typeof(string)))
+                        continue;
+                    if (!scribeFieldTokens.Contains((f.Module, f.MetadataToken)))
+                        continue;
+                    if (!IsProvablyFastDigestableType(f.FieldType))
+                    {
+                        allTypesCovered = false;
+                        break;
+                    }
+                    list.Add(f);
+                }
+                if (!allTypesCovered)
+                    break;
+            }
+
+            if (!allTypesCovered)
+            {
+                var empty = Array.Empty<FieldInfo>();
+                CompDirtyScanFieldsCache[compType] = (empty, false);
+                isProvablyCovered = false;
+                return empty;
+            }
+
+            list.Sort(static (a, b) => string.CompareOrdinal(a.Name, b.Name));
+            var arr = list.ToArray();
+            CompDirtyScanFieldsCache[compType] = (arr, true);
+            isProvablyCovered = true;
+            return arr;
+        }
+    }
+
+    private static bool IsProvablyFastDigestableType(Type fieldType)
+    {
+        Type t = Nullable.GetUnderlyingType(fieldType) ?? fieldType;
+        if (t == typeof(bool) || t == typeof(byte) || t == typeof(sbyte) ||
+            t == typeof(short) || t == typeof(ushort) || t == typeof(int) ||
+            t == typeof(uint) || t == typeof(long) || t == typeof(ulong) ||
+            t == typeof(float) || t == typeof(double) || t == typeof(string) ||
+            t.IsEnum || typeof(Def).IsAssignableFrom(t) ||
+            t == typeof(IntVec3) || t == typeof(IntRange) || t == typeof(FloatRange) ||
+            t == typeof(UnityEngine.Color) ||
+            typeof(Thing).IsAssignableFrom(t))
+        {
+            return true;
+        }
+        if (typeof(ILoadReferenceable).IsAssignableFrom(t) &&
+            !typeof(IExposable).IsAssignableFrom(t))
+        {
+            return true;
+        }
+        if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>))
+        {
+            Type elem = t.GetGenericArguments()[0];
+            return elem == typeof(int) || elem == typeof(float) || elem == typeof(bool) ||
+                   elem == typeof(string) || elem.IsEnum ||
+                   typeof(Def).IsAssignableFrom(elem) ||
+                   typeof(Thing).IsAssignableFrom(elem);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// T6-05b..d: Computes an exact, zero-false-negative fast field digest for a mod ThingWithComps
+    /// when every ThingComp on the entity has a provably covered PostExposeData field set and the Thing
+    /// class itself is a standard core class. Returns false whenever any comp or field is opaque/dynamic
+    /// so ScanModThingsForDirtyState falls back safely to budgeted XML serialization.
+    /// </summary>
+    internal static bool TryComputeFastDirtyScanDigest(Thing? thing, out ulong digest)
+    {
+        digest = FnvOffset;
+        if (thing is not ThingWithComps twc || thing is Pawn)
+            return false;
+        if (ThingScribeSerializer.IsNonCoreModType(twc.GetType()))
+            return false;
+        if (twc is IThingHolder)
+            return false;
+
+        Mix(ref digest, (ulong)twc.stackCount);
+        Mix(ref digest, (ulong)twc.HitPoints);
+        Mix(ref digest, (ulong)(uint)twc.Position.x);
+        Mix(ref digest, (ulong)(uint)twc.Position.y);
+        Mix(ref digest, (ulong)(uint)twc.Position.z);
+        Mix(ref digest, twc.Rotation.AsByte);
+
+        var comps = twc.AllComps;
+        if (comps == null || comps.Count == 0)
+            return true;
+
+        for (int c = 0; c < comps.Count; c++)
+        {
+            var comp = comps[c];
+            if (comp == null) continue;
+            Type ct = comp.GetType();
+            var fields = GetDirtyScanDigestFields(ct, out bool covered);
+            if (!covered)
+                return false;
+            MixString(ref digest, ct.FullName ?? ct.Name);
+            for (int f = 0; f < fields.Length; f++)
+            {
+                var fi = fields[f];
+                object? val;
+                try { val = fi.GetValue(comp); }
+                catch { return false; }
+                if (!TryMixExactFieldValueForDirtyScan(fi.Name, val, ref digest))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryMixExactFieldValueForDirtyScan(string fieldName, object? val, ref ulong hash)
+    {
+        MixString(ref hash, fieldName);
+        if (val == null)
+        {
+            Mix(ref hash, 0xDEADBEEFCAFE0000UL);
+            return true;
+        }
+        switch (val)
+        {
+            case bool b:
+                Mix(ref hash, b ? 2UL : 1UL);
+                return true;
+            case byte u8:
+                Mix(ref hash, u8);
+                return true;
+            case sbyte i8:
+                Mix(ref hash, (ulong)i8);
+                return true;
+            case short i16:
+                Mix(ref hash, (ulong)i16);
+                return true;
+            case ushort u16:
+                Mix(ref hash, u16);
+                return true;
+            case int i32:
+                Mix(ref hash, (ulong)i32);
+                return true;
+            case uint u32:
+                Mix(ref hash, u32);
+                return true;
+            case long i64:
+                Mix(ref hash, (ulong)i64);
+                return true;
+            case ulong u64:
+                Mix(ref hash, u64);
+                return true;
+            case float f32:
+                Mix(ref hash, (uint)BitConverter.SingleToInt32Bits(f32));
+                return true;
+            case double f64:
+                Mix(ref hash, (ulong)BitConverter.DoubleToInt64Bits(f64));
+                return true;
+            case string s:
+                MixString(ref hash, s);
+                return true;
+            case Def def:
+                MixString(ref hash, def.defName);
+                return true;
+            case Enum ev:
+                Mix(ref hash, (ulong)Convert.ToInt64(ev));
+                return true;
+            case IntVec3 cell:
+                Mix(ref hash, (ulong)(uint)cell.x);
+                Mix(ref hash, (ulong)(uint)cell.y);
+                Mix(ref hash, (ulong)(uint)cell.z);
+                return true;
+            case IntRange ir:
+                Mix(ref hash, (ulong)ir.min);
+                Mix(ref hash, (ulong)ir.max);
+                return true;
+            case FloatRange fr:
+                Mix(ref hash, (uint)BitConverter.SingleToInt32Bits(fr.min));
+                Mix(ref hash, (uint)BitConverter.SingleToInt32Bits(fr.max));
+                return true;
+            case UnityEngine.Color col:
+                Mix(ref hash, (uint)BitConverter.SingleToInt32Bits(col.r));
+                Mix(ref hash, (uint)BitConverter.SingleToInt32Bits(col.g));
+                Mix(ref hash, (uint)BitConverter.SingleToInt32Bits(col.b));
+                Mix(ref hash, (uint)BitConverter.SingleToInt32Bits(col.a));
+                return true;
+            case Thing th:
+                Mix(ref hash, (ulong)(th.Destroyed ? -2 : th.thingIDNumber));
+                return true;
+            case ILoadReferenceable lr:
+                string uid;
+                try { uid = lr.GetUniqueLoadID() ?? string.Empty; }
+                catch { return false; }
+                MixString(ref hash, uid);
+                return true;
+            case IList list:
+                if (list.Count > 64)
+                    return false;
+                Mix(ref hash, (ulong)list.Count);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (!TryMixExactFieldValueForDirtyScan("#", list[i], ref hash))
+                        return false;
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private readonly record struct ScribeIlInstruction(OpCode OpCode, int IntOperand, long LongOperand);
+    private readonly record struct ScribeEvalSlot(bool IsKnown, object? Value, bool IsFieldRef, FieldInfo? Field, int LocalAddrIndex = -1);
+
+    private static bool TryCollectCompScribeFieldBindings(
+        Type rootCompType,
+        out Dictionary<(Module Module, int MetadataToken), CompScribeFieldBinding> bindings)
+    {
+        bindings = new Dictionary<(Module, int), CompScribeFieldBinding>();
+        var visited = new HashSet<MethodBase>();
+        bool foundAny = false;
+        for (Type? cur = rootCompType; cur != null && cur != typeof(ThingComp) && cur != typeof(object); cur = cur.BaseType)
+        {
+            var method = cur.GetMethod(
+                "PostExposeData",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+            if (method == null) continue;
+            foundAny = true;
+            if (!CollectScribeBindingsFromMethodIl(rootCompType, method, visited, bindings, depth: 0))
+                return false;
+        }
+        return foundAny;
+    }
+
+    private static bool CollectScribeBindingsFromMethodIl(
+        Type rootCompType,
+        MethodBase method,
+        HashSet<MethodBase> visited,
+        Dictionary<(Module Module, int MetadataToken), CompScribeFieldBinding> bindings,
+        int depth)
+    {
+        if (depth > 4) return false;
+        if (!visited.Add(method)) return true;
+        byte[]? il;
+        try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+        catch { return false; }
+        if (il == null || il.Length == 0) return true;
+        if (!TryDecodeIlWithOperands(il, out var ops)) return false;
+
+        var stack = new List<ScribeEvalSlot>(16);
+        Dictionary<int, object?>? knownLocals = null;
+        for (int i = 0; i < ops.Count; i++)
+        {
+            var ins = ops[i];
+            var op = ins.OpCode;
+            if (op == OpCodes.Nop)
+                continue;
+
+            if (op == OpCodes.Ldflda && TryResolveIlMember(method, ins.IntOperand, out var refMember) &&
+                refMember is FieldInfo { IsStatic: false, DeclaringType: { } fDecl } rf &&
+                fDecl != typeof(ThingComp) && fDecl.IsAssignableFrom(rootCompType))
+            {
+                if (stack.Count > 0) stack.RemoveAt(stack.Count - 1);
+                stack.Add(new ScribeEvalSlot(false, null, true, rf));
+                continue;
+            }
+            if (op == OpCodes.Ldstr)
+            {
+                string? s = null;
+                try { s = method.Module.ResolveString(ins.IntOperand); } catch { }
+                stack.Add(new ScribeEvalSlot(s != null, s, false, null));
+                continue;
+            }
+            if (op == OpCodes.Ldnull)
+            {
+                stack.Add(new ScribeEvalSlot(true, null, false, null));
+                continue;
+            }
+            if (op == OpCodes.Ldsfld && TryResolveIlMember(method, ins.IntOperand, out var sfMember) &&
+                sfMember is FieldInfo { IsStatic: true } sf)
+            {
+                if (sf.DeclaringType == typeof(string) && sf.Name == nameof(string.Empty))
+                    stack.Add(new ScribeEvalSlot(true, string.Empty, false, null));
+                else if (sf.IsLiteral || (sf.IsInitOnly && (sf.FieldType == typeof(IntRange) || sf.FieldType == typeof(FloatRange))))
+                {
+                    try { stack.Add(new ScribeEvalSlot(true, sf.GetValue(null), false, null)); }
+                    catch { stack.Add(new ScribeEvalSlot(false, null, false, null)); }
+                }
+                else
+                    stack.Add(new ScribeEvalSlot(false, null, false, null));
+                continue;
+            }
+            if (TryReadIlConstantInt(ins, out int cInt))
+            {
+                stack.Add(new ScribeEvalSlot(true, cInt, false, null));
+                continue;
+            }
+            if (op == OpCodes.Ldc_I8)
+            {
+                stack.Add(new ScribeEvalSlot(true, ins.LongOperand, false, null));
+                continue;
+            }
+            if (op == OpCodes.Ldc_R4)
+            {
+                stack.Add(new ScribeEvalSlot(true, BitConverter.Int32BitsToSingle(ins.IntOperand), false, null));
+                continue;
+            }
+            if (op == OpCodes.Ldc_R8)
+            {
+                stack.Add(new ScribeEvalSlot(true, BitConverter.Int64BitsToDouble(ins.LongOperand), false, null));
+                continue;
+            }
+            if (op == OpCodes.Ldloca_S || op == OpCodes.Ldloca)
+            {
+                int locIdx = ins.IntOperand & 0xFFFF;
+                stack.Add(new ScribeEvalSlot(false, null, false, null, LocalAddrIndex: locIdx));
+                continue;
+            }
+            if (op == OpCodes.Initobj)
+            {
+                if (stack.Count > 0)
+                {
+                    var addr = stack[stack.Count - 1];
+                    stack.RemoveAt(stack.Count - 1);
+                    if (addr.LocalAddrIndex >= 0 && TryResolveIlType(method, ins.IntOperand, out var initType) && initType != null && initType.IsValueType)
+                    {
+                        try
+                        {
+                            (knownLocals ??= new())[addr.LocalAddrIndex] = Activator.CreateInstance(initType);
+                        }
+                        catch { knownLocals?.Remove(addr.LocalAddrIndex); }
+                    }
+                }
+                continue;
+            }
+            if (TryGetLdlocIndex(ins, out int ldLocIdx))
+            {
+                if (knownLocals != null && knownLocals.TryGetValue(ldLocIdx, out var locVal))
+                    stack.Add(new ScribeEvalSlot(true, locVal, false, null));
+                else
+                    stack.Add(new ScribeEvalSlot(false, null, false, null));
+                continue;
+            }
+            if (TryGetStlocIndex(ins, out int stLocIdx))
+            {
+                if (stack.Count > 0)
+                {
+                    var top = stack[stack.Count - 1];
+                    stack.RemoveAt(stack.Count - 1);
+                    if (top.IsKnown)
+                        (knownLocals ??= new())[stLocIdx] = top.Value;
+                    else
+                        knownLocals?.Remove(stLocIdx);
+                }
+                continue;
+            }
+            if (op == OpCodes.Newobj)
+            {
+                if (TryResolveIlMember(method, ins.IntOperand, out var ctorMember) && ctorMember is ConstructorInfo ctor)
+                {
+                    int pLen = ctor.GetParameters().Length;
+                    if (ctor.DeclaringType == typeof(IntRange) && pLen == 2 && stack.Count >= 2 &&
+                        stack[stack.Count - 2] is { IsKnown: true, Value: int irMin } &&
+                        stack[stack.Count - 1] is { IsKnown: true, Value: int irMax })
+                    {
+                        stack.RemoveRange(stack.Count - 2, 2);
+                        stack.Add(new ScribeEvalSlot(true, new IntRange(irMin, irMax), false, null));
+                        continue;
+                    }
+                    if (ctor.DeclaringType == typeof(FloatRange) && pLen == 2 && stack.Count >= 2 &&
+                        stack[stack.Count - 2] is { IsKnown: true, Value: float frMin } &&
+                        stack[stack.Count - 1] is { IsKnown: true, Value: float frMax })
+                    {
+                        stack.RemoveRange(stack.Count - 2, 2);
+                        stack.Add(new ScribeEvalSlot(true, new FloatRange(frMin, frMax), false, null));
+                        continue;
+                    }
+                }
+                stack.Clear();
+                continue;
+            }
+            if (op == OpCodes.Call || op == OpCodes.Callvirt)
+            {
+                if (!TryResolveIlMember(method, ins.IntOperand, out var callMember))
+                    return false;
+                if (callMember is not MethodBase callee || callee.DeclaringType is not { } cDecl)
+                {
+                    stack.Clear();
+                    continue;
+                }
+                if (cDecl.Name is "Scribe_Values" or "Scribe_Defs" or "Scribe_References" && callee.Name == "Look")
+                {
+                    int take = callee.GetParameters().Length;
+                    int start = stack.Count - take;
+                    if (start >= 0 && take >= 2)
+                    {
+                        var targetSlot = stack[start];
+                        var labelSlot = stack[start + 1];
+                        if (targetSlot.IsFieldRef && targetSlot.Field != null)
+                        {
+                            var key = (targetSlot.Field.Module, targetSlot.Field.MetadataToken);
+                            bool hasLabel = labelSlot.IsKnown && labelSlot.Value is string { Length: > 0 };
+                            string? label = hasLabel ? (string)labelSlot.Value! : null;
+                            bool hasDefault = false;
+                            object? defaultVal = null;
+                            if (cDecl.Name == "Scribe_Values" && take >= 3)
+                            {
+                                var defSlot = stack[start + 2];
+                                if (defSlot.IsKnown && TryConvertScribeDefaultValue(targetSlot.Field.FieldType, defSlot.Value, out defaultVal))
+                                    hasDefault = true;
+                            }
+                            else if (cDecl.Name is "Scribe_Defs" or "Scribe_References")
+                            {
+                                hasDefault = true;
+                                defaultVal = null;
+                            }
+                            MergeCompScribeBinding(bindings, key, new CompScribeFieldBinding(label, hasLabel, hasDefault, defaultVal, false));
+                        }
+                    }
+                    stack.Clear();
+                    continue;
+                }
+                if (cDecl != typeof(ThingComp) && cDecl != typeof(object) &&
+                    (cDecl.IsAssignableFrom(rootCompType) || (cDecl.DeclaringType != null && cDecl.DeclaringType.IsAssignableFrom(rootCompType))))
+                {
+                    if (!CollectScribeBindingsFromMethodIl(rootCompType, callee, visited, bindings, depth + 1))
+                        return false;
+                }
+                stack.Clear();
+                continue;
+            }
+            if (op.FlowControl is FlowControl.Branch or FlowControl.Cond_Branch or FlowControl.Return or FlowControl.Throw)
+            {
+                stack.Clear();
+                knownLocals?.Clear();
+                continue;
+            }
+            if (op == OpCodes.Ldfld)
+            {
+                if (stack.Count > 0) stack.RemoveAt(stack.Count - 1);
+                stack.Add(new ScribeEvalSlot(false, null, false, null));
+                continue;
+            }
+            if (op == OpCodes.Ldarg_0 || op == OpCodes.Ldarg_1 || op == OpCodes.Ldarg_2 || op == OpCodes.Ldarg_3 ||
+                op == OpCodes.Ldarg_S || op == OpCodes.Ldarg)
+            {
+                stack.Add(new ScribeEvalSlot(false, null, false, null));
+                continue;
+            }
+            if (op == OpCodes.Pop && stack.Count > 0)
+            {
+                stack.RemoveAt(stack.Count - 1);
+                continue;
+            }
+            if (op == OpCodes.Conv_I1 || op == OpCodes.Conv_I2 || op == OpCodes.Conv_I4 ||
+                op == OpCodes.Conv_I8 || op == OpCodes.Conv_R4 || op == OpCodes.Conv_R8 ||
+                op == OpCodes.Conv_U1 || op == OpCodes.Conv_U2 || op == OpCodes.Conv_U4 ||
+                op == OpCodes.Conv_U8 || op == OpCodes.Box)
+            {
+                continue;
+            }
+            stack.Clear();
+        }
+        return true;
+    }
+
+    private static void MergeCompScribeBinding(
+        Dictionary<(Module Module, int MetadataToken), CompScribeFieldBinding> map,
+        (Module Module, int MetadataToken) key,
+        CompScribeFieldBinding incoming)
+    {
+        if (!map.TryGetValue(key, out var existing))
+        {
+            map[key] = incoming;
+            return;
+        }
+        if (existing.IsAmbiguous) return;
+        bool sameLabel = existing.HasProvableLabel && incoming.HasProvableLabel &&
+                         string.Equals(existing.XmlLabel, incoming.XmlLabel, StringComparison.Ordinal);
+        bool sameDefault = existing.HasProvableDefault && incoming.HasProvableDefault &&
+                           Equals(existing.DefaultValue, incoming.DefaultValue);
+        map[key] = (sameLabel && sameDefault) ? existing : CompScribeFieldBinding.Ambiguous;
+    }
+
+    private static bool TryConvertScribeDefaultValue(Type fieldType, object? raw, out object? converted)
+    {
+        converted = null;
+        if (raw == null)
+        {
+            if (!fieldType.IsValueType || Nullable.GetUnderlyingType(fieldType) != null)
+                return true;
+            return false;
+        }
+        if (fieldType.IsInstanceOfType(raw))
+        {
+            converted = raw;
+            return true;
+        }
+        try
+        {
+            if (fieldType == typeof(bool) && raw is int bi) { converted = bi != 0; return true; }
+            if (fieldType == typeof(int) && raw is int ii) { converted = ii; return true; }
+            if (fieldType == typeof(uint)) { converted = Convert.ToUInt32(raw); return true; }
+            if (fieldType == typeof(long)) { converted = Convert.ToInt64(raw); return true; }
+            if (fieldType == typeof(ulong)) { converted = Convert.ToUInt64(raw); return true; }
+            if (fieldType == typeof(short)) { converted = Convert.ToInt16(raw); return true; }
+            if (fieldType == typeof(ushort)) { converted = Convert.ToUInt16(raw); return true; }
+            if (fieldType == typeof(byte)) { converted = Convert.ToByte(raw); return true; }
+            if (fieldType == typeof(sbyte)) { converted = Convert.ToSByte(raw); return true; }
+            if (fieldType == typeof(float)) { converted = Convert.ToSingle(raw); return true; }
+            if (fieldType == typeof(double)) { converted = Convert.ToDouble(raw); return true; }
+            if (fieldType == typeof(string) && raw is string s) { converted = s; return true; }
+            if (fieldType.IsEnum && raw is int ei) { converted = Enum.ToObject(fieldType, ei); return true; }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool TryReadIlConstantInt(ScribeIlInstruction ins, out int value)
+    {
+        var op = ins.OpCode;
+        if (op == OpCodes.Ldc_I4_M1) { value = -1; return true; }
+        if (op == OpCodes.Ldc_I4_0) { value = 0; return true; }
+        if (op == OpCodes.Ldc_I4_1) { value = 1; return true; }
+        if (op == OpCodes.Ldc_I4_2) { value = 2; return true; }
+        if (op == OpCodes.Ldc_I4_3) { value = 3; return true; }
+        if (op == OpCodes.Ldc_I4_4) { value = 4; return true; }
+        if (op == OpCodes.Ldc_I4_5) { value = 5; return true; }
+        if (op == OpCodes.Ldc_I4_6) { value = 6; return true; }
+        if (op == OpCodes.Ldc_I4_7) { value = 7; return true; }
+        if (op == OpCodes.Ldc_I4_8) { value = 8; return true; }
+        if (op == OpCodes.Ldc_I4_S || op == OpCodes.Ldc_I4) { value = ins.IntOperand; return true; }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetLdlocIndex(ScribeIlInstruction ins, out int index)
+    {
+        var op = ins.OpCode;
+        if (op == OpCodes.Ldloc_0) { index = 0; return true; }
+        if (op == OpCodes.Ldloc_1) { index = 1; return true; }
+        if (op == OpCodes.Ldloc_2) { index = 2; return true; }
+        if (op == OpCodes.Ldloc_3) { index = 3; return true; }
+        if (op == OpCodes.Ldloc_S || op == OpCodes.Ldloc) { index = ins.IntOperand & 0xFFFF; return true; }
+        index = -1;
+        return false;
+    }
+
+    private static bool TryGetStlocIndex(ScribeIlInstruction ins, out int index)
+    {
+        var op = ins.OpCode;
+        if (op == OpCodes.Stloc_0) { index = 0; return true; }
+        if (op == OpCodes.Stloc_1) { index = 1; return true; }
+        if (op == OpCodes.Stloc_2) { index = 2; return true; }
+        if (op == OpCodes.Stloc_3) { index = 3; return true; }
+        if (op == OpCodes.Stloc_S || op == OpCodes.Stloc) { index = ins.IntOperand & 0xFFFF; return true; }
+        index = -1;
+        return false;
+    }
+
+    private static bool TryResolveIlMember(MethodBase method, int token, out MemberInfo? member)
+    {
+        member = null;
+        try
+        {
+            Type[] typeArgs = method.DeclaringType is { IsGenericType: true } dt ? dt.GetGenericArguments() : Type.EmptyTypes;
+            Type[] methodArgs = method.IsGenericMethod ? method.GetGenericArguments() : Type.EmptyTypes;
+            member = method.Module.ResolveMember(token, typeArgs, methodArgs);
+            return member != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryResolveIlType(MethodBase method, int token, out Type? type)
+    {
+        type = null;
+        try
+        {
+            Type[] typeArgs = method.DeclaringType is { IsGenericType: true } dt ? dt.GetGenericArguments() : Type.EmptyTypes;
+            Type[] methodArgs = method.IsGenericMethod ? method.GetGenericArguments() : Type.EmptyTypes;
+            type = method.Module.ResolveType(token, typeArgs, methodArgs);
+            return type != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryDecodeIlWithOperands(byte[] bytes, out List<ScribeIlInstruction> list)
+    {
+        list = new List<ScribeIlInstruction>();
+        for (int pos = 0; pos < bytes.Length;)
+        {
+            byte first = bytes[pos++];
+            OpCode op;
+            if (first == 0xFE)
+            {
+                if (pos >= bytes.Length) return false;
+                op = MultiByteOpCodes[bytes[pos++]];
+            }
+            else
+            {
+                op = SingleByteOpCodes[first];
+            }
+            if (op.Size == 0) return false;
+
+            switch (op.OperandType)
+            {
+                case OperandType.InlineNone:
+                    list.Add(new(op, 0, 0));
+                    break;
+                case OperandType.ShortInlineI:
+                case OperandType.ShortInlineBrTarget:
+                    if (pos + 1 > bytes.Length) return false;
+                    list.Add(new(op, (sbyte)bytes[pos], 0));
+                    pos += 1;
+                    break;
+                case OperandType.ShortInlineVar:
+                    if (pos + 1 > bytes.Length) return false;
+                    list.Add(new(op, bytes[pos], 0));
+                    pos += 1;
+                    break;
+                case OperandType.InlineVar:
+                    if (pos + 2 > bytes.Length) return false;
+                    list.Add(new(op, BitConverter.ToUInt16(bytes, pos), 0));
+                    pos += 2;
+                    break;
+                case OperandType.ShortInlineR:
+                case OperandType.InlineBrTarget:
+                case OperandType.InlineI:
+                case OperandType.InlineSig:
+                case OperandType.InlineString:
+                case OperandType.InlineTok:
+                case OperandType.InlineType:
+                case OperandType.InlineMethod:
+                case OperandType.InlineField:
+                    if (pos + 4 > bytes.Length) return false;
+                    list.Add(new(op, BitConverter.ToInt32(bytes, pos), 0));
+                    pos += 4;
+                    break;
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    if (pos + 8 > bytes.Length) return false;
+                    list.Add(new(op, 0, BitConverter.ToInt64(bytes, pos)));
+                    pos += 8;
+                    break;
+                case OperandType.InlineSwitch:
+                    if (pos + 4 > bytes.Length) return false;
+                    int count = BitConverter.ToInt32(bytes, pos);
+                    if (count < 0 || pos + 4 + count * 4 > bytes.Length) return false;
+                    list.Add(new(op, 0, 0));
+                    pos += 4 + count * 4;
+                    break;
+                default:
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    internal static bool DidCompUseFallbackFieldScan(Type compType)
+    {
+        GetDigestFields(compType);
+        lock (FieldCacheGate)
+            return CompDigestUsedFallbackCache.TryGetValue(compType, out bool fb) && fb;
+    }
+
+    internal static string DescribeCompDigestFields(Thing? thing, bool nonCoreOnly = false, int maxEntries = 10)
+    {
+        if (thing is not ThingWithComps { AllComps: { Count: > 0 } comps })
+            return "none";
+
+        StringBuilder? sb = null;
+        int written = 0;
+        for (int i = 0; i < comps.Count && written < maxEntries; i++)
+        {
+            var comp = comps[i];
+            if (comp == null) continue;
+            Type ct = comp.GetType();
+            if (nonCoreOnly && !ThingScribeSerializer.IsNonCoreModType(ct))
+                continue;
+            if (IsDynamicallyInjectedNonDefComp(thing, comp, ct))
+                continue;
+
+            var fields = GetDigestFields(ct);
+            if (fields.Length == 0) continue;
+            bool fallback = DidCompUseFallbackFieldScan(ct);
+
+            for (int f = 0; f < fields.Length && written < maxEntries; f++)
+            {
+                var fi = fields[f];
+                string valHint;
+                try
+                {
+                    object? raw = fi.GetValue(comp);
+                    valHint = raw switch
+                    {
+                        null => "null",
+                        bool b => b ? "T" : "F",
+                        int iv => iv.ToString(),
+                        long lv => lv.ToString(),
+                        float fv => fv.ToString("0.###"),
+                        string sv => sv.Length <= 16 ? sv : sv[..16] + "...",
+                        Def def => def.defName,
+                        Enum ev => ev.ToString(),
+                        IntVec3 cell => $"({cell.x},{cell.z})",
+                        IntRange ir => $"{ir.min}~{ir.max}",
+                        IList list => $"list[{list.Count}]",
+                        Thing t => $"Thing#{t.thingIDNumber}",
+                        _ => raw.GetType().Name
+                    };
+                }
+                catch
+                {
+                    valHint = "<err>";
+                }
+
+                sb ??= new StringBuilder();
+                if (sb.Length > 0) sb.Append(',');
+                sb.Append(ct.Name);
+                if (fallback) sb.Append("[fb]");
+                sb.Append('.');
+                sb.Append(fi.Name);
+                sb.Append('=');
+                sb.Append(valHint);
+                written++;
+            }
+        }
+        return sb is { Length: > 0 } ? sb.ToString() : "empty";
+    }
+
+    internal static bool TryDescribeFirstFieldDiff(
+        Thing? hostThing,
+        Thing? clientThing,
+        bool nonCoreOnly,
+        out string firstDiff)
+    {
+        firstDiff = string.Empty;
+        if (hostThing == null || clientThing == null)
+            return false;
+
+        if (!nonCoreOnly && hostThing is not Pawn && clientThing is not Pawn)
+        {
+            if (hostThing.Position != clientThing.Position)
+            {
+                firstDiff = $"Position: host=({hostThing.Position.x},{hostThing.Position.z}) vs client=({clientThing.Position.x},{clientThing.Position.z})";
+                return true;
+            }
+            if (hostThing.Rotation != clientThing.Rotation)
+            {
+                firstDiff = $"Rotation: host={hostThing.Rotation.AsByte} vs client={clientThing.Rotation.AsByte}";
+                return true;
+            }
+            int hStack = hostThing.def is { stackLimit: > 1 } ? Math.Max(0, hostThing.stackCount) : 1;
+            int cStack = clientThing.def is { stackLimit: > 1 } ? Math.Max(0, clientThing.stackCount) : 1;
+            if (hStack != cStack)
+            {
+                firstDiff = $"stackCount: host={hStack} vs client={cStack}";
+                return true;
+            }
+            if (hostThing.def?.useHitPoints == true && Math.Max(0, hostThing.HitPoints) != Math.Max(0, clientThing.HitPoints))
+            {
+                firstDiff = $"HitPoints: host={hostThing.HitPoints} vs client={clientThing.HitPoints}";
+                return true;
+            }
+            if (hostThing is ThingWithComps hTwc && clientThing is ThingWithComps cTwc &&
+                hTwc.GetComp<CompRottable>() is { } hRot && cTwc.GetComp<CompRottable>() is { } cRot &&
+                hRot.Stage != cRot.Stage)
+            {
+                firstDiff = $"CompRottable.Stage: host={hRot.Stage} vs client={cRot.Stage}";
+                return true;
+            }
+        }
+
+        if (hostThing is not ThingWithComps { AllComps: { Count: > 0 } hostComps } ||
+            clientThing is not ThingWithComps { AllComps: { Count: > 0 } clientComps })
+            return false;
+
+        Dictionary<string, ThingComp>? clientCompsByKey = null;
+        if (hostComps.Count != clientComps.Count)
+        {
+            clientCompsByKey = new Dictionary<string, ThingComp>(clientComps.Count, StringComparer.Ordinal);
+            for (int c = 0; c < clientComps.Count; c++)
+            {
+                if (clientComps[c] is { } ccEntry)
+                    clientCompsByKey[ComponentIdentity.Key(ccEntry)] = ccEntry;
+            }
+        }
+
+        for (int i = 0; i < hostComps.Count; i++)
+        {
+            var hc = hostComps[i];
+            if (hc == null) continue;
+            Type ct = hc.GetType();
+            if (nonCoreOnly && !ThingScribeSerializer.IsNonCoreModType(ct))
+                continue;
+            if (IsDynamicallyInjectedNonDefComp(hostThing, hc, ct))
+                continue;
+
+            ThingComp? cc = null;
+            if (clientCompsByKey == null && i < clientComps.Count && clientComps[i]?.GetType() == ct)
+            {
+                cc = clientComps[i];
+            }
+            else
+            {
+                if (clientCompsByKey == null)
+                {
+                    clientCompsByKey = new Dictionary<string, ThingComp>(clientComps.Count, StringComparer.Ordinal);
+                    for (int c = 0; c < clientComps.Count; c++)
+                    {
+                        if (clientComps[c] is { } ccEntry)
+                            clientCompsByKey[ComponentIdentity.Key(ccEntry)] = ccEntry;
+                    }
+                }
+                if (clientCompsByKey.TryGetValue(ComponentIdentity.Key(hc), out var matched) && matched.GetType() == ct)
+                    cc = matched;
+            }
+            if (cc == null) continue;
+
+            var fields = GetDigestFields(ct);
+            for (int f = 0; f < fields.Length; f++)
+            {
+                var fi = fields[f];
+                object? hv;
+                object? cv;
+                try { hv = fi.GetValue(hc); cv = fi.GetValue(cc); }
+                catch { continue; }
+                if (AreDigestFieldValuesEquivalent(hv, cv)) continue;
+                firstDiff = $"{ct.Name}.{fi.Name}: host={FormatDigestDiagnosticValue(hv)} vs client={FormatDigestDiagnosticValue(cv)}";
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool AreDigestFieldValuesEquivalent(object? hv, object? cv)
+    {
+        if (ReferenceEquals(hv, cv)) return true;
+        if (hv == null && cv is IList { Count: 0 }) return true;
+        if (cv == null && hv is IList { Count: 0 }) return true;
+        if (hv == null || cv == null) return false;
+        if (hv is float hf && cv is float cf)
+        {
+            int hq = (int)MathF.Round(Math.Clamp(hf, -1_000_000f, 1_000_000f) * 100f);
+            int cq = (int)MathF.Round(Math.Clamp(cf, -1_000_000f, 1_000_000f) * 100f);
+            return hq == cq;
+        }
+        if (hv is Thing ht && cv is Thing ct)
+        {
+            int hid = ht.Destroyed ? -2 : ht.thingIDNumber;
+            int cid = ct.Destroyed ? -2 : ct.thingIDNumber;
+            return hid == cid;
+        }
+        if (hv is Def hd && cv is Def cd)
+            return string.Equals(hd.defName, cd.defName, StringComparison.Ordinal);
+        if (hv is ILoadReferenceable hlr && cv is ILoadReferenceable clr)
+        {
+            try { return string.Equals(hlr.GetUniqueLoadID(), clr.GetUniqueLoadID(), StringComparison.Ordinal); }
+            catch { return false; }
+        }
+        if (hv is IList hList && cv is IList cList)
+        {
+            if (hList.Count != cList.Count) return false;
+            for (int i = 0; i < hList.Count; i++)
+            {
+                if (!AreDigestFieldValuesEquivalent(hList[i], cList[i]))
+                    return false;
+            }
+            return true;
+        }
+        return Equals(hv, cv);
+    }
+
+    private static string FormatDigestDiagnosticValue(object? raw) => raw switch
+    {
+        null => "null",
+        bool b => b ? "T" : "F",
+        int iv => iv.ToString(),
+        long lv => lv.ToString(),
+        float fv => fv.ToString("0.###"),
+        string sv => sv.Length <= 24 ? sv : sv[..24] + "...",
+        Def def => def.defName,
+        Enum ev => ev.ToString(),
+        IntVec3 cell => $"({cell.x},{cell.z})",
+        IntRange ir => $"{ir.min}~{ir.max}",
+        IList list => $"list[{list.Count}]",
+        Thing t => $"Thing#{t.thingIDNumber}",
+        _ => raw.GetType().Name
+    };
+
+    public const int MaxForensicsEntriesPerReport = 64;
+    public const int MaxForensicsPayloadBytes = 16 * 1024;
+    public const long MinForensicsIntervalMs = 5_000;
+
+    private static bool IsDefaultOrEmptyFieldValue(object? raw) => raw switch
+    {
+        null => true,
+        bool b => !b,
+        int iv => iv == 0,
+        long lv => lv == 0L,
+        float fv => MathF.Abs(fv) < 0.005f,
+        string sv => sv.Length == 0,
+        IList list => list.Count == 0,
+        _ => false
+    };
+
+    private static string NormalizeForensicsValue(object? raw, Map? liveMap, out bool isUnreadyRef)
+    {
+        isUnreadyRef = false;
+        if (raw == null) return "null";
+        if (raw is float f)
+        {
+            int q = (int)MathF.Round(Math.Clamp(f, -1_000_000f, 1_000_000f) * 100f);
+            return q.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        if (raw is Thing t)
+        {
+            if (t.Destroyed) return "Thing#-2";
+            if (t.thingIDNumber < 0 || (liveMap != null && !t.Spawned && EntityLookup.FindThingOnMap(liveMap, t.thingIDNumber) == null))
+                isUnreadyRef = true;
+            return $"Thing#{t.thingIDNumber}";
+        }
+        if (raw is Def d) return d.defName;
+        if (raw is ILoadReferenceable lr)
+        {
+            try
+            {
+                string id = lr.GetUniqueLoadID();
+                if (string.IsNullOrWhiteSpace(id) || id.EndsWith("_null", StringComparison.Ordinal))
+                {
+                    isUnreadyRef = true;
+                    return "<unready>";
+                }
+                return id;
+            }
+            catch
+            {
+                isUnreadyRef = true;
+                return "<unready>";
+            }
+        }
+        if (raw is IList list)
+        {
+            if (list.Count == 0) return "list[0]";
+            var sb = new StringBuilder();
+            sb.Append("list[").Append(list.Count).Append(':');
+            int cap = Math.Min(list.Count, 8);
+            for (int i = 0; i < cap; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(NormalizeForensicsValue(list[i], liveMap, out bool elemUnready));
+                if (elemUnready) isUnreadyRef = true;
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+        return FormatDigestDiagnosticValue(raw);
+    }
+
+    internal static CompFieldForensicsReport CaptureCompFieldForensics(
+        Thing? thing,
+        long hostEpoch,
+        long worldRevision,
+        int mapId,
+        long appliedStateSeq,
+        bool nonCoreOnly,
+        int maxEntries = MaxForensicsEntriesPerReport)
+    {
+        var entries = new List<CompFieldSnapshotEntry>();
+        bool truncated = false;
+        if (thing is not ThingWithComps { AllComps: { Count: > 0 } comps })
+            return new CompFieldForensicsReport(hostEpoch, worldRevision, mapId, thing?.thingIDNumber ?? -1, appliedStateSeq, entries, false);
+
+        Map? liveMap = thing.Map;
+        var keyCounts = new Dictionary<string, int>(comps.Count, StringComparer.Ordinal);
+        for (int i = 0; i < comps.Count; i++)
+        {
+            if (comps[i] == null) continue;
+            string k = ComponentIdentity.Key(comps[i]);
+            keyCounts[k] = (keyCounts.TryGetValue(k, out int c) ? c : 0) + 1;
+        }
+
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var comp = comps[i];
+            if (comp == null) continue;
+            Type ct = comp.GetType();
+            if (nonCoreOnly && !ThingScribeSerializer.IsNonCoreModType(ct)) continue;
+            if (IsDynamicallyInjectedNonDefComp(thing, comp, ct)) continue;
+
+            string key = ComponentIdentity.Key(comp);
+            bool dup = keyCounts.TryGetValue(key, out int kc) && kc > 1;
+            var fields = GetDigestFields(ct);
+            if (dup && fields.Length == 0)
+            {
+                if (entries.Count >= maxEntries) { truncated = true; break; }
+                entries.Add(new CompFieldSnapshotEntry(key, ct.Name, true, "<identity>", "<dup>", false, false));
+                continue;
+            }
+            for (int f = 0; f < fields.Length; f++)
+            {
+                if (entries.Count >= maxEntries) { truncated = true; break; }
+                var fi = fields[f];
+                object? raw;
+                try { raw = fi.GetValue(comp); }
+                catch { continue; }
+                string norm = NormalizeForensicsValue(raw, liveMap, out bool unready);
+                entries.Add(new CompFieldSnapshotEntry(
+                    key,
+                    ct.Name,
+                    dup,
+                    fi.Name,
+                    norm,
+                    IsDefaultOrEmptyFieldValue(raw),
+                    unready));
+            }
+            if (truncated) break;
+        }
+
+        return new CompFieldForensicsReport(hostEpoch, worldRevision, mapId, thing.thingIDNumber, appliedStateSeq, entries, truncated);
+    }
+
+    internal static FieldDiffForensicsResult CompareCompFieldSnapshots(
+        CompFieldForensicsReport? hostReport,
+        CompFieldForensicsReport? clientReport,
+        long expectedHostEpoch,
+        long expectedWorldRevision,
+        int expectedMapId,
+        long minComparableSeq,
+        bool clientHasWaitingDeferredBinding = false)
+    {
+        if (hostReport == null || clientReport == null)
+            return new FieldDiffForensicsResult(FieldDriftCause.PendingConfirmation, string.Empty, string.Empty, string.Empty, string.Empty, false, "singleSideOnly");
+
+        if (hostReport.HostEpoch != expectedHostEpoch || clientReport.HostEpoch != expectedHostEpoch ||
+            hostReport.WorldRevision != expectedWorldRevision || clientReport.WorldRevision != expectedWorldRevision ||
+            hostReport.MapId != expectedMapId || clientReport.MapId != expectedMapId ||
+            hostReport.ThingId != clientReport.ThingId ||
+            clientReport.AppliedStateSeq < minComparableSeq ||
+            hostReport.AppliedStateSeq < minComparableSeq)
+        {
+            return new FieldDiffForensicsResult(FieldDriftCause.PendingConfirmation, string.Empty, string.Empty, string.Empty, string.Empty, false, "incomparableContext");
+        }
+
+        var clientComps = new HashSet<string>(StringComparer.Ordinal);
+        var clientByKey = new Dictionary<(string CompKey, string FieldName), CompFieldSnapshotEntry>(clientReport.Entries.Count);
+        for (int i = 0; i < clientReport.Entries.Count; i++)
+        {
+            var ce = clientReport.Entries[i];
+            clientComps.Add(ce.CompKey);
+            clientByKey.TryAdd((ce.CompKey, ce.FieldName), ce);
+        }
+
+        var hostComps = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < hostReport.Entries.Count; i++)
+        {
+            var he = hostReport.Entries[i];
+            hostComps.Add(he.CompKey);
+            if (!clientComps.Contains(he.CompKey))
+            {
+                return new FieldDiffForensicsResult(
+                    FieldDriftCause.MissingComponent,
+                    he.CompKey,
+                    $"{he.CompTypeName}.<missingOnClient>",
+                    "present",
+                    "missing",
+                    true,
+                    "missingOnClient");
+            }
+
+            if (!clientByKey.TryGetValue((he.CompKey, he.FieldName), out var ce))
+                continue;
+
+            if (string.Equals(he.NormalizedValue, ce.NormalizedValue, StringComparison.Ordinal))
+                continue;
+
+            string path = $"{he.CompTypeName}.{he.FieldName}";
+            if (he.IsDuplicateIdentity || ce.IsDuplicateIdentity)
+                return new FieldDiffForensicsResult(FieldDriftCause.AmbiguousDuplicateIdentity, he.CompKey, path, he.NormalizedValue, ce.NormalizedValue, true, "duplicateCompIdentity");
+            if (he.IsUnreadyRef || ce.IsUnreadyRef ||
+                (clientHasWaitingDeferredBinding && he.NormalizedValue.StartsWith("Thing#", StringComparison.Ordinal) && ce.NormalizedValue == "null") ||
+                (he.NormalizedValue.StartsWith("Thing#", StringComparison.Ordinal) && ce.NormalizedValue == "null" && !he.IsDefaultOrNull))
+            {
+                if (clientHasWaitingDeferredBinding || he.IsUnreadyRef || ce.IsUnreadyRef)
+                    return new FieldDiffForensicsResult(FieldDriftCause.UnreadyReference, he.CompKey, path, he.NormalizedValue, ce.NormalizedValue, true, "unreadyReference");
+            }
+            if (he.IsDefaultOrNull && !ce.IsDefaultOrNull)
+                return new FieldDiffForensicsResult(FieldDriftCause.OmittedDefault, he.CompKey, path, he.NormalizedValue, ce.NormalizedValue, true, "omittedDefaultOnHost");
+
+            return new FieldDiffForensicsResult(FieldDriftCause.PostLoadOverwrite, he.CompKey, path, he.NormalizedValue, ce.NormalizedValue, true, "valueMismatch");
+        }
+
+        for (int i = 0; i < clientReport.Entries.Count; i++)
+        {
+            var ce = clientReport.Entries[i];
+            if (!hostComps.Contains(ce.CompKey))
+            {
+                return new FieldDiffForensicsResult(
+                    FieldDriftCause.MissingComponent,
+                    ce.CompKey,
+                    $"{ce.CompTypeName}.<extraOnClient>",
+                    "missing",
+                    "present",
+                    true,
+                    "extraCompOnClient");
+            }
+        }
+
+        return new FieldDiffForensicsResult(FieldDriftCause.PendingConfirmation, string.Empty, string.Empty, string.Empty, string.Empty, true, "allCapturedFieldsEqual");
+    }
+
+    public static byte[] EncodeForensicsRequest(CompFieldForensicsRequest req)
+    {
+        using var ms = new MemoryStream(40);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write((byte)StateIntegrityWireKind.CompFieldForensicsRequest);
+        w.Write(req.HostEpoch);
+        w.Write(req.WorldRevision);
+        w.Write(req.MapId);
+        w.Write(req.ThingId);
+        w.Write(req.RequiredStateSeq);
+        w.Write(req.NonCoreOnly);
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeForensicsRequest(ReadOnlySpan<byte> payload, out CompFieldForensicsRequest? req)
+    {
+        req = null;
+        if (payload.Length < 34 || payload[0] != (byte)StateIntegrityWireKind.CompFieldForensicsRequest)
+            return false;
+        try
+        {
+            using var ms = new MemoryStream(payload.ToArray(), writable: false);
+            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
+            _ = r.ReadByte();
+            req = new CompFieldForensicsRequest(
+                r.ReadInt64(),
+                r.ReadInt64(),
+                r.ReadInt32(),
+                r.ReadInt32(),
+                r.ReadInt64(),
+                r.ReadBoolean());
+            return ms.Position == ms.Length;
+        }
+        catch { return false; }
+    }
+
+    public static byte[] EncodeForensicsReport(CompFieldForensicsReport rep)
+    {
+        using var ms = new MemoryStream(256);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write((byte)StateIntegrityWireKind.CompFieldForensicsReport);
+        w.Write(rep.HostEpoch);
+        w.Write(rep.WorldRevision);
+        w.Write(rep.MapId);
+        w.Write(rep.ThingId);
+        w.Write(rep.AppliedStateSeq);
+        int count = Math.Min(rep.Entries.Count, MaxForensicsEntriesPerReport);
+        bool truncated = rep.Truncated || rep.Entries.Count > count;
+        var kept = new List<CompFieldSnapshotEntry>(count);
+        int estimatedBytes = 40;
+        for (int i = 0; i < count; i++)
+        {
+            var e = rep.Entries[i];
+            int eb = EstimateBinaryWriterStringBytes(e.CompKey) +
+                     EstimateBinaryWriterStringBytes(e.CompTypeName) +
+                     EstimateBinaryWriterStringBytes(e.FieldName) +
+                     EstimateBinaryWriterStringBytes(e.NormalizedValue) + 3;
+            if (estimatedBytes + eb > MaxForensicsPayloadBytes)
+            {
+                truncated = true;
+                break;
+            }
+            estimatedBytes += eb;
+            kept.Add(e);
+        }
+        w.Write(truncated);
+        w.Write(kept.Count);
+        for (int i = 0; i < kept.Count; i++)
+        {
+            var e = kept[i];
+            w.Write(e.CompKey);
+            w.Write(e.CompTypeName);
+            w.Write(e.IsDuplicateIdentity);
+            w.Write(e.FieldName);
+            w.Write(e.NormalizedValue);
+            w.Write(e.IsDefaultOrNull);
+            w.Write(e.IsUnreadyRef);
+        }
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeForensicsReport(ReadOnlySpan<byte> payload, out CompFieldForensicsReport? rep)
+    {
+        rep = null;
+        if (payload.Length < 38 || payload.Length > MaxForensicsPayloadBytes + 128 ||
+            payload[0] != (byte)StateIntegrityWireKind.CompFieldForensicsReport)
+            return false;
+        try
+        {
+            using var ms = new MemoryStream(payload.ToArray(), writable: false);
+            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
+            _ = r.ReadByte();
+            long epoch = r.ReadInt64();
+            long rev = r.ReadInt64();
+            int mapId = r.ReadInt32();
+            int thingId = r.ReadInt32();
+            long seq = r.ReadInt64();
+            bool truncated = r.ReadBoolean();
+            int count = r.ReadInt32();
+            if (count < 0 || count > MaxForensicsEntriesPerReport)
+                return false;
+            var entries = new List<CompFieldSnapshotEntry>(count);
+            for (int i = 0; i < count; i++)
+            {
+                entries.Add(new CompFieldSnapshotEntry(
+                    r.ReadString(),
+                    r.ReadString(),
+                    r.ReadBoolean(),
+                    r.ReadString(),
+                    r.ReadString(),
+                    r.ReadBoolean(),
+                    r.ReadBoolean()));
+            }
+            if (ms.Position != ms.Length)
+                return false;
+            rep = new CompFieldForensicsReport(epoch, rev, mapId, thingId, seq, entries, truncated);
+            return true;
+        }
+        catch { return false; }
+    }
+
     private readonly Dictionary<(int MapId, int ThingId), long> _hostEntityMutationSeq = new();
+    private readonly Dictionary<int, long> _hostMapSubstateMutationSeq = new();
     private readonly Dictionary<int, int> _hostSectorCursorByMap = new();
+    private readonly DigestReportReassembler _steadyDigestReassembler = new();
+    private int _hostMapProbeCursor;
     private long _lastHostProbeMs;
+    private long _lastHostMaintenanceMs;
+    private long _steadyReportRoundSeq;
 
     private SectorProbeRequest? _clientDeferredProbe;
     private long _clientDeferredAtMs;
+    internal SectorProbeRequest? LastCompletedClientProbe { get; private set; }
+
+    [ThreadStatic] private static List<EntityIntegrityDigest>? _scratchDigests;
+    [ThreadStatic] private static HashSet<int>? _scratchSuppressed;
+    [ThreadStatic] private static List<(int Id, string Def, int Count, int Hp, ulong CompVal, ulong CompRef)>? _scratchThingList;
+    [ThreadStatic] private static List<(int LoadId, string Def, int PartIdx, int QuantizedSev)>? _scratchHealthList;
+    [ThreadStatic] private static MemoryStream? _scratchEncodeMs;
+    [ThreadStatic] private static BinaryWriter? _scratchEncodeWriter;
 
     public static SectorIntegrityReconciler Shared { get; } = new();
 
@@ -122,14 +1532,31 @@ public sealed class SectorIntegrityReconciler
     public long DeferredInFlightProbes { get; private set; }
     public double LastScanDurationMs { get; private set; }
     public long TotalWireBytes { get; private set; }
+    public long SubstateReportsEvaluated { get; private set; }
+    public long SubstateGridCellsRepaired { get; private set; }
+    public long SubstateManagersRepaired { get; private set; }
+    public const int MinForcedAllSectorsProbeIntervalMs = 1_200;
+    public int ActiveSteadyChunkSessions => _steadyDigestReassembler.ActiveSessionCount;
+    private bool _forceImmediateAllSectorsProbe;
+    private long _lastForcedAllSectorsProbeMs;
+
+    public void RequestImmediateAllSectorsProbe() => _forceImmediateAllSectorsProbe = true;
 
     public void Reset()
     {
+        _forceImmediateAllSectorsProbe = false;
+        _lastForcedAllSectorsProbeMs = 0;
         _hostEntityMutationSeq.Clear();
+        _hostMapSubstateMutationSeq.Clear();
         _hostSectorCursorByMap.Clear();
+        _steadyDigestReassembler.ResetAll();
+        _hostMapProbeCursor = 0;
         _lastHostProbeMs = 0;
+        _lastHostMaintenanceMs = 0;
+        _steadyReportRoundSeq = 0;
         _clientDeferredProbe = null;
         _clientDeferredAtMs = 0;
+        LastCompletedClientProbe = null;
         ProbesSent = 0;
         ReportsEvaluated = 0;
         MismatchesDetected = 0;
@@ -137,19 +1564,40 @@ public sealed class SectorIntegrityReconciler
         DeferredInFlightProbes = 0;
         LastScanDurationMs = 0;
         TotalWireBytes = 0;
+        SubstateReportsEvaluated = 0;
+        SubstateGridCellsRepaired = 0;
+        SubstateManagersRepaired = 0;
     }
 
     public void ClearClientState()
     {
         _clientDeferredProbe = null;
         _clientDeferredAtMs = 0;
+        LastCompletedClientProbe = null;
     }
+
+    public void ResetPeer(int peerId) => _steadyDigestReassembler.ResetPeer(peerId);
+
+    public List<int>? CollectExpiredSteadyDigestPeers(long nowMs, long timeoutMs = DigestChunkTimeoutMs) =>
+        _steadyDigestReassembler.CollectExpiredPeers(nowMs, timeoutMs);
+
+    public void RecordAuthoritativeMapSubstateMutation(int mapId, long stateSeq)
+    {
+        if (mapId < 0 || stateSeq <= 0) return;
+        _hostMapSubstateMutationSeq[mapId] = stateSeq;
+    }
+
+    public long GetMapSubstateMutationSeq(int mapId) =>
+        _hostMapSubstateMutationSeq.TryGetValue(mapId, out long seq) ? seq : 0;
 
     public void NotifyMapRemoved(int mapId)
     {
         _hostSectorCursorByMap.Remove(mapId);
+        _hostMapSubstateMutationSeq.Remove(mapId);
         if (_clientDeferredProbe is { } pending && pending.MapId == mapId)
             _clientDeferredProbe = null;
+        if (LastCompletedClientProbe is { } completed && completed.MapId == mapId)
+            LastCompletedClientProbe = null;
         if (_hostEntityMutationSeq.Count > 0)
         {
             List<(int MapId, int ThingId)>? remove = null;
@@ -184,15 +1632,51 @@ public sealed class SectorIntegrityReconciler
         return sz * GridDim + sx;
     }
 
+    public static bool IsNearSectorBoundary(Map map, IntVec3 pos, int sectorIndex, int marginCells = 8)
+    {
+        int maxX = Math.Max(0, map.Size.x - 1);
+        int maxZ = Math.Max(0, map.Size.z - 1);
+        if (ComputeSectorIndex(map, new IntVec3(Math.Max(0, pos.x - marginCells), 0, pos.z)) != sectorIndex) return true;
+        if (ComputeSectorIndex(map, new IntVec3(Math.Min(maxX, pos.x + marginCells), 0, pos.z)) != sectorIndex) return true;
+        if (ComputeSectorIndex(map, new IntVec3(pos.x, 0, Math.Max(0, pos.z - marginCells))) != sectorIndex) return true;
+        if (ComputeSectorIndex(map, new IntVec3(pos.x, 0, Math.Min(maxZ, pos.z + marginCells))) != sectorIndex) return true;
+        return false;
+    }
+
     public static bool IsEligibleIntegrityEntity(Thing? thing)
     {
         if (thing == null || thing.Destroyed || !thing.Spawned || !HostSyncPublisher.IsSyncableThing(thing))
             return false;
         if (thing is Pawn)
             return true;
-        if (thing.def?.saveCompressible == true && thing is not ThingWithComps { AllComps.Count: > 0 })
+        if (thing is RimWorld.Plant or RimWorld.Filth ||
+            thing.def?.category is ThingCategory.Plant or ThingCategory.Filth)
             return false;
-        return thing is Building or ThingWithComps { AllComps.Count: > 0 };
+        if (thing.def?.category == ThingCategory.Item)
+            return true;
+        if (thing is Building)
+            return true;
+        if (thing is not ThingWithComps { AllComps.Count: > 0 } twc)
+            return false;
+        if (thing.def?.saveCompressible == true)
+            return HasDigestRelevantComponent(twc);
+        return true;
+    }
+
+    private static bool HasDigestRelevantComponent(ThingWithComps twc)
+    {
+        var comps = twc.AllComps;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var comp = comps[i];
+            if (comp == null)
+                continue;
+            if (comp is IThingHolder or CompAffectedByFacilities or CompAssignableToPawn)
+                return true;
+            if (GetDigestFields(comp.GetType()).Length > 0)
+                return true;
+        }
+        return false;
     }
 
     public List<EntityIntegrityDigest> CaptureSectorDigests(
@@ -202,8 +1686,20 @@ public sealed class SectorIntegrityReconciler
         HashSet<int>? suppressedOut = null)
     {
         var list = new List<EntityIntegrityDigest>();
+        CaptureSectorDigestsInto(map, sectorIndex, list, isLocallySuppressed, suppressedOut);
+        return list;
+    }
+
+    private void CaptureSectorDigestsInto(
+        Map? map,
+        int sectorIndex,
+        List<EntityIntegrityDigest> target,
+        Func<int, bool>? isLocallySuppressed = null,
+        HashSet<int>? suppressedOut = null)
+    {
+        target.Clear();
         if (map == null || map.Disposed || map.listerThings?.AllThings is not { } allThings)
-            return list;
+            return;
 
         long started = Stopwatch.GetTimestamp();
         for (int i = 0; i < allThings.Count; i++)
@@ -218,12 +1714,11 @@ public sealed class SectorIntegrityReconciler
                 suppressedOut?.Add(thing.thingIDNumber);
                 continue;
             }
-            list.Add(BuildEntityDigest(thing));
+            target.Add(BuildEntityDigest(thing));
         }
 
-        list.Sort(static (a, b) => a.ThingId.CompareTo(b.ThingId));
+        target.Sort(static (a, b) => a.ThingId.CompareTo(b.ThingId));
         LastScanDurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-        return list;
     }
 
     public static EntityIntegrityDigest BuildEntityDigest(Thing thing)
@@ -238,8 +1733,20 @@ public sealed class SectorIntegrityReconciler
         }
 
         ComputeThingCompHashes(thing, nonCoreOnly: false, out ulong bCompVal, out ulong bCompRef);
+        MixStaticNonPawnIntrinsicState(thing, ref bCompVal);
         MixBuildingDirectReferences(thing, ref bCompRef);
         return new EntityIntegrityDigest(thing.thingIDNumber, defName, false, 0UL, 0UL, bCompVal, bCompRef);
+    }
+
+    private static void MixStaticNonPawnIntrinsicState(Thing thing, ref ulong valHash)
+    {
+        Mix(ref valHash, (ulong)(uint)thing.Position.x);
+        Mix(ref valHash, (ulong)(uint)thing.Position.z);
+        Mix(ref valHash, thing.Rotation.AsByte);
+        int effectiveStack = thing.def is { stackLimit: > 1 } ? Math.Max(0, thing.stackCount) : 1;
+        Mix(ref valHash, (ulong)(uint)effectiveStack);
+        if (thing.def?.useHitPoints == true)
+            Mix(ref valHash, (ulong)(uint)Math.Max(0, thing.HitPoints));
     }
 
     public List<EntityIntegrityDiff> EvaluateReport(
@@ -247,16 +1754,42 @@ public sealed class SectorIntegrityReconciler
         SectorDigestReport report,
         long currentHostEpoch,
         long currentWorldRevision,
-        int peerId = 0)
+        int peerId = 0) =>
+        EvaluateReportDetailed(hostMap, report, currentHostEpoch, currentWorldRevision, peerId).Diffs;
+
+    public DigestReportEvaluationResult EvaluateReportDetailed(
+        Map? hostMap,
+        SectorDigestReport? report,
+        long currentHostEpoch,
+        long currentWorldRevision,
+        int peerId = 0,
+        int? expectedSectorIndex = null,
+        long? expectedAppliedStateSeq = null)
     {
         var diffs = new List<EntityIntegrityDiff>();
-        if (hostMap == null || hostMap.Disposed ||
-            report.HostEpoch != currentHostEpoch ||
-            report.WorldRevision != currentWorldRevision ||
-            hostMap.uniqueID != report.MapId)
-        {
-            return diffs;
-        }
+        if (report == null || report.Entities == null)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.InvalidReport, diffs, "Report or Entities is null");
+
+        if (report.SectorIndex < AllSectorsIndex || report.SectorIndex >= SectorCount)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.InvalidReport, diffs, $"Invalid sector index {report.SectorIndex}");
+
+        if (hostMap == null || hostMap.Disposed)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.IncomparableContext, diffs, "Host map unavailable or disposed");
+
+        if (report.HostEpoch != currentHostEpoch)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.IncomparableContext, diffs, $"HostEpoch mismatch ({report.HostEpoch} != {currentHostEpoch})");
+
+        if (report.WorldRevision != currentWorldRevision)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.IncomparableContext, diffs, $"WorldRevision mismatch ({report.WorldRevision} != {currentWorldRevision})");
+
+        if (hostMap.uniqueID != report.MapId)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.IncomparableContext, diffs, $"MapId mismatch ({report.MapId} != {hostMap.uniqueID})");
+
+        if (expectedSectorIndex.HasValue && report.SectorIndex != expectedSectorIndex.Value)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.IncomparableContext, diffs, $"SectorIndex mismatch ({report.SectorIndex} != {expectedSectorIndex.Value})");
+
+        if (expectedAppliedStateSeq.HasValue && report.AppliedStateSeq != expectedAppliedStateSeq.Value)
+            return new DigestReportEvaluationResult(DigestReportEvaluationStatus.IncomparableContext, diffs, $"AppliedStateSeq mismatch ({report.AppliedStateSeq} != {expectedAppliedStateSeq.Value})");
 
         bool isPeerAsymmetric = peerId > 0 && Mirror.MirrorCompatibilityRegistry.IsHostPeerAsymmetric(peerId);
         ReportsEvaluated++;
@@ -300,6 +1833,18 @@ public sealed class SectorIntegrityReconciler
 
             if (!clientById.TryGetValue(thingId, out var clientDigest))
             {
+                // Symmetric to Section 2 (line 1477): during a single-sector probe (SectorIndex != AllSectorsIndex),
+                // a Pawn standing within <= 8 cells of an internal sector boundary may reside 1-2 tiles across the
+                // sector line on Client between throttled wander PawnSnapshot updates. Defer single-sector
+                // MissingOnClient so wandering wildlife never triggers a false full-snapshot reload; AllSectorsIndex
+                // probes still verify 100% of Pawns across the entire map without boundary deferral.
+                if (report.SectorIndex != AllSectorsIndex &&
+                    hostPair.Thing is Pawn boundaryPawn &&
+                    IsNearSectorBoundary(hostMap, boundaryPawn.Position, report.SectorIndex, marginCells: 8))
+                {
+                    SkippedInFlightEntities++;
+                    continue;
+                }
                 diffs.Add(new EntityIntegrityDiff(thingId, hostPair.Digest.DefName, IntegrityMismatchFlags.MissingOnClient, hostPair.Thing));
                 continue;
             }
@@ -323,7 +1868,13 @@ public sealed class SectorIntegrityReconciler
             }
 
             if (flags != IntegrityMismatchFlags.None)
-                diffs.Add(new EntityIntegrityDiff(thingId, hostPair.Digest.DefName, flags, hostPair.Thing));
+                diffs.Add(new EntityIntegrityDiff(
+                    thingId,
+                    hostPair.Digest.DefName,
+                    flags,
+                    hostPair.Thing,
+                    hostPair.Digest.CompValueHash,
+                    clientDigest.CompValueHash));
         }
 
         // 2. Check for orphan extra ghost entities on Client that do not exist on Host
@@ -336,11 +1887,20 @@ public sealed class SectorIntegrityReconciler
                 SkippedInFlightEntities++;
                 continue;
             }
-            // Verify the entity didn't merely walk into an adjacent sector on Host!
+            // Verify a Pawn didn't merely walk into an adjacent sector on Host; for non-Pawn static entities
+            // (buildings and ground items), cross-sector displacement is real position drift that must be relocated.
             if (EntityLookup.FindThingOnMap(hostMap, clientThingId) is { Spawned: true } hostElsewhere)
             {
                 if (isPeerAsymmetric && IsHostEntityDegradedForPeer(peerId, hostElsewhere))
                     continue;
+                if (hostElsewhere is Pawn)
+                    continue;
+                string hostDef = hostElsewhere.def?.defName ?? hostElsewhere.GetType().Name;
+                IntegrityMismatchFlags crossFlags =
+                    string.Equals(hostDef, clientDigest.DefName, StringComparison.Ordinal) && !clientDigest.IsPawn
+                        ? IntegrityMismatchFlags.ComponentValueDrift
+                        : IntegrityMismatchFlags.DefMismatch;
+                diffs.Add(new EntityIntegrityDiff(clientThingId, hostDef, crossFlags, hostElsewhere));
                 continue;
             }
 
@@ -349,7 +1909,8 @@ public sealed class SectorIntegrityReconciler
 
         diffs.Sort(static (a, b) => a.ThingId.CompareTo(b.ThingId));
         MismatchesDetected += diffs.Count;
-        return diffs;
+        var status = diffs.Count == 0 ? DigestReportEvaluationStatus.ValidMatch : DigestReportEvaluationStatus.ValidWithDiffs;
+        return new DigestReportEvaluationResult(status, diffs);
     }
 
     private static bool IsHostEntityDegradedForPeer(int peerId, Thing? thing)
@@ -372,7 +1933,8 @@ public sealed class SectorIntegrityReconciler
         }
 
         ComputeThingCompHashes(thing, nonCoreOnly: false, out ulong bCompVal, out ulong bCompRef, peerId);
-        MixBuildingDirectReferences(thing, ref bCompRef);
+        MixStaticNonPawnIntrinsicState(thing, ref bCompVal);
+        MixBuildingDirectReferences(thing, ref bCompRef, peerId);
         return new EntityIntegrityDigest(thing.thingIDNumber, defName, false, 0UL, 0UL, bCompVal, bCompRef);
     }
 
@@ -384,21 +1946,53 @@ public sealed class SectorIntegrityReconciler
         IReadOnlyList<AuthenticatedPeer> readyPeers,
         Func<int, PacketType, byte[], bool> sendToPeer)
     {
-        if (readyPeers.Count == 0 || nowMs - _lastHostProbeMs < DefaultSectorProbeIntervalMs)
+        bool forceAll = _forceImmediateAllSectorsProbe &&
+                        (_lastForcedAllSectorsProbeMs == 0 || nowMs - _lastForcedAllSectorsProbeMs >= MinForcedAllSectorsProbeIntervalMs);
+        if (readyPeers.Count == 0 || (!forceAll && nowMs - _lastHostProbeMs < DefaultSectorProbeIntervalMs))
             return;
         var maps = Current.Game?.Maps;
         if (maps == null || maps.Count == 0)
             return;
 
-        _lastHostProbeMs = nowMs;
-        var map = Current.Game?.CurrentMap ?? maps[0];
-        if (map == null || map.Disposed)
+        if (nowMs - _lastHostMaintenanceMs >= DigestChunkTimeoutMs)
+        {
+            _lastHostMaintenanceMs = nowMs;
+            _steadyDigestReassembler.CollectExpiredPeers(nowMs);
+            TargetedIntegrityRepairer.Shared.PruneStaleEntries(nowMs, maps);
+        }
+
+        Map? map = null;
+        int mapCount = maps.Count;
+        int startIdx = ((_hostMapProbeCursor % mapCount) + mapCount) % mapCount;
+        for (int offset = 0; offset < mapCount; offset++)
+        {
+            int idx = (startIdx + offset) % mapCount;
+            if (maps[idx] is { Disposed: false } candidate)
+            {
+                map = candidate;
+                _hostMapProbeCursor = (idx + 1) % mapCount;
+                break;
+            }
+        }
+        if (map == null)
             return;
 
-        int cursor = _hostSectorCursorByMap.TryGetValue(map.uniqueID, out int prev) ? prev : 0;
-        _hostSectorCursorByMap[map.uniqueID] = (cursor + 1) % SectorCount;
+        _lastHostProbeMs = nowMs;
+        int probeSector;
+        if (forceAll)
+        {
+            _forceImmediateAllSectorsProbe = false;
+            _lastForcedAllSectorsProbeMs = nowMs;
+            probeSector = AllSectorsIndex;
+        }
+        else
+        {
+            int cursor = _hostSectorCursorByMap.TryGetValue(map.uniqueID, out int prev) ? prev : 0;
+            _hostSectorCursorByMap[map.uniqueID] = (cursor + 1) % SectorCount;
+            probeSector = cursor;
+        }
 
-        var probe = new SectorProbeRequest(hostEpoch, worldRevision, map.uniqueID, cursor, currentStateSeq, IsReverify: false);
+        var probe = new SectorProbeRequest(hostEpoch, worldRevision, map.uniqueID, probeSector, currentStateSeq, IsReverify: false);
         byte[] wire = EncodeProbeRequest(probe);
         for (int i = 0; i < readyPeers.Count; i++)
         {
@@ -410,6 +2004,75 @@ public sealed class SectorIntegrityReconciler
         }
     }
 
+    public bool SendStateIntegrityDigestReport(
+        SectorDigestReport report,
+        Func<PacketType, byte[], bool> sendToHost)
+    {
+        int entityCount = report.Entities?.Count ?? 0;
+        if (entityCount <= MaxEntitiesPerDigestPage)
+        {
+            byte[] singleWire = EncodeDigestReport(report);
+            if (singleWire.Length <= MaxDigestPageWireBytes)
+            {
+                if (sendToHost(PacketType.StateIntegritySync, singleWire))
+                {
+                    TotalWireBytes += singleWire.Length;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        long roundId = Interlocked.Increment(ref _steadyReportRoundSeq);
+        var chunks = PartitionDigestReportIntoChunks(report, roundId);
+        for (int i = 0; i < chunks.Count; i++)
+        {
+            byte[] chunkWire = EncodeDigestReportChunk(chunks[i]);
+            if (!sendToHost(PacketType.StateIntegritySync, chunkWire))
+                return false;
+            TotalWireBytes += chunkWire.Length;
+        }
+        return true;
+    }
+
+    public DigestChunkAssemblyStatus TryReceiveSteadyDigestReportOrChunk(
+        int peerId,
+        ReadOnlySpan<byte> payload,
+        long nowMs,
+        out SectorDigestReport? completedReport,
+        out string failureReason)
+    {
+        completedReport = null;
+        failureReason = string.Empty;
+        if (!TryPeekWireKind(payload, out var kind))
+        {
+            failureReason = "Invalid wire kind";
+            return DigestChunkAssemblyStatus.Rejected;
+        }
+
+        if (kind == StateIntegrityWireKind.DigestReport)
+        {
+            if (TryDecodeDigestReport(payload, out completedReport) && completedReport != null)
+                return DigestChunkAssemblyStatus.Complete;
+            failureReason = "Failed to decode DigestReport";
+            return DigestChunkAssemblyStatus.Rejected;
+        }
+
+        if (kind == StateIntegrityWireKind.DigestReportChunk)
+        {
+            if (!TryDecodeDigestReportChunk(payload, out var chunk) || chunk == null)
+            {
+                _steadyDigestReassembler.ResetPeer(peerId);
+                failureReason = "Failed to decode DigestReportChunk";
+                return DigestChunkAssemblyStatus.Rejected;
+            }
+            return _steadyDigestReassembler.AddChunk(peerId, chunk, payload.Length, nowMs, out completedReport, out failureReason);
+        }
+
+        failureReason = $"Unexpected wire kind {kind}";
+        return DigestChunkAssemblyStatus.Rejected;
+    }
+
     public bool HandleClientProbeOrDeferred(
         SectorProbeRequest? incoming,
         long nowMs,
@@ -418,10 +2081,19 @@ public sealed class SectorIntegrityReconciler
         Func<int, bool>? isInspectSuppressed,
         Func<PacketType, byte[], bool> sendToHost)
     {
+        LastCompletedClientProbe = null;
         if (incoming != null)
         {
-            _clientDeferredProbe = incoming;
-            _clientDeferredAtMs = nowMs;
+            bool preserveWaitingAllSectors =
+                _clientDeferredProbe is { SectorIndex: AllSectorsIndex } waitingAll &&
+                waitingAll.WorldRevision == clientWorldRevision &&
+                nowMs - _clientDeferredAtMs <= MaxDeferredProbeWaitMs &&
+                incoming.SectorIndex != AllSectorsIndex;
+            if (!preserveWaitingAllSectors)
+            {
+                _clientDeferredProbe = incoming;
+                _clientDeferredAtMs = nowMs;
+            }
         }
 
         if (_clientDeferredProbe is not { } probe)
@@ -447,24 +2119,33 @@ public sealed class SectorIntegrityReconciler
         if (map == null || map.Disposed)
             return false;
 
-        var suppressed = new HashSet<int>();
-        var digests = CaptureSectorDigests(map, probe.SectorIndex, isInspectSuppressed, suppressed);
-        var report = new SectorDigestReport(
-            probe.HostEpoch,
-            clientWorldRevision,
-            probe.MapId,
-            probe.SectorIndex,
-            clientAppliedStateSeq,
-            probe.IsReverify,
-            digests,
-            suppressed);
-        byte[] wire = EncodeDigestReport(report);
-        if (sendToHost(PacketType.StateIntegritySync, wire))
+        var suppressed = _scratchSuppressed ??= new HashSet<int>();
+        suppressed.Clear();
+        var digests = _scratchDigests ??= new List<EntityIntegrityDigest>();
+        digests.Clear();
+        bool sent;
+        try
         {
-            TotalWireBytes += wire.Length;
-            return true;
+            CaptureSectorDigestsInto(map, probe.SectorIndex, digests, isInspectSuppressed, suppressed);
+            var report = new SectorDigestReport(
+                probe.HostEpoch,
+                clientWorldRevision,
+                probe.MapId,
+                probe.SectorIndex,
+                clientAppliedStateSeq,
+                probe.IsReverify,
+                digests,
+                suppressed);
+            sent = SendStateIntegrityDigestReport(report, sendToHost);
         }
-        return false;
+        finally
+        {
+            digests.Clear();
+            suppressed.Clear();
+        }
+        if (sent)
+            LastCompletedClientProbe = probe;
+        return sent;
     }
 
     // ==================== Hashing Helpers ====================
@@ -489,15 +2170,23 @@ public sealed class SectorIntegrityReconciler
     private static ulong ComputePawnHoldingHash(Pawn pawn, int filterForPeerId = 0)
     {
         ulong h = FnvOffset;
-        MixThingList(ref h, pawn.inventory?.innerContainer, filterForPeerId);
-        MixThingList(ref h, pawn.equipment?.AllEquipmentListForReading, filterForPeerId);
-        MixThingList(ref h, pawn.apparel?.WornApparel, filterForPeerId);
+        MixThingList(ref h, pawn.inventory?.innerContainer, filterForPeerId, depth: 0, includeChildComps: true);
+        MixThingList(ref h, pawn.equipment?.AllEquipmentListForReading, filterForPeerId, depth: 0, includeChildComps: true);
+        MixThingList(ref h, pawn.apparel?.WornApparel, filterForPeerId, depth: 0, includeChildComps: true);
         var carried = pawn.carryTracker?.CarriedThing;
         if (carried != null && !(filterForPeerId > 0 && IsHostEntityDegradedForPeer(filterForPeerId, carried)))
         {
             Mix(ref h, (ulong)carried.thingIDNumber);
             MixString(ref h, carried.def?.defName);
             Mix(ref h, (ulong)carried.stackCount);
+            int carriedHp = carried.def?.useHitPoints == true ? Math.Max(0, carried.HitPoints) : -1;
+            Mix(ref h, (ulong)(uint)(carriedHp + 1));
+            if (carried is ThingWithComps { AllComps.Count: > 0 })
+            {
+                ComputeThingCompHashesCore(carried, nonCoreOnly: false, out ulong cVal, out ulong cRef, filterForPeerId, depth: 1);
+                Mix(ref h, cVal);
+                Mix(ref h, cRef);
+            }
         }
         else
         {
@@ -506,28 +2195,54 @@ public sealed class SectorIntegrityReconciler
         return h;
     }
 
-    private static void MixThingList(ref ulong h, IEnumerable<Thing>? items, int filterForPeerId = 0)
+    private static void MixThingList(ref ulong h, IEnumerable<Thing>? items, int filterForPeerId = 0, int depth = 0, bool includeChildComps = false)
     {
         if (items == null)
         {
             Mix(ref h, 0);
             return;
         }
-        var sorted = new List<(int Id, string Def, int Count)>();
-        foreach (var item in items)
+        var sorted = depth == 0
+            ? (_scratchThingList ??= new List<(int Id, string Def, int Count, int Hp, ulong CompVal, ulong CompRef)>())
+            : new List<(int Id, string Def, int Count, int Hp, ulong CompVal, ulong CompRef)>();
+        sorted.Clear();
+        try
         {
-            if (item == null) continue;
-            if (filterForPeerId > 0 && IsHostEntityDegradedForPeer(filterForPeerId, item))
-                continue;
-            sorted.Add((item.thingIDNumber, item.def?.defName ?? string.Empty, item.stackCount));
+            foreach (var item in items)
+            {
+                if (item == null) continue;
+                if (filterForPeerId > 0 && IsHostEntityDegradedForPeer(filterForPeerId, item))
+                    continue;
+                int hp = item.def?.useHitPoints == true ? Math.Max(0, item.HitPoints) : -1;
+                ulong itemVal = 0UL;
+                ulong itemRef = 0UL;
+                // Reference edges (IThingHolder, Bed owners, LinkedFacilities, AssignedPawns) must hash
+                // structural identity (Id, Def, Count, Hp) for Pawns, never recursively mixing a Pawn's
+                // non-core mod comp values (e.g. CompRunAndGun._disabled on a Pawn inside
+                // AncientCryptosleepCasket or Corpse) into the parent's structural ReferenceHash.
+                // Direct Pawn holding lists (inventory/equipment/apparel) and non-Pawn stored items
+                // keep full child comp hashing so deep container item drift (SelfHealOpt04) is still caught.
+                if ((includeChildComps || item is not Pawn) && depth < 3 && item is ThingWithComps { AllComps.Count: > 0 })
+                {
+                    ComputeThingCompHashesCore(item, nonCoreOnly: false, out itemVal, out itemRef, filterForPeerId, depth + 1);
+                }
+                sorted.Add((item.thingIDNumber, item.def?.defName ?? string.Empty, item.stackCount, hp, itemVal, itemRef));
+            }
+            sorted.Sort(static (a, b) => a.Id != b.Id ? a.Id.CompareTo(b.Id) : string.CompareOrdinal(a.Def, b.Def));
+            Mix(ref h, (ulong)sorted.Count);
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                Mix(ref h, (ulong)sorted[i].Id);
+                MixString(ref h, sorted[i].Def);
+                Mix(ref h, (ulong)sorted[i].Count);
+                Mix(ref h, (ulong)(uint)(sorted[i].Hp + 1));
+                Mix(ref h, sorted[i].CompVal);
+                Mix(ref h, sorted[i].CompRef);
+            }
         }
-        sorted.Sort(static (a, b) => a.Id != b.Id ? a.Id.CompareTo(b.Id) : string.CompareOrdinal(a.Def, b.Def));
-        Mix(ref h, (ulong)sorted.Count);
-        for (int i = 0; i < sorted.Count; i++)
+        finally
         {
-            Mix(ref h, (ulong)sorted[i].Id);
-            MixString(ref h, sorted[i].Def);
-            Mix(ref h, (ulong)sorted[i].Count);
+            sorted.Clear();
         }
     }
 
@@ -552,38 +2267,55 @@ public sealed class SectorIntegrityReconciler
             !pawn.IsSlaveOfColony &&
             pawn.HostFaction != playerFaction;
 
-        var entries = new List<(int LoadId, string Def, int PartIdx, int QuantizedSev)>(hediffs.Count);
-        for (int i = 0; i < hediffs.Count; i++)
+        var entries = _scratchHealthList ??= new List<(int LoadId, string Def, int PartIdx, int QuantizedSev)>();
+        entries.Clear();
+        try
         {
-            var hd = hediffs[i];
-            if (hd == null) continue;
-            if (filterForPeerId > 0 &&
-                ((hd.def != null && Commands.MirrorPartialStateGuard.ClassifyDefOnHost(filterForPeerId, hd.def) != Mirror.DefDegradationReason.None) ||
-                 Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(filterForPeerId, hd.GetType()) != Mirror.DefDegradationReason.None))
+            for (int i = 0; i < hediffs.Count; i++)
             {
-                continue;
-            }
+                var hd = hediffs[i];
+                if (hd == null) continue;
+                if (filterForPeerId > 0 &&
+                    ((hd.def != null && Commands.MirrorPartialStateGuard.ClassifyDefOnHost(filterForPeerId, hd.def) != Mirror.DefDegradationReason.None) ||
+                     Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(filterForPeerId, hd.GetType()) != Mirror.DefDegradationReason.None))
+                {
+                    continue;
+                }
 
-            // Background wildlife/insects tick continuous Hediff.Severity on Host between passive refreshes;
-            // track structural Hediff identity + stage transitions for them, and 0.1-quantized severity for colony pawns.
-            int qSev = isBackgroundNonPlayerPawn
-                ? hd.CurStageIndex
-                : (int)MathF.Round(Math.Clamp(hd.Severity, -1000f, 10000f) * 10f);
-            entries.Add((hd.loadID, hd.def?.defName ?? string.Empty, hd.Part?.Index ?? -1, qSev));
+                // Background wildlife/insects tick continuous Hediff.Severity on Host between passive refreshes;
+                // track structural Hediff identity + stage transitions for them, and 0.1-quantized severity for colony pawns.
+                int qSev = isBackgroundNonPlayerPawn
+                    ? hd.CurStageIndex
+                    : (int)MathF.Round(Math.Clamp(hd.Severity, -1000f, 10000f) * 10f);
+                entries.Add((hd.loadID, hd.def?.defName ?? string.Empty, hd.Part?.Index ?? -1, qSev));
+            }
+            entries.Sort(static (a, b) => a.LoadId != b.LoadId ? a.LoadId.CompareTo(b.LoadId) : string.CompareOrdinal(a.Def, b.Def));
+            Mix(ref h, (ulong)entries.Count);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                Mix(ref h, (ulong)entries[i].LoadId);
+                MixString(ref h, entries[i].Def);
+                Mix(ref h, (ulong)(entries[i].PartIdx + 2));
+                Mix(ref h, (ulong)entries[i].QuantizedSev);
+            }
         }
-        entries.Sort(static (a, b) => a.LoadId != b.LoadId ? a.LoadId.CompareTo(b.LoadId) : string.CompareOrdinal(a.Def, b.Def));
-        Mix(ref h, (ulong)entries.Count);
-        for (int i = 0; i < entries.Count; i++)
+        finally
         {
-            Mix(ref h, (ulong)entries[i].LoadId);
-            MixString(ref h, entries[i].Def);
-            Mix(ref h, (ulong)(entries[i].PartIdx + 2));
-            Mix(ref h, (ulong)entries[i].QuantizedSev);
+            entries.Clear();
         }
         return h;
     }
 
-    private static void ComputeThingCompHashes(Thing thing, bool nonCoreOnly, out ulong valHash, out ulong refHash, int filterForPeerId = 0)
+    private static void ComputeThingCompHashes(Thing thing, bool nonCoreOnly, out ulong valHash, out ulong refHash, int filterForPeerId = 0) =>
+        ComputeThingCompHashesCore(thing, nonCoreOnly, out valHash, out refHash, filterForPeerId, depth: 0);
+
+    private static void ComputeThingCompHashesCore(
+        Thing thing,
+        bool nonCoreOnly,
+        out ulong valHash,
+        out ulong refHash,
+        int filterForPeerId,
+        int depth)
     {
         valHash = FnvOffset;
         refHash = FnvOffset;
@@ -609,19 +2341,19 @@ public sealed class SectorIntegrityReconciler
 
             if (comp is CompAffectedByFacilities af && af.LinkedFacilitiesListForReading is { } linked)
             {
-                MixThingList(ref compRef, linked, filterForPeerId);
+                MixThingList(ref compRef, linked, filterForPeerId, depth);
                 hasRef = true;
             }
             if (comp is CompAssignableToPawn ap && ap.AssignedPawnsForReading is { } assigned)
             {
-                MixThingList(ref compRef, assigned, filterForPeerId);
+                MixThingList(ref compRef, assigned, filterForPeerId, depth);
                 hasRef = true;
             }
-            if (comp is IThingHolder holder)
+            if (comp is IThingHolder holder && depth < 3)
             {
                 ThingOwner? held = null;
                 try { held = holder.GetDirectlyHeldThings(); } catch { }
-                MixThingList(ref compRef, held, filterForPeerId);
+                MixThingList(ref compRef, held, filterForPeerId, depth);
                 hasRef = true;
             }
 
@@ -778,15 +2510,15 @@ public sealed class SectorIntegrityReconciler
             Mix(ref valHash, (ulong)(int)MathF.Round(targetFuelLevel * 4f));
     }
 
-    private static void MixBuildingDirectReferences(Thing thing, ref ulong refHash)
+    private static void MixBuildingDirectReferences(Thing thing, ref ulong refHash, int filterForPeerId = 0)
     {
         if (thing is Building_Bed bed && bed.OwnersForReading is { } owners)
-            MixThingList(ref refHash, owners);
+            MixThingList(ref refHash, owners, filterForPeerId);
         if (thing is IThingHolder holder)
         {
             ThingOwner? held = null;
             try { held = holder.GetDirectlyHeldThings(); } catch { }
-            MixThingList(ref refHash, held);
+            MixThingList(ref refHash, held, filterForPeerId);
         }
     }
 
@@ -821,6 +2553,80 @@ public sealed class SectorIntegrityReconciler
             MixString(ref refHash, fieldName);
             Mix(ref refHash, 0xDEADBEEFUL); // null reference in reference-typed field
             hasRef = true;
+            return;
+        }
+
+        if (typeof(IList).IsAssignableFrom(declaredType))
+        {
+            bool listHasRefElem =
+                declaredType.IsGenericType &&
+                declaredType.GetGenericArguments() is { Length: 1 } ga &&
+                (typeof(Thing).IsAssignableFrom(ga[0]) ||
+                 (typeof(ILoadReferenceable).IsAssignableFrom(ga[0]) && !typeof(Def).IsAssignableFrom(ga[0])));
+            if (val == null)
+            {
+                if (listHasRefElem)
+                {
+                    MixString(ref refHash, fieldName);
+                    Mix(ref refHash, 0UL);
+                    hasRef = true;
+                }
+                else
+                {
+                    MixString(ref valHash, fieldName);
+                    Mix(ref valHash, 0UL);
+                    hasVal = true;
+                }
+                return;
+            }
+            if (val is IList list && list.Count <= 64)
+            {
+                if (listHasRefElem)
+                {
+                    MixString(ref refHash, fieldName);
+                    Mix(ref refHash, (ulong)list.Count);
+                    hasRef = true;
+                }
+                else
+                {
+                    MixString(ref valHash, fieldName);
+                    Mix(ref valHash, (ulong)list.Count);
+                    hasVal = true;
+                }
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is Thing lt)
+                    {
+                        MixString(ref refHash, fieldName);
+                        Mix(ref refHash, (ulong)(lt.Destroyed ? -2 : lt.thingIDNumber));
+                        hasRef = true;
+                    }
+                    else if (list[i] is ILoadReferenceable llr && list[i] is not Def)
+                    {
+                        MixString(ref refHash, fieldName);
+                        string refId = string.Empty;
+                        try { refId = llr.GetUniqueLoadID() ?? string.Empty; } catch { }
+                        MixString(ref refHash, refId);
+                        hasRef = true;
+                    }
+                    else if (list[i] is Def ld)
+                    {
+                        MixString(ref valHash, fieldName);
+                        MixString(ref valHash, ld.defName);
+                        hasVal = true;
+                    }
+                    else if (list[i] is int li)
+                    {
+                        Mix(ref valHash, (ulong)li);
+                        hasVal = true;
+                    }
+                    else if (list[i] is string ls)
+                    {
+                        MixString(ref valHash, ls);
+                        hasVal = true;
+                    }
+                }
+            }
             return;
         }
 
@@ -871,57 +2677,11 @@ public sealed class SectorIntegrityReconciler
                 Mix(ref valHash, (ulong)((cell.x * 397) ^ cell.z));
                 hasVal = true;
                 break;
-            case IList list when list.Count <= 64:
-                bool listHasRefElem =
-                    declaredType.IsGenericType &&
-                    declaredType.GetGenericArguments() is { Length: 1 } ga &&
-                    (typeof(Thing).IsAssignableFrom(ga[0]) ||
-                     (typeof(ILoadReferenceable).IsAssignableFrom(ga[0]) && !typeof(Def).IsAssignableFrom(ga[0])));
-                if (listHasRefElem)
-                {
-                    MixString(ref refHash, fieldName);
-                    Mix(ref refHash, (ulong)list.Count);
-                    hasRef = true;
-                }
-                else
-                {
-                    MixString(ref valHash, fieldName);
-                    Mix(ref valHash, (ulong)list.Count);
-                    hasVal = true;
-                }
-                for (int i = 0; i < list.Count; i++)
-                {
-                    if (list[i] is Thing lt)
-                    {
-                        MixString(ref refHash, fieldName);
-                        Mix(ref refHash, (ulong)(lt.Destroyed ? -2 : lt.thingIDNumber));
-                        hasRef = true;
-                    }
-                    else if (list[i] is ILoadReferenceable llr && list[i] is not Def)
-                    {
-                        MixString(ref refHash, fieldName);
-                        string refId = string.Empty;
-                        try { refId = llr.GetUniqueLoadID() ?? string.Empty; } catch { }
-                        MixString(ref refHash, refId);
-                        hasRef = true;
-                    }
-                    else if (list[i] is Def ld)
-                    {
-                        MixString(ref valHash, fieldName);
-                        MixString(ref valHash, ld.defName);
-                        hasVal = true;
-                    }
-                    else if (list[i] is int li)
-                    {
-                        Mix(ref valHash, (ulong)li);
-                        hasVal = true;
-                    }
-                    else if (list[i] is string ls)
-                    {
-                        MixString(ref valHash, ls);
-                        hasVal = true;
-                    }
-                }
+            case IntRange range:
+                MixString(ref valHash, fieldName);
+                Mix(ref valHash, (ulong)range.min);
+                Mix(ref valHash, (ulong)range.max);
+                hasVal = true;
                 break;
         }
     }
@@ -947,6 +2707,7 @@ public sealed class SectorIntegrityReconciler
 
             bool hasExactScribeSet = TryCollectPostExposeDataFields(compType, out var scribeFieldTokens);
             HashSet<(Module Module, int MetadataToken)>? tickAccumulatorTokens = CollectTickMutatedNumericFields(compType);
+            HashSet<(Module Module, int MetadataToken)>? postLoadClobberedTokens = CollectPostLoadHelperOverwrittenValueFields(compType);
 
             var list = new List<FieldInfo>();
             for (Type? cur = compType; cur != null && cur != typeof(ThingComp) && cur != typeof(object); cur = cur.BaseType)
@@ -967,12 +2728,20 @@ public sealed class SectorIntegrityReconciler
                         Interlocked.Increment(ref _tickAccumulatorFieldsExcluded);
                         continue;
                     }
+                    if (f.FieldType.IsValueType &&
+                        postLoadClobberedTokens != null &&
+                        postLoadClobberedTokens.Contains((f.Module, f.MetadataToken)))
+                    {
+                        Interlocked.Increment(ref _unpersistedRuntimeFieldsExcluded);
+                        continue;
+                    }
                     list.Add(f);
                 }
             }
             list.Sort(static (a, b) => string.CompareOrdinal(a.Name, b.Name));
             var arr = list.ToArray();
             CompDigestFieldsCache[compType] = arr;
+            CompDigestUsedFallbackCache[compType] = !hasExactScribeSet;
             return arr;
         }
     }
@@ -1118,6 +2887,156 @@ public sealed class SectorIntegrityReconciler
         fieldType == typeof(int) ||
         fieldType == typeof(long);
 
+    private static HashSet<(Module Module, int MetadataToken)>? CollectPostLoadHelperOverwrittenValueFields(Type compType)
+    {
+        HashSet<(Module Module, int MetadataToken)>? clobbered = null;
+        var visitedRoot = new HashSet<MethodBase>();
+        for (Type? cur = compType; cur != null && cur != typeof(ThingComp) && cur != typeof(object); cur = cur.BaseType)
+        {
+            var method = cur.GetMethod(
+                "PostExposeData",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+            if (method == null)
+                continue;
+            CollectPostLoadHelperStfldFromExposeIl(compType, method, visitedRoot, ref clobbered, depth: 0);
+        }
+        return clobbered;
+    }
+
+    private static void CollectPostLoadHelperStfldFromExposeIl(
+        Type rootCompType,
+        MethodBase method,
+        HashSet<MethodBase> visited,
+        ref HashSet<(Module Module, int MetadataToken)>? clobbered,
+        int depth)
+    {
+        if (depth > 4 || !visited.Add(method))
+            return;
+        byte[]? il;
+        try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+        catch { return; }
+        if (il == null || il.Length == 0 || !TryDecodeIlWithOperands(il, out var ops))
+            return;
+
+        HashSet<(Module Module, int MetadataToken)>? seenLdflda = null;
+        for (int i = 0; i < ops.Count; i++)
+        {
+            var ins = ops[i];
+            if (ins.OpCode == OpCodes.Ldflda)
+            {
+                if (TryResolveIlMember(method, ins.IntOperand, out var lMember) &&
+                    lMember is FieldInfo { IsStatic: false } lfi)
+                {
+                    seenLdflda ??= new HashSet<(Module, int)>();
+                    seenLdflda.Add((lfi.Module, lfi.MetadataToken));
+                }
+                continue;
+            }
+            if (ins.OpCode == OpCodes.Stfld)
+            {
+                // Save-time derived snapshot fields (e.g. CompManaCast: if (Scribe.mode == Saving) { if (Mana >= MaxMana) return; manaAt = Mana; } Scribe_Values.Look(ref manaAt, "moMana", float.MaxValue))
+                // overwrite their backing field via Stfld BEFORE Scribe_Values.Look(ref field) (Ldflda). When Saving early-returns at full/default state,
+                // Host retains stale pre-save backing cache while LoadingVars loads defaultValue. Post-load clamping (Ldflda first, Stfld after) is unaffected.
+                if (TryResolveIlMember(method, ins.IntOperand, out var sMember) &&
+                    sMember is FieldInfo { IsStatic: false, FieldType.IsValueType: true, DeclaringType: { } sDecl } sfi &&
+                    sDecl != typeof(ThingComp) &&
+                    sDecl.IsAssignableFrom(rootCompType) &&
+                    (seenLdflda == null || !seenLdflda.Contains((sfi.Module, sfi.MetadataToken))))
+                {
+                    clobbered ??= new HashSet<(Module, int)>();
+                    clobbered.Add((sfi.Module, sfi.MetadataToken));
+                }
+                continue;
+            }
+            if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt)
+                continue;
+            if (!TryResolveIlMember(method, ins.IntOperand, out var member) ||
+                member is not MethodBase callee ||
+                callee.DeclaringType is not { } cDecl)
+            {
+                continue;
+            }
+            if (cDecl == typeof(ThingComp) || cDecl == typeof(object))
+                continue;
+            if (!cDecl.IsAssignableFrom(rootCompType) &&
+                !(cDecl.DeclaringType != null && cDecl.DeclaringType.IsAssignableFrom(rootCompType)))
+            {
+                continue;
+            }
+
+            var helperVisited = new HashSet<MethodBase>();
+            var helperStflds = new HashSet<(Module Module, int MetadataToken)>();
+            if (!MethodTreeInvokesScribe(rootCompType, callee, helperVisited, helperStflds, depth: 0))
+            {
+                if (helperStflds.Count > 0)
+                {
+                    clobbered ??= new HashSet<(Module, int)>();
+                    clobbered.UnionWith(helperStflds);
+                }
+            }
+            else
+            {
+                CollectPostLoadHelperStfldFromExposeIl(rootCompType, callee, visited, ref clobbered, depth + 1);
+            }
+        }
+    }
+
+    private static bool MethodTreeInvokesScribe(
+        Type rootCompType,
+        MethodBase method,
+        HashSet<MethodBase> visited,
+        HashSet<(Module Module, int MetadataToken)> stfldTokens,
+        int depth)
+    {
+        if (depth > 3 || !visited.Add(method))
+            return false;
+        byte[]? il;
+        try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+        catch { return false; }
+        if (il == null || il.Length == 0 || !TryDecodeIlWithOperands(il, out var ops))
+            return false;
+
+        bool invokesScribe = false;
+        for (int i = 0; i < ops.Count; i++)
+        {
+            var ins = ops[i];
+            if (ins.OpCode == OpCodes.Stfld)
+            {
+                if (TryResolveIlMember(method, ins.IntOperand, out var fMember) &&
+                    fMember is FieldInfo { IsStatic: false, FieldType.IsValueType: true, DeclaringType: { } fDecl } fi &&
+                    fDecl != typeof(ThingComp) &&
+                    fDecl.IsAssignableFrom(rootCompType))
+                {
+                    stfldTokens.Add((fi.Module, fi.MetadataToken));
+                }
+            }
+            else if (ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Callvirt)
+            {
+                if (!TryResolveIlMember(method, ins.IntOperand, out var cMember) ||
+                    cMember is not MethodBase callee ||
+                    callee.DeclaringType is not { } cDecl)
+                {
+                    continue;
+                }
+                if (cDecl.Name.StartsWith("Scribe", StringComparison.Ordinal))
+                {
+                    invokesScribe = true;
+                }
+                else if (cDecl != typeof(ThingComp) && cDecl != typeof(object) &&
+                         (cDecl.IsAssignableFrom(rootCompType) ||
+                          (cDecl.DeclaringType != null && cDecl.DeclaringType.IsAssignableFrom(rootCompType))))
+                {
+                    if (MethodTreeInvokesScribe(rootCompType, callee, visited, stfldTokens, depth + 1))
+                        invokesScribe = true;
+                }
+            }
+        }
+        return invokesScribe;
+    }
+
     private static bool TryCollectPostExposeDataFields(
         Type compType,
         out HashSet<(Module Module, int MetadataToken)> persistedFieldTokens)
@@ -1178,21 +3097,8 @@ public sealed class SectorIntegrityReconciler
             return true;
         if (f.IsDefined(typeof(UnsavedAttribute), inherit: true))
             return true;
-        // Exclude animation, render, overlay, sound, gizmo, scroll, search, and passive monotonic tick/age/cooldown counters universally
-        string lower = name.ToLowerInvariant();
-        if (lower.Contains("cache") || lower.Contains("draw") || lower.Contains("graphic") ||
-            lower.Contains("mesh") || lower.Contains("mat") || lower.Contains("overlay") ||
-            lower.Contains("sustainer") || lower.Contains("sound") || lower.Contains("mote") ||
-            lower.Contains("fleck") || lower.Contains("anim") || lower.Contains("gizmo") ||
-            lower.Contains("scroll") || lower.Contains("search") || lower.Contains("filtertext") ||
-            lower.Contains("collapsed") || lower.Contains("hover") || lower.Contains("selected") ||
-            lower.Contains("tick") || lower.Contains("timestamp") || lower.Contains("rotprogress") ||
-            lower.Contains("timer") || lower.Contains("cooldown") || lower.Contains("countdown") ||
-            lower.Contains("lifespan") || lower.Contains("blink") ||
-            lower.Contains("portrait") || lower is "glowonint" or "age")
-        {
+        if (HasExcludedVisualOrLocalUiToken(name))
             return true;
-        }
 
         Type ft = f.FieldType;
         if (typeof(Delegate).IsAssignableFrom(ft) ||
@@ -1205,6 +3111,127 @@ public sealed class SectorIntegrityReconciler
             return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Token-boundary identifier matcher so short render/UI/tick stems (e.g. "mat", "anim", "mote", "draw", "tick", "age")
+    /// match camelCase/snake_case tokens like <c>cachedMat</c>, <c>animTimer</c>, <c>attachedMote</c>, <c>age</c>
+    /// without falsely excluding gameplay fields such as <c>linkedAnimal</c>, <c>materialCost</c>, <c>hematogen</c>,
+    /// <c>damage</c>, <c>curStage</c>, <c>remoteTarget</c>, <c>ticket</c>, or <c>withdrawn</c>.
+    /// </summary>
+    internal static bool HasExcludedVisualOrLocalUiToken(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return false;
+
+        // Unambiguous multi-word / long compounds safe for case-insensitive substring check
+        if (name.Contains("overlay", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("sustainer", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("gizmo", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("filtertext", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("timestamp", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("rotprog", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("cooldown", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("countdown", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("lifespan", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("lastkeepdisplaytick", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("portrait", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("glowonint", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        ReadOnlySpan<char> span = name.AsSpan();
+        int i = 0;
+        while (i < span.Length)
+        {
+            while (i < span.Length && !char.IsLetter(span[i]))
+                i++;
+            if (i >= span.Length)
+                break;
+
+            int start = i;
+            if (char.IsUpper(span[i]))
+            {
+                i++;
+                if (i < span.Length && char.IsUpper(span[i]))
+                {
+                    // Acronym run: stop before the uppercase letter that starts a following TitleCase word (e.g. "UIScale" -> "UI" | "Scale")
+                    while (i < span.Length && char.IsUpper(span[i]))
+                    {
+                        if (i + 1 < span.Length && char.IsLower(span[i + 1]))
+                            break;
+                        i++;
+                    }
+                }
+                else
+                {
+                    while (i < span.Length && char.IsLower(span[i]))
+                        i++;
+                }
+            }
+            else
+            {
+                while (i < span.Length && char.IsLower(span[i]))
+                    i++;
+            }
+
+            if (IsExcludedSingleIdentifierToken(span.Slice(start, i - start)))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsExcludedSingleIdentifierToken(ReadOnlySpan<char> token)
+    {
+        return token.Length switch
+        {
+            3 => token.Equals("mat", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("age", StringComparison.OrdinalIgnoreCase),
+            4 => token.Equals("mats", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("draw", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("mesh", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("mote", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("anim", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("tick", StringComparison.OrdinalIgnoreCase),
+            5 => token.Equals("cache", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("draws", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("drawn", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("motes", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("fleck", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("anims", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("sound", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("hover", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("ticks", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("timer", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("blink", StringComparison.OrdinalIgnoreCase),
+            6 => token.Equals("cached", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("drawer", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("meshes", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("flecks", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("sounds", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("scroll", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("search", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("ticker", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("timers", StringComparison.OrdinalIgnoreCase),
+            7 => token.Equals("drawing", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("graphic", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("hovered", StringComparison.OrdinalIgnoreCase),
+            8 => token.Equals("graphics", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("animator", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("scrolled", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("hovering", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("selected", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("blinking", StringComparison.OrdinalIgnoreCase),
+            9 => token.Equals("animation", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("scrolling", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("scrollbar", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("collapsed", StringComparison.OrdinalIgnoreCase) ||
+                 token.Equals("selection", StringComparison.OrdinalIgnoreCase),
+            10 => token.Equals("animations", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
     }
 
     // ==================== Wire Codec (PacketType.StateIntegritySync = 47) ====================
@@ -1225,8 +3252,13 @@ public sealed class SectorIntegrityReconciler
 
     public static byte[] EncodeDigestReport(SectorDigestReport rep)
     {
-        using var ms = new MemoryStream(64 + rep.Entities.Count * 44);
-        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        var ms = _scratchEncodeMs ??= new MemoryStream(1024);
+        var w = _scratchEncodeWriter ??= new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        ms.SetLength(0);
+        ms.Position = 0;
+        int needed = 64 + rep.Entities.Count * 44;
+        if (ms.Capacity < needed)
+            ms.Capacity = needed;
         w.Write((byte)StateIntegrityWireKind.DigestReport);
         w.Write(rep.HostEpoch);
         w.Write(rep.WorldRevision);
@@ -1253,6 +3285,7 @@ public sealed class SectorIntegrityReconciler
             foreach (int id in rep.SuppressedLocalThingIds)
                 w.Write(id);
         }
+        w.Flush();
         return ms.ToArray();
     }
 
@@ -1264,7 +3297,371 @@ public sealed class SectorIntegrityReconciler
             return false;
         }
         kind = (StateIntegrityWireKind)payload[0];
-        return kind is StateIntegrityWireKind.ProbeRequest or StateIntegrityWireKind.DigestReport or StateIntegrityWireKind.RepairBatch;
+        return kind is StateIntegrityWireKind.ProbeRequest
+            or StateIntegrityWireKind.DigestReport
+            or StateIntegrityWireKind.RepairBatch
+            or StateIntegrityWireKind.DigestReportChunk
+            or StateIntegrityWireKind.SubstateDigestReport;
+    }
+
+    internal static int EstimateBinaryWriterStringBytes(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return 1;
+        int utf8Len = Encoding.UTF8.GetByteCount(value);
+        int prefixLen = 1;
+        uint n = (uint)utf8Len;
+        while (n >= 0x80)
+        {
+            prefixLen++;
+            n >>= 7;
+        }
+        return prefixLen + utf8Len;
+    }
+
+    private static int EstimateDigestEntryBytes(EntityIntegrityDigest e) =>
+        4 + EstimateBinaryWriterStringBytes(e.DefName) + 1 + 8 + 8 + 8 + 8;
+
+    public static List<SectorDigestReportChunk> PartitionDigestReportIntoChunks(
+        SectorDigestReport report,
+        long reportRoundId,
+        int maxEntitiesPerPage = MaxEntitiesPerDigestPage,
+        int maxPageWireBytes = MaxDigestPageWireBytes)
+    {
+        const int chunkHeaderFixedBytes = 1 + 8 + 8 + 4 + 4 + 8 + 1 + 8 + 4 + 4 + 4 + 4; // +entityCount +supCount
+        int safeMaxEntities = Math.Max(1, maxEntitiesPerPage);
+        int safeMaxBytes = Math.Max(chunkHeaderFixedBytes + 64, maxPageWireBytes);
+        int totalEntities = report.Entities?.Count ?? 0;
+
+        if (totalEntities == 0)
+        {
+            return new List<SectorDigestReportChunk>(1)
+            {
+                new SectorDigestReportChunk(
+                    report.HostEpoch,
+                    report.WorldRevision,
+                    report.MapId,
+                    report.SectorIndex,
+                    report.AppliedStateSeq,
+                    report.IsReverify,
+                    reportRoundId,
+                    PageIndex: 0,
+                    PageCount: 1,
+                    Array.Empty<EntityIntegrityDigest>(),
+                    report.SuppressedLocalThingIds)
+            };
+        }
+
+        var pageSlices = new List<List<EntityIntegrityDigest>>();
+        var current = new List<EntityIntegrityDigest>(Math.Min(safeMaxEntities, totalEntities));
+        int currentBytes = chunkHeaderFixedBytes;
+        for (int i = 0; i < totalEntities; i++)
+        {
+            var e = report.Entities![i];
+            int entryBytes = EstimateDigestEntryBytes(e);
+            if (current.Count > 0 && (current.Count >= safeMaxEntities || currentBytes + entryBytes > safeMaxBytes))
+            {
+                pageSlices.Add(current);
+                current = new List<EntityIntegrityDigest>(Math.Min(safeMaxEntities, totalEntities - i));
+                currentBytes = chunkHeaderFixedBytes;
+            }
+            current.Add(e);
+            currentBytes += entryBytes;
+        }
+        if (current.Count > 0)
+            pageSlices.Add(current);
+
+        int pageCount = pageSlices.Count;
+        var chunks = new List<SectorDigestReportChunk>(pageCount);
+        for (int p = 0; p < pageCount; p++)
+        {
+            var sup = p == pageCount - 1 ? report.SuppressedLocalThingIds : null;
+            chunks.Add(new SectorDigestReportChunk(
+                report.HostEpoch,
+                report.WorldRevision,
+                report.MapId,
+                report.SectorIndex,
+                report.AppliedStateSeq,
+                report.IsReverify,
+                reportRoundId,
+                PageIndex: p,
+                PageCount: pageCount,
+                pageSlices[p],
+                sup));
+        }
+        return chunks;
+    }
+
+    public static byte[] EncodeDigestReportChunk(SectorDigestReportChunk chunk)
+    {
+        using var ms = new MemoryStream(64 + chunk.Entities.Count * 44);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write((byte)StateIntegrityWireKind.DigestReportChunk);
+        w.Write(chunk.HostEpoch);
+        w.Write(chunk.WorldRevision);
+        w.Write(chunk.MapId);
+        w.Write(chunk.SectorIndex);
+        w.Write(chunk.AppliedStateSeq);
+        w.Write(chunk.IsReverify);
+        w.Write(chunk.ReportRoundId);
+        w.Write(chunk.PageIndex);
+        w.Write(chunk.PageCount);
+        w.Write(chunk.Entities.Count);
+        for (int i = 0; i < chunk.Entities.Count; i++)
+        {
+            var e = chunk.Entities[i];
+            w.Write(e.ThingId);
+            w.Write(e.DefName ?? string.Empty);
+            w.Write(e.IsPawn);
+            w.Write(e.HoldingHash);
+            w.Write(e.HealthHash);
+            w.Write(e.CompValueHash);
+            w.Write(e.ReferenceHash);
+        }
+        int supCount = chunk.SuppressedLocalThingIds?.Count ?? 0;
+        w.Write(supCount);
+        if (chunk.SuppressedLocalThingIds != null)
+        {
+            foreach (int id in chunk.SuppressedLocalThingIds)
+                w.Write(id);
+        }
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeDigestReportChunk(ReadOnlySpan<byte> payload, out SectorDigestReportChunk? chunk)
+    {
+        chunk = null;
+        if (payload.Length < 54 || payload[0] != (byte)StateIntegrityWireKind.DigestReportChunk)
+            return false;
+        try
+        {
+            using var ms = new MemoryStream(payload.ToArray(), writable: false);
+            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
+            _ = r.ReadByte();
+            long epoch = r.ReadInt64();
+            long rev = r.ReadInt64();
+            int mapId = r.ReadInt32();
+            int sector = r.ReadInt32();
+            long appliedSeq = r.ReadInt64();
+            bool reverify = r.ReadBoolean();
+            long roundId = r.ReadInt64();
+            int pageIndex = r.ReadInt32();
+            int pageCount = r.ReadInt32();
+            int count = r.ReadInt32();
+            if (sector < AllSectorsIndex || sector >= SectorCount ||
+                pageCount < 1 || pageCount > MaxDigestChunkPages ||
+                pageIndex < 0 || pageIndex >= pageCount ||
+                count < 0 || count > MaxEntitiesPerDigestPage)
+            {
+                return false;
+            }
+            var list = new List<EntityIntegrityDigest>(count);
+            for (int i = 0; i < count; i++)
+            {
+                int id = r.ReadInt32();
+                string def = r.ReadString();
+                bool isPawn = r.ReadBoolean();
+                ulong hold = r.ReadUInt64();
+                ulong health = r.ReadUInt64();
+                ulong comp = r.ReadUInt64();
+                ulong rf = r.ReadUInt64();
+                list.Add(new EntityIntegrityDigest(id, def, isPawn, hold, health, comp, rf));
+            }
+            HashSet<int>? suppressed = null;
+            if (ms.Position < ms.Length)
+            {
+                int supCount = r.ReadInt32();
+                if (supCount < 0 || supCount > 4096)
+                    return false;
+                if (supCount > 0)
+                {
+                    suppressed = new HashSet<int>(supCount);
+                    for (int i = 0; i < supCount; i++)
+                        suppressed.Add(r.ReadInt32());
+                }
+            }
+            if (ms.Position != ms.Length)
+                return false;
+            chunk = new SectorDigestReportChunk(epoch, rev, mapId, sector, appliedSeq, reverify, roundId, pageIndex, pageCount, list, suppressed);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "SectorIntegrityReconciler.DecodeReportChunk", ex);
+            return false;
+        }
+    }
+
+    public enum DigestChunkAssemblyStatus : byte
+    {
+        Pending = 0,
+        Complete = 1,
+        DuplicateIgnored = 2,
+        Rejected = 3
+    }
+
+    public sealed class DigestReportReassembler
+    {
+        private sealed class SessionBuffer
+        {
+            public long ReportRoundId;
+            public long HostEpoch;
+            public long WorldRevision;
+            public int MapId;
+            public int SectorIndex;
+            public long AppliedStateSeq;
+            public bool IsReverify;
+            public int PageCount;
+            public int ReceivedCount;
+            public long TotalEntities;
+            public long TotalEstimatedBytes;
+            public long StartedAtMs;
+            public SectorDigestReportChunk?[] Pages = Array.Empty<SectorDigestReportChunk?>();
+        }
+
+        private readonly Dictionary<int, SessionBuffer> _sessions = new();
+
+        public int ActiveSessionCount => _sessions.Count;
+
+        public void ResetAll() => _sessions.Clear();
+
+        public void ResetPeer(int peerId) => _sessions.Remove(peerId);
+
+        public List<int>? CollectExpiredPeers(long nowMs, long timeoutMs = DigestChunkTimeoutMs)
+        {
+            if (_sessions.Count == 0) return null;
+            List<int>? expired = null;
+            foreach (var (peerId, buf) in _sessions)
+            {
+                if (nowMs - buf.StartedAtMs > timeoutMs)
+                    (expired ??= new()).Add(peerId);
+            }
+            if (expired != null)
+            {
+                for (int i = 0; i < expired.Count; i++)
+                    _sessions.Remove(expired[i]);
+            }
+            return expired;
+        }
+
+        public DigestChunkAssemblyStatus AddChunk(
+            int peerId,
+            SectorDigestReportChunk chunk,
+            int estimatedWireBytes,
+            long nowMs,
+            out SectorDigestReport? completedReport,
+            out string failureReason)
+        {
+            completedReport = null;
+            failureReason = string.Empty;
+
+            if (chunk.PageCount < 1 || chunk.PageCount > MaxDigestChunkPages ||
+                chunk.PageIndex < 0 || chunk.PageIndex >= chunk.PageCount ||
+                chunk.Entities == null || chunk.Entities.Count > MaxEntitiesPerDigestPage)
+            {
+                _sessions.Remove(peerId);
+                failureReason = "Invalid chunk bounds";
+                return DigestChunkAssemblyStatus.Rejected;
+            }
+
+            if (_sessions.TryGetValue(peerId, out var existing))
+            {
+                if (nowMs - existing.StartedAtMs > DigestChunkTimeoutMs)
+                {
+                    _sessions.Remove(peerId);
+                    existing = null;
+                }
+                else if (chunk.ReportRoundId < existing.ReportRoundId)
+                {
+                    failureReason = "Stale chunk round";
+                    return DigestChunkAssemblyStatus.DuplicateIgnored;
+                }
+                else if (chunk.ReportRoundId > existing.ReportRoundId)
+                {
+                    // New round supersedes incomplete prior buffer cleanly
+                    _sessions.Remove(peerId);
+                    existing = null;
+                }
+            }
+
+            if (existing == null)
+            {
+                existing = new SessionBuffer
+                {
+                    ReportRoundId = chunk.ReportRoundId,
+                    HostEpoch = chunk.HostEpoch,
+                    WorldRevision = chunk.WorldRevision,
+                    MapId = chunk.MapId,
+                    SectorIndex = chunk.SectorIndex,
+                    AppliedStateSeq = chunk.AppliedStateSeq,
+                    IsReverify = chunk.IsReverify,
+                    PageCount = chunk.PageCount,
+                    StartedAtMs = nowMs,
+                    Pages = new SectorDigestReportChunk?[chunk.PageCount]
+                };
+                _sessions[peerId] = existing;
+            }
+            else
+            {
+                if (existing.HostEpoch != chunk.HostEpoch ||
+                    existing.WorldRevision != chunk.WorldRevision ||
+                    existing.MapId != chunk.MapId ||
+                    existing.SectorIndex != chunk.SectorIndex ||
+                    existing.AppliedStateSeq != chunk.AppliedStateSeq ||
+                    existing.IsReverify != chunk.IsReverify ||
+                    existing.PageCount != chunk.PageCount)
+                {
+                    _sessions.Remove(peerId);
+                    failureReason = "Chunk metadata mismatch";
+                    return DigestChunkAssemblyStatus.Rejected;
+                }
+            }
+
+            if (existing.Pages[chunk.PageIndex] != null)
+                return DigestChunkAssemblyStatus.DuplicateIgnored;
+
+            long nextBytes = existing.TotalEstimatedBytes + Math.Max(0, estimatedWireBytes);
+            if (nextBytes > MaxDigestChunkReassemblyBytes)
+            {
+                _sessions.Remove(peerId);
+                failureReason = $"Digest chunk reassembly exceeded memory cap ({nextBytes}>{MaxDigestChunkReassemblyBytes})";
+                return DigestChunkAssemblyStatus.Rejected;
+            }
+
+            existing.Pages[chunk.PageIndex] = chunk;
+            existing.ReceivedCount++;
+            existing.TotalEntities += chunk.Entities.Count;
+            existing.TotalEstimatedBytes = nextBytes;
+
+            if (existing.ReceivedCount < existing.PageCount)
+                return DigestChunkAssemblyStatus.Pending;
+
+            var merged = new List<EntityIntegrityDigest>((int)Math.Min(int.MaxValue, existing.TotalEntities));
+            HashSet<int>? mergedSuppressed = null;
+            for (int p = 0; p < existing.PageCount; p++)
+            {
+                var page = existing.Pages[p]!;
+                for (int i = 0; i < page.Entities.Count; i++)
+                    merged.Add(page.Entities[i]);
+                if (page.SuppressedLocalThingIds is { Count: > 0 })
+                {
+                    mergedSuppressed ??= new HashSet<int>();
+                    foreach (int id in page.SuppressedLocalThingIds)
+                        mergedSuppressed.Add(id);
+                }
+            }
+
+            _sessions.Remove(peerId);
+            completedReport = new SectorDigestReport(
+                existing.HostEpoch,
+                existing.WorldRevision,
+                existing.MapId,
+                existing.SectorIndex,
+                existing.AppliedStateSeq,
+                existing.IsReverify,
+                merged,
+                mergedSuppressed);
+            return DigestChunkAssemblyStatus.Complete;
+        }
     }
 
     public static bool TryDecodeProbeRequest(ReadOnlySpan<byte> payload, out SectorProbeRequest? req)
@@ -1347,6 +3744,532 @@ public sealed class SectorIntegrityReconciler
         catch (Exception ex)
         {
             SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "SectorIntegrityReconciler.DecodeReport", ex);
+            return false;
+        }
+    }
+
+    // ==================== Map Substate & Sector Grid Self-Healing ====================
+
+    public const int MicroTileGridDim = 4;
+    public const int MicroTileCount = MicroTileGridDim * MicroTileGridDim; // 16 micro-tiles per sector
+
+    private static readonly FieldInfo? TerrainTopGridField =
+        typeof(TerrainGrid).GetField("topGrid", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    private static TerrainDef? SafeTerrainAt(TerrainGrid? tGrid, int cellIdx)
+    {
+        if (tGrid == null || cellIdx < 0) return null;
+        try
+        {
+            return tGrid.TerrainAt(cellIdx);
+        }
+        catch
+        {
+            if (TerrainTopGridField?.GetValue(tGrid) is TerrainDef?[] top && (uint)cellIdx < (uint)top.Length)
+                return top[cellIdx];
+            return null;
+        }
+    }
+
+    private static uint HashDefToken32(Def? def)
+    {
+        if (def == null) return 0u;
+        if (def.shortHash != 0) return def.shortHash;
+        string? name = def.defName;
+        if (string.IsNullOrEmpty(name)) return 1u;
+        uint h = 2166136261u;
+        for (int i = 0; i < name.Length; i++)
+        {
+            h ^= name[i];
+            h *= 16777619u;
+        }
+        return h == 0u ? 1u : h;
+    }
+
+    private static uint Mix32(uint h, uint v)
+    {
+        h ^= v;
+        return h * 16777619u;
+    }
+
+    private static ulong PackCellHash(int x, int z)
+    {
+        ulong v = ((ulong)(uint)x << 32) | (uint)z;
+        v ^= v >> 30;
+        v *= 0xBF58476D1CE4E5B9UL;
+        v ^= v >> 27;
+        v *= 0x94D049BB133111EBUL;
+        return v ^ (v >> 31);
+    }
+
+    internal static (int MinX, int MaxX, int MinZ, int MaxZ) GetSectorScanBounds(Map map, int sectorIndex)
+    {
+        int w = Math.Max(1, map.Size.x);
+        int h = Math.Max(1, map.Size.z);
+        if (sectorIndex == AllSectorsIndex)
+            return (0, w - 1, 0, h - 1);
+
+        int sx = Math.Clamp(sectorIndex % GridDim, 0, GridDim - 1);
+        int sz = Math.Clamp(sectorIndex / GridDim, 0, GridDim - 1);
+        int minX = Math.Max(0, sx * w / GridDim - 1);
+        int maxX = Math.Min(w - 1, (sx + 1) * w / GridDim + 1);
+        int minZ = Math.Max(0, sz * h / GridDim - 1);
+        int maxZ = Math.Min(h - 1, (sz + 1) * h / GridDim + 1);
+        return (minX, maxX, minZ, maxZ);
+    }
+
+    private static int ComputeMicroTileIndex(int x, int z, int minX, int spanX, int minZ, int spanZ)
+    {
+        int mx = spanX <= 1 ? 0 : Math.Clamp((x - minX) * MicroTileGridDim / spanX, 0, MicroTileGridDim - 1);
+        int mz = spanZ <= 1 ? 0 : Math.Clamp((z - minZ) * MicroTileGridDim / spanZ, 0, MicroTileGridDim - 1);
+        return mz * MicroTileGridDim + mx;
+    }
+
+    public MapSubstateIntegrityReport? CaptureMapSubstateDigest(
+        Map? map,
+        long hostEpoch,
+        long worldRevision,
+        int sectorIndex,
+        long appliedStateSeq)
+    {
+        if (map == null || map.Disposed || sectorIndex < AllSectorsIndex || sectorIndex >= SectorCount)
+            return null;
+
+        bool hasGridIndices = map.cellIndices is { NumGridCells: > 0 } && map.Size.x > 0 && map.Size.z > 0;
+        bool hasTerrain = hasGridIndices && map.terrainGrid != null;
+        bool hasRoof = hasGridIndices && map.roofGrid != null;
+        uint[]? terrainTiles = null;
+        uint[]? roofTiles = null;
+        ulong terrainHash = FnvOffset;
+        ulong roofHash = FnvOffset;
+
+        if (hasTerrain || hasRoof)
+        {
+            var (minX, maxX, minZ, maxZ) = GetSectorScanBounds(map, sectorIndex);
+            int spanX = Math.Max(1, maxX - minX + 1);
+            int spanZ = Math.Max(1, maxZ - minZ + 1);
+            if (hasTerrain)
+            {
+                terrainTiles = new uint[MicroTileCount];
+                Array.Fill(terrainTiles, 2166136261u);
+            }
+            if (hasRoof)
+            {
+                roofTiles = new uint[MicroTileCount];
+                Array.Fill(roofTiles, 2166136261u);
+            }
+
+            var cellIndices = map.cellIndices!;
+            var tGrid = map.terrainGrid;
+            var rGrid = map.roofGrid;
+            for (int z = minZ; z <= maxZ; z++)
+            {
+                for (int x = minX; x <= maxX; x++)
+                {
+                    var cell = new IntVec3(x, 0, z);
+                    if (sectorIndex != AllSectorsIndex && ComputeSectorIndex(map, cell) != sectorIndex)
+                        continue;
+
+                    int cellIdx = cellIndices.CellToIndex(x, z);
+                    if (cellIdx < 0 || cellIdx >= cellIndices.NumGridCells)
+                        continue;
+
+                    int mt = ComputeMicroTileIndex(x, z, minX, spanX, minZ, spanZ);
+                    uint coordToken = (uint)((x & 0xFFFF) | ((z & 0xFFFF) << 16));
+                    if (hasTerrain)
+                    {
+                        uint tTok = HashDefToken32(SafeTerrainAt(tGrid, cellIdx));
+                        terrainTiles![mt] = Mix32(Mix32(terrainTiles[mt], coordToken), tTok);
+                    }
+                    if (hasRoof)
+                    {
+                        uint rTok = HashDefToken32(rGrid!.RoofAt(cellIdx));
+                        roofTiles![mt] = Mix32(Mix32(roofTiles[mt], coordToken), rTok);
+                    }
+                }
+            }
+
+            if (hasTerrain)
+            {
+                for (int i = 0; i < MicroTileCount; i++)
+                    Mix(ref terrainHash, terrainTiles![i]);
+            }
+            if (hasRoof)
+            {
+                for (int i = 0; i < MicroTileCount; i++)
+                    Mix(ref roofHash, roofTiles![i]);
+            }
+        }
+
+        bool includeSubstates = sectorIndex == 0 || sectorIndex == AllSectorsIndex;
+        bool hasZones = false;
+        ulong zonesHash = FnvOffset;
+        bool hasAreas = false;
+        ulong areasHash = FnvOffset;
+        bool hasConds = false;
+        ulong condsHash = FnvOffset;
+
+        if (includeSubstates)
+        {
+            if (map.zoneManager?.AllZones is { } allZones)
+            {
+                hasZones = true;
+                var orderedZones = new List<Zone>(allZones.Count);
+                for (int i = 0; i < allZones.Count; i++)
+                {
+                    if (allZones[i] != null)
+                        orderedZones.Add(allZones[i]);
+                }
+                orderedZones.Sort(static (a, b) => a.ID.CompareTo(b.ID));
+                Mix(ref zonesHash, (ulong)orderedZones.Count);
+                for (int i = 0; i < orderedZones.Count; i++)
+                {
+                    var z = orderedZones[i];
+                    Mix(ref zonesHash, (ulong)(uint)z.ID);
+                    MixString(ref zonesHash, z.GetType().FullName);
+                    MixString(ref zonesHash, z.label);
+                    Mix(ref zonesHash, z.Hidden ? 1UL : 0UL);
+                    ulong xorCells = 0UL;
+                    ulong sumCells = 0UL;
+                    int cellCount = z.cells?.Count ?? 0;
+                    if (z.cells != null)
+                    {
+                        for (int c = 0; c < cellCount; c++)
+                        {
+                            ulong ch = PackCellHash(z.cells[c].x, z.cells[c].z);
+                            xorCells ^= ch;
+                            unchecked { sumCells += ch; }
+                        }
+                    }
+                    Mix(ref zonesHash, (ulong)cellCount);
+                    Mix(ref zonesHash, xorCells);
+                    Mix(ref zonesHash, sumCells);
+                    if (z is Zone_Growing growing)
+                    {
+                        MixString(ref zonesHash, growing.GetPlantDefToGrow()?.defName);
+                        Mix(ref zonesHash, growing.allowSow ? 1UL : 0UL);
+                        Mix(ref zonesHash, growing.allowCut ? 1UL : 0UL);
+                    }
+                }
+            }
+
+            if (map.areaManager?.AllAreas is { } allAreas)
+            {
+                hasAreas = true;
+                var orderedAreas = new List<Area>(allAreas.Count);
+                for (int i = 0; i < allAreas.Count; i++)
+                {
+                    if (allAreas[i] != null)
+                        orderedAreas.Add(allAreas[i]);
+                }
+                orderedAreas.Sort(static (a, b) => a.ID.CompareTo(b.ID));
+                Mix(ref areasHash, (ulong)orderedAreas.Count);
+                for (int i = 0; i < orderedAreas.Count; i++)
+                {
+                    var a = orderedAreas[i];
+                    Mix(ref areasHash, (ulong)(uint)a.ID);
+                    MixString(ref areasHash, a.GetType().FullName);
+                    MixString(ref areasHash, a.Label);
+                    ulong xorCells = 0UL;
+                    ulong sumCells = 0UL;
+                    int count = 0;
+                    foreach (var c in a.ActiveCells)
+                    {
+                        ulong ch = PackCellHash(c.x, c.z);
+                        xorCells ^= ch;
+                        unchecked { sumCells += ch; }
+                        count++;
+                    }
+                    Mix(ref areasHash, (ulong)count);
+                    Mix(ref areasHash, xorCells);
+                    Mix(ref areasHash, sumCells);
+                }
+            }
+
+            if (map.gameConditionManager?.ActiveConditions is { } conds)
+            {
+                hasConds = true;
+                Mix(ref condsHash, (ulong)conds.Count);
+                for (int i = 0; i < conds.Count; i++)
+                {
+                    var gc = conds[i];
+                    if (gc == null) continue;
+                    Mix(ref condsHash, (ulong)(uint)gc.uniqueID);
+                    MixString(ref condsHash, gc.def?.defName);
+                    Mix(ref condsHash, gc.Permanent ? 1UL : 0UL);
+                }
+            }
+        }
+
+        if (!hasTerrain && !hasRoof && !hasZones && !hasAreas && !hasConds)
+            return null;
+
+        return new MapSubstateIntegrityReport(
+            hostEpoch,
+            worldRevision,
+            map.uniqueID,
+            sectorIndex,
+            appliedStateSeq,
+            hasTerrain,
+            terrainHash,
+            terrainTiles,
+            hasRoof,
+            roofHash,
+            roofTiles,
+            hasZones,
+            zonesHash,
+            hasAreas,
+            areasHash,
+            hasConds,
+            condsHash);
+    }
+
+    public bool TrySendClientSubstateDigest(
+        Map? map,
+        long hostEpoch,
+        long clientWorldRevision,
+        int sectorIndex,
+        long clientAppliedStateSeq,
+        Func<PacketType, byte[], bool> sendToHost)
+    {
+        var subReport = CaptureMapSubstateDigest(map, hostEpoch, clientWorldRevision, sectorIndex, clientAppliedStateSeq);
+        if (subReport == null)
+            return false;
+        byte[] wire = EncodeSubstateDigestReport(subReport);
+        if (sendToHost(PacketType.StateIntegritySync, wire))
+        {
+            TotalWireBytes += wire.Length;
+            return true;
+        }
+        return false;
+    }
+
+    public bool ReconcileMapSubstateDigestOnHost(
+        int peerId,
+        Map? hostMap,
+        MapSubstateIntegrityReport? clientReport,
+        long currentHostEpoch,
+        long currentWorldRevision,
+        Func<int, PacketType, byte[], bool> sendToPeer)
+    {
+        if (clientReport == null || hostMap == null || hostMap.Disposed || currentHostEpoch <= 0)
+            return false;
+        if (clientReport.HostEpoch != currentHostEpoch ||
+            clientReport.WorldRevision != currentWorldRevision ||
+            clientReport.MapId != hostMap.uniqueID)
+        {
+            return false;
+        }
+        if (GetMapSubstateMutationSeq(clientReport.MapId) > clientReport.AppliedStateSeq)
+        {
+            SkippedInFlightEntities++;
+            return false;
+        }
+
+        var hostDigest = CaptureMapSubstateDigest(
+            hostMap,
+            currentHostEpoch,
+            currentWorldRevision,
+            clientReport.SectorIndex,
+            clientReport.AppliedStateSeq);
+        if (hostDigest == null)
+            return false;
+
+        SubstateReportsEvaluated++;
+        bool anyRepaired = false;
+
+        bool terrainDiff = clientReport.HasTerrain && hostDigest.HasTerrain && clientReport.TerrainHash != hostDigest.TerrainHash;
+        bool roofDiff = clientReport.HasRoof && hostDigest.HasRoof && clientReport.RoofHash != hostDigest.RoofHash;
+        if (terrainDiff || roofDiff)
+        {
+            var (minX, maxX, minZ, maxZ) = GetSectorScanBounds(hostMap, clientReport.SectorIndex);
+            int spanX = Math.Max(1, maxX - minX + 1);
+            int spanZ = Math.Max(1, maxZ - minZ + 1);
+            var cellIndices = hostMap.cellIndices!;
+            var changes = new List<GridDeltaEntry>();
+
+            for (int z = minZ; z <= maxZ; z++)
+            {
+                for (int x = minX; x <= maxX; x++)
+                {
+                    var cell = new IntVec3(x, 0, z);
+                    if (clientReport.SectorIndex != AllSectorsIndex &&
+                        ComputeSectorIndex(hostMap, cell) != clientReport.SectorIndex)
+                    {
+                        continue;
+                    }
+
+                    int cellIdx = cellIndices.CellToIndex(x, z);
+                    if (cellIdx < 0 || cellIdx >= cellIndices.NumGridCells)
+                        continue;
+
+                    int mt = ComputeMicroTileIndex(x, z, minX, spanX, minZ, spanZ);
+                    if (terrainDiff &&
+                        (clientReport.TerrainMicroTiles == null ||
+                         hostDigest.TerrainMicroTiles == null ||
+                         clientReport.TerrainMicroTiles[mt] != hostDigest.TerrainMicroTiles[mt]))
+                    {
+                        var tDef = SafeTerrainAt(hostMap.terrainGrid, cellIdx);
+                        if (!string.IsNullOrEmpty(tDef?.defName))
+                            changes.Add(new GridDeltaEntry((short)x, (short)z, GridDeltaKind.Terrain, tDef.defName, 0f, false));
+                    }
+
+                    if (roofDiff &&
+                        (clientReport.RoofMicroTiles == null ||
+                         hostDigest.RoofMicroTiles == null ||
+                         clientReport.RoofMicroTiles[mt] != hostDigest.RoofMicroTiles[mt]))
+                    {
+                        var rDef = hostMap.roofGrid?.RoofAt(cellIdx);
+                        changes.Add(new GridDeltaEntry((short)x, (short)z, GridDeltaKind.Roof, rDef?.defName ?? string.Empty, 0f, false));
+                    }
+                }
+            }
+
+            for (int offset = 0; offset < changes.Count; offset += SyncWireCodec.MaxGridDeltasPerBatch)
+            {
+                int take = Math.Min(SyncWireCodec.MaxGridDeltasPerBatch, changes.Count - offset);
+                var slice = offset == 0 && take == changes.Count ? changes : changes.GetRange(offset, take);
+                byte[] gridWire = SyncWireCodec.EncodeGridDeltaBatch(new GridDeltaBatchMessage(currentHostEpoch, hostMap.uniqueID, slice));
+                if (sendToPeer(peerId, PacketType.GridDelta, gridWire))
+                {
+                    SubstateGridCellsRepaired += slice.Count;
+                    TotalWireBytes += gridWire.Length;
+                    anyRepaired = true;
+                }
+            }
+        }
+
+        void TrySendSubstateRepair(MapSubstateKind kind, IExposable? exposable)
+        {
+            if (exposable == null || !ThingScribeSerializer.TrySerializeExposable(exposable, out string xml))
+                return;
+            byte[] subWire = SyncWireCodec.EncodeMapSubstateScribe(new MapSubstateScribeMessage(currentHostEpoch, hostMap.uniqueID, kind, xml));
+            if (sendToPeer(peerId, PacketType.MapSubstateScribe, subWire))
+            {
+                SubstateManagersRepaired++;
+                TotalWireBytes += subWire.Length;
+                anyRepaired = true;
+            }
+        }
+
+        if (clientReport.HasZones && hostDigest.HasZones && clientReport.ZonesHash != hostDigest.ZonesHash)
+            TrySendSubstateRepair(MapSubstateKind.Zones, hostMap.zoneManager);
+
+        if (clientReport.HasAreas && hostDigest.HasAreas && clientReport.AreasHash != hostDigest.AreasHash)
+            TrySendSubstateRepair(MapSubstateKind.Areas, hostMap.areaManager);
+
+        if (clientReport.HasGameConditions && hostDigest.HasGameConditions && clientReport.GameConditionsHash != hostDigest.GameConditionsHash)
+            TrySendSubstateRepair(MapSubstateKind.GameConditions, hostMap.gameConditionManager);
+
+        return anyRepaired;
+    }
+
+    public static byte[] EncodeSubstateDigestReport(MapSubstateIntegrityReport rep)
+    {
+        using var ms = new MemoryStream(256);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write((byte)StateIntegrityWireKind.SubstateDigestReport);
+        w.Write(rep.HostEpoch);
+        w.Write(rep.WorldRevision);
+        w.Write(rep.MapId);
+        w.Write(rep.SectorIndex);
+        w.Write(rep.AppliedStateSeq);
+
+        byte flags = 0;
+        if (rep.HasTerrain && rep.TerrainMicroTiles is { Length: MicroTileCount }) flags |= 1 << 0;
+        if (rep.HasRoof && rep.RoofMicroTiles is { Length: MicroTileCount }) flags |= 1 << 1;
+        if (rep.HasZones) flags |= 1 << 2;
+        if (rep.HasAreas) flags |= 1 << 3;
+        if (rep.HasGameConditions) flags |= 1 << 4;
+        w.Write(flags);
+
+        if ((flags & (1 << 0)) != 0)
+        {
+            w.Write(rep.TerrainHash);
+            for (int i = 0; i < MicroTileCount; i++)
+                w.Write(rep.TerrainMicroTiles![i]);
+        }
+        if ((flags & (1 << 1)) != 0)
+        {
+            w.Write(rep.RoofHash);
+            for (int i = 0; i < MicroTileCount; i++)
+                w.Write(rep.RoofMicroTiles![i]);
+        }
+        if ((flags & (1 << 2)) != 0)
+            w.Write(rep.ZonesHash);
+        if ((flags & (1 << 3)) != 0)
+            w.Write(rep.AreasHash);
+        if ((flags & (1 << 4)) != 0)
+            w.Write(rep.GameConditionsHash);
+
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeSubstateDigestReport(ReadOnlySpan<byte> payload, out MapSubstateIntegrityReport? rep)
+    {
+        rep = null;
+        if (payload.Length < 34 || payload[0] != (byte)StateIntegrityWireKind.SubstateDigestReport)
+            return false;
+        try
+        {
+            using var ms = new MemoryStream(payload.ToArray(), writable: false);
+            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
+            _ = r.ReadByte();
+            long epoch = r.ReadInt64();
+            long rev = r.ReadInt64();
+            int mapId = r.ReadInt32();
+            int sector = r.ReadInt32();
+            long appliedSeq = r.ReadInt64();
+            byte flags = r.ReadByte();
+            if (sector < AllSectorsIndex || sector >= SectorCount || (flags & ~0x1F) != 0)
+                return false;
+
+            bool hasTerrain = (flags & (1 << 0)) != 0;
+            ulong terrainHash = 0UL;
+            uint[]? terrainTiles = null;
+            if (hasTerrain)
+            {
+                terrainHash = r.ReadUInt64();
+                terrainTiles = new uint[MicroTileCount];
+                for (int i = 0; i < MicroTileCount; i++)
+                    terrainTiles[i] = r.ReadUInt32();
+            }
+
+            bool hasRoof = (flags & (1 << 1)) != 0;
+            ulong roofHash = 0UL;
+            uint[]? roofTiles = null;
+            if (hasRoof)
+            {
+                roofHash = r.ReadUInt64();
+                roofTiles = new uint[MicroTileCount];
+                for (int i = 0; i < MicroTileCount; i++)
+                    roofTiles[i] = r.ReadUInt32();
+            }
+
+            bool hasZones = (flags & (1 << 2)) != 0;
+            ulong zonesHash = hasZones ? r.ReadUInt64() : 0UL;
+
+            bool hasAreas = (flags & (1 << 3)) != 0;
+            ulong areasHash = hasAreas ? r.ReadUInt64() : 0UL;
+
+            bool hasConds = (flags & (1 << 4)) != 0;
+            ulong condsHash = hasConds ? r.ReadUInt64() : 0UL;
+
+            if (ms.Position != ms.Length)
+                return false;
+
+            rep = new MapSubstateIntegrityReport(
+                epoch, rev, mapId, sector, appliedSeq,
+                hasTerrain, terrainHash, terrainTiles,
+                hasRoof, roofHash, roofTiles,
+                hasZones, zonesHash,
+                hasAreas, areasHash,
+                hasConds, condsHash);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "SectorIntegrityReconciler.DecodeSubstateReport", ex);
             return false;
         }
     }

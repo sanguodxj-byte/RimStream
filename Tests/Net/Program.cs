@@ -632,8 +632,220 @@ var hostMods = new ModManifest("1.7.5028 rev893", [
         "46d AuthenticatedPeer.TryUpdatePlayerName enforces UTF-8 MaxPlayerNameBytes cap");
 }
 
+// 13. Exact UTF-8 multi-byte boundary preservation in WireBuf & HandshakeCodec
+{
+    byte[] twoCats = System.Text.Encoding.UTF8.GetBytes("喵喵"); // 6 bytes (3 + 3)
+    Assert(System.Text.Encoding.UTF8.GetString(WireBuf.TruncateUtf8Bytes(twoCats, 3)) == "喵" &&
+           HandshakeCodec.TruncateUtf8("喵喵", 3) == "喵",
+        "47a Exact 3-byte CJK boundary preserves complete first character instead of over-stripping");
+    Assert(System.Text.Encoding.UTF8.GetString(WireBuf.TruncateUtf8Bytes(twoCats, 4)) == "喵" &&
+           System.Text.Encoding.UTF8.GetString(WireBuf.TruncateUtf8Bytes(twoCats, 5)) == "喵" &&
+           HandshakeCodec.TruncateUtf8("喵喵", 5) == "喵",
+        "47b Mid-sequence 4/5-byte cut strips only the split trailing multi-byte sequence");
+    Assert(System.Text.Encoding.UTF8.GetString(WireBuf.TruncateUtf8Bytes(twoCats, 6)) == "喵喵",
+        "47c Exact full-length multi-byte string is preserved without loss");
+}
+
 passed += ModSetupAlignmentChecks.RunAll();
 passed += SecureRoomAndRelayChecks.RunAll();
 passed += Task4PlaceholderMarkerChecks.RunAll();
+
+// 14. T7-10a..10b Dual-queue ordering, single-slot watermark partial failure, fairness, expiry eviction, raw byte caps, and live TCP recovery
+{
+    static StreamPeer CreateManualPeer(out TcpListener listener, out TcpClient serverSide, out TcpClient clientSide)
+    {
+        listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        clientSide = new TcpClient();
+        clientSide.Connect(IPAddress.Loopback, port);
+        serverSide = listener.AcceptTcpClient();
+        return new StreamPeer(1, serverSide, (_, _) => ValueTask.CompletedTask, _ => { }, new NetStats(), startLoops: false);
+    }
+
+    // 14a. Single remaining slot: main packet succeeds, watermark enqueue fails (must not assume both delivered)
+    {
+        var peer = CreateManualPeer(out var listener, out _, out var clientSide);
+        using (listener)
+        using (clientSide)
+        using (peer)
+        {
+            byte[] small = new byte[16];
+            for (int i = 0; i < StreamPeer.HighQueueCapacity - 1; i++)
+                Assert(peer.TryEnqueueAt(PacketType.ThingRefreshScribe, small, 1000, dropIfFull: false), $"T7-10a fill slot {i}");
+
+            Assert(peer.CanEnqueue(packetCount: 1, rawBytes: small.Length, dropIfFull: false), "T7-10a single slot available for main packet");
+            Assert(!peer.CanEnqueue(packetCount: 2, rawBytes: small.Length * 2, dropIfFull: false), "T7-10a CanEnqueue(2) rejects paired enqueue when only 1 slot remains");
+
+            byte[] mainPayload = [0xAA, 1];
+            byte[] wmPayload = [0xBB, 2];
+            bool mainOk = peer.TryEnqueueAt(PacketType.ThingSpawnScribe, mainPayload, 1000, dropIfFull: false);
+            bool wmOk = peer.TryEnqueueAt(PacketType.ReplayResumeSync, wmPayload, 1000, dropIfFull: false);
+            var m = peer.GetQueueMetrics();
+            Assert(mainOk && !wmOk && m.HighCount == StreamPeer.HighQueueCapacity && m.HighRejectedFull == 1,
+                "T7-10a partial enqueue reports main=true, watermark=false, HighRejectedFull=1");
+
+            // Drain to verify exact FIFO ordering of all queued high frames
+            int drained = 0;
+            PacketType lastType = default;
+            while (peer.TryDequeueNextFrame(1000, out var frame))
+            {
+                drained++;
+                lastType = frame.Type;
+            }
+            Assert(drained == StreamPeer.HighQueueCapacity && lastType == PacketType.ThingSpawnScribe,
+                "T7-10a high queue preserved strict FIFO order with no dropped main packet");
+        }
+    }
+
+    // 14b. Fairness under sustained high-priority burst & stale normal frame eviction
+    {
+        var peer = CreateManualPeer(out var listener, out _, out var clientSide);
+        using (listener)
+        using (clientSide)
+        using (peer)
+        {
+            peer.HighBurstLimit = 4;
+            peer.NormalMaxAgeMs = 100;
+
+            for (int i = 0; i < 10; i++)
+                Assert(peer.TryEnqueueAt(PacketType.ThingSpawnScribe, [(byte)i], 1000, dropIfFull: false), $"T7-10b high {i}");
+
+            // 2 stale normal frames + 1 fresh normal frame
+            Assert(peer.TryEnqueueAt(PacketType.PawnPoseBatch, [100], 800, dropIfFull: true), "T7-10b stale normal 1");
+            Assert(peer.TryEnqueueAt(PacketType.PawnPoseBatch, [101], 850, dropIfFull: true), "T7-10b stale normal 2");
+            Assert(peer.TryEnqueueAt(PacketType.PawnPoseBatch, [200], 980, dropIfFull: true), "T7-10b fresh normal");
+
+            var order = new List<(PacketType Type, byte Seq)>();
+            while (peer.TryDequeueNextFrame(1000, out var f))
+                order.Add((f.Type, f.Payload[0]));
+
+            var m = peer.GetQueueMetrics();
+            Assert(m.NormalDroppedExpired == 2 && m.NormalQueuedRawBytes == 0 && m.NormalMaxWaitMs >= 200,
+                $"T7-10b stale normal frames evicted (expired={m.NormalDroppedExpired}, maxWaitMs={m.NormalMaxWaitMs})");
+            Assert(order.Count == 11 && order[4] == (PacketType.PawnPoseBatch, 200),
+                "T7-10b fairness serves fresh normal frame right after HighBurstLimit=4 consecutive high frames");
+        }
+    }
+
+    // 14c. Hard raw-byte caps for normal (4 MiB) and total (64 MiB) queues
+    {
+        var peer = CreateManualPeer(out var listener, out _, out var clientSide);
+        using (listener)
+        using (clientSide)
+        using (peer)
+        {
+            byte[] oneMb = new byte[1024 * 1024];
+            for (int i = 0; i < 4; i++)
+                Assert(peer.TryEnqueueAt(PacketType.PawnPoseBatch, oneMb, 1000, dropIfFull: true), $"T7-10b normal 1MiB #{i}");
+            Assert(!peer.TryEnqueueAt(PacketType.PawnPoseBatch, [1], 1000, dropIfFull: true),
+                "T7-10b normal queue enforces 4 MiB MaxNormalQueuedRawBytes cap");
+            Assert(peer.GetQueueMetrics().NormalDroppedFull == 1,
+                "T7-10b NormalDroppedFull incremented on byte-cap rejection");
+
+            // Fill remaining 60 MiB in high queue (60 * 1 MiB) -> total 64 MiB exact
+            for (int i = 0; i < 60; i++)
+                Assert(peer.TryEnqueueAt(PacketType.MapSubstateChunk, oneMb, 1000, dropIfFull: false), $"T7-10b high 1MiB #{i}");
+            Assert(peer.QueuedRawBytes == StreamPeer.MaxTotalQueuedRawBytes,
+                "T7-10b QueuedRawBytes tracks exact 64 MiB raw payload bytes");
+            Assert(!peer.TryEnqueueAt(PacketType.ThingRefreshScribe, [1], 1000, dropIfFull: false),
+                "T7-10b high queue enforces 64 MiB MaxTotalQueuedRawBytes cap");
+            Assert(peer.GetQueueMetrics().HighRejectedFull == 1,
+                "T7-10b HighRejectedFull incremented on total byte-cap rejection");
+        }
+    }
+
+    // 14d. Live TCP loopback: burst reliable spawns + control receipt + continuous poses + recovery + CloseAfterFlush
+    {
+        using var server = new StreamHostServer(0);
+        var hostCoord = new HostHandshakeCoordinator(Guid.NewGuid(), 7101, hostMods);
+        var clientCoord = new ClientHandshakeCoordinator(hostMods, "T710Guest");
+
+        var spawnSeqs = new List<int>();
+        var poseSeqs = new List<int>();
+        bool sawReceipt = false;
+        clientCoord.PacketReceived += (_, pkt) =>
+        {
+            if (pkt.Type == PacketType.ThingSpawnScribe && pkt.Payload.Length >= 4)
+                spawnSeqs.Add(BinaryPrimitives.ReadInt32LittleEndian(pkt.Payload));
+            else if (pkt.Type == PacketType.PawnPoseBatch && pkt.Payload.Length >= 4)
+                poseSeqs.Add(BinaryPrimitives.ReadInt32LittleEndian(pkt.Payload));
+            else if (pkt.Type == PacketType.CommandReceipt)
+                sawReceipt = true;
+        };
+
+        using var client = new StreamClientConnection("127.0.0.1", server.Port);
+        Assert(SpinUntil(() => clientCoord.IsAuthenticated && hostCoord.AuthenticatedCount == 1, () =>
+        {
+            long now = Environment.TickCount64;
+            hostCoord.Pump(server, now);
+            clientCoord.Pump(client, now);
+        }), "T7-10d TCP handshake completed");
+
+        int peerId = clientCoord.CurrentWelcome!.AssignedPeerId;
+        var hostPeer = server.GetPeersSnapshot().First(p => p.PeerId == peerId);
+
+        // Send 40 reliable ThingSpawnScribe interleaved with CommandReceipt and PawnPoseBatch
+        byte[] buf = new byte[256];
+        int poseSent = 0;
+        for (int i = 0; i < 40; i++)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(buf, i);
+            Array.Fill(buf, (byte)'S', 4, buf.Length - 4);
+            Assert(server.TrySendToPeer(peerId, PacketType.ThingSpawnScribe, buf, dropIfFull: false), $"T7-10d spawn #{i}");
+
+            if (i == 20)
+                Assert(server.TrySendToPeer(peerId, PacketType.CommandReceipt, [42], dropIfFull: false), "T7-10d receipt queued");
+
+            BinaryPrimitives.WriteInt32LittleEndian(buf, ++poseSent);
+            Array.Fill(buf, (byte)'P', 4, buf.Length - 4);
+            server.TrySendToPeer(peerId, PacketType.PawnPoseBatch, buf, dropIfFull: true);
+        }
+
+        // Wait for burst backpressure to clear, then send a fresh recovery pose to verify normal queue resumes service
+        Assert(SpinUntil(() => server.CanStreamSnapshot(peerId), () =>
+        {
+            long now = Environment.TickCount64;
+            hostCoord.Pump(server, now);
+            clientCoord.Pump(client, now);
+        }, timeoutMs: 4000), "T7-10d normal queue recovered enqueue capacity after burst");
+
+        int recoveryPoseSeq = ++poseSent;
+        BinaryPrimitives.WriteInt32LittleEndian(buf, recoveryPoseSeq);
+        Assert(server.TrySendToPeer(peerId, PacketType.PawnPoseBatch, buf, dropIfFull: true), "T7-10d recovery pose queued");
+
+        Assert(SpinUntil(() => spawnSeqs.Count == 40 && sawReceipt && poseSeqs.Contains(recoveryPoseSeq), () =>
+        {
+            long now = Environment.TickCount64;
+            hostCoord.Pump(server, now);
+            clientCoord.Pump(client, now);
+        }, timeoutMs: 6000), $"T7-10d burst & recovery drained (spawns={spawnSeqs.Count}, receipt={sawReceipt}, poses={poseSeqs.Count})");
+
+        bool spawnsOrdered = spawnSeqs.Count == 40;
+        for (int i = 0; i < spawnSeqs.Count && spawnsOrdered; i++)
+            spawnsOrdered = spawnSeqs[i] == i;
+        Assert(spawnsOrdered, "T7-10d reliable ThingSpawnScribe arrived strictly in order 0..39 with zero gaps");
+
+        bool posesMonotonic = poseSeqs.Count > 0;
+        for (int i = 1; i < poseSeqs.Count && posesMonotonic; i++)
+            posesMonotonic = poseSeqs[i] >= poseSeqs[i - 1];
+        Assert(posesMonotonic, "T7-10d PawnPoseBatch sequence strictly non-decreasing (no position rollback)");
+
+        var finalMetrics = hostPeer.GetQueueMetrics();
+        Assert(finalMetrics.TotalRawBytesEncoded > finalMetrics.TotalWireBytesEncoded && finalMetrics.TotalWireBytesEncoded > 0,
+            $"T7-10d raw vs wire bytes distinguished ({finalMetrics.TotalRawBytesEncoded} raw B > {finalMetrics.TotalWireBytesEncoded} wire B)");
+        Assert(finalMetrics.TotalQueuedRawBytes == 0 && finalMetrics.HighCount == 0 && finalMetrics.NormalCount == 0,
+            "T7-10d all queues drained and queued raw bytes returned to zero");
+
+        // Flush & close cleanly on host
+        Assert(server.DisconnectPeer(peerId, flushPending: true), "T7-10d CloseAfterFlush initiated");
+        Assert(SpinUntil(() => !hostPeer.IsConnected, () =>
+        {
+            long now = Environment.TickCount64;
+            hostCoord.Pump(server, now);
+            clientCoord.Pump(client, now);
+        }, timeoutMs: 4000), "T7-10d CloseAfterFlush closed connection cleanly");
+    }
+}
 
 Console.WriteLine($"ALL {passed} M1 NET CHECKS PASSED.");

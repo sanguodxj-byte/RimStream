@@ -118,26 +118,101 @@ public static class MirrorSyncRuntime
     {
         if (!RimCoopSession.IsHost || Current.ProgramState != ProgramState.Playing || Current.Game == null)
             return;
-        if (!SectorIntegrityReconciler.TryDecodeDigestReport(payload, out var report) || report == null)
-            return;
-        var hostMap = EntityLookup.FindMap(report.MapId);
-        if (hostMap == null || hostMap.Disposed)
-            return;
 
-        long hostEpoch = RimCoopSession.HostEpoch;
-        long worldRev = MirrorWorldBootstrap.CurrentWorldRevision;
-        var diffs = SectorIntegrityReconciler.Shared.EvaluateReport(hostMap, report, hostEpoch, worldRev, peer.PeerId);
-        TargetedIntegrityRepairer.Shared.HandleEvaluatedDiffsOnHost(
+        ProcessSteadyStateIntegrityPayloadOnHost(
             peer.PeerId,
-            hostMap,
-            report,
-            diffs,
-            hostEpoch,
-            worldRev,
+            payload,
+            RimCoopSession.HostEpoch,
+            MirrorWorldBootstrap.CurrentWorldRevision,
             ShortDisconnectReplayService.Shared.CurrentHostStateSeq,
             Environment.TickCount64,
             static (pid, pt, bytes) => RimCoopSession.TrySendToPeer(pid, pt, bytes, dropIfFull: false),
             static (pid, reason) => MirrorWorldBootstrap.FallbackToFullSnapshotForPeer(pid, reason));
+    }
+
+    internal static bool ProcessSteadyStateIntegrityPayloadOnHost(
+        int peerId,
+        ReadOnlySpan<byte> payload,
+        long hostEpoch,
+        long worldRev,
+        long currentHostStateSeq,
+        long nowMs,
+        Func<int, PacketType, byte[], bool> sendToPeer,
+        Action<int, string> triggerFullSnapshotFallback)
+    {
+        if (!SectorIntegrityReconciler.TryPeekWireKind(payload, out var kind))
+            return false;
+
+        if (kind == StateIntegrityWireKind.SubstateDigestReport)
+        {
+            if (!SectorIntegrityReconciler.TryDecodeSubstateDigestReport(payload, out var subReport) || subReport == null)
+                return false;
+            var subMap = EntityLookup.FindMap(subReport.MapId);
+            if (subMap == null || subMap.Disposed)
+                return false;
+            return SectorIntegrityReconciler.Shared.ReconcileMapSubstateDigestOnHost(
+                peerId,
+                subMap,
+                subReport,
+                hostEpoch,
+                worldRev,
+                sendToPeer);
+        }
+
+        if (kind == StateIntegrityWireKind.CompFieldForensicsReport)
+        {
+            if (!SectorIntegrityReconciler.TryDecodeForensicsReport(payload, out var fRep) || fRep == null)
+                return false;
+            var fMap = EntityLookup.FindMap(fRep.MapId);
+            if (fMap == null || fMap.Disposed)
+                return false;
+            _ = TargetedIntegrityRepairer.Shared.HandleClientForensicsReportOnHost(
+                peerId,
+                fMap,
+                fRep,
+                hostEpoch,
+                worldRev,
+                fRep.AppliedStateSeq);
+            return true;
+        }
+
+        if (kind is not (StateIntegrityWireKind.DigestReport or StateIntegrityWireKind.DigestReportChunk))
+            return false;
+
+        var asmStatus = SectorIntegrityReconciler.Shared.TryReceiveSteadyDigestReportOrChunk(
+            peerId,
+            payload,
+            nowMs,
+            out var report,
+            out _);
+        if (asmStatus is SectorIntegrityReconciler.DigestChunkAssemblyStatus.Pending
+                      or SectorIntegrityReconciler.DigestChunkAssemblyStatus.DuplicateIgnored)
+        {
+            return true;
+        }
+        if (asmStatus != SectorIntegrityReconciler.DigestChunkAssemblyStatus.Complete || report == null)
+            return false;
+
+        var hostMap = EntityLookup.FindMap(report.MapId);
+        if (hostMap == null || hostMap.Disposed)
+            return false;
+
+        var eval = SectorIntegrityReconciler.Shared.EvaluateReportDetailed(hostMap, report, hostEpoch, worldRev, peerId);
+        if (eval.Status is DigestReportEvaluationStatus.InvalidReport or DigestReportEvaluationStatus.IncomparableContext)
+            return false;
+
+        return TargetedIntegrityRepairer.Shared.HandleEvaluatedDiffsOnHost(
+            peerId,
+            hostMap,
+            report,
+            eval.Diffs,
+            hostEpoch,
+            worldRev,
+            currentHostStateSeq,
+            nowMs,
+            sendToPeer,
+            triggerFullSnapshotFallback,
+            sendForensicsToPeer: (pid, payload) => sendToPeer(pid, PacketType.StateIntegritySync, payload));
     }
 
     private static void OnClientPacketReceived(WelcomePayload welcome, IncomingPacket packet)
@@ -178,7 +253,6 @@ public static class MirrorSyncRuntime
     internal static void SuspendClientForResume()
     {
         SectorIntegrityReconciler.Shared.ClearClientState();
-        DeclarativeHudAndStaticSync.ResetSessionState();
         MirrorSyncPatches.ClearMapSoundThrottle();
         MapDrawRelay.ResetResources();
         CoopPresenceManager.Reset();
@@ -192,7 +266,6 @@ public static class MirrorSyncRuntime
         SectorIntegrityReconciler.Shared.Reset();
         TargetedIntegrityRepairer.Shared.Reset();
         ShortDisconnectReplayService.Shared.ResetAll();
-        DeclarativeHudAndStaticSync.ResetSessionState();
         MirrorSyncPatches.ClearMapSoundThrottle();
         MapDrawRelay.ResetResources();
         ClientVisualTicker.Reset();
@@ -209,6 +282,20 @@ public static class MirrorSyncRuntime
 public static class MirrorSyncPatches
 {
     private static bool _patched;
+
+    private static void SituationalThoughtHandler_AppendMoodThoughts_Prefix(SituationalThoughtHandler __instance)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || __instance?.pawn == null)
+            return;
+        ClientSyncApplier.FlushPendingRoomTempThoughtsForRead(__instance.pawn);
+    }
+
+    private static void ThoughtHandler_GetAllMoodThoughts_Prefix(ThoughtHandler __instance)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || __instance?.pawn == null)
+            return;
+        ClientSyncApplier.FlushPendingRoomTempThoughtsForRead(__instance.pawn);
+    }
 
     public static void ApplyAll(Harmony harmony)
     {
@@ -280,6 +367,18 @@ public static class MirrorSyncPatches
         if (setDrafted != null)
         {
             harmony.Patch(setDrafted, postfix: new HarmonyMethod(typeof(MirrorSyncPatches), nameof(PawnDraftController_SetFireAtWill_Postfix)));
+        }
+
+        // T6-04: Lazily flush invalidated room-temperature / vacuum situational thoughts on first Mirror Client UI read.
+        var appendMood = AccessTools.DeclaredMethod(typeof(SituationalThoughtHandler), nameof(SituationalThoughtHandler.AppendMoodThoughts), new[] { typeof(List<Thought>) });
+        if (appendMood != null)
+        {
+            harmony.Patch(appendMood, prefix: new HarmonyMethod(typeof(MirrorSyncPatches), nameof(SituationalThoughtHandler_AppendMoodThoughts_Prefix)));
+        }
+        var getAllMood = AccessTools.DeclaredMethod(typeof(ThoughtHandler), nameof(ThoughtHandler.GetAllMoodThoughts), new[] { typeof(List<Thought>) });
+        if (getAllMood != null)
+        {
+            harmony.Patch(getAllMood, prefix: new HarmonyMethod(typeof(MirrorSyncPatches), nameof(ThoughtHandler_GetAllMoodThoughts_Prefix)));
         }
 
         // FIX-C14: Also push Pawn guest/prisoner/slave and Overseer direct-relation transitions immediately from Host

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using RimCoop.Core;
@@ -25,7 +26,7 @@ public sealed class Dialog_Multiplayer : Window
     private string? _validationError;
     private Vector2 _peersScrollPos;
 
-    public override Vector2 InitialSize => new(540f, 620f);
+    public override Vector2 InitialSize => new(540f, 690f);
 
     internal static void Open()
     {
@@ -41,10 +42,8 @@ public sealed class Dialog_Multiplayer : Window
         closeOnClickedOutside = false;
 
         _playerName = RimCoopSession.LocalPlayerName;
-        _hostAddress = string.IsNullOrWhiteSpace(RimCoopMod.Settings.HostAddress)
-            ? "127.0.0.1"
-            : RimCoopMod.Settings.HostAddress.Trim();
-        _portBuffer = RimCoopMod.Settings.Port.ToString();
+        _hostAddress = InitialJoinAddress(RimCoopMod.Settings.HostAddress);
+        _portBuffer = RimCoopMod.Settings.Port.ToString(CultureInfo.InvariantCulture);
         _loopbackOnly = RimCoopMod.Settings.LoopbackOnly;
         _autoApproveJoin = RimCoopMod.Settings.AutoApproveJoin;
         _advanced = _loopbackOnly || RimCoopMod.Settings.Port != RimCoopSettings.DefaultPort;
@@ -76,7 +75,11 @@ public sealed class Dialog_Multiplayer : Window
 
         // Live status & diagnostics summary box
         DrawStatusSection(list);
-        list.Gap(8f);
+        list.Gap(6f);
+
+        // T7-08: Optional pause policy, startup ready wait, and disconnect wait controls
+        DrawPausePolicySection(list);
+        list.Gap(6f);
 
         // Reject / Mod mismatch diagnostics card (Client)
         if (RimCoopSession.LastReject is { } reject)
@@ -118,7 +121,7 @@ public sealed class Dialog_Multiplayer : Window
             _portBuffer = list.TextEntryLabeled("RimCoop_Port".Translate(), _portBuffer);
             list.CheckboxLabeled("RimCoop_LoopbackOnly".Translate(), ref _loopbackOnly);
         }
-        else if (_loopbackOnly || _portBuffer != RimCoopSettings.DefaultPort.ToString())
+        else if (_loopbackOnly || _portBuffer != RimCoopSettings.DefaultPort.ToString(CultureInfo.InvariantCulture))
         {
             list.Label("RimCoop_ReadyLine".Translate(_portBuffer) +
                 (_loopbackOnly ? " · " + "RimCoop_LoopbackOnly".Translate().ToString() : string.Empty));
@@ -203,7 +206,7 @@ public sealed class Dialog_Multiplayer : Window
             if (TryValidateEndpoint(out string host, out int port))
             {
                 _hostAddress = host;
-                _portBuffer = port.ToString();
+                _portBuffer = port.ToString(CultureInfo.InvariantCulture);
                 SaveInputs(_playerName, host, port, _loopbackOnly, _autoApproveJoin);
                 try
                 {
@@ -244,8 +247,8 @@ public sealed class Dialog_Multiplayer : Window
                 GUI.color = Color.white;
             }
             Text.Font = GameFont.Tiny;
-            list.Label("RimCoop_TrafficHost".Translate(s.SendKBps.ToString("F1"), s.RecvKBps.ToString("F1")));
-            list.Label("RimCoop_DiagPackets".Translate(s.PacketsPerSec.ToString("F0"), s.RawKBps.ToString("F1")));
+            list.Label("RimCoop_TrafficHost".Translate(s.SendKBps.ToString("F1", CultureInfo.InvariantCulture), s.RecvKBps.ToString("F1", CultureInfo.InvariantCulture)));
+            list.Label("RimCoop_DiagPackets".Translate(s.PacketsPerSec.ToString("F0", CultureInfo.InvariantCulture), s.RawKBps.ToString("F1", CultureInfo.InvariantCulture)));
             list.Label("RimCoop_DiagHostExtra".Translate(MirrorWorldBootstrap.PendingHostTransfers));
             var hostCompat = MirrorCompatibilityRegistry.GetSessionMetricsSnapshot(isHost: true);
             if (hostCompat.MissingModCount > 0 || hostCompat.VersionMismatchModCount > 0 || hostCompat.RejectedWriteCount > 0)
@@ -282,10 +285,10 @@ public sealed class Dialog_Multiplayer : Window
                 list.Gap(4f);
             }
             Text.Font = GameFont.Tiny;
-            list.Label("RimCoop_TrafficClient".Translate(s.RecvKBps.ToString("F1"), s.SendKBps.ToString("F1")));
-            list.Label("RimCoop_DiagPackets".Translate(s.PacketsPerSec.ToString("F0"), s.RawKBps.ToString("F1")));
+            list.Label("RimCoop_TrafficClient".Translate(s.RecvKBps.ToString("F1", CultureInfo.InvariantCulture), s.SendKBps.ToString("F1", CultureInfo.InvariantCulture)));
+            list.Label("RimCoop_DiagPackets".Translate(s.PacketsPerSec.ToString("F0", CultureInfo.InvariantCulture), s.RawKBps.ToString("F1", CultureInfo.InvariantCulture)));
             list.Label("RimCoop_DiagClientExtra".Translate(
-                RimCoopSession.ClientRttMs,
+                RimCoopSession.ClientRttMs.ToString(CultureInfo.InvariantCulture),
                 RimCoopOverlay.LocalizePhase(RimCoopSession.ClientHandshakePhase)));
             var clientCompat = MirrorCompatibilityRegistry.GetSessionMetricsSnapshot(isHost: false);
             int missingCount = Math.Max(clientCompat.MissingModCount, MirrorSurrogateDefRegistry.MissingModNames.Count);
@@ -344,6 +347,73 @@ public sealed class Dialog_Multiplayer : Window
         Text.Font = GameFont.Small;
     }
 
+    private static readonly int[] DisconnectWaitChoices = { 0, 15, 30, 60, 120 };
+
+    private static void DrawPausePolicySection(Listing_Standard list)
+    {
+        var snap = Sync.CoopPresenceManager.GetPauseSnapshot();
+        var row = list.GetRect(22f);
+        Text.Font = GameFont.Tiny;
+        Widgets.Label(new Rect(row.x, row.y + 3f, 96f, 18f), "Time policy:");
+
+        float bx = row.x + 98f;
+        float bw = (row.width - 98f - 8f) / 3f;
+        DrawPolicyButton(new Rect(bx, row.y, bw, 22f), Sync.CoopPausePolicy.FreeControl, "Free", snap.Policy);
+        DrawPolicyButton(new Rect(bx + bw + 4f, row.y, bw, 22f), Sync.CoopPausePolicy.PausePriority, "Pause-1st", snap.Policy);
+        DrawPolicyButton(new Rect(bx + (bw + 4f) * 2f, row.y, bw, 22f), Sync.CoopPausePolicy.CoopPause, "Co-op", snap.Policy);
+
+        if (snap.Policy == Sync.CoopPausePolicy.CoopPause)
+        {
+            var optRow = list.GetRect(22f);
+            bool waitStart = Sync.CoopPresenceManager.WaitForDesignatedOnStart;
+            bool prevWait = waitStart;
+            Widgets.CheckboxLabeled(new Rect(optRow.x, optRow.y, 190f, 22f), "Wait designated", ref waitStart);
+            if (waitStart != prevWait)
+                Sync.CoopPresenceManager.WaitForDesignatedOnStart = waitStart;
+
+            Widgets.Label(new Rect(optRow.x + 198f, optRow.y + 3f, 98f, 18f), "DC wait:");
+            int curTimeout = Sync.CoopPresenceManager.DisconnectWaitTimeoutSeconds;
+            if (Widgets.ButtonText(new Rect(optRow.x + 252f, optRow.y, 56f, 20f), $"{curTimeout}s"))
+            {
+                int idx = Array.IndexOf(DisconnectWaitChoices, curTimeout);
+                int next = DisconnectWaitChoices[(idx + 1) % DisconnectWaitChoices.Length];
+                Sync.CoopPresenceManager.DisconnectWaitTimeoutSeconds = next;
+            }
+
+            if (RimCoopSession.IsHost && (snap.ActiveReasons != Sync.CoopPauseReason.None || snap.ActiveWaitPeerCount > 0))
+            {
+                if (Widgets.ButtonText(new Rect(optRow.xMax - 110f, optRow.y, 110f, 20f), "Release Waits"))
+                    Sync.CoopPresenceManager.HostReleaseAllWaits();
+            }
+        }
+
+        if (snap.Policy != Sync.CoopPausePolicy.FreeControl &&
+            (snap.ActiveReasons != Sync.CoopPauseReason.None || snap.UnreadyMembers.Count > 0))
+        {
+            GUI.color = ColorLibrary.Gold;
+            var reasonRect = list.GetRect(18f);
+            Widgets.Label(reasonRect, string.IsNullOrEmpty(snap.ReasonSummary)
+                ? Sync.CoopPresenceManager.FormatPauseReasons(snap.ActiveReasons)
+                : snap.ReasonSummary);
+            GUI.color = Color.white;
+        }
+        Text.Font = GameFont.Small;
+    }
+
+    private static void DrawPolicyButton(Rect rect, Sync.CoopPausePolicy target, string label, Sync.CoopPausePolicy current)
+    {
+        bool active = current == target;
+        Color prev = GUI.color;
+        if (active) GUI.color = ColorLibrary.Gold;
+        if (Widgets.ButtonText(rect, active ? $"[{label}]" : label))
+        {
+            Sync.CoopPresenceManager.PausePolicy = target;
+            if (target == Sync.CoopPausePolicy.FreeControl)
+                Sync.CoopPresenceManager.HostReleaseAllWaits();
+        }
+        GUI.color = prev;
+    }
+
     private void DrawHostPeersPanel(Rect rect)
     {
         var peers = RimCoopSession.GetAuthenticatedPeersSnapshot();
@@ -371,15 +441,32 @@ public sealed class Dialog_Multiplayer : Window
             var peer = peers[i];
             var rowRect = new Rect(0f, i * rowH, viewRect.width, rowH - 2f);
             bool isSpec = PeerPermissionManager.Shared.IsSpectator(peer.PeerId);
+            bool isWait = Sync.CoopPresenceManager.IsPeerDesignatedForWait(peer.PeerId);
+            bool hasPauseHold = Sync.CoopPresenceManager.HasPlayerPauseHold(peer.PeerId);
 
-            var labelRect = new Rect(rowRect.x + 2f, rowRect.y + 2f, rowRect.width - 146f, rowRect.height - 2f);
+            var labelRect = new Rect(rowRect.x + 2f, rowRect.y + 2f, rowRect.width - 208f, rowRect.height - 2f);
             Widgets.Label(labelRect, "RimCoop_PeerLine".Translate(peer.PeerId, peer.PlayerName, peer.LastRttMs));
+
+            var waitRect = new Rect(rowRect.xMax - 202f, rowRect.y, 58f, rowRect.height);
+            GUI.color = (isWait && !isSpec) ? ColorLibrary.Gold : (isSpec ? Color.gray : Color.white);
+            if (Widgets.ButtonText(waitRect, isSpec ? "Skip" : (isWait ? "Wait*" : "Wait")) && !isSpec)
+            {
+                if (isWait || hasPauseHold)
+                    Sync.CoopPresenceManager.HostReleasePeerWait(peer.PeerId);
+                else
+                    Sync.CoopPresenceManager.SetPeerDesignatedForWait(peer.PeerId, true, isSpectator: false);
+                Sync.CoopPresenceManager.NotifyRosterChanged();
+            }
+            GUI.color = Color.white;
 
             var specRect = new Rect(rowRect.xMax - 140f, rowRect.y, 76f, rowRect.height);
             GUI.color = isSpec ? ColorLibrary.Gold : Color.white;
             if (Widgets.ButtonText(specRect, (isSpec ? "RimCoop_PeerSpectator" : "RimCoop_PeerControl").Translate()))
             {
-                PeerPermissionManager.Shared.SetSpectatorMode(peer.PeerId, !isSpec);
+                bool nextSpec = !isSpec;
+                PeerPermissionManager.Shared.SetSpectatorMode(peer.PeerId, nextSpec);
+                if (nextSpec)
+                    Sync.CoopPresenceManager.SetPeerDesignatedForWait(peer.PeerId, false, isSpectator: true);
                 Sync.CoopPresenceManager.NotifyRosterChanged();
             }
             GUI.color = Color.white;
@@ -392,6 +479,14 @@ public sealed class Dialog_Multiplayer : Window
         }
         Widgets.EndScrollView();
         Text.Font = GameFont.Small;
+    }
+
+    internal static string InitialJoinAddress(string? savedAddress)
+    {
+        string trimmed = string.IsNullOrWhiteSpace(savedAddress) ? string.Empty : savedAddress.Trim();
+        // Command-line test defaults stay in settings; loopback is not useful as
+        // a prefilled address that a novice might send to another player.
+        return trimmed == "127.0.0.1" ? string.Empty : trimmed;
     }
 
     private static bool ValidPort(string text, out int port) =>

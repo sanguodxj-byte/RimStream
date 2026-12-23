@@ -41,6 +41,8 @@ internal static class Task4CompatibilityChecks
         run("T403_GizmoFiltering_MixedSelectionSplit_InputBypasses_AndHostReverification", InteractionAndHostReverification);
         run("T404_TwoPeerCatalogQueue_FailureInjection_Retry_Coalesce_DespawnCancel_AndMapPrune", OfflineMirrorLink.RunTwoPeerCatalogQueueScenario);
         run("T405_T407_SafeSurrogateValidation_SymmetricReconciler_AndCleanSessionTeardown", SafeSurrogateSymmetricReconcilerAndTeardown);
+        run("T608a_RestrictedConfigCatalog_ClassifiesAll12ScribeKinds_AndSeparatesModGlobalNonConfigScopes", T608aRestrictedConfigCatalogChecks);
+        run("T608b_08c_SharedRestrictedConfigPipeline_ValidatesFields_Ambiguity_InvisibleLoss_AndRevisions", T608bRestrictedConfigPipelineChecks);
     }
 
     // ==================== Non-Core Mod Test Doubles (Assembly = UniversalChecks) ====================
@@ -227,8 +229,8 @@ internal static class Task4CompatibilityChecks
     {
         var prevGame = Current.Game;
         var prevState = Current.ProgramState;
-        using var fullQueue = new BlockingCollection<byte[]>(64);
-        using var asymQueue = new BlockingCollection<byte[]>(64);
+        var fullQueue = new Queue<StreamPeer.QueuedFrame>();
+        var asymQueue = new Queue<StreamPeer.QueuedFrame>();
         using var fullSendCodec = new StatefulFrameCodec();
         using var asymSendCodec = new StatefulFrameCodec();
         using var fullRecvCodec = new StatefulFrameCodec();
@@ -424,14 +426,14 @@ internal static class Task4CompatibilityChecks
 
             // FullPeer (peer 1) received ZERO echo packets; AsymmetricPeer (peer 2) received authoritative unicast correction!
             Check(fullQueue.Count == 0, "Rejected partial BillStack write must NEVER echo to unaffected FullPeer");
-            Check(asymQueue.TryTake(out var corrFrame) && corrFrame != null && (PacketType)corrFrame[4] == PacketType.ColonyStateAction,
+            Check(asymQueue.TryDequeue(out var corrFrame) && corrFrame.Type == PacketType.ColonyStateAction,
                 "Rejected partial BillStack write must unicast authoritative correction to originating asymmetric peer");
-            byte[] corrBody = asymRecvCodec.DecodeBody(corrFrame![5], corrFrame.AsSpan(FrameCodec.HeaderSize));
+            byte[] corrBody = corrFrame.Payload;
             Check(ColonyStateProtocol.TryDecodeColonyStateAction(corrBody, out var corrAct) &&
                   corrAct.Kind == ColonyStateActionKind.BillStackScribe &&
                   corrAct.XmlPayload.Contains("T402_RecipeMissingB", StringComparison.Ordinal),
                 "Unicast correction payload carries authoritative Host [A, B, C] XML");
-            while (asymQueue.TryTake(out _)) { }
+            while (asymQueue.TryDequeue(out _)) { }
 
             // 2) Asymmetric peer 2 sends empty XML ("") -> Host MUST also reject and unicast authoritative correction!
             var emptyRawAct = new ColonyStateActionPayload(
@@ -439,7 +441,7 @@ internal static class Task4CompatibilityChecks
             ColonyStateSync.HandleColonyStateOnHost(2, ColonyStateProtocol.EncodeColonyStateAction(emptyRawAct));
             Check(hostBench.billStack.Count == 3 && fullQueue.Count == 0 && asymQueue.Count == 1,
                 "Empty BillStack XML from asymmetric peer is rejected with unicast correction and zero bystander echo");
-            while (asymQueue.TryTake(out _)) { }
+            while (asymQueue.TryDequeue(out _)) { }
 
             // 3) FullPeer (peer 1) intentionally clears all bills on workbench 5001 -> Host MUST allow!
             var fullClearAct = new ColonyStateActionPayload(
@@ -470,8 +472,8 @@ internal static class Task4CompatibilityChecks
     {
         var prevGame = Current.Game;
         var prevState = Current.ProgramState;
-        using var fullQueue = new BlockingCollection<byte[]>(64);
-        using var asymQueue = new BlockingCollection<byte[]>(64);
+        var fullQueue = new Queue<StreamPeer.QueuedFrame>();
+        var asymQueue = new Queue<StreamPeer.QueuedFrame>();
         using var fullSendCodec = new StatefulFrameCodec();
         using var asymSendCodec = new StatefulFrameCodec();
 
@@ -1063,6 +1065,195 @@ internal static class Task4CompatibilityChecks
             MirrorPlaceholderRenderer.ClearAll();
             MirrorSurrogateDefRegistry.ClearAll();
             MirrorCompatibilityRegistry.ClearAllHostState();
+            Current.Game = prevGame;
+            Current.ProgramState = prevState;
+        }
+    }
+
+    // ==================== 6. T6-08a..08c: Restricted Config Catalog & Shared Pipeline ====================
+
+    private static void T608aRestrictedConfigCatalogChecks()
+    {
+        var allEnumScribeKinds = Enum.GetValues<ColonyStateActionKind>()
+            .Where(k => k.ToString().EndsWith("Scribe", StringComparison.Ordinal))
+            .OrderBy(k => (byte)k)
+            .ToArray();
+
+        Check(allEnumScribeKinds.Length == RestrictedConfigCatalog.ExpectedScribeActionCount,
+            $"Expected exactly {RestrictedConfigCatalog.ExpectedScribeActionCount} *Scribe actions, got {allEnumScribeKinds.Length}");
+        Check(RestrictedConfigCatalog.Entries.Count == allEnumScribeKinds.Length,
+            "RestrictedConfigCatalog must contain every *Scribe action exactly once");
+
+        foreach (var kind in allEnumScribeKinds)
+        {
+            Check(RestrictedConfigCatalog.TryGet(kind, out var desc),
+                $"Missing catalog descriptor for {kind}");
+            Check(!string.IsNullOrWhiteSpace(desc.TargetIdentity) &&
+                  !string.IsNullOrWhiteSpace(desc.EditableFields) &&
+                  !string.IsNullOrWhiteSpace(desc.Preconditions) &&
+                  !string.IsNullOrWhiteSpace(desc.SideEffects),
+                $"Descriptor for {kind} is missing required metadata");
+            if (!desc.MigratedToSharedPipeline)
+                Check(!string.IsNullOrWhiteSpace(desc.RetainedReason),
+                    $"Retained action {kind} must declare RetainedReason");
+        }
+
+        // Legacy wire IDs preserved
+        Check((byte)ColonyStateActionKind.AutoSlaughterScribe == 30 &&
+              (byte)ColonyStateActionKind.PolicyDatabaseScribe == 31 &&
+              (byte)ColonyStateActionKind.ModGlobalComponentScribe == 60,
+            "Legacy *Scribe wire IDs must remain unchanged");
+
+        // Two migrated pure-config domains
+        Check(RestrictedConfigCatalog.IsMigratedToSharedPipeline(ColonyStateActionKind.AutoSlaughterScribe) &&
+              RestrictedConfigCatalog.IsMigratedToSharedPipeline(ColonyStateActionKind.PolicyDatabaseScribe) &&
+              RestrictedConfigCatalog.Entries.Count(e => e.MigratedToSharedPipeline) == 2,
+            "T6-08b migrates exactly the two pure-config domains first");
+
+        // ModGlobalComponentScribe non-config scope separation (6..8 vs 0..5)
+        for (int s = 0; s <= 5; s++)
+            Check(RestrictedConfigCatalog.IsConfigModGlobalScope(s) && !RestrictedConfigCatalog.IsNonConfigModGlobalScope(s),
+                $"Scope {s} must be classified as config/state");
+        for (int s = 6; s <= 8; s++)
+            Check(RestrictedConfigCatalog.IsNonConfigModGlobalScope(s) && !RestrictedConfigCatalog.IsConfigModGlobalScope(s),
+                $"Scope {s} must be classified as non-config side effect");
+    }
+
+    private static void T608bRestrictedConfigPipelineChecks()
+    {
+        var prevGame = Current.Game;
+        var prevState = Current.ProgramState;
+        var fullQueue = new Queue<StreamPeer.QueuedFrame>();
+        var asymQueue = new Queue<StreamPeer.QueuedFrame>();
+        using var fullSendCodec = new StatefulFrameCodec();
+        using var asymSendCodec = new StatefulFrameCodec();
+        ThingDef? modAnimalDef = null;
+
+        try
+        {
+            typeof(UnityData).GetField("mainThreadId", All)?.SetValue(null, Environment.CurrentManagedThreadId);
+            MirrorCompatibilityRegistry.ClearAllHostState();
+            MirrorPartialStateGuard.ResetClientState();
+            UniversalConfigDialogRelay.ResetSessionTracking();
+
+            const long epoch = 709L;
+            var hostMap = CreateSyntheticMap(68);
+            var hostGame = Bare<Game>();
+            OfflineSession.Set(typeof(Game), "maps", new List<Map> { hostMap }, hostGame);
+            hostGame.currentMapIndex = 0;
+            typeof(Map).GetField("mapIndexOrState", All)?.SetValue(hostMap, (sbyte)0);
+            hostMap.autoSlaughterManager = new AutoSlaughterManager(hostMap);
+            hostGame.outfitDatabase = Bare<OutfitDatabase>();
+            OfflineSession.Set(typeof(OutfitDatabase), "outfits", new List<ApparelPolicy>(), hostGame.outfitDatabase);
+            Current.Game = hostGame;
+            Current.ProgramState = ProgramState.Playing;
+
+            var missingPack = MakeFakeModPack("author.missingbeasts", "Missing Beasts");
+            modAnimalDef = new ThingDef
+            {
+                defName = "T608_HiddenModBeast",
+                label = "hidden beast",
+                thingClass = typeof(Pawn),
+                category = ThingCategory.Pawn,
+                modContentPack = missingPack,
+                race = new RaceProperties { intelligence = Intelligence.Animal }
+            };
+            DefDatabase<ThingDef>.Add(modAnimalDef);
+            hostMap.autoSlaughterManager.configs.Add(new AutoSlaughterConfig
+            {
+                animal = modAnimalDef,
+                maxTotal = 4
+            });
+
+            var server = Bare<StreamHostServer>();
+            var peersMap = new ConcurrentDictionary<int, StreamPeer>();
+            OfflineSession.Set(typeof(StreamHostServer), "_peers", peersMap, server);
+            var hostCoord = new HostHandshakeCoordinator(Guid.NewGuid(), epoch, OfflineSession.Mods);
+            var auth = OfflineSession.Read<Dictionary<int, AuthenticatedPeer>>(typeof(HostHandshakeCoordinator), "_authenticated", hostCoord);
+            auth[1] = new AuthenticatedPeer(1, Guid.NewGuid(), "FullClient", 0, Guid.NewGuid());
+            auth[2] = new AuthenticatedPeer(2, Guid.NewGuid(), "AsymClient", 0, Guid.NewGuid());
+            peersMap[1] = OfflineSession.FakePeer(fullQueue, fullSendCodec);
+            peersMap[2] = OfflineSession.FakePeer(asymQueue, asymSendCodec);
+
+            OfflineSession.Set(OfflineSession.Session, "Role", RimCoopRole.Host);
+            OfflineSession.Set(OfflineSession.Session, "HostServer", server);
+            OfflineSession.Set(OfflineSession.Session, "_hostHandshake", hostCoord);
+            OfflineSession.Set(OfflineSession.Bootstrap, "_hostWorld", hostGame);
+            OfflineSession.Read<HashSet<int>>(OfflineSession.Bootstrap, "SnapshotStartedPeers").Add(1);
+            OfflineSession.Read<HashSet<int>>(OfflineSession.Bootstrap, "SnapshotStartedPeers").Add(2);
+
+            MirrorCompatibilityRegistry.RegisterHostPeerCompatibility(1, epoch, true, false, null, null);
+            MirrorCompatibilityRegistry.RegisterHostPeerCompatibility(2, epoch, false, false, [("author.missingbeasts", "Missing Beasts")], null);
+
+            // 1. Unknown field rejected before mutation; unicast correction sent only to sender
+            var unknownFieldAct = new ColonyStateActionPayload(
+                epoch, hostMap.uniqueID, 1, ColonyStateActionKind.AutoSlaughterScribe, 0, 0, string.Empty,
+                "<autoSlaughterManager><configs /><rogueInjectedField>123</rogueInjectedField></autoSlaughterManager>");
+            Check(!UniversalConfigDialogRelay.TryExecuteRestrictedConfig(unknownFieldAct, isHost: true, sourcePeerId: 2, out bool h1, out string r1) &&
+                  h1 && r1.StartsWith("UnknownField:", StringComparison.Ordinal),
+                $"Expected UnknownField rejection, got handled={h1}, reason={r1}");
+            Check(fullQueue.Count == 0 && asymQueue.Count == 1,
+                "Rejected unknown field must unicast correction only to sender");
+            while (asymQueue.TryDequeue(out _)) { }
+
+            // 2. Root Class mismatch (arbitrary object XML overwrite) rejected
+            var badClassAct = new ColonyStateActionPayload(
+                epoch, hostMap.uniqueID, 2, ColonyStateActionKind.AutoSlaughterScribe, 0, 0, string.Empty,
+                "<autoSlaughterManager Class=\"RimWorld.Storyteller\"><configs /></autoSlaughterManager>");
+            Check(!UniversalConfigDialogRelay.TryExecuteRestrictedConfig(badClassAct, isHost: true, sourcePeerId: 2, out _, out string r2) &&
+                  r2 == "RootClassMismatch",
+                $"Expected RootClassMismatch rejection, got {r2}");
+            while (asymQueue.TryDequeue(out _)) { }
+
+            // 3. Ambiguous targetId / mapId / scope rejected
+            var ambigAct = new ColonyStateActionPayload(
+                epoch, hostMap.uniqueID, 3, ColonyStateActionKind.AutoSlaughterScribe, 99, 0, string.Empty,
+                "<autoSlaughterManager><configs /></autoSlaughterManager>");
+            Check(!UniversalConfigDialogRelay.TryExecuteRestrictedConfig(ambigAct, isHost: true, sourcePeerId: 1, out _, out string r3) &&
+                  r3 == "AmbiguousTargetOrScope",
+                $"Expected AmbiguousTargetOrScope rejection, got {r3}");
+
+            var ambigPolicy = new ColonyStateActionPayload(
+                epoch, 68, 4, ColonyStateActionKind.PolicyDatabaseScribe, 0, 0, "apparel",
+                "<outfitDatabase><outfits /></outfitDatabase>");
+            Check(!UniversalConfigDialogRelay.TryExecuteRestrictedConfig(ambigPolicy, isHost: true, sourcePeerId: 1, out _, out string r4) &&
+                  r4 == "AmbiguousMapId",
+                $"Expected AmbiguousMapId rejection, got {r4}");
+
+            // 4. Invisible entry loss rejected for asymmetric peer, host preserves hidden beast config
+            var dropHiddenAct = new ColonyStateActionPayload(
+                epoch, hostMap.uniqueID, 5, ColonyStateActionKind.AutoSlaughterScribe, 0, 0, string.Empty,
+                "<autoSlaughterManager><configs /></autoSlaughterManager>");
+            Check(!UniversalConfigDialogRelay.TryExecuteRestrictedConfig(dropHiddenAct, isHost: true, sourcePeerId: 2, out _, out string r5) &&
+                  r5.StartsWith("InvisibleEntryDropped:", StringComparison.Ordinal) &&
+                  hostMap.autoSlaughterManager.configs.Count == 1 &&
+                  hostMap.autoSlaughterManager.configs[0].animal == modAnimalDef,
+                $"Asymmetric peer dropping invisible animal config must be rejected without mutating host (reason={r5})");
+            Check(fullQueue.Count == 0 && asymQueue.Count == 1,
+                "Invisible-entry rejection must unicast correction only to asymmetric sender");
+            while (asymQueue.TryDequeue(out _)) { }
+
+            // 5. FullPeer valid edit executes via HandleColonyStateOnHost: executes once, advances revision once, broadcasts once
+            Check(ThingScribeSerializer.TrySerializeExposable(hostMap.autoSlaughterManager, out string authSlaughterXml),
+                "serialize valid AutoSlaughterManager");
+            var validAct = new ColonyStateActionPayload(
+                epoch, hostMap.uniqueID, 6, ColonyStateActionKind.AutoSlaughterScribe, 0, 0, string.Empty, authSlaughterXml);
+            ColonyStateSync.HandleColonyStateOnHost(1, ColonyStateProtocol.EncodeColonyStateAction(validAct));
+            Check(UniversalConfigDialogRelay.GetConfigRevision(ColonyStateActionKind.AutoSlaughterScribe, hostMap.uniqueID, string.Empty) == 1L,
+                "Valid restricted config commit must advance revision to 1");
+            int fullEchoCount = fullQueue.Count(f => f.Type == PacketType.ColonyStateAction);
+            int asymEchoCount = asymQueue.Count(f => f.Type == PacketType.ColonyStateAction);
+            Check(fullEchoCount == 1 && asymEchoCount == 1,
+                $"Host apply must broadcast AutoSlaughterScribe once per peer (full={fullEchoCount}, asym={asymEchoCount})");
+        }
+        finally
+        {
+            RemoveDef(modAnimalDef);
+            MirrorCompatibilityRegistry.ClearAllHostState();
+            MirrorPartialStateGuard.ResetClientState();
+            UniversalConfigDialogRelay.ResetSessionTracking();
+            OfflineSession.Set(OfflineSession.Session, "HostServer", null);
+            RimCoopSession.StopAll();
             Current.Game = prevGame;
             Current.ProgramState = prevState;
         }

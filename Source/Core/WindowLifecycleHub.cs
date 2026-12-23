@@ -20,6 +20,7 @@ public static class WindowLifecycleHub
     private static readonly List<RegisteredHandler<Func<Window, bool>>> AddPrefixes = new();
     private static readonly List<RegisteredHandler<Action<Window>>> AddPostfixes = new();
     private static readonly List<RegisteredHandler<Action<Window, bool>>> RemovePostfixes = new();
+    private static readonly List<RegisteredHandler<Func<Window, bool>>> RemovePrefixes = new();
     private static bool _patched;
 
     public static void EnsurePatched(Harmony harmony)
@@ -44,6 +45,7 @@ public static class WindowLifecycleHub
             {
                 harmony.Patch(
                     winRemove,
+                    prefix: new HarmonyMethod(typeof(WindowLifecycleHub), nameof(WindowStack_TryRemove_Prefix)),
                     postfix: new HarmonyMethod(typeof(WindowLifecycleHub), nameof(WindowStack_TryRemove_Postfix)));
             }
 
@@ -52,19 +54,24 @@ public static class WindowLifecycleHub
         MirrorInteractionGuard.EnsureWindowHookRegistered();
     }
 
-    public static void RegisterAddPrefix(string key, Func<Window, bool> handler)
+    internal static void RegisterAddPrefix(string key, Func<Window, bool> handler)
     {
         RegisterUnique(AddPrefixes, key, handler);
     }
 
-    public static void RegisterAddPostfix(string key, Action<Window> handler)
+    internal static void RegisterAddPostfix(string key, Action<Window> handler)
     {
         RegisterUnique(AddPostfixes, key, handler);
     }
 
-    public static void RegisterRemovePostfix(string key, Action<Window, bool> handler)
+    internal static void RegisterRemovePostfix(string key, Action<Window, bool> handler)
     {
         RegisterUnique(RemovePostfixes, key, handler);
+    }
+
+    internal static void RegisterBeforeRemove(string key, Func<Window, bool> handler)
+    {
+        RegisterUnique(RemovePrefixes, key, handler);
     }
 
     private static void RegisterUnique<TDelegate>(List<RegisteredHandler<TDelegate>> list, string key, TDelegate handler)
@@ -181,8 +188,15 @@ public static class WindowLifecycleHub
         lock (Gate) snapshot = AddPrefixes.ToArray();
         for (int i = 0; i < snapshot.Length; i++)
         {
-            if (!snapshot[i].Handler(__0))
-                return false;
+            try
+            {
+                if (!snapshot[i].Handler(__0))
+                    return false;
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "WindowLifecycleHub.AddPrefix." + snapshot[i].Key, ex);
+            }
         }
         return true;
     }
@@ -197,8 +211,34 @@ public static class WindowLifecycleHub
         lock (Gate) snapshot = AddPostfixes.ToArray();
         for (int i = 0; i < snapshot.Length; i++)
         {
-            snapshot[i].Handler(__0);
+            try
+            {
+                snapshot[i].Handler(__0);
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "WindowLifecycleHub.AddPostfix." + snapshot[i].Key, ex);
+            }
         }
+    }
+
+    private static bool WindowStack_TryRemove_Prefix(Window? window)
+    {
+        if (window == null) return true;
+        RegisteredHandler<Func<Window, bool>>[] snapshot;
+        lock (Gate) snapshot = RemovePrefixes.ToArray();
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            try
+            {
+                if (!snapshot[i].Handler(window)) return false;
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "WindowLifecycleHub.RemovePrefix." + snapshot[i].Key, ex);
+            }
+        }
+        return true;
     }
 
     private static void WindowStack_TryRemove_Postfix(Window? window, bool __result)
@@ -208,7 +248,14 @@ public static class WindowLifecycleHub
         lock (Gate) snapshot = RemovePostfixes.ToArray();
         for (int i = 0; i < snapshot.Length; i++)
         {
-            snapshot[i].Handler(window, __result);
+            try
+            {
+                snapshot[i].Handler(window, __result);
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "WindowLifecycleHub.RemovePostfix." + snapshot[i].Key, ex);
+            }
         }
     }
 }

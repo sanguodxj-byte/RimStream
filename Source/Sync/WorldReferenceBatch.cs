@@ -14,6 +14,10 @@ internal sealed class WorldReferenceBatch : IExposable
 {
     internal bool Ideos, Factions, FactionRelations, Battles, Relations, World;
     internal List<Pawn> Arrivals = new();
+    internal List<Pawn> WorldPawnAdditions = new();
+    internal List<int> WorldPawnRemovedIds = new();
+    private bool _hasWorldPawnsAdded;
+    private bool _hasWorldPawnsRemoved;
     private readonly List<Ideo> ideoAdditions = new();
     private readonly List<Faction> additions = new();
     private readonly List<(int FactionId, bool Defeated)> factionDefeatedStates = new();
@@ -102,7 +106,12 @@ internal sealed class WorldReferenceBatch : IExposable
     public void ExposeData()
     {
         var game = Current.Game;
-        if (Scribe.mode == LoadSaveMode.LoadingVars)
+        if (Scribe.mode == LoadSaveMode.Saving)
+        {
+            _hasWorldPawnsAdded = WorldPawnAdditions is { Count: > 0 };
+            _hasWorldPawnsRemoved = WorldPawnRemovedIds is { Count: > 0 };
+        }
+        else if (Scribe.mode == LoadSaveMode.LoadingVars)
         {
             var root = Scribe.loader.curXmlParent;
             Ideos = root["ideos"] != null;
@@ -111,16 +120,30 @@ internal sealed class WorldReferenceBatch : IExposable
             Battles = root["battles"] != null;
             Relations = root["relations"] != null;
             World = root["pawnsAlive"] != null;
+            _hasWorldPawnsAdded = root["worldPawnsAdded"] != null;
+            _hasWorldPawnsRemoved = root["worldPawnsRemoved"] != null;
+            if (!_hasWorldPawnsAdded) WorldPawnAdditions.Clear();
+            if (!_hasWorldPawnsRemoved) WorldPawnRemovedIds.Clear();
         }
         if (Scribe.mode is LoadSaveMode.Saving or LoadSaveMode.LoadingVars)
         {
-            if (Ideos && game.World.ideoManager != null) Group("ideos", game.World.ideoManager.IdeosListForReading, ideoAdditions, true);
+            if (Ideos && game.World.ideoManager != null)
+            {
+                Scribe_Values.Look(ref game.World.ideoManager.classicMode, "ideoClassicMode", defaultValue: false);
+                Group("ideos", game.World.ideoManager.IdeosListForReading, ideoAdditions, additionsOnly: false);
+            }
             if (Factions) Group("factions", game.World.factionManager.AllFactionsListForReading, additions, true);
             if (FactionRelations) ExposeFactionRelations(game.World?.factionManager);
             if (Battles) Group("battles", game.battleLog.Battles, battles, false);
             if (Relations) Group("relations", game.relationshipRecords.Records.Values, records, false);
         }
         if (World) Find.WorldPawns.ExposeData();
+        if (_hasWorldPawnsAdded)
+            Scribe_Collections.Look(ref WorldPawnAdditions, "worldPawnsAdded", saveDestroyedThings: true, LookMode.Deep);
+        if (_hasWorldPawnsRemoved)
+            Scribe_Collections.Look(ref WorldPawnRemovedIds, "worldPawnsRemoved", LookMode.Value);
+        WorldPawnAdditions ??= new List<Pawn>();
+        WorldPawnRemovedIds ??= new List<int>();
         Scribe_Collections.Look(ref Arrivals, "arrivals", LookMode.Deep);
     }
 
@@ -273,6 +296,125 @@ internal sealed class WorldReferenceBatch : IExposable
     private static readonly FieldInfo? BattleLogCachedActiveEntriesField =
         typeof(BattleLog).GetField("cachedActiveEntries", BindingFlags.Instance | BindingFlags.NonPublic);
 
+    internal static readonly FieldInfo? WorldPawnsAliveField =
+        typeof(RimWorld.Planet.WorldPawns).GetField("pawnsAlive", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static readonly FieldInfo? WorldPawnsMothballedField =
+        typeof(RimWorld.Planet.WorldPawns).GetField("pawnsMothballed", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static readonly FieldInfo? WorldPawnsDeadField =
+        typeof(RimWorld.Planet.WorldPawns).GetField("pawnsDead", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static readonly FieldInfo? WorldPawnsForcefullyKeptField =
+        typeof(RimWorld.Planet.WorldPawns).GetField("pawnsForcefullyKeptAsWorldPawns", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static bool ApplyIncrementalWorldPawnDelta(
+        RimWorld.Planet.WorldPawns? wp,
+        IReadOnlyList<int>? removedIds,
+        IReadOnlyList<Pawn>? addedPawns)
+    {
+        if (wp == null)
+            return true;
+
+        HashSet<int>? evictIds = null;
+        if (removedIds != null)
+        {
+            for (int i = 0; i < removedIds.Count; i++)
+            {
+                if (removedIds[i] > 0)
+                {
+                    evictIds ??= new HashSet<int>();
+                    evictIds.Add(removedIds[i]);
+                }
+            }
+        }
+        if (addedPawns != null)
+        {
+            for (int i = 0; i < addedPawns.Count; i++)
+            {
+                var p = addedPawns[i];
+                if (p == null) continue;
+                if (p.thingIDNumber <= 0)
+                    return false;
+                evictIds ??= new HashSet<int>();
+                evictIds.Add(p.thingIDNumber);
+            }
+        }
+
+        var aliveSet = WorldPawnsAliveField?.GetValue(wp) as HashSet<Pawn>;
+        var mothballedSet = WorldPawnsMothballedField?.GetValue(wp) as HashSet<Pawn>;
+        var deadSet = WorldPawnsDeadField?.GetValue(wp) as HashSet<Pawn>;
+        var keptSet = WorldPawnsForcefullyKeptField?.GetValue(wp) as HashSet<Pawn>;
+
+        if (evictIds is { Count: > 0 })
+        {
+            try { wp.gc?.CancelGCPass(); } catch { }
+            RemoveMatchingByThingId(aliveSet, evictIds, resetTick: true);
+            RemoveMatchingByThingId(mothballedSet, evictIds, resetTick: true);
+            RemoveMatchingByThingId(deadSet, evictIds, resetTick: true);
+            RemoveMatchingByThingId(keptSet, evictIds, resetTick: false);
+        }
+
+        if (addedPawns != null)
+        {
+            for (int i = 0; i < addedPawns.Count; i++)
+            {
+                var added = addedPawns[i];
+                if (added == null) continue;
+
+                if (!added.Spawned)
+                {
+                    try
+                    {
+                        if (PawnComponentsUtility.HasSpawnedComponents(added))
+                            PawnComponentsUtility.RemoveComponentsOnDespawned(added);
+                    }
+                    catch { }
+
+                    bool putInDead = added.Destroyed || (added.health != null && added.Dead);
+                    if (aliveSet != null && deadSet != null)
+                    {
+                        if (putInDead)
+                            deadSet.Add(added);
+                        else
+                            aliveSet.Add(added);
+                    }
+                    else
+                    {
+                        wp.PassToWorld(added, RimWorld.Planet.PawnDiscardDecideMode.KeepForever);
+                    }
+                }
+
+                ThingScribeSerializer.WarmUpDeserializedPawnLifeStages(added);
+                ThingScribeSerializer.RegisterLiveCrossRefObject(added);
+            }
+        }
+
+        return true;
+
+        static void RemoveMatchingByThingId(HashSet<Pawn>? set, HashSet<int> ids, bool resetTick)
+        {
+            if (set == null || set.Count == 0) return;
+            List<Pawn>? toRemove = null;
+            foreach (var p in set)
+            {
+                if (p == null || ids.Contains(p.thingIDNumber))
+                {
+                    toRemove ??= new List<Pawn>(4);
+                    toRemove.Add(p!);
+                }
+            }
+            if (toRemove == null) return;
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                var p = toRemove[i];
+                set.Remove(p);
+                if (resetTick && p != null)
+                    p.becameWorldPawnTickAbs = -1;
+            }
+        }
+    }
+
     /// <summary>
     /// Ensures every newly added dynamic faction (e.g. quest/raid/caravan faction added via
     /// additionsOnly sync) has symmetric FactionRelation entries on both itself and every existing
@@ -328,8 +470,11 @@ internal sealed class WorldReferenceBatch : IExposable
         {
             foreach (var ideo in ideoAdditions)
             {
-                if (ideo != null && !game.World.ideoManager.IdeosListForReading.Contains(ideo))
+                if (ideo == null) continue;
+                if (!game.World.ideoManager.IdeosListForReading.Contains(ideo))
                     game.World.ideoManager.Add(ideo);
+                try { ideo.RecachePrecepts(); } catch { }
+                ThingScribeSerializer.TryRecacheIdeoBelieverCount(ideo, isHost: false);
             }
         }
         foreach (var faction in additions)
@@ -355,12 +500,59 @@ internal sealed class WorldReferenceBatch : IExposable
             index.Clear();
             foreach (var record in records) index.Add(record.ID, record);
         }
+        if (!World && (_hasWorldPawnsRemoved || _hasWorldPawnsAdded))
+        {
+            if (!ApplyIncrementalWorldPawnDelta(Find.WorldPawns, WorldPawnRemovedIds, WorldPawnAdditions))
+                return false;
+        }
         if (Factions || FactionRelations || Ideos)
         {
             ClientSyncApplier.RecalculateGoodwillSituationsSafe();
         }
-        ThingScribeSerializer.RefreshReferenceCache();
-        if (World) ThingScribeSerializer.WarmUpDeserializedPawnLifeStages(Find.WorldPawns);
+        if (Ideos && game.World.ideoManager != null &&
+            !ThingScribeSerializer.TryRefreshLiveCrossRefDomainInPlace(game.World.ideoManager))
+        {
+            for (int i = 0; i < ideoAdditions.Count; i++)
+                ThingScribeSerializer.RegisterLiveCrossRefObject(ideoAdditions[i]);
+        }
+        if (Factions && game.World.factionManager != null &&
+            !ThingScribeSerializer.TryRefreshLiveCrossRefDomainInPlace(game.World.factionManager))
+        {
+            for (int i = 0; i < additions.Count; i++)
+                ThingScribeSerializer.RegisterLiveCrossRefObject(additions[i]);
+        }
+        if (Battles)
+        {
+            for (int i = 0; i < battles.Count; i++)
+            {
+                var battle = battles[i];
+                ThingScribeSerializer.RegisterLiveCrossRefObject(battle);
+                if (battle?.Entries != null)
+                {
+                    for (int e = 0; e < battle.Entries.Count; e++)
+                        ThingScribeSerializer.RegisterLiveCrossRefObject(battle.Entries[e]);
+                }
+            }
+        }
+        if (Relations)
+        {
+            for (int i = 0; i < records.Count; i++)
+                ThingScribeSerializer.RegisterLiveCrossRefObject(records[i]);
+        }
+        if (World && Find.WorldPawns != null)
+        {
+            ThingScribeSerializer.WarmUpDeserializedPawnLifeStages(Find.WorldPawns);
+            if (!ThingScribeSerializer.TryRefreshLiveCrossRefDomainInPlace(Find.WorldPawns))
+            {
+                var allWorldPawns = Find.WorldPawns.AllPawnsAliveOrDead;
+                for (int i = 0; i < allWorldPawns.Count; i++)
+                    ThingScribeSerializer.RegisterLiveCrossRefObject(allWorldPawns[i]);
+            }
+        }
+        else if ((_hasWorldPawnsAdded || _hasWorldPawnsRemoved) && Find.WorldPawns != null)
+        {
+            ThingScribeSerializer.TryRefreshLiveCrossRefDomainInPlace(Find.WorldPawns);
+        }
 
         // Prune stale leftover staged arrivals whose pawn ID is already live on a map or in WorldPawns (#60-1).
         if (staged.Count > 0)

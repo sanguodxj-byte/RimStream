@@ -10,6 +10,42 @@ using Verse.Sound;
 
 namespace RimCoop.Sync;
 
+public enum CoopPausePolicy : byte
+{
+    FreeControl = 0,
+    PausePriority = 1,
+    CoopPause = 2
+}
+
+[Flags]
+public enum CoopPauseReason : int
+{
+    None = 0,
+    PlayerPaused = 1 << 0,
+    StartupWaiting = 1 << 1,
+    PeerDisconnected = 1 << 2,
+    EngineForced = 1 << 3
+}
+
+public readonly record struct UnreadyMemberInfo(
+    int PeerId,
+    string Name,
+    CoopPauseReason Reason,
+    long WaitRemainingMs,
+    bool LoadFailed = false);
+
+public readonly record struct CoopPauseSnapshot(
+    CoopPausePolicy Policy,
+    CoopPauseReason ActiveReasons,
+    bool IsPausedByCoordinator,
+    bool HasSavedSpeed,
+    TimeSpeed SavedSpeedBeforePause,
+    bool ManualSpeedOverridePending,
+    int ActiveWaitPeerCount,
+    int ActiveHoldPeerCount,
+    IReadOnlyList<UnreadyMemberInfo> UnreadyMembers,
+    string ReasonSummary);
+
 public readonly record struct ChatMessageEntry(
     int SenderPeerId,
     string SenderName,
@@ -147,6 +183,44 @@ public static class CoopPresenceManager
     private static Texture2D? _cachedCursorTex;
     private static bool _cursorTexResolved;
 
+    // T7-08: Coordinated pause, startup ready, and bounded disconnect wait state.
+    public const int DefaultDisconnectWaitSeconds = 30;
+    public const int MaxDisconnectWaitSeconds = 300;
+    private static readonly HashSet<int> DesignatedWaitPeers = new();
+    private static readonly HashSet<int> ReadyPeers = new();
+    private static readonly HashSet<int> PlayerPauseHolds = new();
+    private static readonly HashSet<int> FailedLoadPeers = new();
+    private static readonly HashSet<int> VoluntaryLeavePeers = new();
+    private static readonly Dictionary<int, (string Name, long ExpiresMs)> DisconnectWaits = new();
+    private static CoopPausePolicy _pausePolicy = CoopPausePolicy.FreeControl;
+    private static bool _waitForDesignatedOnStart = true;
+    private static int _disconnectWaitTimeoutSeconds = DefaultDisconnectWaitSeconds;
+    private static bool _engineForcedPause;
+    private static bool _isPausedByCoordinator;
+    private static bool _hasSavedSpeed;
+    private static TimeSpeed _savedSpeedBeforePause = TimeSpeed.Normal;
+    private static bool _manualSpeedOverride;
+
+    public static CoopPausePolicy PausePolicy
+    {
+        get => _pausePolicy;
+        set => _pausePolicy = Enum.IsDefined(typeof(CoopPausePolicy), value)
+            ? value
+            : CoopPausePolicy.FreeControl;
+    }
+
+    public static bool WaitForDesignatedOnStart
+    {
+        get => _waitForDesignatedOnStart;
+        set => _waitForDesignatedOnStart = value;
+    }
+
+    public static int DisconnectWaitTimeoutSeconds
+    {
+        get => _disconnectWaitTimeoutSeconds;
+        set => _disconnectWaitTimeoutSeconds = Math.Clamp(value, 0, MaxDisconnectWaitSeconds);
+    }
+
     public static bool ShowRemoteCursors { get; set; } = true;
     public static bool ShowLocalVirtualCursor { get; set; } = true;
     public static bool ShowRemotePresenceHighlights { get; set; } = true;
@@ -214,8 +288,363 @@ public static class CoopPresenceManager
         _lastCursorLeftDown = false;
         _lastCursorFlags = 0;
         _lastCursorMeta = string.Empty;
+        ResetPauseCoordinator();
         UI.RimCoopPingOverlay.ResetGesture();
         UI.RimCoopStatusHud.ResetTransientState();
+    }
+
+    public static void ResetPauseCoordinator(bool resetPolicy = true)
+    {
+        DesignatedWaitPeers.Clear();
+        ReadyPeers.Clear();
+        PlayerPauseHolds.Clear();
+        FailedLoadPeers.Clear();
+        VoluntaryLeavePeers.Clear();
+        DisconnectWaits.Clear();
+        _engineForcedPause = false;
+        _isPausedByCoordinator = false;
+        _hasSavedSpeed = false;
+        _savedSpeedBeforePause = TimeSpeed.Normal;
+        _manualSpeedOverride = false;
+        if (resetPolicy)
+        {
+            _pausePolicy = CoopPausePolicy.FreeControl;
+            _waitForDesignatedOnStart = true;
+            _disconnectWaitTimeoutSeconds = DefaultDisconnectWaitSeconds;
+        }
+    }
+
+    public static void SetPeerDesignatedForWait(int peerId, bool designated, bool isSpectator = false)
+    {
+        if (peerId < 0) return;
+        if (designated)
+        {
+            // Spectators never block startup or disconnect wait.
+            if (isSpectator)
+            {
+                DesignatedWaitPeers.Remove(peerId);
+                return;
+            }
+            DesignatedWaitPeers.Add(peerId);
+            VoluntaryLeavePeers.Remove(peerId);
+        }
+        else
+        {
+            DesignatedWaitPeers.Remove(peerId);
+            DisconnectWaits.Remove(peerId);
+            FailedLoadPeers.Remove(peerId);
+        }
+    }
+
+    public static bool IsPeerDesignatedForWait(int peerId) => DesignatedWaitPeers.Contains(peerId);
+
+    public static void SetPeerReady(int peerId, bool ready)
+    {
+        if (peerId < 0) return;
+        if (ready)
+        {
+            ReadyPeers.Add(peerId);
+            DisconnectWaits.Remove(peerId);
+            FailedLoadPeers.Remove(peerId);
+            VoluntaryLeavePeers.Remove(peerId);
+        }
+        else
+        {
+            ReadyPeers.Remove(peerId);
+        }
+    }
+
+    public static void NotifyPeerLoadFailed(int peerId)
+    {
+        if (peerId < 0) return;
+        ReadyPeers.Remove(peerId);
+        if (DesignatedWaitPeers.Contains(peerId))
+            FailedLoadPeers.Add(peerId);
+    }
+
+    public static void SetPlayerPauseHold(int peerId, bool paused)
+    {
+        if (peerId < 0) return;
+        if (paused)
+            PlayerPauseHolds.Add(peerId);
+        else
+            PlayerPauseHolds.Remove(peerId);
+    }
+
+    public static bool HasPlayerPauseHold(int peerId) => PlayerPauseHolds.Contains(peerId);
+
+    public static void NotifyPeerVoluntaryLeave(int peerId)
+    {
+        if (peerId < 0) return;
+        PlayerPauseHolds.Remove(peerId);
+        DesignatedWaitPeers.Remove(peerId);
+        ReadyPeers.Remove(peerId);
+        FailedLoadPeers.Remove(peerId);
+        DisconnectWaits.Remove(peerId);
+        VoluntaryLeavePeers.Add(peerId);
+    }
+
+    public static void HostReleasePeerWait(int peerId)
+    {
+        if (peerId < 0) return;
+        PlayerPauseHolds.Remove(peerId);
+        DisconnectWaits.Remove(peerId);
+        FailedLoadPeers.Remove(peerId);
+        DesignatedWaitPeers.Remove(peerId);
+        _rosterDirty = true;
+    }
+
+    public static void HostReleaseAllWaits()
+    {
+        PlayerPauseHolds.Clear();
+        DisconnectWaits.Clear();
+        FailedLoadPeers.Clear();
+        DesignatedWaitPeers.Clear();
+        _rosterDirty = true;
+    }
+
+    public static void NotifyManualSpeedChange(TimeSpeed newSpeed)
+    {
+        if (!_isPausedByCoordinator && !_hasSavedSpeed)
+            return;
+
+        _manualSpeedOverride = true;
+        if (newSpeed != TimeSpeed.Paused)
+            _savedSpeedBeforePause = newSpeed;
+    }
+
+    public static void SetEngineForcedPause(bool forced)
+    {
+        _engineForcedPause = forced;
+    }
+
+    public static bool SyncPauseState(
+        long nowMs,
+        TimeSpeed currentSpeed,
+        bool engineForcedPause,
+        out TimeSpeed? desiredSpeed)
+    {
+        desiredSpeed = null;
+        PruneExpiredDisconnectWaits(nowMs);
+        _engineForcedPause = engineForcedPause;
+
+        CoopPauseReason active = ComputeActivePauseReasons(nowMs);
+        if (active != CoopPauseReason.None)
+        {
+            if (!_isPausedByCoordinator && currentSpeed != TimeSpeed.Paused)
+            {
+                _savedSpeedBeforePause = currentSpeed;
+                _hasSavedSpeed = true;
+                _manualSpeedOverride = false;
+            }
+            _isPausedByCoordinator = true;
+            if (currentSpeed != TimeSpeed.Paused)
+                desiredSpeed = TimeSpeed.Paused;
+            return true;
+        }
+
+        if (_isPausedByCoordinator)
+        {
+            _isPausedByCoordinator = false;
+            if (!engineForcedPause && !_manualSpeedOverride && _hasSavedSpeed && currentSpeed == TimeSpeed.Paused)
+                desiredSpeed = _savedSpeedBeforePause;
+            _hasSavedSpeed = false;
+            _manualSpeedOverride = false;
+        }
+        return false;
+    }
+
+    public static CoopPauseSnapshot GetPauseSnapshot(long? nowOverrideMs = null)
+    {
+        long nowMs = nowOverrideMs ?? Environment.TickCount64;
+        PruneExpiredDisconnectWaits(nowMs);
+
+        var unready = new List<UnreadyMemberInfo>();
+        CoopPauseReason active = CoopPauseReason.None;
+
+        if (_pausePolicy != CoopPausePolicy.FreeControl && _engineForcedPause)
+            active |= CoopPauseReason.EngineForced;
+
+        if (_pausePolicy != CoopPausePolicy.FreeControl && PlayerPauseHolds.Count > 0)
+        {
+            active |= CoopPauseReason.PlayerPaused;
+            foreach (int pid in PlayerPauseHolds)
+            {
+                unready.Add(new UnreadyMemberInfo(pid, ResolvePauseMemberName(pid), CoopPauseReason.PlayerPaused, 0L));
+            }
+        }
+
+        if (_pausePolicy == CoopPausePolicy.CoopPause)
+        {
+            if (_waitForDesignatedOnStart)
+            {
+                foreach (int pid in DesignatedWaitPeers)
+                {
+                    if (DisconnectWaits.ContainsKey(pid) || ReadyPeers.Contains(pid) || VoluntaryLeavePeers.Contains(pid))
+                        continue;
+                    if (IsPeerSpectatorInRoster(pid))
+                        continue;
+                    active |= CoopPauseReason.StartupWaiting;
+                    unready.Add(new UnreadyMemberInfo(
+                        pid,
+                        ResolvePauseMemberName(pid),
+                        CoopPauseReason.StartupWaiting,
+                        0L,
+                        LoadFailed: FailedLoadPeers.Contains(pid)));
+                }
+            }
+
+            foreach (var kv in DisconnectWaits)
+            {
+                long remaining = Math.Max(0L, kv.Value.ExpiresMs - nowMs);
+                if (remaining <= 0L) continue;
+                active |= CoopPauseReason.PeerDisconnected;
+                unready.Add(new UnreadyMemberInfo(
+                    kv.Key,
+                    string.IsNullOrWhiteSpace(kv.Value.Name) ? ResolvePauseMemberName(kv.Key) : kv.Value.Name,
+                    CoopPauseReason.PeerDisconnected,
+                    remaining));
+            }
+        }
+
+        unready.Sort((a, b) => a.PeerId.CompareTo(b.PeerId));
+        string summary = BuildPauseReasonSummary(active, unready);
+
+        return new CoopPauseSnapshot(
+            _pausePolicy,
+            active,
+            _isPausedByCoordinator,
+            _hasSavedSpeed,
+            _savedSpeedBeforePause,
+            _manualSpeedOverride,
+            DesignatedWaitPeers.Count,
+            PlayerPauseHolds.Count,
+            unready,
+            summary);
+    }
+
+    public static string FormatPausePolicy(CoopPausePolicy policy) => policy switch
+    {
+        CoopPausePolicy.PausePriority => "Pause Priority",
+        CoopPausePolicy.CoopPause => "Co-op Pause",
+        _ => "Free Control"
+    };
+
+    public static string FormatPauseReasons(CoopPauseReason reasons)
+    {
+        if (reasons == CoopPauseReason.None)
+            return "Running";
+        var parts = new List<string>(4);
+        if ((reasons & CoopPauseReason.EngineForced) != 0) parts.Add("Engine Forced");
+        if ((reasons & CoopPauseReason.PlayerPaused) != 0) parts.Add("Player Paused");
+        if ((reasons & CoopPauseReason.StartupWaiting) != 0) parts.Add("Waiting Ready");
+        if ((reasons & CoopPauseReason.PeerDisconnected) != 0) parts.Add("Peer Disconnected");
+        return string.Join(" · ", parts);
+    }
+
+    private static CoopPauseReason ComputeActivePauseReasons(long nowMs)
+    {
+        if (_pausePolicy == CoopPausePolicy.FreeControl)
+            return CoopPauseReason.None;
+
+        CoopPauseReason active = CoopPauseReason.None;
+        if (_engineForcedPause)
+            active |= CoopPauseReason.EngineForced;
+        if (PlayerPauseHolds.Count > 0)
+            active |= CoopPauseReason.PlayerPaused;
+
+        if (_pausePolicy == CoopPausePolicy.CoopPause)
+        {
+            if (_waitForDesignatedOnStart)
+            {
+                foreach (int pid in DesignatedWaitPeers)
+                {
+                    if (DisconnectWaits.ContainsKey(pid) || ReadyPeers.Contains(pid) || VoluntaryLeavePeers.Contains(pid))
+                        continue;
+                    if (IsPeerSpectatorInRoster(pid))
+                        continue;
+                    active |= CoopPauseReason.StartupWaiting;
+                    break;
+                }
+            }
+
+            foreach (var kv in DisconnectWaits)
+            {
+                if (kv.Value.ExpiresMs > nowMs)
+                {
+                    active |= CoopPauseReason.PeerDisconnected;
+                    break;
+                }
+            }
+        }
+
+        return active;
+    }
+
+    private static void PruneExpiredDisconnectWaits(long nowMs)
+    {
+        if (DisconnectWaits.Count == 0) return;
+        List<int>? expired = null;
+        foreach (var kv in DisconnectWaits)
+        {
+            if (kv.Value.ExpiresMs <= nowMs)
+            {
+                expired ??= new List<int>();
+                expired.Add(kv.Key);
+            }
+        }
+        if (expired != null)
+        {
+            for (int i = 0; i < expired.Count; i++)
+                DisconnectWaits.Remove(expired[i]);
+        }
+    }
+
+    private static string ResolvePauseMemberName(int peerId)
+    {
+        if (peerId == 0) return RimCoopSession.IsHost ? RimCoopSession.LocalPlayerName : "Host";
+        if (PeerPresences.TryGetValue(peerId, out var pres) && !string.IsNullOrWhiteSpace(pres.Name))
+            return pres.Name;
+        for (int i = 0; i < RemoteRoster.Count; i++)
+        {
+            if (RemoteRoster[i].PeerId == peerId && !string.IsNullOrWhiteSpace(RemoteRoster[i].Name))
+                return RemoteRoster[i].Name;
+        }
+        return $"Peer {peerId}";
+    }
+
+    private static string BuildPauseReasonSummary(CoopPauseReason active, List<UnreadyMemberInfo> unready)
+    {
+        if (active == CoopPauseReason.None)
+            return string.Empty;
+
+        string head = FormatPauseReasons(active);
+        if (unready.Count == 0)
+            return head;
+
+        var items = new List<string>(unready.Count);
+        for (int i = 0; i < unready.Count; i++)
+        {
+            var m = unready[i];
+            if (m.Reason == CoopPauseReason.PeerDisconnected)
+            {
+                int secs = (int)Math.Ceiling(m.WaitRemainingMs / 1000.0);
+                items.Add($"{m.Name} ({secs}s)");
+            }
+            else if (m.LoadFailed)
+            {
+                items.Add($"{m.Name} (load failed)");
+            }
+            else if (m.Reason == CoopPauseReason.StartupWaiting)
+            {
+                items.Add($"{m.Name} (loading)");
+            }
+            else
+            {
+                items.Add($"{m.Name} (paused)");
+            }
+        }
+        return $"{head}: {string.Join(", ", items)}";
     }
 
     public static float SmoothStep01(float t)
@@ -715,8 +1144,39 @@ public static class CoopPresenceManager
 
     public static void RemovePeer(int peerId)
     {
+        HandlePeerDisconnected(peerId, Environment.TickCount64);
+    }
+
+    public static void HandlePeerDisconnected(int peerId, long nowMs)
+    {
+        string cachedName = ResolvePauseMemberName(peerId);
         PeerPresences.Remove(peerId);
         PeerCursors.Remove(peerId);
+        PlayerPauseHolds.Remove(peerId);
+
+        if (VoluntaryLeavePeers.Remove(peerId))
+        {
+            DisconnectWaits.Remove(peerId);
+            DesignatedWaitPeers.Remove(peerId);
+            ReadyPeers.Remove(peerId);
+            FailedLoadPeers.Remove(peerId);
+            return;
+        }
+
+        bool wasDesignated = DesignatedWaitPeers.Contains(peerId);
+        bool isSpec = IsPeerSpectatorInRoster(peerId);
+        if (_pausePolicy == CoopPausePolicy.CoopPause &&
+            _disconnectWaitTimeoutSeconds > 0 &&
+            wasDesignated &&
+            !isSpec)
+        {
+            DisconnectWaits[peerId] = (cachedName, nowMs + _disconnectWaitTimeoutSeconds * 1000L);
+        }
+        else
+        {
+            DisconnectWaits.Remove(peerId);
+            FailedLoadPeers.Remove(peerId);
+        }
     }
 
     public static string SanitizeChatText(string? text)

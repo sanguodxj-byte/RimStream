@@ -1,3 +1,4 @@
+using System.Globalization;
 using RimCoop.Core;
 using RimCoop.Mirror;
 using RimCoop.Net;
@@ -18,8 +19,23 @@ namespace RimCoop.UI;
 public static class RimCoopTabOverlay
 {
     public const KeyCode DefaultHotkey = KeyCode.Backslash;
+    private const long SummaryCacheIntervalMs = 300;
     private static KeyBindingDef? _cachedKeyDef;
     private static bool _keyDefResolved;
+
+    private static long _lastSummaryRefreshMs;
+    private static int _cachedSummaryMode = -1;
+    private static int _cachedSummaryPort = -1;
+    private static int _cachedSummaryPlayerCount = -1;
+    private static int _cachedSummarySendTenths = -1;
+    private static int _cachedSummaryRecvTenths = -1;
+    private static long _cachedSummaryRttMs = -1;
+    private static string _cachedSummaryEndpoint = string.Empty;
+    private static string _cachedSummaryText = string.Empty;
+    private static readonly GUIContent _cachedSummaryContent = new();
+    private static readonly Dictionary<long, GUIContent> _pingContentCache = new();
+    private static GUIContent? _cachedPingHostContent;
+    private static GUIContent? _cachedPingMeasuringContent;
 
     public static bool IsActiveSession => RimCoopSession.IsHost || RimCoopSession.IsMirrorClient;
 
@@ -180,7 +196,7 @@ public static class RimCoopTabOverlay
 
             Text.Font = GameFont.Tiny;
             GUI.color = new Color(0.76f, 0.83f, 0.92f, 1f);
-            Widgets.Label(new Rect(inner.x, curY, inner.width, 18f), BuildRoomSummary(roster.Count));
+            GUI.Label(new Rect(inner.x, curY, inner.width, 18f), GetRoomSummaryContent(roster.Count), Text.CurFontStyle);
             curY += 20f;
 
             if (pendingPeers.Count > 0)
@@ -261,42 +277,101 @@ public static class RimCoopTabOverlay
         if (entry.IsHost)
         {
             GUI.color = new Color(0.52f, 0.90f, 0.58f, 1f);
-            Widgets.Label(pingRect, "RimCoop_TabPingHost".Translate());
+            GUI.Label(pingRect, _cachedPingHostContent ??= new GUIContent("RimCoop_TabPingHost".Translate()), Text.CurFontStyle);
         }
         else if (entry.RttMs <= 0)
         {
             GUI.color = Color.gray;
-            Widgets.Label(pingRect, "RimCoop_TabPingMeasuring".Translate());
+            GUI.Label(pingRect, _cachedPingMeasuringContent ??= new GUIContent("RimCoop_TabPingMeasuring".Translate()), Text.CurFontStyle);
         }
         else
         {
             GUI.color = GetLatencyColor(entry.RttMs);
-            Widgets.Label(pingRect, "RimCoop_TabPingMs".Translate(entry.RttMs));
+            GUI.Label(pingRect, GetCachedPingContent(entry.RttMs), Text.CurFontStyle);
         }
         GUI.color = Color.white;
     }
 
+    internal static GUIContent GetCachedPingContent(long rttMs)
+    {
+        if (!_pingContentCache.TryGetValue(rttMs, out var content))
+        {
+            if (_pingContentCache.Count >= 512)
+                _pingContentCache.Clear();
+            content = new GUIContent("RimCoop_TabPingMs".Translate(rttMs));
+            _pingContentCache[rttMs] = content;
+        }
+        return content;
+    }
+
+    internal static GUIContent GetRoomSummaryContent(int playerCount)
+    {
+        string text = BuildRoomSummary(playerCount);
+        if (!ReferenceEquals(_cachedSummaryContent.text, text))
+            _cachedSummaryContent.text = text;
+        return _cachedSummaryContent;
+    }
+
     internal static string BuildRoomSummary(int playerCount)
     {
+        long nowMs = Environment.TickCount64;
         if (RimCoopSession.IsHost && RimCoopSession.HostServer is { } server)
         {
             var s = server.Stats;
-            return "RimCoop_TabSummaryHost".Translate(
-                server.Port,
-                playerCount,
-                s.SendKBps.ToString("F1"),
-                s.RecvKBps.ToString("F1"));
+            int port = server.Port;
+            int sendTenths = (int)MathF.Round((float)(s.SendKBps * 10.0));
+            int recvTenths = (int)MathF.Round((float)(s.RecvKBps * 10.0));
+            bool metaChanged = _cachedSummaryMode != 1 || _cachedSummaryPort != port || _cachedSummaryPlayerCount != playerCount;
+            bool statsChanged = _lastSummaryRefreshMs == 0 ||
+                (nowMs - _lastSummaryRefreshMs >= SummaryCacheIntervalMs &&
+                 (sendTenths != _cachedSummarySendTenths || recvTenths != _cachedSummaryRecvTenths));
+            if (metaChanged || statsChanged)
+            {
+                _lastSummaryRefreshMs = nowMs;
+                _cachedSummaryMode = 1;
+                _cachedSummaryPort = port;
+                _cachedSummaryPlayerCount = playerCount;
+                _cachedSummarySendTenths = sendTenths;
+                _cachedSummaryRecvTenths = recvTenths;
+                _cachedSummaryText = "RimCoop_TabSummaryHost".Translate(
+                    port,
+                    playerCount,
+                    s.SendKBps.ToString("F1", CultureInfo.InvariantCulture),
+                    s.RecvKBps.ToString("F1", CultureInfo.InvariantCulture));
+            }
+            return _cachedSummaryText;
         }
 
         if (RimCoopSession.IsMirrorClient)
         {
-            return "RimCoop_TabSummaryClient".Translate(
-                RimCoopSession.ClientTargetEndpoint,
-                playerCount,
-                RimCoopSession.ClientRttMs);
+            string endpoint = RimCoopSession.ClientTargetEndpoint ?? string.Empty;
+            long rttMs = RimCoopSession.ClientRttMs;
+            bool metaChanged = _cachedSummaryMode != 2 ||
+                _cachedSummaryPlayerCount != playerCount ||
+                !string.Equals(_cachedSummaryEndpoint, endpoint, StringComparison.Ordinal);
+            bool statsChanged = _lastSummaryRefreshMs == 0 ||
+                (nowMs - _lastSummaryRefreshMs >= SummaryCacheIntervalMs && rttMs != _cachedSummaryRttMs);
+            if (metaChanged || statsChanged)
+            {
+                _lastSummaryRefreshMs = nowMs;
+                _cachedSummaryMode = 2;
+                _cachedSummaryEndpoint = endpoint;
+                _cachedSummaryPlayerCount = playerCount;
+                _cachedSummaryRttMs = rttMs;
+                _cachedSummaryText = "RimCoop_TabSummaryClient".Translate(
+                    endpoint,
+                    playerCount,
+                    rttMs.ToString(CultureInfo.InvariantCulture));
+            }
+            return _cachedSummaryText;
         }
 
-        return "RimCoop_TabNoSession".Translate();
+        if (_cachedSummaryMode != 0)
+        {
+            _cachedSummaryMode = 0;
+            _cachedSummaryText = "RimCoop_TabNoSession".Translate();
+        }
+        return _cachedSummaryText;
     }
 
     internal static string BuildPlayerDisplayName(in RosterPlayerEntry entry, bool isSelf, bool includePresenceBadge = false)
@@ -608,7 +683,7 @@ public sealed class Window_RimCoopRoomPanel : Window
         else
         {
             GUI.color = RimCoopTabOverlay.GetLatencyColor(entry.RttMs);
-            Widgets.Label(pingRect, "RimCoop_TabPingMs".Translate(entry.RttMs));
+            GUI.Label(pingRect, RimCoopTabOverlay.GetCachedPingContent(entry.RttMs), Text.CurFontStyle);
         }
         GUI.color = Color.white;
 
@@ -671,7 +746,7 @@ public sealed class Window_RimCoopRoomPanel : Window
         // Summary line
         var roster = CoopPresenceManager.GetPlayerRosterSnapshot();
         GUI.color = new Color(0.76f, 0.84f, 0.94f, 1f);
-        Widgets.Label(new Rect(inRect.x, curY, inRect.width, 18f), RimCoopTabOverlay.BuildRoomSummary(roster.Count));
+        GUI.Label(new Rect(inRect.x, curY, inRect.width, 18f), RimCoopTabOverlay.GetRoomSummaryContent(roster.Count), Text.CurFontStyle);
         GUI.color = Color.white;
         curY += 22f;
 

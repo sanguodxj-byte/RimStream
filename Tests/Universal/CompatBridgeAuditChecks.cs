@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using RimCoop.Commands;
+using RimCoop.Core;
 using RimCoop.Mirror;
 using RimCoop.Sync;
 using RimWorld;
@@ -26,6 +27,8 @@ internal static class CompatBridgeAuditChecks
         run("ArchU23_ThingSubObject_DistinctTypes_DerivedSubclasses_AndNestedWrapper", SubObjectConsolidation);
         run("ArchU23_WindowActionRelay_DerivedWindow_NullGuard_AndUnsupportedFieldFallback", WindowActionConsolidation);
         run("ArchU23_VisualAdapters_DerivedSubclasses_SharedClock_AndMissingFieldDegradation", VisualAdapterConsolidation);
+        run("T6_10_AManaOdysseyAdapter_Isolation_Toggle_And_Degradation", AManaOdysseyAdapterIsolationAndToggle);
+        run("T6_10_CoverageSummary_StaticCandidatesNeverCountAsPassed", CoverageSummaryStaticGuard);
     }
 
     private static void WithSyntheticMap(int mapId, Action<Map> body)
@@ -510,5 +513,104 @@ internal static class CompatBridgeAuditChecks
             ClientVisualTicker.Reset();
             ClientAnimationDriver.Reset();
         }
+    }
+
+    private static void AManaOdysseyAdapterIsolationAndToggle()
+    {
+        string? prevEnv = Environment.GetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS");
+        try
+        {
+            Environment.SetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS", null);
+            ModCompatRelayBridge.ResetOptionalAdapterStateForTest();
+            ManaInteractionBridge.ResetBoundFlagForTest();
+
+            // 1. Registry completeness for AManaOdyssey and remaining dedicated bridges (T6-10b)
+            Check(ModCompatRelayBridge.OptionalAdapters.Length >= 9,
+                "OptionalAdapters registry must document AManaOdyssey and remaining dedicated bridges");
+            var manaEntry = ModCompatRelayBridge.OptionalAdapters
+                .FirstOrDefault(e => e.AdapterId == ModCompatRelayBridge.AManaOdysseyAdapterId);
+            Check(manaEntry != null &&
+                  manaEntry.OwnerBridge.Contains("ManaInteractionBridge", StringComparison.Ordinal) &&
+                  manaEntry.OwnerBridge.Contains("ManaRecipeCodec", StringComparison.Ordinal) &&
+                  manaEntry.OwnerBridge.Contains("ManaTargetPreview", StringComparison.Ordinal) &&
+                  manaEntry.OwnerBridge.Contains("ManaPresentationAdapter", StringComparison.Ordinal) &&
+                  manaEntry.OwnerBridge.Contains("ManaVisualAdapter", StringComparison.Ordinal) &&
+                  manaEntry.Dependencies.Length > 0 &&
+                  manaEntry.FallbackBehavior.Length > 0 &&
+                  !string.IsNullOrWhiteSpace(manaEntry.MigrationCondition),
+                "AManaOdyssey registry entry must enumerate all 5 adapter components, dependencies, fallback, and migration condition");
+            Check(ModCompatRelayBridge.OptionalAdapters.All(e =>
+                    !string.IsNullOrWhiteSpace(e.TargetAssembly) &&
+                    e.Dependencies.Length > 0 &&
+                    e.FallbackBehavior.Length > 0 &&
+                    !string.IsNullOrWhiteSpace(e.MigrationCondition)),
+                "Every registered dedicated bridge must specify target assembly, dependencies, fallback, and migration condition");
+
+            // 2. State: target mod NOT present
+            var notPresent = ModCompatRelayBridge.ApplyAManaOdysseyAdapter(null);
+            Check(notPresent == ModCompatRelayBridge.OptionalAdapterState.NotPresent &&
+                  ModCompatRelayBridge.GetOptionalAdapterState(ModCompatRelayBridge.AManaOdysseyAdapterId) == ModCompatRelayBridge.OptionalAdapterState.NotPresent &&
+                  !ManaInteractionBridge.IsBound,
+                "Missing AManaOdyssey must return NotPresent without binding ManaInteractionBridge");
+
+            // 3. State: target mod PRESENT but adapter explicitly disabled
+            var syntheticAssembly = typeof(CompatBridgeAuditChecks).Assembly;
+            ModCompatRelayBridge.SetOptionalAdapterEnabledForTest(ModCompatRelayBridge.AManaOdysseyAdapterId, false);
+            var disabled = ModCompatRelayBridge.ApplyAManaOdysseyAdapter(syntheticAssembly);
+            ManaInteractionBridge.Bind(syntheticAssembly);
+            Check(disabled == ModCompatRelayBridge.OptionalAdapterState.Disabled &&
+                  ModCompatRelayBridge.GetOptionalAdapterState(ModCompatRelayBridge.AManaOdysseyAdapterId) == ModCompatRelayBridge.OptionalAdapterState.Disabled &&
+                  !ManaInteractionBridge.IsBound &&
+                  ModCompatRelayBridge.IsOptionalAdapterEnabled("VehicleFramework"),
+                "Disabled AManaOdyssey adapter must skip Mana bindings while keeping other generic/optional paths enabled");
+
+            // 4. Environment variable disable path (case-insensitive)
+            ModCompatRelayBridge.SetOptionalAdapterEnabledForTest(ModCompatRelayBridge.AManaOdysseyAdapterId, null);
+            Environment.SetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS", "amanaodyssey");
+            Check(!ModCompatRelayBridge.IsOptionalAdapterEnabled(ModCompatRelayBridge.AManaOdysseyAdapterId) &&
+                  ModCompatRelayBridge.IsOptionalAdapterEnabled("RimTalk"),
+                "RIMCOOP_DISABLE_ADAPTERS env var must disable only named adapters");
+            Environment.SetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS", null);
+
+            // 5. State: target mod PRESENT and adapter enabled
+            ModCompatRelayBridge.SetOptionalAdapterEnabledForTest(ModCompatRelayBridge.AManaOdysseyAdapterId, true);
+            var active = ModCompatRelayBridge.ApplyAManaOdysseyAdapter(syntheticAssembly);
+            Check(active == ModCompatRelayBridge.OptionalAdapterState.Active &&
+                  ModCompatRelayBridge.GetOptionalAdapterState(ModCompatRelayBridge.AManaOdysseyAdapterId) == ModCompatRelayBridge.OptionalAdapterState.Active &&
+                  ManaInteractionBridge.IsBound,
+                "Enabled AManaOdyssey adapter must activate and bind ManaInteractionBridge");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS", prevEnv);
+            ModCompatRelayBridge.ResetOptionalAdapterStateForTest();
+            ManaInteractionBridge.ResetBoundFlagForTest();
+        }
+    }
+
+    private static void CoverageSummaryStaticGuard()
+    {
+        var samples = new[]
+        {
+            new CoverageSample("Interaction", "Vanilla.Command_Toggle", CapabilityEvidence.Registered, CoverageOutcome.UniversalPass),
+            new CoverageSample("Interaction", "AManaOdyssey.Window_Spellforge", CapabilityEvidence.Registered, CoverageOutcome.AdapterRequired),
+            new CoverageSample("Interaction", "UnknownMod.CustomGizmo", CapabilityEvidence.Candidate, null),
+            new CoverageSample("State", "Vanilla.CompRefuelable", CapabilityEvidence.Registered, CoverageOutcome.UniversalPass),
+            new CoverageSample("State", "UnknownMod.StaticFlag", CapabilityEvidence.Review, null),
+            new CoverageSample("State", "DisabledAdapter.CustomState", CapabilityEvidence.Candidate, CoverageOutcome.Degraded),
+            new CoverageSample("Presentation", "AManaOdyssey.MapComponent_Vfx", CapabilityEvidence.Registered, CoverageOutcome.AdapterRequired),
+            new CoverageSample("Presentation", "BrokenMod.DrawHook", CapabilityEvidence.Review, CoverageOutcome.Failed),
+            new CoverageSample("Presentation", "UnverifiedMod.Hud", CapabilityEvidence.Candidate, null)
+        };
+
+        var summary = ModCapabilityScanner.SummarizeCoverage("test-manifest", 561, samples);
+        Check(summary.PackageCount == 561 && summary.ManifestLabel == "test-manifest",
+            "Coverage summary must retain manifest label and package count");
+        Check(summary.Interaction == new CoverageBreakdown(3, 1, 1, 0, 0, 1),
+            $"Interaction breakdown mismatch: {summary.Interaction}");
+        Check(summary.State == new CoverageBreakdown(3, 1, 0, 1, 0, 1),
+            $"State breakdown mismatch: {summary.State}");
+        Check(summary.Presentation == new CoverageBreakdown(3, 0, 1, 0, 1, 1),
+            $"Presentation breakdown mismatch: {summary.Presentation}");
     }
 }

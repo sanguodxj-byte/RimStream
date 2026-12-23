@@ -20,9 +20,9 @@ internal sealed class OfflineMirrorLink : IDisposable
     private readonly Game mirrorGame = Bare<Game>();
     private readonly Map mirrorMap = Bare<Map>();
     private readonly List<MapComponent> hostComponents = new(), mirrorComponents = new();
-    internal readonly OfflineSession.Fixture Host;
+    internal readonly OfflineSession.QueueFixture Host;
 
-    internal OfflineMirrorLink(OfflineSession.Fixture host)
+    internal OfflineMirrorLink(OfflineSession.QueueFixture host)
     {
         Host = host;
         mirrorMap.uniqueID = host.Map.uniqueID;
@@ -49,14 +49,14 @@ internal sealed class OfflineMirrorLink : IDisposable
 
     internal string Receive(bool stale = false)
     {
-        if (!Host.Queue.TryTake(out var frame)) return "none";
-        Require(Host.Queue.Count == 0 && (PacketType)frame[4] == PacketType.MapSubstateScribe, "unexpected packet");
-        var bytes = decoder.DecodeBody(frame[5], frame.AsSpan(FrameCodec.HeaderSize));
+        if (!Host.Queue.TryDequeue(out var frame)) return "none";
+        Require(Host.Queue.Count == 0 && frame.Type == PacketType.MapSubstateScribe, "unexpected packet");
+        var bytes = frame.Payload;
         Require(SyncWireCodec.TryDecodeMapSubstateScribe(bytes, out var msg) && msg != null, "invalid frame");
         Require(SyncWireCodec.TryUnpackModComponentsXml(msg!.XmlPayload, out var entries), "invalid bundle");
         WithMirror(() =>
         {
-            bool handled = client.HandlePacket(stale ? 709 : 708, new IncomingPacket(1, PacketType.MapSubstateScribe, bytes, frame.Length));
+            bool handled = client.HandlePacket(stale ? 709 : 708, new IncomingPacket(1, PacketType.MapSubstateScribe, bytes, bytes.Length));
             Require(handled != stale, "unexpected epoch handling");
         });
         return string.Join(",", entries.Select(x => x.Xml.StartsWith("DIFF:", StringComparison.Ordinal) ? "delta" : "full"));
@@ -119,8 +119,8 @@ internal sealed class OfflineMirrorLink : IDisposable
 
         var prevGame = Current.Game;
         var prevState = Current.ProgramState;
-        using var fullQueue = new System.Collections.Concurrent.BlockingCollection<byte[]>(64);
-        using var asymQueue = new System.Collections.Concurrent.BlockingCollection<byte[]>(2);
+        var fullQueue = new Queue<StreamPeer.QueuedFrame>();
+        var asymQueue = new Queue<StreamPeer.QueuedFrame>();
         using var fullSendCodec = new StatefulFrameCodec();
         using var asymSendCodec = new StatefulFrameCodec();
         using var fullRecvCodec = new StatefulFrameCodec();
@@ -215,22 +215,21 @@ internal sealed class OfflineMirrorLink : IDisposable
             }
 
             static List<(PacketType Type, byte[] Body)> DrainFrames(
-                System.Collections.Concurrent.BlockingCollection<byte[]> q,
+                Queue<StreamPeer.QueuedFrame> q,
                 StatefulFrameCodec recv)
             {
                 var list = new List<(PacketType, byte[])>();
-                while (q.TryTake(out var frame))
+                while (q.TryDequeue(out var item))
                 {
-                    if (frame.Length == 0) continue; // synthetic congestion filler
-                    var pkt = (PacketType)frame[4];
-                    byte[] body = recv.DecodeBody(frame[5], frame.AsSpan(FrameCodec.HeaderSize));
-                    list.Add((pkt, body));
+                    if (item.Type == PacketType.Ping && item.Payload.Length == 0) continue; // synthetic congestion filler
+                    list.Add((item.Type, item.Payload));
                 }
                 return list;
             }
 
-            // 1. Saturate AsymmetricPeer's 2-slot queue so DefCatalogSync enqueue fails, while FullPeer stays open
-            Require(asymQueue.TryAdd([]) && asymQueue.TryAdd([]), "failed to saturate asymQueue");
+            // 1. Saturate AsymmetricPeer's high-priority queue (HighQueueCapacity) so DefCatalogSync enqueue fails, while FullPeer stays open
+            for (int i = 0; i < StreamPeer.HighQueueCapacity; i++)
+                asymQueue.Enqueue(new StreamPeer.QueuedFrame(PacketType.Ping, [], 0, 0, false));
 
             var thingA = MakeDummyThing(modBuildingA, 8801);
             byte[] spawnBytesA1 = SyncWireCodec.EncodeThingScribe(
@@ -255,8 +254,9 @@ internal sealed class OfflineMirrorLink : IDisposable
             pub.PublishCatalogOrderedThingPacket([asymPeer], thingA, map.uniqueID, 8801, PacketType.ThingRefreshScribe, refreshBytesA2, epoch);
 
             // 2. Relieve congestion on AsymmetricPeer (increase capacity so catalog + coalesced spawn fit)
-            using var expandedAsymQueue = new System.Collections.Concurrent.BlockingCollection<byte[]>(64);
-            Set(typeof(StreamPeer), "_sendQueue", expandedAsymQueue, peersMap[2]);
+            var expandedAsymQueue = new Queue<StreamPeer.QueuedFrame>();
+            Set(typeof(StreamPeer), "_highPriorityQueue", expandedAsymQueue, peersMap[2]);
+            Set(typeof(StreamPeer), "_normalQueue", expandedAsymQueue, peersMap[2]);
 
             // Trigger drain by publishing a vanilla update (no new catalog needed)
             var vanillaDef = new ThingDef { defName = "T408C_VanillaCrate", thingClass = typeof(ThingWithComps), category = ThingCategory.Item };
@@ -282,9 +282,11 @@ internal sealed class OfflineMirrorLink : IDisposable
                 "Committed catalog key must not be re-staged on subsequent updates for the same ThingDef");
 
             // 3. Held spawn cancelled if entity despawns before catalog hold drains
-            using var tinyQueueB = new System.Collections.Concurrent.BlockingCollection<byte[]>(1);
-            tinyQueueB.TryAdd([]);
-            Set(typeof(StreamPeer), "_sendQueue", tinyQueueB, peersMap[2]);
+            var tinyQueueB = new Queue<StreamPeer.QueuedFrame>();
+            for (int i = 0; i < StreamPeer.HighQueueCapacity; i++)
+                tinyQueueB.Enqueue(new StreamPeer.QueuedFrame(PacketType.Ping, [], 0, 0, false));
+            Set(typeof(StreamPeer), "_highPriorityQueue", tinyQueueB, peersMap[2]);
+            Set(typeof(StreamPeer), "_normalQueue", tinyQueueB, peersMap[2]);
 
             var thingB = MakeDummyThing(modBuildingB, 8802);
             byte[] spawnB = SyncWireCodec.EncodeThingScribe(
@@ -292,7 +294,8 @@ internal sealed class OfflineMirrorLink : IDisposable
             pub.PublishCatalogOrderedThingPacket([asymPeer], thingB, map.uniqueID, 8802, PacketType.ThingSpawnScribe, spawnB, epoch);
             pub.CancelHeldPeerUpdatesOnDespawn(map.uniqueID, 8802);
 
-            Set(typeof(StreamPeer), "_sendQueue", expandedAsymQueue, peersMap[2]);
+            Set(typeof(StreamPeer), "_highPriorityQueue", expandedAsymQueue, peersMap[2]);
+            Set(typeof(StreamPeer), "_normalQueue", expandedAsymQueue, peersMap[2]);
             pub.PublishCatalogOrderedThingPacket([asymPeer], vanillaThing, map.uniqueID, 8899, PacketType.ThingRefreshScribe, vanillaSpawn, epoch);
             var afterCancel = DrainFrames(expandedAsymQueue, asymRecvCodec);
             bool leaked8802 = afterCancel.Any(p =>
@@ -301,9 +304,11 @@ internal sealed class OfflineMirrorLink : IDisposable
             Require(!leaked8802, "CancelHeldPeerUpdatesOnDespawn must cancel pending held ThingSpawnScribe for despawned entity");
 
             // 4. Map unload prunes held updates for that map without affecting other peers
-            using var tinyQueueC = new System.Collections.Concurrent.BlockingCollection<byte[]>(1);
-            tinyQueueC.TryAdd([]);
-            Set(typeof(StreamPeer), "_sendQueue", tinyQueueC, peersMap[2]);
+            var tinyQueueC = new Queue<StreamPeer.QueuedFrame>();
+            for (int i = 0; i < StreamPeer.HighQueueCapacity; i++)
+                tinyQueueC.Enqueue(new StreamPeer.QueuedFrame(PacketType.Ping, [], 0, 0, false));
+            Set(typeof(StreamPeer), "_highPriorityQueue", tinyQueueC, peersMap[2]);
+            Set(typeof(StreamPeer), "_normalQueue", tinyQueueC, peersMap[2]);
 
             var thingC = MakeDummyThing(modBuildingC, 8803);
             byte[] spawnC = SyncWireCodec.EncodeThingScribe(
@@ -311,7 +316,8 @@ internal sealed class OfflineMirrorLink : IDisposable
             pub.PublishCatalogOrderedThingPacket([asymPeer], thingC, 999, 8803, PacketType.ThingSpawnScribe, spawnC, epoch);
             pub.NotifyMapRemoved(999);
 
-            Set(typeof(StreamPeer), "_sendQueue", expandedAsymQueue, peersMap[2]);
+            Set(typeof(StreamPeer), "_highPriorityQueue", expandedAsymQueue, peersMap[2]);
+            Set(typeof(StreamPeer), "_normalQueue", expandedAsymQueue, peersMap[2]);
             pub.PublishCatalogOrderedThingPacket([asymPeer], vanillaThing, map.uniqueID, 8899, PacketType.ThingRefreshScribe, vanillaSpawn, epoch);
             var afterMapPrune = DrainFrames(expandedAsymQueue, asymRecvCodec);
             bool leaked999 = afterMapPrune.Any(p =>

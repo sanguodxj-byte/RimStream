@@ -460,7 +460,7 @@ public static class RimCoopSession
         PeerPermissionManager.Shared.RemovePeer(peerId);
         Sync.CoopPresenceManager.RemovePeer(peerId);
         Sync.CoopPresenceManager.NotifyRosterChanged();
-        Log.Message($"[RimCoop] Peer {peerId} disconnected.");
+        Log.Message($"[RimCoop] Peer {peerId} disconnected (wasReady={wasReady}, activeTrade={hadActiveTrade}, interruptedUnresolvedTradeAtDisconnect={hadActiveTrade}).");
         HostPeerDisconnected?.Invoke(peerId);
     }
 

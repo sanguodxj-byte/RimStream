@@ -41,10 +41,16 @@ internal static class ComponentEffectAnalysis
 {
     private const int MaxDepth = 3;
     private const int MaxMethods = 150;
-    private const int MaxCachedMethods = 2048;
+    private const int MaxCachedMethods = 8192;
     private static readonly Dictionary<(int, int), OpCode> OpcodeTable = BuildOpTable();
-    private sealed record CachedEffect(ComponentEffectFlags Flags, ComponentEffectEvidence[] Evidence);
-    private static readonly Dictionary<ComponentMethodIdentity, CachedEffect> Cache = new();
+    private sealed record DirectCallSite(MethodBase Target, bool IsDelegateTarget);
+    private sealed record DirectMethodSummary(
+        ComponentEffectFlags DirectFlags,
+        ComponentEffectEvidence[] DirectEvidence,
+        DirectCallSite[] Callees,
+        bool DirectIncomplete);
+    private static readonly Dictionary<ComponentMethodIdentity, DirectMethodSummary> Cache = new();
+    private static readonly Queue<ComponentMethodIdentity> CacheOrder = new();
     private static readonly object Gate = new();
     private static long _totalScans;
     private static long _decodedMethods;
@@ -92,7 +98,7 @@ internal static class ComponentEffectAnalysis
         for (int i = 0; i < decoded.Items.Count; i++)
         {
             var instruction = decoded.Items[i];
-            if (instruction.OpCode == IlOpCodes.Ldfld || instruction.OpCode == IlOpCodes.Ldflda || instruction.OpCode == IlOpCodes.Stfld)
+            if (instruction.OpCode == IlOpCodes.Ldflda)
             {
                 if (!TryResolveMember(method, instruction.OperandToken, out var member)) return false;
                 if (member is FieldInfo { IsStatic: false, DeclaringType: { } declaring } f &&
@@ -141,106 +147,171 @@ internal static class ComponentEffectAnalysis
         }
     }
 
-    private static void Visit(Type contextType, MethodBase method, int depth, string path, Trace trace)
+    private static ComponentEffectFlags Visit(Type contextType, MethodBase method, int depth, string path, Trace trace)
     {
-        if (trace.Visited.Count >= MaxMethods)
+        var identity = ComponentMethodIdentity.From(method);
+        if (trace.ActiveStack.Contains(identity))
+        {
+            Unknown(trace, path, "recursive call bounded");
+            return ComponentEffectFlags.Unresolved;
+        }
+        if (trace.Completed.TryGetValue(identity, out var done) && done.BestDepth <= depth)
+        {
+            trace.Flags |= done.Flags;
+            if (done.Incomplete) trace.Incomplete = true;
+            return done.Flags;
+        }
+        if (!trace.Visited.Contains(method) && trace.Visited.Count >= MaxMethods)
         {
             trace.BudgetExceeded = true;
             trace.Flags |= ComponentEffectFlags.Unresolved;
             trace.Incomplete = true;
-            return;
+            return ComponentEffectFlags.Unresolved;
         }
-        if (!trace.Visited.Add(method)) return;
-        var identity = ComponentMethodIdentity.From(method);
-        var flagsBefore = trace.Flags;
-        lock (Gate)
+        trace.Visited.Add(method);
+        trace.ActiveStack.Add(identity);
+        bool hitCycle = false;
+        var summary = GetOrAnalyzeDirect(method);
+        var methodFlags = summary.DirectFlags;
+        bool methodIncomplete = summary.DirectIncomplete;
+        foreach (var evidence in summary.DirectEvidence)
+            Add(trace, path, evidence.Detail, evidence.IsWrite);
+        try
         {
-            if (Cache.TryGetValue(identity, out var cached))
+            foreach (var site in summary.Callees)
             {
-                trace.Flags |= cached.Flags;
-                if ((cached.Flags & ComponentEffectFlags.Unresolved) != 0) trace.Incomplete = true;
-                foreach (var evidence in cached.Evidence)
-                    if (trace.Evidence.Count < 64) trace.Evidence.Add(evidence);
-                return;
-            }
-        }
-        var direct = new Trace();
-        void Commit()
-        {
-            var completeEffect = direct.Flags | (trace.Flags & ~flagsBefore);
-            trace.Flags |= completeEffect;
-            if (direct.Incomplete) trace.Incomplete = true;
-            foreach (var evidence in direct.Evidence)
-                if (trace.Evidence.Count < 64) trace.Evidence.Add(evidence);
-            lock (Gate)
-            {
-                if (Cache.Count >= MaxCachedMethods) Cache.Remove(Cache.Keys.First());
-                Cache[identity] = new CachedEffect(completeEffect, direct.Evidence.ToArray());
-            }
-        }
-        byte[]? il;
-        try { il = method.GetMethodBody()?.GetILAsByteArray(); }
-        catch (Exception ex)
-        {
-            Unknown(direct, path, "method body unavailable: " + ex.GetType().Name);
-            Commit();
-            return;
-        }
-        if (il == null) { Commit(); return; }
-        if (!TryDecode(il, out var instructions) || !instructions.Valid)
-        {
-            Unknown(direct, path, instructions.Error);
-            Commit();
-            return;
-        }
-        Interlocked.Increment(ref _decodedMethods);
-        Interlocked.Add(ref _decodedInstructions, instructions.Items.Count);
-        foreach (var instruction in instructions.Items)
-        {
-            AspectCall(method, instruction, contextType, path, direct);
-            if (instruction.OpCode == IlOpCodes.Call || instruction.OpCode == IlOpCodes.Callvirt)
-            {
-                if (!TryResolveMember(method, instruction.OperandToken, out var callMember))
+                var callee = site.Target;
+                var calleePath = site.IsDelegateTarget ? path + " -> delegate " + callee.Name : path + " -> " + callee.Name;
+                if (site.IsDelegateTarget)
                 {
-                    Unknown(direct, path, "unresolved call token");
-                    continue;
-                }
-                if (callMember is not MethodBase callee) continue;
-                if (callee == method)
-                {
-                    Unknown(direct, path + " -> " + callee.Name, "recursive call bounded");
+                    var calleeId = ComponentMethodIdentity.From(callee);
+                    if (callee.Module != method.Module || depth >= MaxDepth || trace.ActiveStack.Contains(calleeId))
+                    {
+                        if (trace.ActiveStack.Contains(calleeId)) hitCycle = true;
+                        Unknown(trace, calleePath, "delegate target cannot be followed within budget");
+                        methodFlags |= ComponentEffectFlags.Unresolved;
+                        methodIncomplete = true;
+                    }
+                    else
+                    {
+                        var childFlags = Visit(contextType, callee, depth + 1, calleePath, trace);
+                        methodFlags |= childFlags;
+                        if ((childFlags & ComponentEffectFlags.Unresolved) != 0) methodIncomplete = true;
+                    }
                     continue;
                 }
                 if (!ShouldFollow(contextType, callee)) continue;
                 if (callee.Module != method.Module)
                 {
-                    Unknown(direct, path + " -> " + callee.Name, "unreadable external helper");
+                    Unknown(trace, calleePath, "unreadable external helper");
+                    methodFlags |= ComponentEffectFlags.Unresolved;
+                    methodIncomplete = true;
                     continue;
                 }
                 if (callee.GetMethodBody() == null)
                 {
-                    Unknown(direct, path + " -> " + callee.Name, "abstract or dynamic dispatch cannot be resolved");
+                    Unknown(trace, calleePath, "abstract or dynamic dispatch cannot be resolved");
+                    methodFlags |= ComponentEffectFlags.Unresolved;
+                    methodIncomplete = true;
                     continue;
                 }
-                if (depth >= MaxDepth) Unknown(direct, path + " -> " + callee.Name, "call-depth budget exceeded");
-                else if (trace.Visited.Contains(callee)) Unknown(direct, path + " -> " + callee.Name, "recursive call bounded");
+                var targetId = ComponentMethodIdentity.From(callee);
+                if (trace.ActiveStack.Contains(targetId))
+                {
+                    hitCycle = true;
+                    Unknown(trace, calleePath, "recursive call bounded");
+                    methodFlags |= ComponentEffectFlags.Unresolved;
+                    methodIncomplete = true;
+                }
+                else if (depth >= MaxDepth)
+                {
+                    Unknown(trace, calleePath, "call-depth budget exceeded");
+                    methodFlags |= ComponentEffectFlags.Unresolved;
+                    methodIncomplete = true;
+                }
                 else
                 {
-                    Visit(contextType, callee, depth + 1, path + " -> " + callee.Name, trace);
+                    var childFlags = Visit(contextType, callee, depth + 1, calleePath, trace);
+                    methodFlags |= childFlags;
+                    if ((childFlags & ComponentEffectFlags.Unresolved) != 0) methodIncomplete = true;
                 }
             }
-            else if (instruction.OpCode == IlOpCodes.Ldftn &&
-                TryResolveMember(method, instruction.OperandToken, out var delegatedMember) && delegatedMember is MethodBase delegated)
-            {
-                if (delegated.Module != method.Module || depth >= MaxDepth || trace.Visited.Contains(delegated))
-                    Unknown(direct, path + " -> " + delegated.Name, "delegate target cannot be followed within budget");
-                else Visit(contextType, delegated, depth + 1, path + " -> delegate " + delegated.Name, trace);
-            }
         }
-        Commit();
+        finally
+        {
+            trace.ActiveStack.Remove(identity);
+        }
+        trace.Flags |= methodFlags;
+        if (methodIncomplete) trace.Incomplete = true;
+        if (!hitCycle && !trace.BudgetExceeded)
+            trace.Completed[identity] = new CompletedVisit(depth, methodFlags, methodIncomplete);
+        return methodFlags;
     }
 
-    private static void AspectCall(MethodBase owner, ComponentIlInstruction instruction, Type contextType, string path, Trace trace)
+    private static DirectMethodSummary GetOrAnalyzeDirect(MethodBase method)
+    {
+        var identity = ComponentMethodIdentity.From(method);
+        lock (Gate)
+        {
+            if (Cache.TryGetValue(identity, out var cached))
+                return cached;
+        }
+        var direct = new Trace();
+        var callees = new List<DirectCallSite>();
+        byte[]? il;
+        try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+        catch (Exception ex)
+        {
+            Unknown(direct, method.Name, "method body unavailable: " + ex.GetType().Name);
+            return StoreDirect(identity, new(direct.Flags, direct.Evidence.ToArray(), Array.Empty<DirectCallSite>(), direct.Incomplete));
+        }
+        if (il == null)
+            return StoreDirect(identity, new(direct.Flags, direct.Evidence.ToArray(), Array.Empty<DirectCallSite>(), direct.Incomplete));
+        if (!TryDecode(il, out var instructions) || !instructions.Valid)
+        {
+            Unknown(direct, method.Name, instructions.Error);
+            return StoreDirect(identity, new(direct.Flags, direct.Evidence.ToArray(), Array.Empty<DirectCallSite>(), direct.Incomplete));
+        }
+        Interlocked.Increment(ref _decodedMethods);
+        Interlocked.Add(ref _decodedInstructions, instructions.Items.Count);
+        foreach (var instruction in instructions.Items)
+        {
+            AspectCall(method, instruction, method.Name, direct);
+            if (instruction.OpCode == IlOpCodes.Call || instruction.OpCode == IlOpCodes.Callvirt)
+            {
+                if (!TryResolveMember(method, instruction.OperandToken, out var callMember))
+                {
+                    Unknown(direct, method.Name, "unresolved call token");
+                    continue;
+                }
+                if (callMember is MethodBase callee)
+                    callees.Add(new(callee, IsDelegateTarget: false));
+            }
+            else if ((instruction.OpCode == IlOpCodes.Ldftn || instruction.OpCode == IlOpCodes.Ldvirtftn) &&
+                TryResolveMember(method, instruction.OperandToken, out var delegatedMember) && delegatedMember is MethodBase delegated)
+            {
+                callees.Add(new(delegated, IsDelegateTarget: true));
+            }
+        }
+        return StoreDirect(identity, new(direct.Flags, direct.Evidence.ToArray(), callees.ToArray(), direct.Incomplete));
+    }
+
+    private static DirectMethodSummary StoreDirect(ComponentMethodIdentity identity, DirectMethodSummary summary)
+    {
+        lock (Gate)
+        {
+            if (!Cache.ContainsKey(identity))
+            {
+                while (Cache.Count >= MaxCachedMethods && CacheOrder.TryDequeue(out var oldest))
+                    Cache.Remove(oldest);
+                CacheOrder.Enqueue(identity);
+            }
+            Cache[identity] = summary;
+        }
+        return summary;
+    }
+
+    private static void AspectCall(MethodBase owner, ComponentIlInstruction instruction, string path, Trace trace)
     {
         // A delegate invocation is opaque unless its target was captured through ldftn/ldvirtftn.
         if (instruction.OpCode == IlOpCodes.Calli)
@@ -249,7 +320,8 @@ internal static class ComponentEffectAnalysis
             return;
         }
         if ((instruction.OpCode != IlOpCodes.Call && instruction.OpCode != IlOpCodes.Callvirt && instruction.OpCode != IlOpCodes.Newobj &&
-            instruction.OpCode != IlOpCodes.Stfld && instruction.OpCode != IlOpCodes.Stsfld && instruction.OpCode != IlOpCodes.Ldftn && instruction.OpCode != IlOpCodes.Ldvirtftn)) return;
+            instruction.OpCode != IlOpCodes.Stfld && instruction.OpCode != IlOpCodes.Stsfld && instruction.OpCode != IlOpCodes.Ldsflda &&
+            instruction.OpCode != IlOpCodes.Ldftn && instruction.OpCode != IlOpCodes.Ldvirtftn)) return;
         if (!TryResolveMember(owner, instruction.OperandToken, out var member))
         {
             Unknown(trace, path, "cannot resolve field/method token with actual generic context");
@@ -257,11 +329,17 @@ internal static class ComponentEffectAnalysis
         }
         if (member is FieldInfo field)
         {
-            if (IsPresentationType(field.FieldType)) local(trace, path, ComponentEffectFlags.Display, field.Name + " presentation field");
-            else if (field.IsStatic)
+            if (field.IsStatic)
             {
-                trace.Flags |= ComponentEffectFlags.WorldMutation;
-                local(trace, path, 0, field.Name + " static write", true);
+                string op = instruction.OpCode == IlOpCodes.Ldsflda ? "static address" : "static write";
+                if (IsLocalPresentationStaticWrite(field))
+                    local(trace, path, ComponentEffectFlags.Display, $"{field.Name} static presentation write", true);
+                else
+                    local(trace, path, ComponentEffectFlags.WorldMutation, $"{field.Name} {op} ({ClassifyStaticWriteOwnership(field)})", true);
+            }
+            else if (IsPresentationType(field.FieldType))
+            {
+                local(trace, path, ComponentEffectFlags.Display, field.Name + " presentation field", true);
             }
             return;
         }
@@ -326,7 +404,30 @@ internal static class ComponentEffectAnalysis
     {
         if (type == null) return false;
         string name = type.Name;
-        return type.IsValueType || name is "Material" or "Mesh" or "Texture" or "Graphic" or "SoundDef" or "Font";
+        return name is "Material" or "MaterialPropertyBlock" or "Mesh" or "Texture" or "Texture2D" or
+            "RenderTexture" or "Graphic" or "SoundDef" or "Font" or "Shader" or "Sprite" or
+            "GUIStyle" or "GUIContent" or "Color" or "Color32" or "Rect" or "Matrix4x4";
+    }
+
+    private static bool IsLocalPresentationStaticWrite(FieldInfo field)
+    {
+        if (IsPresentationType(field.FieldType)) return true;
+        var owner = field.DeclaringType;
+        if (owner == null) return false;
+        string fullName = owner.FullName ?? owner.Name;
+        return fullName is "RimWorld.Prefs" or "RimWorld.PrefsData" or
+            "UnityEngine.GUI" or "UnityEngine.GUIUtility" or "UnityEngine.GUILayout" or
+            "UnityEngine.PlayerPrefs" or "Verse.Widgets" or "Verse.Text";
+    }
+
+    private static string ClassifyStaticWriteOwnership(FieldInfo field)
+    {
+        var owner = field.DeclaringType;
+        if (owner == null) return "unknown";
+        string ns = owner.Namespace ?? "";
+        if (ns.StartsWith("RimWorld", StringComparison.Ordinal) || ns.StartsWith("Verse", StringComparison.Ordinal))
+            return "shared";
+        return "unknown";
     }
 
     private static void Unknown(Trace trace, string path, string detail)
@@ -347,7 +448,11 @@ internal static class ComponentEffectAnalysis
     }
     internal static void ResetForTests()
     {
-        lock (Gate) Cache.Clear();
+        lock (Gate)
+        {
+            Cache.Clear();
+            CacheOrder.Clear();
+        }
         Interlocked.Exchange(ref _totalScans, 0);
         Interlocked.Exchange(ref _decodedMethods, 0);
         Interlocked.Exchange(ref _decodedInstructions, 0);
@@ -442,9 +547,13 @@ internal static class ComponentEffectAnalysis
         }
     }
 
+    private readonly record struct CompletedVisit(int BestDepth, ComponentEffectFlags Flags, bool Incomplete);
+
     private sealed class Trace
     {
         internal readonly HashSet<MethodBase> Visited = new();
+        internal readonly HashSet<ComponentMethodIdentity> ActiveStack = new();
+        internal readonly Dictionary<ComponentMethodIdentity, CompletedVisit> Completed = new();
         internal readonly List<ComponentEffectEvidence> Evidence = new();
         internal ComponentEffectFlags Flags;
         internal bool Incomplete;

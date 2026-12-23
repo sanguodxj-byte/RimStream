@@ -19,9 +19,233 @@ namespace RimCoop.Sync;
 /// <summary>
 /// ClientSyncApplier coordinator: owns client interpolation/inspect/deferral state, Reset & NotifyMapRemoved lifecycle, packet router, and tick/weather sync.
 /// </summary>
+public enum ClientApplyOutcome : byte
+{
+    Applied = 0,
+    AlreadyAtTarget = 1,
+    Deferred = 2,
+    MissingDependency = 3,
+    DegradedPlaceholder = 4,
+    Failed = 5
+}
+
+public readonly record struct ClientApplyResult(
+    ClientApplyOutcome Outcome,
+    int MapId = -1,
+    int ThingId = -1,
+    string? Reason = null)
+{
+    public bool IsLiveSuccess =>
+        Outcome is ClientApplyOutcome.Applied or ClientApplyOutcome.AlreadyAtTarget;
+
+    public bool CanAdvanceWatermark =>
+        Outcome is ClientApplyOutcome.Applied
+            or ClientApplyOutcome.AlreadyAtTarget
+            or ClientApplyOutcome.DegradedPlaceholder;
+
+    public bool CanRecordEntitySequence =>
+        Outcome is ClientApplyOutcome.Applied
+            or ClientApplyOutcome.AlreadyAtTarget;
+}
+
 public sealed partial class ClientSyncApplier
 {
     private readonly Dictionary<int, Pawn> _stagedArrivals = new();
+    private readonly SortedDictionary<long, (ClientApplyOutcome Outcome, int MapId, int ThingId)> _unresolvedStateSeqs = new();
+    private readonly Dictionary<(int MapId, int ThingId), List<long>> _deferredRefreshSeqByEntity = new();
+    private readonly SortedSet<long> _appliedPendingContiguousSeqs = new();
+    private long _highestPeerWatermarkSeq;
+
+    public long LastReceivedStateSeq { get; private set; }
+    public long LastContiguousAppliedStateSeq { get; private set; }
+    public long LastVerifiedStateSeq { get; private set; }
+    public ClientApplyResult LastApplyResult { get; private set; } = new(ClientApplyOutcome.AlreadyAtTarget);
+    public int UnresolvedStateSeqCount => _unresolvedStateSeqs.Count;
+
+    public void ResetStateSeqWatermarks()
+    {
+        _unresolvedStateSeqs.Clear();
+        _deferredRefreshSeqByEntity.Clear();
+        _appliedPendingContiguousSeqs.Clear();
+        _highestPeerWatermarkSeq = 0;
+        LastReceivedStateSeq = 0;
+        LastContiguousAppliedStateSeq = 0;
+        LastVerifiedStateSeq = 0;
+        LastApplyResult = new(ClientApplyOutcome.AlreadyAtTarget);
+    }
+
+    public void RecordStateSeqOutcome(long seq, ClientApplyResult result)
+    {
+        LastApplyResult = result;
+        if (seq <= 0) return;
+        if (seq > LastReceivedStateSeq)
+            LastReceivedStateSeq = seq;
+
+        if (result.CanAdvanceWatermark)
+        {
+            _unresolvedStateSeqs.Remove(seq);
+            if (seq <= LastContiguousAppliedStateSeq)
+                return;
+            _appliedPendingContiguousSeqs.Add(seq);
+            DrainAppliedPendingSeqs();
+        }
+        else
+        {
+            _appliedPendingContiguousSeqs.Remove(seq);
+            _unresolvedStateSeqs[seq] = (result.Outcome, result.MapId, result.ThingId);
+            if (result.Outcome == ClientApplyOutcome.Deferred && result.MapId >= 0 && result.ThingId >= 0)
+            {
+                var entityKey = (result.MapId, result.ThingId);
+                if (!_deferredRefreshSeqByEntity.TryGetValue(entityKey, out var seqList))
+                {
+                    seqList = new List<long>(2);
+                    _deferredRefreshSeqByEntity[entityKey] = seqList;
+                }
+                if (!seqList.Contains(seq))
+                    seqList.Add(seq);
+            }
+        }
+    }
+
+    public void ResolveDeferredEntitySeq(int mapId, int thingId, ClientApplyResult result)
+    {
+        LastApplyResult = result;
+        if (!_deferredRefreshSeqByEntity.Remove((mapId, thingId), out var seqList) || seqList.Count == 0)
+            return;
+        if (result.CanAdvanceWatermark)
+        {
+            for (int i = 0; i < seqList.Count; i++)
+            {
+                long seq = seqList[i];
+                _unresolvedStateSeqs.Remove(seq);
+                if (seq > LastContiguousAppliedStateSeq)
+                    _appliedPendingContiguousSeqs.Add(seq);
+            }
+            DrainAppliedPendingSeqs();
+        }
+        else
+        {
+            var restoreKey = (mapId, thingId);
+            for (int i = 0; i < seqList.Count; i++)
+                _unresolvedStateSeqs[seqList[i]] = (result.Outcome, mapId, thingId);
+            _deferredRefreshSeqByEntity[restoreKey] = seqList;
+        }
+    }
+
+    public void AdvanceContiguousAppliedFromWatermark(long peerWatermarkSeq)
+    {
+        if (peerWatermarkSeq <= 0) return;
+        if (peerWatermarkSeq > LastReceivedStateSeq)
+            LastReceivedStateSeq = peerWatermarkSeq;
+        if (peerWatermarkSeq > _highestPeerWatermarkSeq)
+            _highestPeerWatermarkSeq = peerWatermarkSeq;
+        long target = peerWatermarkSeq;
+        if (FirstBlockingUnresolvedSeq() is long blocker && blocker <= target)
+            target = blocker - 1;
+        if (target > LastContiguousAppliedStateSeq)
+        {
+            LastContiguousAppliedStateSeq = target;
+            DrainAppliedPendingSeqs();
+        }
+    }
+
+    public void RecordVerifiedStateSeq(long verifiedSeq)
+    {
+        if (verifiedSeq <= 0) return;
+        long capped = Math.Min(verifiedSeq, LastContiguousAppliedStateSeq);
+        if (capped > LastVerifiedStateSeq)
+            LastVerifiedStateSeq = capped;
+    }
+
+    private void DrainAppliedPendingSeqs()
+    {
+        while (true)
+        {
+            long next = LastContiguousAppliedStateSeq + 1;
+            if (FirstBlockingUnresolvedSeq() is long blocker && blocker <= next)
+                break;
+            if (_appliedPendingContiguousSeqs.Remove(next) ||
+                (_highestPeerWatermarkSeq >= next))
+            {
+                LastContiguousAppliedStateSeq = next;
+                continue;
+            }
+            break;
+        }
+        while (_appliedPendingContiguousSeqs.Count > 0 && _appliedPendingContiguousSeqs.Min <= LastContiguousAppliedStateSeq)
+            _appliedPendingContiguousSeqs.Remove(_appliedPendingContiguousSeqs.Min);
+    }
+
+    private long SafeAppliedSequence(long received) =>
+        UnresolvedStateSeqCount == 0 ? received : Math.Min(received, LastContiguousAppliedStateSeq);
+
+    // A newer authoritative state supersedes the buffered refresh only after it was
+    // applied. Keep failed or unrelated work available for the normal retry path.
+    private void CompleteSupersededRefresh(int mapId, int thingId, ClientApplyResult result)
+    {
+        if (!result.IsLiveSuccess) return;
+        if (_deferredSuppressedRefreshes.TryGetValue(thingId, out var pending) && pending.Msg.MapId == mapId)
+        {
+            _deferredSuppressedRefreshes.Remove(thingId);
+            RefreshesDeferredDiscarded++;
+        }
+        if (_deferredRefreshSeqByEntity.ContainsKey((mapId, thingId)))
+            ResolveDeferredEntitySeq(mapId, thingId, result);
+    }
+
+    private long EffectiveEntitySeqForRecord()
+    {
+        long replaySeq = ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq;
+        if (UnresolvedStateSeqCount > 0)
+            return Math.Min(LastContiguousAppliedStateSeq, replaySeq);
+        return replaySeq + 1;
+    }
+
+    private void ClearUnresolvedSeqsForRemovedMap(int mapId)
+    {
+        List<(int MapId, int ThingId)>? entityKeysToRemove = null;
+        foreach (var kv in _deferredRefreshSeqByEntity)
+        {
+            if (kv.Key.MapId == mapId)
+                (entityKeysToRemove ??= new List<(int, int)>()).Add(kv.Key);
+        }
+        if (entityKeysToRemove != null)
+        {
+            for (int i = 0; i < entityKeysToRemove.Count; i++)
+            {
+                var key = entityKeysToRemove[i];
+                ResolveDeferredEntitySeq(
+                    key.MapId,
+                    key.ThingId,
+                    new ClientApplyResult(ClientApplyOutcome.AlreadyAtTarget, key.MapId, key.ThingId, "mapRemoved"));
+            }
+        }
+
+        List<long>? orphanSeqs = null;
+        foreach (var kv in _unresolvedStateSeqs)
+        {
+            if (kv.Value.MapId == mapId)
+                (orphanSeqs ??= new List<long>()).Add(kv.Key);
+        }
+        if (orphanSeqs != null)
+        {
+            for (int i = 0; i < orphanSeqs.Count; i++)
+            {
+                long seq = orphanSeqs[i];
+                _unresolvedStateSeqs.Remove(seq);
+                if (seq > LastContiguousAppliedStateSeq)
+                    _appliedPendingContiguousSeqs.Add(seq);
+            }
+            DrainAppliedPendingSeqs();
+        }
+    }
+
+    private long? FirstBlockingUnresolvedSeq()
+    {
+        foreach (long seq in _unresolvedStateSeqs.Keys)
+            return seq;
+        return null;
+    }
     public int ReferenceBatchesApplied { get; private set; }
     public int LordRefreshesApplied { get; private set; }
     private static readonly FieldInfo? CurTimeSpeedField =
@@ -165,7 +389,26 @@ public sealed partial class ClientSyncApplier
     public int RefreshesDeferredDiscarded { get; private set; }
     public int WorldObjectMoveDeltasApplied { get; private set; }
     public int ResearchDeltasApplied { get; private set; }
+    public int DeferredSuppressedCount => _deferredSuppressedRefreshes.Count;
+    public int DeferredRefreshEntitySeqCount => _deferredRefreshSeqByEntity.Count;
+    public int StagedArrivalsCount => _stagedArrivals.Count;
+    public int PendingWorkReservationsCount => _pendingWork.Count;
+    public static int GasGridApplies { get; internal set; }
+    public static double LastGasGridScribeMs { get; internal set; }
+    public static double MaxGasGridScribeMs { get; internal set; }
+    public static double LastGasGridMeshMs { get; internal set; }
+    public static double MaxGasGridMeshMs { get; internal set; }
+    public static int LastGasGridDirtyCells { get; internal set; }
+    public double LastWorldRefsApplyMs { get; internal set; }
+    public double MaxWorldRefsApplyMs { get; internal set; }
+    public double LastLordsApplyMs { get; internal set; }
+    public double MaxLordsApplyMs { get; internal set; }
+    public double PeakSubstateApplyMs { get; internal set; }
+    public string PeakSubstateApplyKind { get; internal set; } = string.Empty;
     public string RecentSpawnsSummary => _recentSpawns.Count == 0 ? "none" : string.Join("; ", _recentSpawns);
+    public static int RoomTempPawnsScanned { get; private set; }
+    public static int RoomTempPawnsInvalidated { get; private set; }
+    public static int RoomTempThoughtsRecomputed { get; private set; }
 
     public const long InspectRefreshIntervalMs = 120;
     public const long ResourceRefreshIntervalMs = 150;
@@ -179,8 +422,21 @@ public sealed partial class ClientSyncApplier
     {
         UI.MirrorPlaceholderRenderer.ClearAll();
         _stagedArrivals.Clear();
+        ResetStateSeqWatermarks();
         ReferenceBatchesApplied = 0;
         LordRefreshesApplied = 0;
+        GasGridApplies = 0;
+        LastGasGridScribeMs = 0;
+        MaxGasGridScribeMs = 0;
+        LastGasGridMeshMs = 0;
+        MaxGasGridMeshMs = 0;
+        LastGasGridDirtyCells = 0;
+        LastWorldRefsApplyMs = 0;
+        MaxWorldRefsApplyMs = 0;
+        LastLordsApplyMs = 0;
+        MaxLordsApplyMs = 0;
+        PeakSubstateApplyMs = 0;
+        PeakSubstateApplyKind = string.Empty;
         MapVisuals.Reset();
         _substates.Reset();
         _pendingWork.Clear();
@@ -213,6 +469,7 @@ public sealed partial class ClientSyncApplier
         RefreshesDeferredDiscarded = 0;
         WorldObjectMoveDeltasApplied = 0;
         ResearchDeltasApplied = 0;
+        ResetRoomTemperatureThoughtDiagnostics();
         ThingScribeSerializer.ClearRecentlyDespawnedPawns();
         ClearSyncedPassiveModHudWindows();
         FaultedPassiveModHudTypes.Clear();
@@ -250,8 +507,11 @@ public sealed partial class ClientSyncApplier
                 }
             }
         }
+        ClearUnresolvedSeqsForRemovedMap(mapId);
         MapVisuals.RemoveMap(mapId);
         MapVisuals.Expire(Environment.TickCount64);
+        ClientVisualTicker.PruneRemovedMapId(mapId);
+        RuntimeStateProviders.NotifyScopedMapRemoved(mapId);
         SectorIntegrityReconciler.Shared.NotifyMapRemoved(mapId);
         UI.MirrorPlaceholderRenderer.RemoveMap(mapId);
         Commands.MirrorPartialStateGuard.ClearMap(mapId);
@@ -335,6 +595,7 @@ public sealed partial class ClientSyncApplier
 
     public void TickUiMaintenance(long nowMs)
     {
+        TolerantMirrorScribePatches.PumpGraphicRecovery();
         if (_pendingWork.Count != 0 && MirrorWorldBootstrap.IsCurrentGameMirror && Current.ProgramState == ProgramState.Playing)
         {
             foreach (var (id, item) in _pendingWork)
@@ -355,7 +616,7 @@ public sealed partial class ClientSyncApplier
                     null,
                     nowMs,
                     ShortDisconnectReplayService.Shared.ClientWorldRevision,
-                    ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq,
+                    SafeAppliedSequence(ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq),
                     id => IsInspectSuppressed(id, nowMs),
                     static (pt, bytes) => RimCoopSession.TrySendToHost(pt, bytes));
             }
@@ -398,132 +659,169 @@ public sealed partial class ClientSyncApplier
 
     private bool HandlePacketCore(long expectedEpoch, IncomingPacket packet)
     {
+        ClientApplyResult outcome = HandlePacketCoreWithOutcome(expectedEpoch, packet);
+        LastApplyResult = outcome;
+        // Live delivery can accept work queued for retry or safely skip an ambiguous
+        // component. Replay still requires actual application before advancing.
+        return outcome.CanAdvanceWatermark ||
+            (packet.Type is PacketType.MapSubstateScribe or PacketType.MapSubstateChunk &&
+             outcome.Outcome is ClientApplyOutcome.Deferred or ClientApplyOutcome.MissingDependency &&
+             outcome.Reason is "reservationQueued" or "componentUnavailable");
+    }
+
+    internal ClientApplyResult HandlePacketCoreWithOutcome(long expectedEpoch, IncomingPacket packet)
+    {
         switch (packet.Type)
         {
             case PacketType.TickSync:
                 if (SyncWireCodec.TryDecodeTickSync(packet.Payload, out var tickMsg) && tickMsg.HostEpoch == expectedEpoch)
                 {
                     ApplyTickSync(tickMsg);
-                    return true;
+                    return new ClientApplyResult(ClientApplyOutcome.Applied);
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "tickDecodeOrEpoch");
 
             case PacketType.PawnPoseBatch:
                 if (SyncWireCodec.TryDecodePawnPoseBatch(packet.Payload, out var poseMsg) && poseMsg != null && poseMsg.HostEpoch == expectedEpoch)
                 {
                     ApplyPawnPoseBatch(poseMsg);
-                    return true;
+                    return new ClientApplyResult(ClientApplyOutcome.Applied, poseMsg.MapId);
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "poseDecodeOrEpoch");
 
             case PacketType.ThingSpawnScribe:
                 if (SyncWireCodec.TryDecodeThingScribe(packet.Payload, out var spawnMsg) && spawnMsg != null && spawnMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyThingSpawn(spawnMsg);
-                    TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
-                        spawnMsg.MapId,
-                        spawnMsg.ThingId,
-                        ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq + 1);
-                    return true;
+                    var res = ApplyThingSpawn(spawnMsg);
+                    CompleteSupersededRefresh(spawnMsg.MapId, spawnMsg.ThingId, res);
+                    if (res.CanRecordEntitySequence)
+                    {
+                        TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
+                            spawnMsg.MapId,
+                            spawnMsg.ThingId,
+                            EffectiveEntitySeqForRecord());
+                    }
+                    return res;
                 }
                 SpawnsDropped++;
                 RecordRecentSpawn($"drop:decodeOrEpoch(len={packet.Payload.Length})");
                 Log.Warning($"[RimCoop.Sync.Client] Dropped ThingSpawnScribe: decode or epoch mismatch (len={packet.Payload.Length}, expectedEpoch={expectedEpoch})");
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "spawnDecodeOrEpoch");
 
             case PacketType.ThingDespawn:
                 if (SyncWireCodec.TryDecodeThingDespawn(packet.Payload, out var despawnMsg) && despawnMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyThingDespawn(despawnMsg);
-                    TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
-                        despawnMsg.MapId,
-                        despawnMsg.ThingId,
-                        ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq + 1);
-                    return true;
+                    var res = ApplyThingDespawn(despawnMsg);
+                    if (res.CanRecordEntitySequence)
+                    {
+                        TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
+                            despawnMsg.MapId,
+                            despawnMsg.ThingId,
+                            EffectiveEntitySeqForRecord());
+                    }
+                    return res;
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "despawnDecodeOrEpoch");
 
             case PacketType.ThingRefreshScribe:
                 if (SyncWireCodec.TryDecodeThingScribe(packet.Payload, out var refreshMsg) && refreshMsg != null && refreshMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyThingRefresh(refreshMsg);
-                    TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
-                        refreshMsg.MapId,
-                        refreshMsg.ThingId,
-                        ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq + 1);
-                    return true;
+                    var res = ApplyThingRefresh(refreshMsg);
+                    CompleteSupersededRefresh(refreshMsg.MapId, refreshMsg.ThingId, res);
+                    if (res.CanRecordEntitySequence)
+                    {
+                        TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
+                            refreshMsg.MapId,
+                            refreshMsg.ThingId,
+                            EffectiveEntitySeqForRecord());
+                    }
+                    else if (res.Outcome == ClientApplyOutcome.Deferred)
+                    {
+                        long pendingSeq = Math.Max(LastReceivedStateSeq + 1, ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq + 1);
+                        RecordStateSeqOutcome(pendingSeq, res);
+                    }
+                    return res;
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "refreshDecodeOrEpoch");
 
             case PacketType.GridDelta:
                 if (SyncWireCodec.TryDecodeGridDeltaBatch(packet.Payload, out var gridMsg) && gridMsg != null && gridMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyGridDeltaBatch(gridMsg);
-                    return true;
+                    return ApplyGridDeltaBatch(gridMsg);
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "gridDecodeOrEpoch");
 
             case PacketType.DesignationDelta:
                 if (SyncWireCodec.TryDecodeDesignationDeltaBatch(packet.Payload, out var desMsg) && desMsg != null && desMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyDesignationDeltaBatch(desMsg);
-                    return true;
+                    return ApplyDesignationDeltaBatch(desMsg);
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "designationDecodeOrEpoch");
 
             case PacketType.MapVisualFrame:
-                return MapVisuals.Receive(packet.Payload, expectedEpoch, Environment.TickCount64);
+                return MapVisuals.Receive(packet.Payload, expectedEpoch, Environment.TickCount64)
+                    ? new ClientApplyResult(ClientApplyOutcome.Applied)
+                    : new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "mapVisualReceive");
 
             case PacketType.VisualEventBatch:
                 if (SyncWireCodec.TryDecodeVisualEventBatch(packet.Payload, out var visMsg) && visMsg != null && visMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyVisualEventBatch(visMsg);
-                    return true;
+                    return ApplyVisualEventBatch(visMsg);
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "visualEventDecodeOrEpoch");
 
             case PacketType.MapSubstateChunk:
                 if (!_substates.Accept(packet.Payload, out var complete))
                 {
                     _substates.Reset();
                     RimCoopSession.ClientConnection?.Reconnect();
-                    return false;
+                    return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "substateChunkRejected");
                 }
-                if (complete == null) return true;
+                if (complete == null)
+                    return new ClientApplyResult(ClientApplyOutcome.Applied, Reason: "substateChunkAccepted");
                 if (!SyncWireCodec.TryDecodeMapSubstateScribe(complete, out var assembled) ||
                     assembled == null || assembled.HostEpoch != expectedEpoch)
                 {
                     RimCoopSession.ClientConnection?.Reconnect();
-                    return false;
+                    return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "substateAssembledDecodeOrEpoch");
                 }
-                ApplyMapSubstateScribe(assembled);
-                return true;
+                if (assembled.MapId >= 0 && FindMapById(assembled.MapId) == null)
+                    return new ClientApplyResult(ClientApplyOutcome.MissingDependency, assembled.MapId, Reason: "substateMissingMap");
+                return ApplyMapSubstateScribe(assembled);
 
             case PacketType.MapSubstateScribe:
                 if (SyncWireCodec.TryDecodeMapSubstateScribe(packet.Payload, out var subMsg) && subMsg != null && subMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyMapSubstateScribe(subMsg);
-                    return true;
+                    if (subMsg.MapId >= 0 && FindMapById(subMsg.MapId) == null)
+                        return new ClientApplyResult(ClientApplyOutcome.MissingDependency, subMsg.MapId, Reason: "substateMissingMap");
+                    return ApplyMapSubstateScribe(subMsg);
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "substateDecodeOrEpoch");
 
             case PacketType.PawnInspectSync:
                 if (SyncWireCodec.TryDecodePawnInspectSync(packet.Payload, out var pawnInspectMsg) && pawnInspectMsg != null && pawnInspectMsg.HostEpoch == expectedEpoch)
                 {
-                    ApplyPawnInspectSync(pawnInspectMsg);
-                    TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
-                        pawnInspectMsg.MapId,
-                        pawnInspectMsg.PawnId,
-                        ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq + 1);
-                    return true;
+                    var res = ApplyPawnInspectSync(pawnInspectMsg);
+                    if (res.CanRecordEntitySequence)
+                    {
+                        TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(
+                            pawnInspectMsg.MapId,
+                            pawnInspectMsg.PawnId,
+                            EffectiveEntitySeqForRecord());
+                    }
+                    return res;
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "pawnInspectDecodeOrEpoch");
 
             case PacketType.StateIntegritySync:
-                return HandleStateIntegritySyncOnClient(expectedEpoch, packet.Payload);
+                return HandleStateIntegritySyncOnClient(expectedEpoch, packet.Payload)
+                    ? new ClientApplyResult(ClientApplyOutcome.Applied)
+                    : new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "stateIntegritySync");
 
             case PacketType.ReplayResumeSync:
-                return HandleReplayResumeSyncOnClient(expectedEpoch, packet.Payload);
+                return HandleReplayResumeSyncOnClient(expectedEpoch, packet.Payload)
+                    ? new ClientApplyResult(ClientApplyOutcome.Applied)
+                    : new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "replayResumeSync");
 
             case PacketType.PlaceholderMarkerSync:
                 if (PlaceholderMarkerCodec.TryDecode(packet.Payload, out var markerBatch) &&
@@ -533,12 +831,12 @@ public sealed partial class ClientSyncApplier
                     UI.MirrorPlaceholderRenderer.ApplyWireBatch(
                         markerBatch,
                         static (mId, tId) => FindMapById(mId) is { } m && FindThingById(m, tId) is { Spawned: true });
-                    return true;
+                    return new ClientApplyResult(ClientApplyOutcome.DegradedPlaceholder, markerBatch.MapId);
                 }
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "placeholderDecodeOrEpoch");
 
             default:
-                return false;
+                return new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "unknownPacketType");
         }
     }
 
@@ -552,13 +850,26 @@ public sealed partial class ClientSyncApplier
             SectorIntegrityReconciler.TryDecodeProbeRequest(payload, out var probe) &&
             probe != null && probe.HostEpoch == expectedEpoch)
         {
-            return SectorIntegrityReconciler.Shared.HandleClientProbeOrDeferred(
+            long clientWorldRev = ShortDisconnectReplayService.Shared.ClientWorldRevision;
+            long clientAppliedSeq = SafeAppliedSequence(ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq);
+            bool sent = SectorIntegrityReconciler.Shared.HandleClientProbeOrDeferred(
                 probe,
                 nowMs,
-                ShortDisconnectReplayService.Shared.ClientWorldRevision,
-                ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq,
+                clientWorldRev,
+                clientAppliedSeq,
                 id => IsInspectSuppressed(id, nowMs),
                 static (pt, bytes) => RimCoopSession.TrySendToHost(pt, bytes));
+            if (sent && SectorIntegrityReconciler.Shared.LastCompletedClientProbe is { } completed)
+            {
+                SectorIntegrityReconciler.Shared.TrySendClientSubstateDigest(
+                    EntityLookup.FindMap(completed.MapId),
+                    completed.HostEpoch,
+                    clientWorldRev,
+                    completed.SectorIndex,
+                    clientAppliedSeq,
+                    static (pt, bytes) => RimCoopSession.TrySendToHost(pt, bytes));
+            }
+            return sent;
         }
 
         if (kind == StateIntegrityWireKind.RepairBatch &&
@@ -571,10 +882,35 @@ public sealed partial class ClientSyncApplier
                 expectedEpoch,
                 ShortDisconnectReplayService.Shared.ClientWorldRevision,
                 ref appliedSeq,
-                static (pt, bytes) => RimCoopSession.TrySendToHost(pt, bytes));
+                static (pt, bytes) => RimCoopSession.TrySendToHost(pt, bytes),
+                maxConfirmedStateSeq: SafeAppliedSequence(long.MaxValue));
             if (repaired && appliedSeq > 0)
-                Commands.Task3Session.NotifyAuthoritativeStateApplied(batch.MapId, appliedSeq);
+            {
+                long safeSeq = SafeAppliedSequence(appliedSeq);
+                if (safeSeq > 0)
+                    Commands.Task3Session.NotifyAuthoritativeStateApplied(batch.MapId, safeSeq);
+            }
             return repaired;
+        }
+
+        if (kind == StateIntegrityWireKind.CompFieldForensicsRequest &&
+            SectorIntegrityReconciler.TryDecodeForensicsRequest(payload, out var fReq) &&
+            fReq != null && fReq.HostEpoch == expectedEpoch)
+        {
+            long clientWorldRev = ShortDisconnectReplayService.Shared.ClientWorldRevision;
+            long clientAppliedSeq = SafeAppliedSequence(ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq);
+            if (clientWorldRev != fReq.WorldRevision || clientAppliedSeq < fReq.RequiredStateSeq)
+                return false;
+            var fMap = FindMapById(fReq.MapId);
+            var fThing = fMap != null ? FindThingById(fMap, fReq.ThingId) : null;
+            var fRep = SectorIntegrityReconciler.CaptureCompFieldForensics(
+                fThing,
+                expectedEpoch,
+                clientWorldRev,
+                fReq.MapId,
+                clientAppliedSeq,
+                fReq.NonCoreOnly);
+            return RimCoopSession.TrySendToHost(PacketType.StateIntegritySync, SectorIntegrityReconciler.EncodeForensicsReport(fRep));
         }
 
         return false;
@@ -593,31 +929,59 @@ public sealed partial class ClientSyncApplier
 
         if (handled && payload.Length > 0 && (ReplayResumeWireKind)payload[0] == ReplayResumeWireKind.StateSeqWatermark)
         {
-            Commands.Task3Session.NotifyAuthoritativeStateApplied(-1, ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq);
-            SectorIntegrityReconciler.Shared.HandleClientProbeOrDeferred(
+            long clientWorldRev = ShortDisconnectReplayService.Shared.ClientWorldRevision;
+            long rawWatermarkSeq = ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq;
+            AdvanceContiguousAppliedFromWatermark(rawWatermarkSeq);
+            long effectiveAppliedSeq = SafeAppliedSequence(rawWatermarkSeq);
+            if (UnresolvedStateSeqCount == 0)
+                Commands.Task3Session.NotifyAuthoritativeStateApplied(-1, effectiveAppliedSeq);
+            bool flushed = SectorIntegrityReconciler.Shared.HandleClientProbeOrDeferred(
                 null,
                 nowMs,
-                ShortDisconnectReplayService.Shared.ClientWorldRevision,
-                ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq,
+                clientWorldRev,
+                effectiveAppliedSeq,
                 id => IsInspectSuppressed(id, nowMs),
                 static (pt, bytes) => RimCoopSession.TrySendToHost(pt, bytes));
+            if (flushed && SectorIntegrityReconciler.Shared.LastCompletedClientProbe is { } completed)
+            {
+                RecordVerifiedStateSeq(effectiveAppliedSeq);
+                SectorIntegrityReconciler.Shared.TrySendClientSubstateDigest(
+                    EntityLookup.FindMap(completed.MapId),
+                    completed.HostEpoch,
+                    clientWorldRev,
+                    completed.SectorIndex,
+                    effectiveAppliedSeq,
+                    static (pt, bytes) => RimCoopSession.TrySendToHost(pt, bytes));
+            }
         }
         return handled;
     }
 
-    internal void ApplyReplayedInnerPacket(long expectedEpoch, IncomingPacket inner)
+    internal bool ApplyReplayedInnerPacket(long expectedEpoch, IncomingPacket inner)
     {
         if (inner.Type == PacketType.ColonyStateAction)
         {
-            Commands.ColonyStateSync.HandleColonyStateOnClient(expectedEpoch, inner.Payload);
-            return;
+            if (inner.Payload.Length == 0)
+            {
+                LastApplyResult = new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "emptyColonyStatePayload");
+                return false;
+            }
+            LastApplyResult = Commands.ColonyStateSync.ApplyClientAction(expectedEpoch, inner.Payload);
+            return LastApplyResult.CanAdvanceWatermark;
         }
         if (inner.Type == PacketType.WorldEventSync)
         {
-            WorldEventSync.HandleOnClient(expectedEpoch, inner.Payload);
-            return;
+            if (inner.Payload.Length == 0)
+            {
+                LastApplyResult = new ClientApplyResult(ClientApplyOutcome.Failed, Reason: "emptyWorldEventPayload");
+                return false;
+            }
+            LastApplyResult = WorldEventSync.ApplyClientEvent(expectedEpoch, inner.Payload);
+            return LastApplyResult.CanAdvanceWatermark;
         }
-        HandlePacketCore(expectedEpoch, inner);
+        var outcome = HandlePacketCoreWithOutcome(expectedEpoch, inner);
+        LastApplyResult = outcome;
+        return outcome.CanAdvanceWatermark;
     }
 
     private static void ApplyTickSync(TickSyncMessage msg)
@@ -739,12 +1103,7 @@ public sealed partial class ClientSyncApplier
                             map.mapTemperature.Drawer?.SetDirty();
                         if (SyncOutdoorRoomTemperatures(map, map.mapTemperature.OutdoorTemp))
                         {
-                            var humanlikes = map.mapPawns?.AllHumanlikeSpawned;
-                            if (humanlikes != null)
-                            {
-                                for (int p = 0; p < humanlikes.Count; p++)
-                                    ThingScribeSerializer.RefreshSituationalThoughts(humanlikes[p]);
-                            }
+                            MarkOutdoorRoomTempThoughtsIfNeeded(map, map.mapTemperature.OutdoorTemp);
                         }
                     }
                 }

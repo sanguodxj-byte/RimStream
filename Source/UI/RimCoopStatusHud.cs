@@ -1,4 +1,5 @@
 using RimCoop.Agent;
+using RimCoop.Commands;
 using RimCoop.Core;
 using RimCoop.Mirror;
 using RimCoop.Sync;
@@ -35,6 +36,24 @@ public static class RimCoopStatusHud
     private static Vector2 _dragOffsetStart;
     private static Rect _activePillScreenRect;
     private static Rect _activeDisconnectScreenRect;
+
+    private const long PillSummaryCacheIntervalMs = 300;
+    private static long _lastPillSummaryRefreshMs;
+    private static int _cachedPillMode = -1;
+    private static int _cachedPillPlayers = -1;
+    private static int _cachedPillPendingCount = -1;
+    private static int _cachedPillIsolatedFaults = -1;
+    private static long _cachedPillRttMs = -1;
+    private static bool _cachedPillSpectator;
+    private static bool _cachedPillAgentRunning;
+    private static int _cachedPillBoundPort = -1;
+    private static string _cachedPillSummaryText = string.Empty;
+    private static string _cachedPillTooltipText = string.Empty;
+    private static long _cachedPillOldestPendingAgeMs = -1;
+    private static long _cachedPillStateLagSeq = -1;
+    private static bool _cachedPillPaused;
+    private static SyncBottleneckKind _cachedPillBottleneck = SyncBottleneckKind.Unknown;
+    private static Color _cachedPillDotColor = Color.white;
 
     // Co-selection contention toast tracking
     private static int _lastObservedSelectedId = -1;
@@ -340,7 +359,10 @@ public static class RimCoopStatusHud
 
             GUI.color = Color.white;
             Widgets.Label(new Rect(21f, 0f, mainAreaW - 24f, localRect.height), statusText);
-            TooltipHandler.TipRegion(mainClickRect, "RimCoop_StatusPillTip".Translate());
+            string tooltip = string.IsNullOrEmpty(_cachedPillTooltipText)
+                ? "RimCoop_StatusPillTip".Translate().ToString()
+                : _cachedPillTooltipText;
+            TooltipHandler.TipRegion(mainClickRect, tooltip);
 
             // 2. Host inline [允许加入 (N)] button (handled before main click area)
             if (hasPending)
@@ -374,51 +396,224 @@ public static class RimCoopStatusHud
     }
     private static string BuildPillSummaryText(out Color dotColor)
     {
-        int isolatedFaults = (RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true)
-            ? FeatureFaultRegistry.Shared.ActiveIsolatedCount(Environment.TickCount64)
-            : 0;
-
+        int mode;
         if (RimCoopSession.IsHost && RimCoopSession.HostServer is { })
+            mode = 0;
+        else if (RimCoopSession.IsMirrorClient)
+            mode = (!RimCoopSession.IsClientConnected && !RimCoopSession.IsClientAuthenticated) ? 2 : 1;
+        else if (MirrorWorldBootstrap.IsCurrentGameMirror)
+            mode = 3;
+        else
+            mode = 4;
+
+        long nowMs = Environment.TickCount64;
+        if (_lastPillSummaryRefreshMs != 0 &&
+            mode == _cachedPillMode &&
+            nowMs - _lastPillSummaryRefreshMs < PillSummaryCacheIntervalMs)
+        {
+            dotColor = _cachedPillDotColor;
+            return _cachedPillSummaryText;
+        }
+
+        _lastPillSummaryRefreshMs = nowMs;
+        int isolatedFaults = (RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true)
+            ? FeatureFaultRegistry.Shared.ActiveIsolatedCount(nowMs)
+            : 0;
+        bool isPaused = Find.TickManager?.Paused ?? false;
+        var backlog = PredictionLedger.Shared.GetBacklogStats(nowMs, isPaused);
+        long currentRtt = mode == 1 ? RimCoopSession.ClientRttMs : 0;
+        var diag = ModOperationTracer.Shared.ComputeDiagnostics(
+            currentRttMs: mode == 1 ? currentRtt : null,
+            stateLagSeq: backlog.MaxStateLagVersion,
+            oldestPendingAgeMs: backlog.OldestPendingAgeMs,
+            repairCount: isolatedFaults,
+            isPaused: isPaused);
+        string healthSuffix = FormatStatusPillSuffix(backlog, isolatedFaults, diag.PrimaryBottleneck, out bool isAbnormal);
+
+        if (mode == 0)
         {
             int players = 1 + RimCoopSession.AuthenticatedPeerCount;
-            var pending = MirrorWorldBootstrap.GetPendingDisclosurePeersSnapshot();
-            dotColor = (pending.Count > 0 || isolatedFaults > 0)
-                ? new Color(0.98f, 0.80f, 0.26f, 1f)
-                : new Color(0.40f, 0.90f, 0.52f, 1f);
-            string baseText = "RimCoop_PillHostSummary".Translate(players);
-            if (isolatedFaults > 0) baseText += $" · !{isolatedFaults}";
-            return RimCoopAgentServer.IsRunning ? $"{baseText} · AI" : baseText;
-        }
-
-        if (RimCoopSession.IsMirrorClient)
-        {
-            if (!RimCoopSession.IsClientConnected && !RimCoopSession.IsClientAuthenticated)
+            int pendingCount = MirrorWorldBootstrap.GetPendingDisclosurePeersSnapshot().Count;
+            bool agentRunning = RimCoopAgentServer.IsRunning;
+            if (_cachedPillMode != mode ||
+                players != _cachedPillPlayers ||
+                pendingCount != _cachedPillPendingCount ||
+                isolatedFaults != _cachedPillIsolatedFaults ||
+                agentRunning != _cachedPillAgentRunning ||
+                backlog.OldestPendingAgeMs != _cachedPillOldestPendingAgeMs ||
+                backlog.MaxStateLagVersion != _cachedPillStateLagSeq ||
+                isPaused != _cachedPillPaused ||
+                diag.PrimaryBottleneck != _cachedPillBottleneck ||
+                _cachedPillSummaryText.Length == 0)
             {
-                dotColor = new Color(0.96f, 0.38f, 0.36f, 1f);
-                return "RimCoop_PillDisconnected".Translate();
+                _cachedPillMode = mode;
+                _cachedPillPlayers = players;
+                _cachedPillPendingCount = pendingCount;
+                _cachedPillIsolatedFaults = isolatedFaults;
+                _cachedPillAgentRunning = agentRunning;
+                _cachedPillOldestPendingAgeMs = backlog.OldestPendingAgeMs;
+                _cachedPillStateLagSeq = backlog.MaxStateLagVersion;
+                _cachedPillPaused = isPaused;
+                _cachedPillBottleneck = diag.PrimaryBottleneck;
+                _cachedPillDotColor = (pendingCount > 0 || isAbnormal)
+                    ? new Color(0.98f, 0.80f, 0.26f, 1f)
+                    : new Color(0.40f, 0.90f, 0.52f, 1f);
+                string baseText = "RimCoop_PillHostSummary".Translate(players);
+                if (healthSuffix.Length > 0) baseText += healthSuffix;
+                _cachedPillSummaryText = agentRunning ? $"{baseText} · AI" : baseText;
+                _cachedPillTooltipText = FormatDiagnosticsTooltip(
+                    "RimCoop_StatusPillTip".Translate().ToString(),
+                    currentRttMs: null,
+                    backlog,
+                    diag,
+                    isolatedFaults);
             }
-
-            long rtt = RimCoopSession.ClientRttMs;
-            dotColor = isolatedFaults > 0
-                ? new Color(0.98f, 0.80f, 0.26f, 1f)
-                : RimCoopTabOverlay.GetLatencyColor(rtt);
-            int players = Math.Max(2, CoopPresenceManager.GetPlayerRosterSnapshot().Count);
-            string text = "RimCoop_PillClientSummary".Translate(players, rtt);
-            if (CoopPresenceManager.IsLocalSpectator)
-                text += " · " + "RimCoop_PeerSpectator".Translate();
-            if (isolatedFaults > 0)
-                text += $" · !{isolatedFaults}";
-            return text;
+            dotColor = _cachedPillDotColor;
+            return _cachedPillSummaryText;
         }
 
-        if (MirrorWorldBootstrap.IsCurrentGameMirror)
+        if (mode == 1)
         {
-            dotColor = new Color(0.96f, 0.38f, 0.36f, 1f);
-            return "RimCoop_PillDisconnected".Translate();
+            long rtt = currentRtt;
+            int players = Math.Max(2, CoopPresenceManager.GetPlayerRosterSnapshot().Count);
+            bool spectator = CoopPresenceManager.IsLocalSpectator;
+            if (_cachedPillMode != mode ||
+                players != _cachedPillPlayers ||
+                rtt != _cachedPillRttMs ||
+                spectator != _cachedPillSpectator ||
+                isolatedFaults != _cachedPillIsolatedFaults ||
+                backlog.OldestPendingAgeMs != _cachedPillOldestPendingAgeMs ||
+                backlog.MaxStateLagVersion != _cachedPillStateLagSeq ||
+                isPaused != _cachedPillPaused ||
+                diag.PrimaryBottleneck != _cachedPillBottleneck ||
+                _cachedPillSummaryText.Length == 0)
+            {
+                _cachedPillMode = mode;
+                _cachedPillPlayers = players;
+                _cachedPillRttMs = rtt;
+                _cachedPillSpectator = spectator;
+                _cachedPillIsolatedFaults = isolatedFaults;
+                _cachedPillOldestPendingAgeMs = backlog.OldestPendingAgeMs;
+                _cachedPillStateLagSeq = backlog.MaxStateLagVersion;
+                _cachedPillPaused = isPaused;
+                _cachedPillBottleneck = diag.PrimaryBottleneck;
+                _cachedPillDotColor = isAbnormal
+                    ? new Color(0.98f, 0.80f, 0.26f, 1f)
+                    : RimCoopTabOverlay.GetLatencyColor(rtt);
+                string text = "RimCoop_PillClientSummary".Translate(players, rtt);
+                if (spectator)
+                    text += " · " + "RimCoop_PeerSpectator".Translate();
+                if (healthSuffix.Length > 0)
+                    text += healthSuffix;
+                _cachedPillSummaryText = text;
+                _cachedPillTooltipText = FormatDiagnosticsTooltip(
+                    "RimCoop_StatusPillTip".Translate().ToString(),
+                    currentRttMs: rtt,
+                    backlog,
+                    diag,
+                    isolatedFaults);
+            }
+            dotColor = _cachedPillDotColor;
+            return _cachedPillSummaryText;
         }
 
-        dotColor = new Color(0.32f, 0.88f, 0.94f, 1f);
-        return "RimCoop_PillCompanionOnly".Translate(RimCoopAgentServer.BoundPort);
+        if (mode == 2 || mode == 3)
+        {
+            if (_cachedPillMode != mode || _cachedPillSummaryText.Length == 0)
+            {
+                _cachedPillMode = mode;
+                _cachedPillDotColor = new Color(0.96f, 0.38f, 0.36f, 1f);
+                _cachedPillSummaryText = "RimCoop_PillDisconnected".Translate();
+                _cachedPillTooltipText = "RimCoop_StatusPillTip".Translate().ToString();
+            }
+            dotColor = _cachedPillDotColor;
+            return _cachedPillSummaryText;
+        }
+
+        int boundPort = RimCoopAgentServer.BoundPort;
+        if (_cachedPillMode != mode || boundPort != _cachedPillBoundPort || _cachedPillSummaryText.Length == 0)
+        {
+            _cachedPillMode = mode;
+            _cachedPillBoundPort = boundPort;
+            _cachedPillDotColor = new Color(0.32f, 0.88f, 0.94f, 1f);
+            _cachedPillSummaryText = "RimCoop_PillCompanionOnly".Translate(boundPort);
+            _cachedPillTooltipText = "RimCoop_StatusPillTip".Translate().ToString();
+        }
+        dotColor = _cachedPillDotColor;
+        return _cachedPillSummaryText;
+    }
+
+    internal static string FormatStatusPillSuffix(
+        PredictionBacklogStats backlog,
+        int isolatedFaults,
+        SyncBottleneckKind bottleneck,
+        out bool isAbnormal)
+    {
+        if (isolatedFaults > 0)
+        {
+            isAbnormal = true;
+            return $" · 降级!{isolatedFaults}";
+        }
+
+        bool hasRealBacklog = backlog.OldestPendingAgeMs >= 1500 || backlog.MaxStateLagVersion > 0;
+        if (hasRealBacklog)
+        {
+            isAbnormal = true;
+            return backlog.OldestPendingAgeMs >= 1000
+                ? $" · 追赶 {backlog.OldestPendingAgeMs / 1000.0:0.0}s"
+                : $" · 追赶 Δ{backlog.MaxStateLagVersion}";
+        }
+
+        if (bottleneck is SyncBottleneckKind.HostQueued or SyncBottleneckKind.ClientApplyLag or SyncBottleneckKind.Degraded)
+        {
+            isAbnormal = true;
+            return bottleneck switch
+            {
+                SyncBottleneckKind.HostQueued => " · 主机排队",
+                SyncBottleneckKind.ClientApplyLag => " · 追赶",
+                SyncBottleneckKind.Degraded => " · 降级",
+                _ => string.Empty
+            };
+        }
+
+        // Normal or PausedIdle without real pending backlog stays concise.
+        isAbnormal = false;
+        return string.Empty;
+    }
+
+    internal static string FormatDiagnosticsTooltip(
+        string baseTip,
+        long? currentRttMs,
+        PredictionBacklogStats backlog,
+        OperationLatencyDiagnostics diag,
+        int isolatedFaults)
+    {
+        string rttStr = currentRttMs.HasValue
+            ? $"{currentRttMs.Value}ms"
+            : diag.Rtt.SampleCount > 0 ? $"{diag.Rtt.P50Ms:0.#}/{diag.Rtt.P95Ms:0.#}ms" : "未知";
+        string confirmStr = diag.ConfirmLatency.SampleCount > 0
+            ? $"{diag.ConfirmLatency.P50Ms:0.#}/{diag.ConfirmLatency.P95Ms:0.#}ms(n={diag.ConfirmLatency.SampleCount})"
+            : backlog.ConfirmSampleCount > 0
+                ? $"{backlog.ConfirmP50Ms:0.#}/{backlog.ConfirmP95Ms:0.#}ms(n={backlog.ConfirmSampleCount})"
+                : "未知";
+        string visibleStr = diag.VisibleLatency.SampleCount > 0
+            ? $"{diag.VisibleLatency.P50Ms:0.#}/{diag.VisibleLatency.P95Ms:0.#}ms(n={diag.VisibleLatency.SampleCount})"
+            : backlog.VisibleSampleCount > 0
+                ? $"{backlog.VisibleP50Ms:0.#}/{backlog.VisibleP95Ms:0.#}ms(n={backlog.VisibleSampleCount})"
+                : "未知";
+        string stateLabel = diag.PrimaryBottleneck switch
+        {
+            SyncBottleneckKind.HostQueued => "主机排队",
+            SyncBottleneckKind.ClientApplyLag => "客机应用滞后",
+            SyncBottleneckKind.NetworkRtt => "网络高延迟",
+            SyncBottleneckKind.CatchingUp => "追赶中",
+            SyncBottleneckKind.Degraded => "局部降级",
+            SyncBottleneckKind.PausedIdle => "已暂停(空闲)",
+            SyncBottleneckKind.Normal => "正常",
+            _ => "未知"
+        };
+
+        return $"{baseTip}\nRTT: {rttStr} · 确认(P50/P95): {confirmStr} · 可见: {visibleStr}\n待处理最老: {backlog.OldestPendingAgeMs}ms (n={backlog.PendingCount}) · 落后版本: {backlog.MaxStateLagVersion} · 降级/修复: {isolatedFaults} · 状态: {stateLabel}";
     }
 
     private static void UpdatePillDragFromScreenMouse(float pillWidth, float pillHeight)

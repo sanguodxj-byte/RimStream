@@ -76,16 +76,75 @@ public sealed class NetStats
     }
 }
 
+public readonly record struct StreamPeerQueueMetrics(
+    int HighCount,
+    int NormalCount,
+    long HighQueuedRawBytes,
+    long NormalQueuedRawBytes,
+    long InFlightRawBytes,
+    long TotalQueuedRawBytes,
+    long TotalRawBytesEncoded,
+    long TotalWireBytesEncoded,
+    long HighFramesSent,
+    long NormalFramesSent,
+    long HighRejectedFull,
+    long NormalDroppedFull,
+    long NormalDroppedExpired,
+    long HighMaxWaitMs,
+    long NormalMaxWaitMs,
+    int ConsecutiveHighServed);
+
 public sealed class StreamPeer : IDisposable
 {
+    internal readonly record struct QueuedFrame(
+        PacketType Type,
+        byte[] Payload,
+        long EnqueuedMs,
+        long Sequence,
+        bool IsNormal);
+
+    public const int HighQueueCapacity = 256;
+    public const int NormalQueueSoftLimit = 32;
+    public const int NormalQueueCapacity = 256;
+    public const long MaxTotalQueuedRawBytes = 64L * 1024 * 1024;
+    public const long MaxNormalQueuedRawBytes = 4L * 1024 * 1024;
+    public const int HighBurstLimitBeforeNormal = 8;
+    public const long DefaultNormalMaxAgeMs = 1500;
+
     public int PeerId { get; }
     private readonly TcpClient _client;
     private readonly NetworkStream _stream;
-    private readonly BlockingCollection<byte[]> _sendQueue = new(boundedCapacity: 256);
+    private readonly Queue<QueuedFrame> _highPriorityQueue = new(HighQueueCapacity);
+    private readonly Queue<QueuedFrame> _normalQueue = new(NormalQueueSoftLimit);
+    private readonly SemaphoreSlim? _sendSignal = new(0);
     private readonly object _sendGate = new();
-    private long _queuedWireBytes;
+    private bool _addingCompleted;
+    private long _highQueuedRawBytes;
+    private long _normalQueuedRawBytes;
+    private long _inFlightRawBytes;
+    private long _totalRawBytesEncoded;
+    private long _totalWireBytesEncoded;
+    private long _highFramesSent;
+    private long _normalFramesSent;
+    private long _highRejectedFull;
+    private long _normalDroppedFull;
+    private long _normalDroppedExpired;
+    private long _highMaxWaitMs;
+    private long _normalMaxWaitMs;
+    private long _nextSequence;
+    private int _consecutiveHighServed;
+
+    internal int HighBurstLimit { get; set; } = HighBurstLimitBeforeNormal;
+    internal long NormalMaxAgeMs { get; set; } = DefaultNormalMaxAgeMs;
+
+    public long QueuedRawBytes
+    {
+        get { lock (_sendGate) return _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes; }
+    }
+
     internal bool CanStreamSnapshot => CanEnqueue(dropIfFull: true) &&
-        Interlocked.Read(ref _queuedWireBytes) < 2 * 1024 * 1024;
+        QueuedRawBytes < 2L * 1024 * 1024;
+
     private readonly CancellationTokenSource _cts = new();
     private readonly Func<IncomingPacket, CancellationToken, ValueTask> _onPacket;
     private readonly Action<int> _onDisconnected;
@@ -94,6 +153,31 @@ public sealed class StreamPeer : IDisposable
     private int _disposed;
 
     public bool IsConnected => _disposed == 0 && _client.Connected;
+
+    public StreamPeerQueueMetrics GetQueueMetrics()
+    {
+        lock (_sendGate)
+        {
+            long total = _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes;
+            return new StreamPeerQueueMetrics(
+                HighCount: _highPriorityQueue.Count,
+                NormalCount: _normalQueue.Count,
+                HighQueuedRawBytes: _highQueuedRawBytes,
+                NormalQueuedRawBytes: _normalQueuedRawBytes,
+                InFlightRawBytes: _inFlightRawBytes,
+                TotalQueuedRawBytes: total,
+                TotalRawBytesEncoded: _totalRawBytesEncoded,
+                TotalWireBytesEncoded: _totalWireBytesEncoded,
+                HighFramesSent: _highFramesSent,
+                NormalFramesSent: _normalFramesSent,
+                HighRejectedFull: _highRejectedFull,
+                NormalDroppedFull: _normalDroppedFull,
+                NormalDroppedExpired: _normalDroppedExpired,
+                HighMaxWaitMs: _highMaxWaitMs,
+                NormalMaxWaitMs: _normalMaxWaitMs,
+                ConsecutiveHighServed: _consecutiveHighServed);
+        }
+    }
 
     public StreamPeer(
         int peerId,
@@ -105,6 +189,10 @@ public sealed class StreamPeer : IDisposable
 
     internal StreamPeer(int peerId, TcpClient client,
         Func<IncomingPacket, CancellationToken, ValueTask> onPacket, Action<int> onDisconnected, NetStats stats)
+        : this(peerId, client, onPacket, onDisconnected, stats, startLoops: true) { }
+
+    internal StreamPeer(int peerId, TcpClient client,
+        Func<IncomingPacket, CancellationToken, ValueTask> onPacket, Action<int> onDisconnected, NetStats stats, bool startLoops)
     {
         PeerId = peerId;
         _client = client;
@@ -116,14 +204,43 @@ public sealed class StreamPeer : IDisposable
         _onDisconnected = onDisconnected;
         _stats = stats;
 
-        Task.Run(SendLoopAsync);
-        Task.Run(RecvLoopAsync);
+        if (startLoops)
+        {
+            Task.Run(SendLoopAsync);
+            Task.Run(RecvLoopAsync);
+        }
     }
 
     public bool CanEnqueue(bool dropIfFull = false)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _sendQueue.IsAddingCompleted) return false;
-        return _sendQueue.Count < (dropIfFull ? 32 : _sendQueue.BoundedCapacity);
+        lock (_sendGate)
+        {
+            return CanEnqueueLocked(packetCount: 1, rawBytes: 0, dropIfFull);
+        }
+    }
+
+    public bool CanEnqueue(int packetCount, long rawBytes, bool dropIfFull = false)
+    {
+        if (packetCount <= 0) return true;
+        if (rawBytes < 0) return false;
+        lock (_sendGate)
+        {
+            return CanEnqueueLocked(packetCount, rawBytes, dropIfFull);
+        }
+    }
+
+    private bool CanEnqueueLocked(int packetCount, long rawBytes, bool dropIfFull)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || _addingCompleted) return false;
+        long totalQueued = _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes;
+        if (rawBytes > MaxTotalQueuedRawBytes - totalQueued) return false;
+        if (dropIfFull)
+        {
+            if (_normalQueue.Count + packetCount > NormalQueueSoftLimit) return false;
+            if (rawBytes > MaxNormalQueuedRawBytes - _normalQueuedRawBytes) return false;
+            return true;
+        }
+        return _highPriorityQueue.Count + packetCount <= HighQueueCapacity;
     }
 
     public void CloseAfterFlush()
@@ -131,27 +248,43 @@ public sealed class StreamPeer : IDisposable
         lock (_sendGate)
         {
             if (Volatile.Read(ref _disposed) != 0) return;
-            try { _sendQueue.CompleteAdding(); } catch { }
+            _addingCompleted = true;
+            try { _sendSignal?.Release(); } catch { }
         }
     }
 
     public bool TryEnqueue(PacketType type, ReadOnlySpan<byte> rawPayload, bool dropIfFull = false)
+        => TryEnqueueAt(type, rawPayload, Environment.TickCount64, dropIfFull);
+
+    internal bool TryEnqueueAt(PacketType type, ReadOnlySpan<byte> rawPayload, long nowMs, bool dropIfFull = false)
     {
         lock (_sendGate)
         {
-            if (Volatile.Read(ref _disposed) != 0 || !CanEnqueue(dropIfFull)) return false;
+            if (Volatile.Read(ref _disposed) != 0 || _addingCompleted) return false;
+            if (!CanEnqueueLocked(packetCount: 1, rawPayload.Length, dropIfFull))
+            {
+                if (dropIfFull) _normalDroppedFull++;
+                else _highRejectedFull++;
+                return false;
+            }
             try
             {
-                // Encode and enqueue inside a single _sendGate critical section so stateful
-                // chained-LZ4 dictionary advancement strictly matches FIFO TCP send order.
-                byte[] wire = _codec.Encode(type, rawPayload, out int wireBytes);
-                Interlocked.Add(ref _queuedWireBytes, wireBytes);
-                if (!_sendQueue.TryAdd(wire))
+                // Enqueue raw payloads into separate priority queues and perform stateful chained-LZ4
+                // encoding strictly inside SendLoopAsync right before WriteAsync, so high-priority
+                // packets preempt normal refreshes without breaking LZ4 dictionary order.
+                byte[] payload = rawPayload.ToArray();
+                var frame = new QueuedFrame(type, payload, nowMs, ++_nextSequence, IsNormal: dropIfFull);
+                if (dropIfFull)
                 {
-                    Interlocked.Add(ref _queuedWireBytes, -wireBytes);
-                    return false;
+                    _normalQueue.Enqueue(frame);
+                    _normalQueuedRawBytes += payload.Length;
                 }
-                _stats.RecordSent(rawPayload.Length, wireBytes);
+                else
+                {
+                    _highPriorityQueue.Enqueue(frame);
+                    _highQueuedRawBytes += payload.Length;
+                }
+                _sendSignal?.Release();
                 return true;
             }
             catch (ObjectDisposedException) { return false; }
@@ -159,9 +292,87 @@ public sealed class StreamPeer : IDisposable
             catch (Exception ex)
             {
                 _stats.RecordSendFault();
-                Trace.TraceWarning("[RimCoop.Net] Peer {0} encode/enqueue fault on {1}: {2}", PeerId, type, ex.Message);
+                Trace.TraceWarning("[RimCoop.Net] Peer {0} enqueue fault on {1}: {2}", PeerId, type, ex.Message);
                 return false;
             }
+        }
+    }
+
+    internal bool TryDequeueNextFrame(long nowMs, out QueuedFrame frame)
+    {
+        lock (_sendGate)
+        {
+            long maxAge = NormalMaxAgeMs;
+            int burstLimit = Math.Max(1, HighBurstLimit);
+
+            bool hasHigh = _highPriorityQueue.Count > 0;
+            bool hasNormal = _normalQueue.Count > 0;
+
+            // Fairness: after serving HighBurstLimit consecutive high-priority frames, give one
+            // non-expired normal frame a turn so sustained reliable bursts cannot starve poses/visuals.
+            if (hasNormal && (!hasHigh || _consecutiveHighServed >= burstLimit))
+            {
+                if (TryDequeueFreshNormalLocked(nowMs, maxAge, out frame))
+                {
+                    _consecutiveHighServed = 0;
+                    RecordDequeueWaitLocked(frame, nowMs);
+                    _inFlightRawBytes += frame.Payload.Length;
+                    return true;
+                }
+                // All pending normal frames were expired and evicted; reset burst counter and fall through to high.
+                _consecutiveHighServed = 0;
+            }
+
+            if (hasHigh)
+            {
+                frame = _highPriorityQueue.Dequeue();
+                _highQueuedRawBytes -= frame.Payload.Length;
+                if (_highQueuedRawBytes < 0) _highQueuedRawBytes = 0;
+                _consecutiveHighServed = _normalQueue.Count > 0 ? _consecutiveHighServed + 1 : 0;
+                RecordDequeueWaitLocked(frame, nowMs);
+                _inFlightRawBytes += frame.Payload.Length;
+                return true;
+            }
+
+            frame = default;
+            return false;
+        }
+    }
+
+    private bool TryDequeueFreshNormalLocked(long nowMs, long maxAgeMs, out QueuedFrame frame)
+    {
+        while (_normalQueue.Count > 0)
+        {
+            var candidate = _normalQueue.Dequeue();
+            _normalQueuedRawBytes -= candidate.Payload.Length;
+            if (_normalQueuedRawBytes < 0) _normalQueuedRawBytes = 0;
+
+            long ageMs = nowMs - candidate.EnqueuedMs;
+            if (maxAgeMs > 0 && ageMs > maxAgeMs)
+            {
+                _normalDroppedExpired++;
+                if (ageMs > _normalMaxWaitMs) _normalMaxWaitMs = ageMs;
+                continue;
+            }
+
+            frame = candidate;
+            return true;
+        }
+
+        frame = default;
+        return false;
+    }
+
+    private void RecordDequeueWaitLocked(in QueuedFrame frame, long nowMs)
+    {
+        long waitMs = Math.Max(0, nowMs - frame.EnqueuedMs);
+        if (frame.IsNormal)
+        {
+            if (waitMs > _normalMaxWaitMs) _normalMaxWaitMs = waitMs;
+        }
+        else
+        {
+            if (waitMs > _highMaxWaitMs) _highMaxWaitMs = waitMs;
         }
     }
 
@@ -169,10 +380,49 @@ public sealed class StreamPeer : IDisposable
     {
         try
         {
-            foreach (var frame in _sendQueue.GetConsumingEnumerable(_cts.Token))
+            while (!_cts.IsCancellationRequested)
             {
-                await _stream.WriteAsync(frame, _cts.Token).ConfigureAwait(false);
-                Interlocked.Add(ref _queuedWireBytes, -frame.Length);
+                while (TryDequeueNextFrame(Environment.TickCount64, out var item))
+                {
+                    int rawLen = item.Payload.Length;
+                    int wireBytes = 0;
+                    try
+                    {
+                        byte[] wire = _codec.Encode(item.Type, item.Payload, out wireBytes);
+                        await _stream.WriteAsync(wire, _cts.Token).ConfigureAwait(false);
+                        lock (_sendGate)
+                        {
+                            _totalRawBytesEncoded += rawLen;
+                            _totalWireBytesEncoded += wireBytes;
+                            if (item.IsNormal) _normalFramesSent++;
+                            else _highFramesSent++;
+                        }
+                        _stats.RecordSent(rawLen, wireBytes);
+                    }
+                    finally
+                    {
+                        lock (_sendGate)
+                        {
+                            _inFlightRawBytes -= rawLen;
+                            if (_inFlightRawBytes < 0) _inFlightRawBytes = 0;
+                        }
+                    }
+                }
+
+                bool drained;
+                lock (_sendGate)
+                {
+                    drained = _addingCompleted && _highPriorityQueue.Count == 0 && _normalQueue.Count == 0;
+                }
+                if (drained) break;
+
+                if (_sendSignal != null)
+                {
+                    try { await _sendSignal.WaitAsync(_cts.Token).ConfigureAwait(false); }
+                    catch (ObjectDisposedException) when (_cts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) { break; }
+                }
+                else
+                    await Task.Delay(1, _cts.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
@@ -261,11 +511,19 @@ public sealed class StreamPeer : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { _cts.Cancel(); } catch { }
-        try { _sendQueue.CompleteAdding(); } catch { }
+        lock (_sendGate)
+        {
+            _addingCompleted = true;
+            try { _sendSignal?.Release(); } catch { }
+        }
         try { _stream.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
         try { _cts.Dispose(); } catch { }
-        try { _codec.Dispose(); } catch { }
+        lock (_sendGate)
+        {
+            try { _sendSignal?.Dispose(); } catch { }
+            try { _codec.Dispose(); } catch { }
+        }
         _onDisconnected(PeerId);
     }
 }

@@ -20,12 +20,25 @@ internal static class MapDrawRelay
         internal MapDrawPlayer? Player;
     }
 
+    private const long DrawPatchIdleUnpatchMs = 2000;
+
     [ThreadStatic] private static Scope current;
     private static readonly Dictionary<Type, ulong> Owners = new();
     private static MapDrawResources? resources;
+    private static Harmony? _harmony;
+    private static MethodInfo? _drawMeshCore;
+    private static MethodInfo? _observeMethod;
+    private static HarmonyMethod? _observePrefix;
+    private static bool _drawPatched;
+    private static long _lastDrawNeededMs;
     private static bool enabled;
 
-    internal static void ResetResources() => resources = null;
+    internal static void ResetResources()
+    {
+        resources = null;
+        if (_drawPatched && current.Owner == 0 && UnityData.IsInMainThread)
+            UnpatchDraw();
+    }
 
     internal static void Install(Harmony harmony)
     {
@@ -42,12 +55,55 @@ internal static class MapDrawRelay
                 transpiler: scope);
             harmony.Patch(AccessTools.DeclaredMethod(typeof(GameComponentUtility), nameof(GameComponentUtility.GameComponentUpdate)),
                 transpiler: scope);
-            harmony.Patch(draw, prefix: new HarmonyMethod(typeof(MapDrawRelay), nameof(Observe)));
+            _harmony = harmony;
+            _drawMeshCore = draw;
+            _observeMethod = AccessTools.DeclaredMethod(typeof(MapDrawRelay), nameof(Observe));
+            _observePrefix = new HarmonyMethod(_observeMethod);
+            _drawPatched = false;
+            _lastDrawNeededMs = 0;
             enabled = true;
         }
         catch (Exception ex)
         {
             Log.Warning($"[RimCoop.ModCompat] Map draw fallback disabled: {ex.GetBaseException().Message}");
+        }
+    }
+
+    private static void EnsureDrawPatched(long nowMs)
+    {
+        _lastDrawNeededMs = nowMs;
+        if (_drawPatched || _harmony == null || _drawMeshCore == null || _observePrefix == null)
+            return;
+        try
+        {
+            _harmony.Patch(_drawMeshCore, prefix: _observePrefix);
+            _drawPatched = true;
+        }
+        catch (Exception ex)
+        {
+            Warn(ex);
+        }
+    }
+
+    private static void UnpatchDrawIfIdle(long nowMs)
+    {
+        if (!_drawPatched || current.Owner != 0 || nowMs - _lastDrawNeededMs < DrawPatchIdleUnpatchMs)
+            return;
+        UnpatchDraw();
+    }
+
+    private static void UnpatchDraw()
+    {
+        if (!_drawPatched || _harmony == null || _drawMeshCore == null || _observeMethod == null)
+            return;
+        try
+        {
+            _harmony.Unpatch(_drawMeshCore, _observeMethod);
+            _drawPatched = false;
+        }
+        catch (Exception ex)
+        {
+            Warn(ex);
         }
     }
 
@@ -109,25 +165,49 @@ internal static class MapDrawRelay
     {
         if (!enabled || (!RimCoopSession.IsHost && !RimCoopSession.IsMirrorClient) || !UnityData.IsInMainThread)
             return default;
-        if (map == null || map.Disposed || map != Find.CurrentMap || !WorldRendererUtility.DrawingMap)
-            return default;
         long now = Environment.TickCount64;
+        if (map == null || map.Disposed || map != Find.CurrentMap || !WorldRendererUtility.DrawingMap)
+        {
+            UnpatchDrawIfIdle(now);
+            return default;
+        }
         Scope scope = default;
         if (RimCoopSession.IsHost)
         {
-            if (RimCoopSession.AuthenticatedPeerCount == 0 || MirrorSyncRuntime.IsApplyingRemote) return default;
+            if (RimCoopSession.AuthenticatedPeerCount == 0 || MirrorSyncRuntime.IsApplyingRemote)
+            {
+                UnpatchDrawIfIdle(now);
+                return default;
+            }
             var publisher = MirrorSyncRuntime.HostPublisher.MapVisuals;
             scope.Sender = publisher.Draws.Begin(map, channel, RealTime.frameCount, now);
-            if (scope.Sender == null || publisher.Owns(compType)) return default;
+            if (scope.Sender == null || publisher.Owns(compType))
+            {
+                UnpatchDrawIfIdle(now);
+                return default;
+            }
         }
         else
         {
-            if (!MirrorWorldBootstrap.IsMirrorWorldReady) return default;
+            if (!MirrorWorldBootstrap.IsMirrorWorldReady)
+            {
+                UnpatchDrawIfIdle(now);
+                return default;
+            }
             scope.Player = MirrorSyncRuntime.ClientApplier.MapVisuals.Draws.Active(map, channel, now);
-            if (scope.Player == null) return default;
+            if (scope.Player == null)
+            {
+                UnpatchDrawIfIdle(now);
+                return default;
+            }
         }
         scope.Owner = Owner(compType);
-        if (scope.Owner == 0 || (scope.Player != null && !scope.Player.HasOwner(scope.Owner))) return default;
+        if (scope.Owner == 0 || (scope.Player != null && !scope.Player.HasOwner(scope.Owner)))
+        {
+            UnpatchDrawIfIdle(now);
+            return default;
+        }
+        EnsureDrawPatched(now);
         return scope;
     }
 

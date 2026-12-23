@@ -123,11 +123,20 @@ public static class WireBuf
     public static int ReadInt32LittleEndian(ReadOnlySpan<byte> span) =>
         BinaryPrimitives.ReadInt32LittleEndian(span);
 
-    private static byte[] TruncateUtf8Bytes(byte[] utf8, int maxBytes)
+    public static byte[] TruncateUtf8Bytes(byte[] utf8, int maxBytes)
     {
-        int len = Math.Min(utf8.Length, maxBytes);
-        while (len > 0 && (utf8[len - 1] & 0xC0) == 0x80) len--;
-        if (len > 0 && (utf8[len - 1] & 0x80) != 0) len--;
+        if (maxBytes <= 0 || utf8.Length == 0)
+            return Array.Empty<byte>();
+        if (utf8.Length <= maxBytes)
+            return utf8;
+
+        int len = maxBytes;
+        // Only walk back if maxBytes splits a multi-byte sequence (i.e. utf8[len] is a continuation byte 10xxxxxx).
+        if ((utf8[len] & 0xC0) == 0x80)
+        {
+            while (len > 0 && (utf8[len - 1] & 0xC0) == 0x80) len--;
+            if (len > 0) len--;
+        }
         byte[] trimmed = new byte[len];
         Buffer.BlockCopy(utf8, 0, trimmed, 0, len);
         return trimmed;

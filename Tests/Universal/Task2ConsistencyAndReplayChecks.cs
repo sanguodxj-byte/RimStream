@@ -38,6 +38,10 @@ internal static class Task2ConsistencyAndReplayChecks
         run("T203_StopSessionRejoin_PreservesResumeKeyAndBaseline_AndOnePassCatchupRepairConverges", StopSessionRejoinAndOnePassCatchupRepair);
         run("T201_UniversalScribeIlExtraction_And_SymmetricMirrorRenderFaultContainment", UniversalScribeIlExtractionAndMirrorFaultContainment);
         run("T201_R3UniversalConvergence_DynamicComp_CilTickAccumulators_FuelQuantization_ChunkedRepair_And_MirrorMainTabGate", R3UniversalConvergenceChecks);
+        Round4RecoveryAndDigestChecks.Run(run);
+        Round4RepairAndKeepCompsChecks.Run(run);
+        ArchRevLiveFollowupChecks.Run(run);
+        SelfHealingOptimizationChecks.Run(run);
     }
 
     public sealed class Task2ProbeCompProps : CompProperties
@@ -1529,6 +1533,62 @@ internal static class Task2ConsistencyAndReplayChecks
                 "MainTabWindow must be allowed once Mirror world is ready with an active Map");
             Check(!WindowLifecycleHub.ShouldBlockMirrorMainTabWhileWorldUnready(menuTab, true, true, false, false),
                 "MainTabWindow_Menu (Esc system menu) must remain accessible during Mirror loading");
+
+            // 7) Token-boundary field filter: protects gameplay fields containing short stems ("mat", "anim", "mote", "age", "tick", "draw")
+            Check(!SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("linkedAnimal") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("animalCount") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("materialCost") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("hematogenStored") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("damageTaken") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("curStageIndex") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("remoteTarget") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("ticketCount") &&
+                  !SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("withdrawnAmount"),
+                "Token-boundary matcher must never falsely exclude gameplay fields containing 'mat'/'anim'/'mote'/'age'/'tick'/'draw' substrings");
+            Check(SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("cachedMat") &&
+                  SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("animTimer") &&
+                  SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("attachedMote") &&
+                  SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("drawPos") &&
+                  SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("ticksLeft") &&
+                  SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("age") &&
+                  SectorIntegrityReconciler.HasExcludedVisualOrLocalUiToken("<MatSingle>k__BackingField"),
+                "Token-boundary matcher must exclude genuine render/animation/UI/tick tokens");
+
+            // 8) Forward cross-entity reference in a single TargetedRepairBatch (op[0] references op[1] spawned later in the same batch)
+            Current.Game = CreateSingleMapGame(hostMap);
+            var hRefSource = SpawnSyntheticBuilding(hostMap, _consoleDef!, 8301, new IntVec3(20, 0, 20), out var hRefComp);
+            var hRefTarget = SpawnSyntheticBuilding(hostMap, _consoleDef!, 8302, new IntVec3(22, 0, 20), out _);
+            hRefComp!.LinkedBeacon = hRefTarget;
+            bool okSrc = ThingScribeSerializer.TrySerializeThing(hRefSource, out string xmlRefSource);
+            bool okTgt = ThingScribeSerializer.TrySerializeThing(hRefTarget, out string xmlRefTarget);
+            Check(okSrc && okTgt, "Serialize forward-referenced repair pair");
+
+            Current.Game = CreateSingleMapGame(clientMap);
+            long forwardSeq = 20;
+            var forwardBatch = new TargetedRepairBatch(
+                910, 0, 616, 0, 25,
+                [
+                    new TargetedRepairOp(RepairOpKind.SpawnOrReplace, 8301, _consoleDef!.defName, 20, 20, 0, 25, xmlRefSource),
+                    new TargetedRepairOp(RepairOpKind.SpawnOrReplace, 8302, _consoleDef!.defName, 22, 20, 0, 25, xmlRefTarget)
+                ]);
+            bool forwardBatchOk = TargetedIntegrityRepairer.Shared.ApplyRepairBatchOnClient(
+                forwardBatch, 910, 0, ref forwardSeq);
+            var cSpawnedSource = EntityLookup.FindThingOnMap(clientMap, 8301) as ThingWithComps;
+            var cSpawnedTarget = EntityLookup.FindThingOnMap(clientMap, 8302);
+            Check(forwardBatchOk && forwardSeq == 25 &&
+                  cSpawnedTarget != null &&
+                  ReferenceEquals(cSpawnedSource?.GetComp<Task2ProbeBuildingComp>()?.LinkedBeacon, cSpawnedTarget),
+                $"Forward cross-entity reference within one repair batch must converge in 1 pass and advance stateSeq (ok={forwardBatchOk}, seq={forwardSeq})");
+
+            // 9) FeatureFaultRegistry structural key tolerates '|' in generated/obfuscated type or capability names
+            var pipeRegistry = new FeatureFaultRegistry();
+            var pipeKey = new FeatureFaultKey("sess|1", FeatureFaultRole.Client, "pkg|mod", "Ns.Type|Gen", "Cap|Draw", "OnGUI|Stage");
+            for (int p = 0; p < 3; p++)
+                pipeRegistry.ReportFailure(pipeKey, "PipeTest", 100 + p, FeatureFaultOperation.ReadOnlyOrLocal);
+            Check(pipeRegistry.Evaluate(pipeKey, 200, FeatureFaultOperation.ReadOnlyOrLocal, out _) == FeatureIsolationAction.Paused &&
+                  pipeRegistry.Snapshot("pkg|mod").Count == 1 &&
+                  pipeRegistry.Snapshot("pkg|mod")[0].Identity == pipeKey,
+                "FeatureFaultRegistry must isolate and snapshot keys containing '|' without delimiter exceptions");
         }
         finally
         {

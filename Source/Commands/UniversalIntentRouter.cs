@@ -100,20 +100,14 @@ public sealed class UniversalIntentRouter
         _clientSequence = 0;
     }
 
-    /// <summary>
-    /// Registers a host-side handler for a CustomModSync (40) channel (e.g., "vpe.psycast_tree").
-    /// </summary>
-    public void RegisterCustomModHostHandler(string channelId, Action<int, CustomModSyncPayload> handler)
+    internal void RegisterCustomModHostHandler(string channelId, Action<int, CustomModSyncPayload> handler)
     {
         if (string.IsNullOrWhiteSpace(channelId)) throw new ArgumentException("ChannelId required.", nameof(channelId));
         ArgumentNullException.ThrowIfNull(handler);
         _customHostHandlers[channelId] = handler;
     }
 
-    /// <summary>
-    /// Registers a mirror-client-side handler for a CustomModSync (40) channel broadcast from the host.
-    /// </summary>
-    public void RegisterCustomModClientHandler(string channelId, Action<CustomModSyncPayload> handler)
+    internal void RegisterCustomModClientHandler(string channelId, Action<CustomModSyncPayload> handler)
     {
         if (string.IsNullOrWhiteSpace(channelId)) throw new ArgumentException("ChannelId required.", nameof(channelId));
         ArgumentNullException.ThrowIfNull(handler);

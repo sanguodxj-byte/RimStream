@@ -34,6 +34,8 @@ public sealed partial class HostSyncPublisher
 	private readonly record struct PatientSample(int CarrierId, int Tick, int LastActiveTick, ulong Hash);
 
 	private readonly Dictionary<(long HostEpoch, int MapId, int PawnId), ulong> _lastColonistImmunitySig = new();
+	private readonly HashSet<int> _congestedPeersAcrossMapsScratch = new();
+	private int _lastFlushCongestedPeerCount;
 
 	private static readonly FieldInfo? PawnGuestNonExclusiveInteractionsField =
 		typeof(Pawn_GuestTracker).GetField("enabledNonExclusiveInteractions", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -55,6 +57,7 @@ public sealed partial class HostSyncPublisher
 
 	private void RemovePawnFromMissedPoses(int mapId, int pawnId)
 	{
+		_viewportScheduler.RemovePawn(mapId, pawnId);
 		if (_peerMissedPosePawns.Count == 0)
 		{
 			return;
@@ -128,6 +131,9 @@ public sealed partial class HostSyncPublisher
 			return;
 		}
 		PruneDisconnectedPeerMissedPoses(peers);
+		_congestedPeersAcrossMapsScratch.Clear();
+		long flushNowMs = Environment.TickCount64;
+		var flushPresences = CoopPresenceManager.Presences;
 		List<PawnPoseEntry> list = new List<PawnPoseEntry>(64);
 		foreach (Map item in maps)
 		{
@@ -167,27 +173,140 @@ public sealed partial class HostSyncPublisher
 			_congestedPosePeersScratch.Clear();
 			if (list.Count > 0)
 			{
-				byte[] array = SyncWireCodec.EncodePawnPoseBatch(new PawnPoseBatchMessage(epoch, item.uniqueID, hostTick, list));
-				bool flag = false;
-				for (int i = 0; i < peers.Count; i++)
-				{
-					int peerId = peers[i].PeerId;
-					if (RimCoopSession.TrySendToPeer(peerId, PacketType.PawnPoseBatch, array, dropIfFull: true))
+			long nowMs = flushNowMs;
+			_combatPawnIdsScratch.Clear();
+			for (int c = 0; c < allPawnsSpawned.Count; c++)
+			{
+			Pawn cp = allPawnsSpawned[c];
+			if (cp != null && cp.Spawned &&
+			(cp.InMentalState || cp.mindState?.anyCloseHostilesRecently == true || cp.stances?.curStance is Stance_Busy))
+			{
+			_combatPawnIdsScratch.Add(cp.thingIDNumber);
+			}
+			}
+
+			var presences = flushPresences;
+			byte[]? sharedFullArray = null;
+			bool flag = false;
+			for (int i = 0; i < peers.Count; i++)
+			{
+			int peerId = peers[i].PeerId;
+			PeerViewportSample? vpSample = null;
+			if (presences.TryGetValue(peerId, out var pres))
+			{
+			vpSample = new PeerViewportSample(
+			peerId,
+			pres.MapId,
+			pres.CameraX,
+			pres.CameraZ,
+			pres.SelectedThingId,
+			pres.LastSeenMs);
+			}
+
+			_viewportScheduler.FilterPosesForPeer(
+			peerId,
+			item.uniqueID,
+			list,
+			vpSample,
+			_combatPawnIdsScratch,
+			nowMs,
+			CurrentBudget.DistantPoseIntervalMs,
+			_peerPoseFilterScratch,
+			out _,
+			CoopPresenceManager.PresenceTtlMs);
+						_viewportScheduler.CollectDueDeferredPoses(
+			 peerId,
+			 item.uniqueID,
+			vpSample,
+			_combatPawnIdsScratch,
+			nowMs,
+			CurrentBudget.DistantPoseIntervalMs,
+			_peerPoseFilterScratch,
+			CoopPresenceManager.PresenceTtlMs);
+
+			if (_peerPoseFilterScratch.Count == 0)
+			{
+			continue;
+			}
+
+			byte[] payloadToSend;
+			if (_peerPoseFilterScratch.Count == list.Count)
+			{
+							payloadToSend = (sharedFullArray ??= SyncWireCodec.EncodePawnPoseBatch(new PawnPoseBatchMessage(epoch, item.uniqueID, hostTick, list)));
+			}
+			else
+			{
+			 payloadToSend = SyncWireCodec.EncodePawnPoseBatch(new PawnPoseBatchMessage(epoch, item.uniqueID, hostTick, _peerPoseFilterScratch));
+						}
+
+			if (RimCoopSession.TrySendToPeer(peerId, PacketType.PawnPoseBatch, payloadToSend, dropIfFull: true))
+			{
+			PoseSendSucceeded++;
+			 flag = true;
+			 _viewportScheduler.RecordCongestionState(peerId, isCongested: false);
+			 ClearMissedPosesForPeer(peerId, item.uniqueID, _peerPoseFilterScratch);
+			}
+			else
+						{
+			 PoseSendDropped++;
+			 _congestedPosePeersScratch.Add(peerId);
+			_congestedPeersAcrossMapsScratch.Add(peerId);
+			_viewportScheduler.RecordCongestionState(peerId, isCongested: true);
+			RecordMissedPosesForPeer(peerId, item.uniqueID, _peerPoseFilterScratch);
+			}
+			}
+			if (flag)
+			{
+			PosesBatchesSent++;
+			}
+			}
+			else
+			{
+			// Even when no pawn moved this tick, flush any deferred distant poses whose cadence elapsed.
+			for (int i = 0; i < peers.Count; i++)
+			{
+			int peerId = peers[i].PeerId;
+			PeerViewportSample? vpSample = null;
+			 if (flushPresences.TryGetValue(peerId, out var pres))
+			  {
+			   vpSample = new PeerViewportSample(
+			   peerId,
+			    pres.MapId,
+			    pres.CameraX,
+			    pres.CameraZ,
+			    pres.SelectedThingId,
+			   pres.LastSeenMs);
+			 }
+			 _peerPoseFilterScratch.Clear();
+			_viewportScheduler.CollectDueDeferredPoses(
+			  peerId,
+			   item.uniqueID,
+			   vpSample,
+			    null,
+			     flushNowMs,
+						CurrentBudget.DistantPoseIntervalMs,
+						_peerPoseFilterScratch,
+						CoopPresenceManager.PresenceTtlMs);
+					if (_peerPoseFilterScratch.Count == 0)
+					{
+						continue;
+					}
+					byte[] payloadToSend = SyncWireCodec.EncodePawnPoseBatch(new PawnPoseBatchMessage(epoch, item.uniqueID, hostTick, _peerPoseFilterScratch));
+					if (RimCoopSession.TrySendToPeer(peerId, PacketType.PawnPoseBatch, payloadToSend, dropIfFull: true))
 					{
 						PoseSendSucceeded++;
-						flag = true;
-						ClearMissedPosesForPeer(peerId, item.uniqueID, list);
+						PosesBatchesSent++;
+						_viewportScheduler.RecordCongestionState(peerId, isCongested: false);
+						ClearMissedPosesForPeer(peerId, item.uniqueID, _peerPoseFilterScratch);
 					}
 					else
 					{
 						PoseSendDropped++;
 						_congestedPosePeersScratch.Add(peerId);
-						RecordMissedPosesForPeer(peerId, item.uniqueID, list);
+						_congestedPeersAcrossMapsScratch.Add(peerId);
+						_viewportScheduler.RecordCongestionState(peerId, isCongested: true);
+						RecordMissedPosesForPeer(peerId, item.uniqueID, _peerPoseFilterScratch);
 					}
-				}
-				if (flag)
-				{
-					PosesBatchesSent++;
 				}
 			}
 			if (_peerMissedPosePawns.Count <= 0)
@@ -205,6 +324,7 @@ public sealed partial class HostSyncPublisher
 			}
 			FlushMissedPawnPosesForMap(peers, item.uniqueID, _spawnedPawnIdsScratch, epoch, hostTick);
 		}
+		_lastFlushCongestedPeerCount = _congestedPeersAcrossMapsScratch.Count;
 	}
 
 	internal static bool ShouldRefreshPawnMentalState(Dictionary<int, MentalStateDef?> lastStates, int pawnId, MentalStateDef? currentState)
@@ -224,14 +344,15 @@ public sealed partial class HostSyncPublisher
 
 	private void PruneDisconnectedPeerMissedPoses(IReadOnlyList<AuthenticatedPeer> peers)
 	{
-		if (_peerMissedPosePawns.Count == 0)
-		{
-			return;
-		}
 		_activePeerIdsScratch.Clear();
 		for (int i = 0; i < peers.Count; i++)
 		{
 			_activePeerIdsScratch.Add(peers[i].PeerId);
+		}
+		_viewportScheduler.PruneDisconnectedPeers(_activePeerIdsScratch);
+		if (_peerMissedPosePawns.Count == 0)
+		{
+			return;
 		}
 		_stalePeerIdsScratch.Clear();
 		foreach (int key in _peerMissedPosePawns.Keys)

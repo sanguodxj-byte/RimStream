@@ -1106,8 +1106,8 @@ RunTest("ArchU19_ColorRelayDesignator_ClassificationAndCapture", () =>
     Assert(!emittedOnThrow && !(bool)isInsideProp.GetValue(null)!, "Color relay depth must unwind cleanly on exception");
 
     // W3-A2: RegisterLocalOnlyFloatMenuPredicate + ShouldAllowLocalOnlyFloatMenu
-    var regFloatPred = patchesType.GetMethod("RegisterLocalOnlyFloatMenuPredicate", BindingFlags.Static | BindingFlags.Public)!;
-    var allowFloat = patchesType.GetMethod("ShouldAllowLocalOnlyFloatMenu", BindingFlags.Static | BindingFlags.Public)!;
+    var regFloatPred = patchesType.GetMethod("RegisterLocalOnlyFloatMenuPredicate", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!;
+    var allowFloat = patchesType.GetMethod("ShouldAllowLocalOnlyFloatMenu", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!;
     regFloatPred.Invoke(null, new object[] { (Func<FloatMenuOption, bool>)(opt => opt.Label == "__RimTalkMockLocal__") });
     var labelIntField = typeof(FloatMenuOption).GetField("labelInt", BindingFlags.Instance | BindingFlags.NonPublic)!;
     var localOpt = (FloatMenuOption)RuntimeHelpers.GetUninitializedObject(typeof(FloatMenuOption));

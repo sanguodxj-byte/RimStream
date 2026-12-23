@@ -765,7 +765,7 @@ internal static class MirrorReferenceChecks
         if (onRoyaltyHost == null)
             throw new Exception("ColonyStateSync.OnRoyaltyTitleChangedOnHost must exist");
         bool hasLifecycleCallbacks = typeof(UniversalActionRelay)
-            .GetMethods(BindingFlags.Static | BindingFlags.Public)
+            .GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
             .Any(m => m.Name == nameof(UniversalActionRelay.Register) &&
                       m.GetParameters().Any(p => p.Name == "afterHostExecute" && p.ParameterType == typeof(Action<object?, object?[]?>)) &&
                       m.GetParameters().Any(p => p.Name == "afterRemoteApply" && p.ParameterType == typeof(Action<object?, object?[]?>)));
@@ -5749,6 +5749,281 @@ internal static class MirrorReferenceChecks
         public int LinkCount;
         public TestBillLinkedWorldComponent131(RimWorld.Planet.World world) : base(world) { }
         public override void ExposeData() => Scribe_Values.Look(ref LinkCount, "linkCount", 0);
+    }
+
+    internal static void T6_01_SinglePassCrossRefSanitization()
+    {
+        var idsReadField = typeof(LoadIDsWantedBank).GetField("idsRead", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var idListsReadField = typeof(LoadIDsWantedBank).GetField("idListsRead", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var idRecordType = typeof(LoadIDsWantedBank).GetNestedType("IdRecord", BindingFlags.NonPublic)!;
+        var idListRecordType = typeof(LoadIDsWantedBank).GetNestedType("IdListRecord", BindingFlags.NonPublic)!;
+        var recTargetLoadIdField = idRecordType.GetField("targetLoadID", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        var recTargetTypeField = idRecordType.GetField("targetType", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        var listTargetLoadIdsField = idListRecordType.GetField("targetLoadIDs", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        var dirField = typeof(CrossRefHandler).GetField("loadedObjectDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var byLoadIdField = typeof(LoadedObjectDirectory).GetField("allObjectsByLoadID", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var directRelsField = typeof(Pawn_RelationsTracker).GetField("directRelations", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var prefixMethod = typeof(TolerantMirrorScribePatches).GetMethod("CrossRefHandler_ResolveAllCrossReferences_Prefix", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var finalizerMethod = typeof(TolerantMirrorScribePatches).GetMethod("CrossRefHandler_ResolveAllCrossReferences_Finalizer", BindingFlags.Static | BindingFlags.NonPublic)!;
+
+        object MakeIdRecord(string loadId, Type targetType)
+        {
+            object rec = Activator.CreateInstance(idRecordType)!;
+            recTargetLoadIdField.SetValue(rec, loadId);
+            recTargetTypeField.SetValue(rec, targetType);
+            return rec;
+        }
+
+        object MakeIdListRecord(List<string> loadIds)
+        {
+            object rec = Activator.CreateInstance(idListRecordType)!;
+            listTargetLoadIdsField.SetValue(rec, loadIds);
+            return rec;
+        }
+
+        string ReadId(System.Collections.IDictionary ids, object key) =>
+            (string)recTargetLoadIdField.GetValue(ids[key]!)!;
+
+        // --- Test 1: Same Scribe batch cleans only once (2x -> 1x visit count & allocation tracking) ---
+        ThingScribeSerializer.ResetCrossRefSanitizationDiagnostics();
+        ThingScribeSerializer.ClearCrossRefSanitizationStamp();
+        using (var scope = ThingScribeSerializer.BeginCrossRefBatchScope(ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental))
+        {
+            var crh = new CrossRefHandler();
+            var ids = (System.Collections.IDictionary)idsReadField.GetValue(crh.loadIDs)!;
+            var idLists = (System.Collections.IDictionary)idListsReadField.GetValue(crh.loadIDs)!;
+            var dir = (LoadedObjectDirectory)dirField.GetValue(crh)!;
+            var byLoadId = (Dictionary<string, ILoadReferenceable>)byLoadIdField.GetValue(dir)!;
+
+            var livePawn = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+            livePawn.thingIDNumber = 1001;
+            livePawn.def = new ThingDef { defName = "Human" };
+            byLoadId[livePawn.GetUniqueLoadID()] = livePawn;
+
+            var ownerObj = (TestBillLinkedWorldComponent131)RuntimeHelpers.GetUninitializedObject(typeof(TestBillLinkedWorldComponent131));
+            var kLive = ((IExposable)ownerObj, "liveRef");
+            var kDangling = ((IExposable)ownerObj, "danglingRef");
+            var kList = ((IExposable)ownerObj, "refList");
+            ids[kLive] = MakeIdRecord(livePawn.GetUniqueLoadID(), typeof(Pawn));
+            ids[kDangling] = MakeIdRecord("Thing_Human99999", typeof(Pawn));
+            idLists[kList] = MakeIdListRecord(new List<string> { livePawn.GetUniqueLoadID(), "Thing_Human88888", livePawn.GetUniqueLoadID() });
+
+            int firstCleaned = ThingScribeSerializer.SanitizeCrossRefsBatchBeforeFinalize(
+                crh,
+                includeMirrorPolicies: true,
+                mode: ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental);
+            var statsAfterFirst = ThingScribeSerializer.GetCrossRefSanitizationStats();
+
+            // Simulate ResolveAllCrossReferences prefix running in the same batch while tolerant mirror mode is active.
+            using var mirrorScope = TolerantMirrorScribePatches.EnterMirrorScribeScope();
+            prefixMethod.Invoke(null, [crh]);
+            int secondCleaned = ThingScribeSerializer.SanitizeCrossRefsBatchBeforeFinalize(
+                crh,
+                includeMirrorPolicies: true,
+                mode: ThingScribeSerializer.CrossRefBatchMode.StandaloneTolerant);
+            var statsAfterSecond = ThingScribeSerializer.GetCrossRefSanitizationStats();
+
+            if (firstCleaned != 2 || secondCleaned != 0)
+                throw new Exception($"T6-01 single-pass cleaned count mismatch: first={firstCleaned}, second={secondCleaned}");
+            if (statsAfterFirst.PassCount != 1 || statsAfterSecond.PassCount != 1)
+                throw new Exception($"T6-01 expected exactly 1 pass, got {statsAfterFirst.PassCount} -> {statsAfterSecond.PassCount}");
+            if (statsAfterSecond.SingleRefVisitCount != 2 || statsAfterSecond.ListRefVisitCount != 1 || statsAfterSecond.ListItemVisitCount != 3)
+                throw new Exception($"T6-01 expected 1x visits (single=2, list=1, items=3), got single={statsAfterSecond.SingleRefVisitCount}, list={statsAfterSecond.ListRefVisitCount}, items={statsAfterSecond.ListItemVisitCount}");
+            if (statsAfterSecond.SkippedDuplicatePassCount < 2)
+                throw new Exception($"T6-01 expected duplicate prefix/second call to be skipped, skipped={statsAfterSecond.SkippedDuplicatePassCount}");
+            if (statsAfterFirst.LastMode != ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental || statsAfterFirst.LastAllocationDeltaBytes < 0)
+                throw new Exception($"T6-01 unexpected stats mode={statsAfterFirst.LastMode}, alloc={statsAfterFirst.LastAllocationDeltaBytes}");
+
+            scope.MarkSucceeded();
+        }
+
+        // --- Test 2: Same-batch forward references are NOT wrongly removed ---
+        ThingScribeSerializer.ResetCrossRefSanitizationDiagnostics();
+        ThingScribeSerializer.ClearCrossRefSanitizationStamp();
+        using (var scope = ThingScribeSerializer.BeginCrossRefBatchScope(ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental))
+        {
+            var crh = new CrossRefHandler();
+            var ids = (System.Collections.IDictionary)idsReadField.GetValue(crh.loadIDs)!;
+            var idLists = (System.Collections.IDictionary)idListsReadField.GetValue(crh.loadIDs)!;
+
+            var forwardPawn = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+            forwardPawn.thingIDNumber = 2002;
+            forwardPawn.def = new ThingDef { defName = "Human" };
+
+            var forwardFac = (Faction)RuntimeHelpers.GetUninitializedObject(typeof(Faction));
+            forwardFac.loadID = 202;
+
+            var forwardRel = new DirectPawnRelation { otherPawn = null };
+            var relTracker = (Pawn_RelationsTracker)RuntimeHelpers.GetUninitializedObject(typeof(Pawn_RelationsTracker));
+            directRelsField.SetValue(relTracker, new List<DirectPawnRelation> { forwardRel });
+
+            var forwardSocial = (Thought_MemorySocial)RuntimeHelpers.GetUninitializedObject(typeof(Thought_MemorySocial));
+            var memHandler = (MemoryThoughtHandler)RuntimeHelpers.GetUninitializedObject(typeof(MemoryThoughtHandler));
+            typeof(MemoryThoughtHandler).GetField("memories", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(memHandler, new List<Thought_Memory> { forwardSocial });
+
+            var owner = (TestBillLinkedWorldComponent131)RuntimeHelpers.GetUninitializedObject(typeof(TestBillLinkedWorldComponent131));
+            var kRel = ((IExposable)forwardRel, "otherPawn");
+            var kSocial = ((IExposable)forwardSocial, "otherPawn");
+            var kFac = ((IExposable)owner, "faction");
+            var kList = ((IExposable)owner, "refs");
+
+            ids[kRel] = MakeIdRecord(forwardPawn.GetUniqueLoadID(), typeof(Pawn));
+            ids[kSocial] = MakeIdRecord(forwardPawn.GetUniqueLoadID(), typeof(Pawn));
+            ids[kFac] = MakeIdRecord(forwardFac.GetUniqueLoadID(), typeof(Faction));
+            var listIds = new List<string> { forwardPawn.GetUniqueLoadID(), forwardFac.GetUniqueLoadID() };
+            idLists[kList] = MakeIdListRecord(listIds);
+
+            // Targets appear later in crossReferencingExposables (NOT in loadedObjectDirectory yet).
+            crh.crossReferencingExposables.Add(relTracker);
+            crh.crossReferencingExposables.Add(forwardRel);
+            crh.crossReferencingExposables.Add(memHandler);
+            crh.crossReferencingExposables.Add(forwardSocial);
+            crh.crossReferencingExposables.Add(forwardPawn);
+            crh.crossReferencingExposables.Add(forwardFac);
+
+            int cleaned = ThingScribeSerializer.SanitizeCrossRefsBatchBeforeFinalize(
+                crh,
+                includeMirrorPolicies: true,
+                mode: ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental);
+
+            if (cleaned != 0)
+                throw new Exception($"T6-01 forward refs must not be removed/nulled, cleaned={cleaned}");
+            if (((List<DirectPawnRelation>)directRelsField.GetValue(relTracker)!).Count != 1)
+                throw new Exception("T6-01 forward DirectPawnRelation was wrongly pruned");
+            if (memHandler.Memories.Count != 1)
+                throw new Exception("T6-01 forward Thought_MemorySocial was wrongly pruned");
+            if (ReadId(ids, kFac) != forwardFac.GetUniqueLoadID() || listIds[0] != forwardPawn.GetUniqueLoadID() || listIds[1] != forwardFac.GetUniqueLoadID())
+                throw new Exception("T6-01 forward ordinary/list refs were wrongly altered");
+
+            scope.MarkSucceeded();
+        }
+
+        // --- Test 3: Dangling kin/social memories removed; ordinary dangling refs nulled; list order stable; no re-inserted LogEntry key for pruned parent ---
+        ThingScribeSerializer.ResetCrossRefSanitizationDiagnostics();
+        ThingScribeSerializer.ClearCrossRefSanitizationStamp();
+        using (var scope = ThingScribeSerializer.BeginCrossRefBatchScope(ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental))
+        {
+            var crh = new CrossRefHandler();
+            var ids = (System.Collections.IDictionary)idsReadField.GetValue(crh.loadIDs)!;
+            var idLists = (System.Collections.IDictionary)idListsReadField.GetValue(crh.loadIDs)!;
+            var dir = (LoadedObjectDirectory)dirField.GetValue(crh)!;
+            var byLoadId = (Dictionary<string, ILoadReferenceable>)byLoadIdField.GetValue(dir)!;
+
+            var alivePawn = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
+            alivePawn.thingIDNumber = 3001;
+            alivePawn.def = new ThingDef { defName = "Human" };
+            byLoadId[alivePawn.GetUniqueLoadID()] = alivePawn;
+
+            var badRel = new DirectPawnRelation();
+            var goodRel = new DirectPawnRelation();
+            var relTracker = (Pawn_RelationsTracker)RuntimeHelpers.GetUninitializedObject(typeof(Pawn_RelationsTracker));
+            directRelsField.SetValue(relTracker, new List<DirectPawnRelation> { badRel, goodRel });
+
+            var badSocial = (Thought_MemorySocial)RuntimeHelpers.GetUninitializedObject(typeof(Thought_MemorySocial));
+            var goodSocial = (Thought_MemorySocial)RuntimeHelpers.GetUninitializedObject(typeof(Thought_MemorySocial));
+            var memHandler = (MemoryThoughtHandler)RuntimeHelpers.GetUninitializedObject(typeof(MemoryThoughtHandler));
+            typeof(MemoryThoughtHandler).GetField("memories", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(memHandler, new List<Thought_Memory> { badSocial, goodSocial });
+
+            var owner = (TestBillLinkedWorldComponent131)RuntimeHelpers.GetUninitializedObject(typeof(TestBillLinkedWorldComponent131));
+            var kBadRel = ((IExposable)badRel, "otherPawn");
+            var kGoodRel = ((IExposable)goodRel, "otherPawn");
+            var kBadSocial = ((IExposable)badSocial, "otherPawn");
+            var kBadSocialLog = ((IExposable)badSocial, "combatLogEntry");
+            var kGoodSocial = ((IExposable)goodSocial, "otherPawn");
+            var kOrdDangling = ((IExposable)owner, "ordinaryDangling");
+            var kOrdList = ((IExposable)owner, "orderedList");
+
+            ids[kBadRel] = MakeIdRecord("Thing_Human90001", typeof(Pawn));
+            ids[kGoodRel] = MakeIdRecord(alivePawn.GetUniqueLoadID(), typeof(Pawn));
+            ids[kBadSocial] = MakeIdRecord("Thing_Human90002", typeof(Pawn));
+            ids[kBadSocialLog] = MakeIdRecord("LogEntry_90003", typeof(LogEntry));
+            ids[kGoodSocial] = MakeIdRecord(alivePawn.GetUniqueLoadID(), typeof(Pawn));
+            ids[kOrdDangling] = MakeIdRecord("Thing_Human90004", typeof(Pawn));
+
+            var orderedList = new List<string> { "Thing_Human90010", alivePawn.GetUniqueLoadID(), "Thing_Human90011", alivePawn.GetUniqueLoadID() };
+            idLists[kOrdList] = MakeIdListRecord(orderedList);
+
+            crh.crossReferencingExposables.Add(relTracker);
+            crh.crossReferencingExposables.Add(badRel);
+            crh.crossReferencingExposables.Add(goodRel);
+            crh.crossReferencingExposables.Add(memHandler);
+            crh.crossReferencingExposables.Add(badSocial);
+            crh.crossReferencingExposables.Add(goodSocial);
+
+            ThingScribeSerializer.SanitizeCrossRefsBatchBeforeFinalize(
+                crh,
+                includeMirrorPolicies: true,
+                mode: ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental);
+
+            var relsAfter = (List<DirectPawnRelation>)directRelsField.GetValue(relTracker)!;
+            if (relsAfter.Count != 1 || !ReferenceEquals(relsAfter[0], goodRel))
+                throw new Exception("T6-01 dangling DirectPawnRelation must be removed while keeping valid relation");
+            if (memHandler.Memories.Count != 1 || !ReferenceEquals(memHandler.Memories[0], goodSocial))
+                throw new Exception("T6-01 dangling Thought_MemorySocial must be removed while keeping valid social memory");
+            if (ids.Contains(kBadRel) || ids.Contains(kBadSocial) || ids.Contains(kBadSocialLog))
+                throw new Exception("T6-01 pruned parent keys (including LogEntry ref on pruned social memory) must not remain or be re-inserted in idsRead");
+            if (ReadId(ids, kOrdDangling) != "null")
+                throw new Exception($"T6-01 ordinary dangling ref must be nulled, got {ReadId(ids, kOrdDangling)}");
+            if (orderedList.Count != 4 || orderedList[0] != "null" || orderedList[1] != alivePawn.GetUniqueLoadID() || orderedList[2] != "null" || orderedList[3] != alivePawn.GetUniqueLoadID())
+                throw new Exception("T6-01 list order must stay stable with dangling entries replaced by 'null' in place");
+
+            scope.MarkSucceeded();
+        }
+
+        // --- Test 4: Exception exit & reused CrossRefHandler finalizer do NOT leave stale flags for next batch ---
+        ThingScribeSerializer.ResetCrossRefSanitizationDiagnostics();
+        ThingScribeSerializer.ClearCrossRefSanitizationStamp();
+        var reusedCrh = new CrossRefHandler();
+        var reusedIds = (System.Collections.IDictionary)idsReadField.GetValue(reusedCrh.loadIDs)!;
+        var reusedOwner = (TestBillLinkedWorldComponent131)RuntimeHelpers.GetUninitializedObject(typeof(TestBillLinkedWorldComponent131));
+        var kReuse = ((IExposable)reusedOwner, "ref");
+        reusedIds[kReuse] = MakeIdRecord("Thing_Human77777", typeof(Pawn));
+
+        // 4a. Nested scope aborts without MarkSucceeded() -> stamp cleared, aborted count incremented
+        using (var outer = ThingScribeSerializer.BeginCrossRefBatchScope(ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental))
+        {
+            using (var inner = ThingScribeSerializer.BeginCrossRefBatchScope(ThingScribeSerializer.CrossRefBatchMode.NormalLoad))
+            {
+                ThingScribeSerializer.SanitizeCrossRefsBatchBeforeFinalize(
+                    reusedCrh,
+                    includeMirrorPolicies: true,
+                    mode: ThingScribeSerializer.CrossRefBatchMode.MirrorIncremental);
+                if (!ThingScribeSerializer.IsCrossRefStampedFor(reusedCrh))
+                    throw new Exception("T6-01 expected stamp to be active inside inner scope");
+                // Deliberately do NOT call inner.MarkSucceeded()
+            }
+            if (ThingScribeSerializer.IsCrossRefStampedFor(reusedCrh))
+                throw new Exception("T6-01 aborted inner scope must clear stamp");
+            outer.MarkSucceeded();
+        }
+        if (ThingScribeSerializer.GetCrossRefSanitizationStats().AbortedBatchCount != 1)
+            throw new Exception("T6-01 aborted inner scope must increment AbortedBatchCount");
+
+        // 4b. Standalone tolerant load on reused CrossRefHandler with identical counts: finalizer clears stamp & preserves exception
+        reusedIds.Clear();
+        reusedIds[kReuse] = MakeIdRecord("Thing_Human77778", typeof(Pawn));
+        using (TolerantMirrorScribePatches.EnterMirrorScribeScope())
+        {
+            prefixMethod.Invoke(null, [reusedCrh]);
+            if (ReadId(reusedIds, kReuse) != "null")
+                throw new Exception("T6-01 first standalone batch must sanitize dangling ref");
+            var simEx = new InvalidOperationException("simulated resolve failure");
+            var retEx = (Exception?)finalizerMethod.Invoke(null, [reusedCrh, simEx]);
+            if (!ReferenceEquals(retEx, simEx))
+                throw new Exception("T6-01 finalizer must never swallow exceptions");
+            if (ThingScribeSerializer.IsCrossRefStampedFor(reusedCrh))
+                throw new Exception("T6-01 finalizer must clear stamp on exit/exception");
+
+            // Next batch reuses exact same CrossRefHandler instance with identical counts (0 pending, 1 single ref, 0 lists)
+            reusedIds.Clear();
+            reusedIds[kReuse] = MakeIdRecord("Thing_Human77779", typeof(Pawn));
+            prefixMethod.Invoke(null, [reusedCrh]);
+            if (ReadId(reusedIds, kReuse) != "null")
+                throw new Exception("T6-01 next batch reusing CrossRefHandler with identical counts must NOT reuse stale stamp");
+            finalizerMethod.Invoke(null, [reusedCrh, null]);
+        }
     }
 
     private sealed class TestDynamicTradeWindow129 : Window

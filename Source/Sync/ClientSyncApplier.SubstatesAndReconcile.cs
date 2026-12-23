@@ -1,2574 +1,3366 @@
+// Functional reconstruction from the verified RimCoop assembly; no claim of source-text or nullable-flow recovery.
+// Only this partial is reconstructed. Existing sibling parts remain owned by their original paths.
+// Retain reconstructed annotations; nullable flow requires explicit review and regression evidence.
+#nullable disable warnings
+#nullable restore annotations
+using System;
+using System.Collections;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Xml;
 using HarmonyLib;
+using RimCoop.Commands;
 using RimCoop.Core;
 using RimCoop.Mirror;
 using RimCoop.Net;
+using RimCoop.UI;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 using Verse.AI;
+using Verse.AI.Group;
 using Verse.Sound;
-
 namespace RimCoop.Sync;
 
-/// <summary>
-/// ClientSyncApplier map/world substates, Research/WorldObject movement deltas, ModComponent & passive HUD application, and open-dialog/reference reconciliation.
-/// </summary>
+
 public sealed partial class ClientSyncApplier
 {
-
-    private void ApplyWorkReservations(Map map, string payload, int attempts)
-    {
-        // A job target can arrive in a later spawn batch. Only retry the latest snapshot.
-        _pendingWork.Remove(map.uniqueID);
-        if (WorkReservationSync.TryApply(map, payload, out bool unresolved) && unresolved && attempts > 0)
-            _pendingWork[map.uniqueID] = (payload, Environment.TickCount64 + 350, attempts - 1);
-    }
-
-    private const double SlowSubstateThresholdMs = 4.0;
-    private const long SlowSubstateLogThrottleMs = 5000;
-    private static readonly Dictionary<MapSubstateKind, long> LastSlowSubstateLogTicks = new();
-    private static readonly Dictionary<(int MapId, MapSubstateKind Kind), (int Length, ulong Hash, System.WeakReference<Game> GameRef)> LastAppliedHeavySubstateHashes = new();
-
-    private static ulong ComputeSubstatePayloadHash(string payload)
-    {
-        const ulong offset = 14695981039346656037UL;
-        const ulong prime = 1099511628211UL;
-        ulong hash = offset;
-        for (int i = 0; i < payload.Length; i++)
-        {
-            hash ^= payload[i];
-            hash *= prime;
-        }
-        return hash;
-    }
-
-    private static bool ShouldSkipDuplicateHeavySubstate(MapSubstateKind kind, int mapId, string? payload, out ulong hash)
-    {
-        hash = 0;
-        if (payload == null || Current.Game is not { } currentGame)
-            return false;
-
-        hash = ComputeSubstatePayloadHash(payload);
-        if (LastAppliedHeavySubstateHashes.TryGetValue((mapId, kind), out var prev) &&
-            prev.Length == payload.Length &&
-            prev.Hash == hash &&
-            prev.GameRef.TryGetTarget(out var prevGame) &&
-            ReferenceEquals(prevGame, currentGame))
-        {
-            return true;
-        }
-        return false;
-    }
-
-    private static void RecordAppliedHeavySubstate(MapSubstateKind kind, int mapId, string payload, ulong hash)
-    {
-        if (Current.Game is { } currentGame)
-            LastAppliedHeavySubstateHashes[(mapId, kind)] = (payload.Length, hash, new System.WeakReference<Game>(currentGame));
-    }
-
-    private void ApplyMapSubstateScribe(MapSubstateScribeMessage msg)
-    {
-        long startTs = Stopwatch.GetTimestamp();
-        try
-        {
-            Map? map = FindMapById(msg.MapId);
-            MirrorSyncRuntime.RunAsRemoteApply(() =>
-        {
-            switch (msg.Kind)
-            {
-                case MapSubstateKind.WorldReferences:
-                    if (ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out ulong worldRefHash))
-                        break;
-                    if (new WorldReferenceBatch().Apply(msg.XmlPayload, _stagedArrivals))
-                    {
-                        if (msg.XmlPayload != null)
-                            RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, worldRefHash);
-                        ReferenceBatchesApplied++;
-                        var liveMaps = Current.Game?.Maps;
-                        if (liveMaps != null)
-                        {
-                            for (int m = 0; m < liveMaps.Count; m++)
-                                ReconcileMapTooltipGiverList(liveMaps[m]);
-                        }
-                    }
-                    else
-                        RimCoopSession.ClientConnection?.Reconnect();
-                    break;
-                case MapSubstateKind.WorkReservations:
-                    if (map != null) ApplyWorkReservations(map, msg.XmlPayload, 3);
-                    break;
-
-                case MapSubstateKind.Zones:
-                    if (map?.zoneManager != null &&
-                        ThingScribeSerializer.TryRefreshZoneManagerInPlace(map.zoneManager, msg.XmlPayload, map))
-                    {
-                        ReconcileOpenRenameZoneDialogs(map.zoneManager);
-                        _dirtyResourceMapIds.Add(map.uniqueID);
-                    }
-                    break;
-
-                case MapSubstateKind.Areas:
-                    if (map?.areaManager != null &&
-                        ThingScribeSerializer.TryRefreshExposableInPlace(map.areaManager, msg.XmlPayload, map))
-                    {
-                        var areas = map.areaManager.AllAreas;
-                        for (int i = 0; i < areas.Count; i++)
-                        {
-                            (AreaDrawerField?.GetValue(areas[i]) as CellBoolDrawer)?.SetDirty();
-                        }
-                        ReconcilePawnAreaReferences(map);
-                    }
-                    break;
-
-                case MapSubstateKind.StorageGroups:
-                    if (map?.storageGroups != null &&
-                        ThingScribeSerializer.TryRefreshExposableInPlace(map.storageGroups, msg.XmlPayload, map))
-                    {
-                        ReconcileStorageGroupMembers(map);
-                        ReconcileOpenRenameStorageGroupDialogs(map);
-                    }
-                    break;
-
-                case MapSubstateKind.Plans:
-                    if (map?.planManager != null)
-                    {
-                        var dirtyPlanCells = new HashSet<IntVec3>();
-                        var oldPlans = map.planManager.AllPlans;
-                        if (oldPlans != null)
-                        {
-                            for (int i = 0; i < oldPlans.Count; i++)
-                            {
-                                var op = oldPlans[i];
-                                if (op == null) continue;
-                                foreach (var cell in op)
-                                    dirtyPlanCells.Add(cell);
-                            }
-                        }
-                        var selPlan = Find.Selector?.SelectedPlan;
-                        string? prevSelectedPlanId = selPlan != null && selPlan.planManager == map.planManager
-                            ? selPlan.GetUniqueLoadID()
-                            : null;
-                        if (ThingScribeSerializer.TryRefreshExposableInPlace(map.planManager, msg.XmlPayload, map))
-                        {
-                            ReconcileOpenRenamePlanDialogs(map.planManager);
-                            var newPlans = map.planManager.AllPlans;
-                            Plan? reselect = null;
-                            if (newPlans != null)
-                            {
-                                for (int i = 0; i < newPlans.Count; i++)
-                                {
-                                    var np = newPlans[i];
-                                    if (np == null) continue;
-                                    if (prevSelectedPlanId != null && np.GetUniqueLoadID() == prevSelectedPlanId)
-                                        reselect = np;
-                                    foreach (var cell in np)
-                                        dirtyPlanCells.Add(cell);
-                                }
-                            }
-                            if (map.mapDrawer != null)
-                            {
-                                foreach (var cell in dirtyPlanCells)
-                                {
-                                    if (cell.InBounds(map))
-                                        map.mapDrawer.MapMeshDirty(cell, MapMeshFlagDefOf.Plan);
-                                }
-                            }
-                            if (prevSelectedPlanId != null && Find.Selector != null)
-                            {
-                                Find.Selector.ClearSelection();
-                                if (reselect != null)
-                                    Find.Selector.Select(reselect, playSound: false, forceDesignatorDeselect: false);
-                            }
-                        }
-                    }
-                    break;
-
-                case MapSubstateKind.Research:
-                    if (Find.ResearchManager != null)
-                    {
-                        if (msg.XmlPayload.StartsWith(HostSyncPublisher.ResearchDeltaPrefix, StringComparison.Ordinal))
-                        {
-                            if (TryApplyResearchDeltaPayload(Find.ResearchManager, msg.XmlPayload))
-                                ResearchDeltasApplied++;
-                        }
-                        else
-                        {
-                            if (ThingScribeSerializer.TryRefreshExposableInPlace(Find.ResearchManager, msg.XmlPayload, map))
-                            {
-                                try { Find.ResearchManager.ReapplyAllMods(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch1", ex); }
-                            }
-                        }
-                    }
-                    break;
-
-                case MapSubstateKind.Weather:
-                    if (map?.weatherManager != null)
-                    {
-                        try { map.weatherManager.EndAllSustainers(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch2", ex); }
-                        ThingScribeSerializer.TryRefreshExposableInPlace(map.weatherManager, msg.XmlPayload, map);
-                    }
-                    break;
-
-                case MapSubstateKind.GameConditions:
-                    if (map?.gameConditionManager != null)
-                    {
-                        float prevBrightness = map.gameConditionManager.MapBrightness;
-                        ThingScribeSerializer.TryRefreshExposableInPlace(map.gameConditionManager, msg.XmlPayload, map);
-                        if (Math.Abs(map.gameConditionManager.MapBrightness - prevBrightness) > 0.001f)
-                            map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.GroundGlow);
-                        int curTick = Current.Game?.tickManager?.TicksGame ?? 0;
-                        RefreshMirrorTileTemperatures(curTick, curTick, forceClear: true);
-                    }
-                    break;
-
-                case MapSubstateKind.WorldConditions:
-                    if (Find.World?.gameConditionManager != null)
-                    {
-                        ThingScribeSerializer.TryRefreshExposableInPlace(Find.World.gameConditionManager, msg.XmlPayload, map);
-                        int curTick = Current.Game?.tickManager?.TicksGame ?? 0;
-                        RefreshMirrorTileTemperatures(curTick, curTick, forceClear: true);
-                        RecalculateGoodwillSituationsSafe();
-                    }
-                    break;
-
-                case MapSubstateKind.Quests:
-                    WorldEventSync.ApplyQuestManagerOnClient(msg.XmlPayload, bundled: true);
-                    break;
-
-                case MapSubstateKind.WorldPawns:
-                    if (Find.WorldPawns != null)
-                    {
-                        ThingScribeSerializer.TryRefreshExposableInPlace(Find.WorldPawns, msg.XmlPayload, map);
-                    }
-                    break;
-
-                case MapSubstateKind.WorldObjects:
-                    if (Find.WorldObjects != null)
-                    {
-                        if (msg.XmlPayload.StartsWith(HostSyncPublisher.WorldObjectMovePrefix, StringComparison.Ordinal))
-                        {
-                            if (TryApplyWorldObjectMovePayload(Find.WorldObjects, msg.XmlPayload))
-                                WorldObjectMoveDeltasApplied++;
-                        }
-                        else
-                        {
-                            if (Commands.UniversalConfigDialogRelay.HasActiveWindowSnapshots)
-                                Commands.UniversalConfigDialogRelay.RefreshRemoteWorldObjectsWithWindowRebase(Find.WorldObjects, msg.XmlPayload, map);
-                            else
-                                ThingScribeSerializer.TryRefreshWorldObjectsInPlace(Find.WorldObjects, msg.XmlPayload, map);
-                            RecalculateGoodwillSituationsSafe();
-                        }
-                    }
-                    break;
-
-                case MapSubstateKind.ModComponents:
-                    ApplyModComponentsBundle(msg.XmlPayload, map);
-                    break;
-
-                case MapSubstateKind.Lords:
-                    if (map?.lordManager != null)
-                    {
-                        if (ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out ulong lordsHash))
-                            break;
-                        if (!ThingScribeSerializer.TryRefreshLordManagerInPlace(map.lordManager, msg.XmlPayload, map))
-                            RimCoopSession.ClientConnection?.Reconnect();
-                        else
-                        {
-                            if (msg.XmlPayload != null)
-                                RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, lordsHash);
-                            LordRefreshesApplied++;
-                        }
-                    }
-                    break;
-
-                case MapSubstateKind.PassingShips:
-                    if (map?.passingShipManager != null)
-                    {
-                        ThingScribeSerializer.TryRefreshExposableInPlace(map.passingShipManager, msg.XmlPayload, map);
-                    }
-                    break;
-
-                case MapSubstateKind.Ideos:
-                    if (ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out ulong ideosHash))
-                        break;
-                    if (TryRefreshIdeoManagerInPlace(msg.XmlPayload, map, isHost: false))
-                    {
-                        if (msg.XmlPayload != null)
-                        {
-                            RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, ideosHash);
-                            Commands.UniversalConfigDialogRelay.RecordAppliedConfigHash(
-                                Commands.ColonyStateActionKind.IdeoManagerScribe, -1, string.Empty, msg.XmlPayload);
-                        }
-                    }
-                    RecalculateGoodwillSituationsSafe();
-                    break;
-
-                case MapSubstateKind.EntityCodex:
-                    if (Find.EntityCodex != null)
-                        ThingScribeSerializer.TryRefreshExposableInPlace(Find.EntityCodex, msg.XmlPayload, map);
-                    break;
-
-                case MapSubstateKind.Analysis:
-                    if (Find.AnalysisManager != null)
-                        ThingScribeSerializer.TryRefreshExposableInPlace(Find.AnalysisManager, msg.XmlPayload, map);
-                    break;
-
-                case MapSubstateKind.HiddenItems:
-                    if (Find.HiddenItemsManager != null)
-                        ThingScribeSerializer.TryRefreshExposableInPlace(Find.HiddenItemsManager, msg.XmlPayload, map);
-                    break;
-
-                case MapSubstateKind.HistoryStats:
-                    if (Find.History != null || Find.StoryWatcher != null)
-                    {
-                        var proxy = new ThingScribeSerializer.HistoryStatsSyncProxy(Find.History, Find.StoryWatcher);
-                        ThingScribeSerializer.TryRefreshExposableInPlace(proxy, msg.XmlPayload, map);
-                    }
-                    break;
-
-                case MapSubstateKind.GasGrid:
-                    if (map?.gasGrid != null &&
-                        ThingScribeSerializer.TryRefreshExposableInPlace(map.gasGrid, msg.XmlPayload, map))
-                    {
-                        map.gasGrid.RecalculateEverHadGas();
-                        map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.Gas);
-                    }
-                    break;
-
-                case MapSubstateKind.RoomTemperatures:
-                    if (map != null)
-                        ApplyRoomTemperaturesPayload(map, msg.XmlPayload);
-                    break;
-
-                case MapSubstateKind.WaterBodies:
-                    if (map != null && ModsConfig.OdysseyActive)
-                        ApplyWaterBodiesPayload(map, msg.XmlPayload);
-                    break;
-            }
-        });
-        }
-        finally
-        {
-            double elapsedMs = (Stopwatch.GetTimestamp() - startTs) * 1000.0 / Stopwatch.Frequency;
-            if (elapsedMs > SlowSubstateThresholdMs)
-            {
-                long nowMs = Environment.TickCount64;
-                if (!LastSlowSubstateLogTicks.TryGetValue(msg.Kind, out long lastMs) || nowMs - lastMs >= SlowSubstateLogThrottleMs)
-                {
-                    LastSlowSubstateLogTicks[msg.Kind] = nowMs;
-                    Log.Message($"[RimCoop.Perf] Slow ApplyMapSubstateScribe kind={msg.Kind} map={msg.MapId} elapsed={elapsedMs:F2}ms payloadLen={msg.XmlPayload?.Length ?? 0}");
-                }
-            }
-        }
-    }
-
-    internal static void RecalculateGoodwillSituationsSafe()
-    {
-        if (Current.Game?.World?.factionManager == null) return;
-        try
-        {
-            Find.GoodwillSituationManager?.RecalculateAll(canSendHostilityChangedLetter: false);
-        }
-        catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch3", ex); }
-    }
-
-    internal static void ApplyRoomTemperaturesPayload(Map map, string payload)
-    {
-        if (map == null || string.IsNullOrEmpty(payload)) return;
-        bool changed = false;
-        string[] entries = payload.Split(';', StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < entries.Length; i++)
-        {
-            string[] parts = entries[i].Split(',');
-            if (parts.Length < 4) continue;
-            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int x) ||
-                !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int z) ||
-                !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float tempC) ||
-                !float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out float vac) ||
-                !float.IsFinite(tempC) || !float.IsFinite(vac))
-                continue;
-            var cell = new IntVec3(x, 0, z);
-            if (!cell.InBounds(map)) continue;
-            var room = cell.GetRoom(map);
-            if (room == null || room.UsesOutdoorTemperature) continue;
-            room.Temperature = tempC;
-            HostSyncPublisher.RoomVacuumField?.SetValue(room, Mathf.Clamp(vac, -0.1f, 1f));
-            changed = true;
-        }
-        if (changed)
-        {
-            if (Find.PlaySettings?.showTemperatureOverlay == true)
-                map.mapTemperature?.Drawer?.SetDirty();
-            if (map.Biome?.inVacuum == true && map.GetComponent<VacuumComponent>() is { } vacComp)
-            {
-                try
-                {
-                    vacComp.RebuildData();
-                    vacComp.SetDrawerDirty();
-                }
-                catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch4", ex); }
-            }
-            var humanlikes = map.mapPawns?.AllHumanlikeSpawned;
-            if (humanlikes != null)
-            {
-                for (int i = 0; i < humanlikes.Count; i++)
-                    ThingScribeSerializer.RefreshSituationalThoughts(humanlikes[i]);
-            }
-        }
-    }
-
-    internal static void ApplyWaterBodiesPayload(Map map, string payload)
-    {
-        var tracker = map?.waterBodyTracker;
-        if (tracker == null || string.IsNullOrEmpty(payload)) return;
-        string[] entries = payload.Split(';', StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < entries.Length; i++)
-        {
-            string[] parts = entries[i].Split(',');
-            if (parts.Length < 3) continue;
-            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int x) ||
-                !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int z) ||
-                !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float pop))
-                continue;
-            var cell = new IntVec3(x, 0, z);
-            if (!cell.InBounds(map!)) continue;
-            if (tracker.TryGetWaterBodyAt(cell, out var body) && body != null)
-                body.Population = pop;
-        }
-    }
-
-    /// <summary>
-    /// PERF-05: Applies an incremental RESDELTA payload directly to ResearchManager without full Scribe.
-    /// </summary>
-    internal static bool TryApplyResearchDeltaPayload(ResearchManager? rm, string payload)
-    {
-        if (rm == null || string.IsNullOrEmpty(payload) ||
-            !payload.StartsWith(HostSyncPublisher.ResearchDeltaPrefix, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        string body = payload.Substring(HostSyncPublisher.ResearchDeltaPrefix.Length);
-        string[] lines = body.Split('\n');
-        string curDefName = lines.Length > 0 ? lines[0].Trim() : string.Empty;
-
-        if (ResearchCurrentProjField != null)
-        {
-            ResearchProjectDef? curProj = string.IsNullOrEmpty(curDefName)
-                ? null
-                : DefDatabase<ResearchProjectDef>.GetNamedSilentFail(curDefName);
-            ResearchCurrentProjField.SetValue(rm, curProj);
-        }
-
-        if (lines.Length > 1 && ResearchProgressField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> prog)
-        {
-            for (int i = 1; i < lines.Length; i++)
-            {
-                string line = lines[i];
-                if (string.IsNullOrEmpty(line)) continue;
-                int eq = line.IndexOf('=');
-                if (eq <= 0 || eq >= line.Length - 1) continue;
-                string defName = line.Substring(0, eq);
-                if (!int.TryParse(line.Substring(eq + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int bits))
-                    continue;
-                var proj = DefDatabase<ResearchProjectDef>.GetNamedSilentFail(defName);
-                if (proj != null)
-                    prog[proj] = BitConverter.Int32BitsToSingle(bits);
-            }
-        }
-
-        return true;
-    }
-
-    private static PlanetTile BuildPlanetTile(int tileId, int layerId)
-    {
-        return tileId < 0 ? PlanetTile.Invalid : new PlanetTile(tileId, layerId);
-    }
-
-    /// <summary>
-    /// PERF-01: Applies a compact WORLDMOVE payload directly to existing WorldObjects in place
-    /// without replacing WorldObjectsHolder or invalidating the live cross-reference cache.
-    /// </summary>
-    internal static bool TryApplyWorldObjectMovePayload(WorldObjectsHolder? holder, string payload)
-    {
-        var all = holder?.AllWorldObjects;
-        if (all == null || string.IsNullOrEmpty(payload) ||
-            !payload.StartsWith(HostSyncPublisher.WorldObjectMovePrefix, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        string body = payload.Substring(HostSyncPublisher.WorldObjectMovePrefix.Length);
-        string[] lines = body.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        if (lines.Length == 0)
-            return false;
-
-        int applied = 0;
-        for (int i = 0; i < lines.Length; i++)
-        {
-            string[] parts = lines[i].Split('|');
-            // 11 fields are the original movement row, 12 adds pause, and 15 adds
-            // the authoritative Caravan_Tweener position. Reject malformed tails
-            // before changing the live mirror object.
-            if (parts.Length is not (11 or 12 or 15)) continue;
-            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int id)) continue;
-            if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int tileId)) continue;
-            if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int layerId)) continue;
-            bool moving = parts[3] == "1";
-            if (parts[3] is not ("0" or "1") || (parts.Length > 11 && parts[11] is not ("0" or "1"))) continue;
-            if (!int.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out int destTileId)) continue;
-            if (!int.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out int destLayerId)) continue;
-            if (!int.TryParse(parts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out int nextTileId)) continue;
-            if (!int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out int nextLayerId)) continue;
-            if (!int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out int costLeftBits)) continue;
-            if (!int.TryParse(parts[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out int costTotalBits)) continue;
-            if (!int.TryParse(parts[10], NumberStyles.Integer, CultureInfo.InvariantCulture, out int traveledPctBits)) continue;
-
-            bool hasTweenedPos = parts.Length == 15;
-            int tweenedPosXBits = 0, tweenedPosYBits = 0, tweenedPosZBits = 0;
-            if (hasTweenedPos)
-            {
-                if (!int.TryParse(parts[12], NumberStyles.Integer, CultureInfo.InvariantCulture, out tweenedPosXBits) ||
-                    !int.TryParse(parts[13], NumberStyles.Integer, CultureInfo.InvariantCulture, out tweenedPosYBits) ||
-                    !int.TryParse(parts[14], NumberStyles.Integer, CultureInfo.InvariantCulture, out tweenedPosZBits))
-                    continue;
-                float tx = BitConverter.Int32BitsToSingle(tweenedPosXBits);
-                float ty = BitConverter.Int32BitsToSingle(tweenedPosYBits);
-                float tz = BitConverter.Int32BitsToSingle(tweenedPosZBits);
-                if (!float.IsFinite(tx) || !float.IsFinite(ty) || !float.IsFinite(tz)) continue;
-            }
-
-            WorldObject? target = null;
-            for (int j = 0; j < all.Count; j++)
-            {
-                if (all[j] != null && all[j].ID == id)
-                {
-                    target = all[j];
-                    break;
-                }
-            }
-            if (target == null)
-                continue;
-
-            var newTile = BuildPlanetTile(tileId, layerId);
-            bool tileChanged = target.Tile != newTile;
-            if (tileChanged)
-            {
-                if (Find.World?.worldObjects != null)
-                    target.Tile = newTile;
-                else
-                    WorldObjectTileField?.SetValue(target, newTile);
-            }
-
-            if (target is Caravan caravan && caravan.pather != null)
-            {
-                CaravanPatherMovingField?.SetValue(caravan.pather, moving);
-                // Legacy movement rows omit pause. Preserve it until a stop or a fresh authoritative value.
-                if (!moving || parts.Length > 11)
-                {
-                    bool paused = moving && parts[11] == "1";
-                    if (HostSyncPublisher.CaravanPatherPausedField?.GetValue(caravan.pather) is bool old && old != paused)
-                    {
-                        HostSyncPublisher.CaravanPatherPausedField.SetValue(caravan.pather, paused);
-                        caravan.Notify_DestinationOrPauseStatusChanged();
-                    }
-                }
-                var destTile = BuildPlanetTile(destTileId, destLayerId);
-                CaravanPatherDestTileField?.SetValue(caravan.pather, destTile);
-                CaravanPatherNextTileField?.SetValue(caravan.pather, BuildPlanetTile(nextTileId, nextLayerId));
-                CaravanPatherCostLeftField?.SetValue(caravan.pather, BitConverter.Int32BitsToSingle(costLeftBits));
-                CaravanPatherCostTotalField?.SetValue(caravan.pather, BitConverter.Int32BitsToSingle(costTotalBits));
-                ReconcileCaravanMirrorPath(caravan, newTile, destTile, moving, tileChanged);
-                if (hasTweenedPos && caravan.tweener != null)
-                {
-                    var tweenedPos = new Vector3(
-                        BitConverter.Int32BitsToSingle(tweenedPosXBits),
-                        BitConverter.Int32BitsToSingle(tweenedPosYBits),
-                        BitConverter.Int32BitsToSingle(tweenedPosZBits));
-                    CaravanTweenerPosField?.SetValue(caravan.tweener, tweenedPos);
-                    CaravanTweenerLastTickSpringPosField?.SetValue(caravan.tweener, tweenedPos);
-                }
-            }
-            else if (HostSyncPublisher.TryGetCustomWorldPather(target, out object? customPather, out var customMeta) &&
-                     customPather != null && customMeta != null)
-            {
-                try
-                {
-                    customMeta.MovingField?.SetValue(customPather, moving);
-                    if (customMeta.PausedField != null && (!moving || parts.Length > 11))
-                        customMeta.PausedField.SetValue(customPather, moving && parts[11] == "1");
-                    WriteCustomPatherTileField(customPather, customMeta.DestTileField, destTileId, destLayerId);
-                    WriteCustomPatherTileField(customPather, customMeta.NextTileField, nextTileId, nextLayerId);
-                    WriteCustomPatherFloatField(customPather, customMeta.CostLeftField, BitConverter.Int32BitsToSingle(costLeftBits));
-                    WriteCustomPatherFloatField(customPather, customMeta.CostTotalField, BitConverter.Int32BitsToSingle(costTotalBits));
-                }
-                catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch5", ex); }
-            }
-            else
-            {
-                float traveledPct = BitConverter.Int32BitsToSingle(traveledPctBits);
-                if (!float.IsNaN(traveledPct))
-                {
-                    if (target is TravellingTransporters)
-                    {
-                        TransporterTraveledPctField?.SetValue(target, traveledPct);
-                    }
-                    else
-                    {
-                        var type = target.GetType();
-                        if (!CustomWorldTraveledPctCache.TryGetValue(type, out var field))
-                        {
-                            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-                            for (Type? cur = type; cur != null && cur != typeof(WorldObject) && cur != typeof(object); cur = cur.BaseType)
-                            {
-                                var f = cur.GetField("traveledPct", Flags | BindingFlags.DeclaredOnly);
-                                if (f != null && f.FieldType == typeof(float))
-                                {
-                                    field = f;
-                                    break;
-                                }
-                            }
-                            CustomWorldTraveledPctCache[type] = field;
-                        }
-                        field?.SetValue(target, traveledPct);
-                    }
-                }
-            }
-
-            applied++;
-        }
-
-        return applied > 0;
-    }
-
-    internal static void ReconcileCaravanMirrorPath(
-        Caravan caravan,
-        PlanetTile curTile,
-        PlanetTile destTile,
-        bool moving,
-        bool tileChanged)
-    {
-        if (caravan?.pather == null) return;
-        if (!moving || !destTile.Valid)
-        {
-            if (caravan.pather.curPath != null)
-            {
-                caravan.pather.curPath.ReleaseToPool();
-                caravan.pather.curPath = null;
-            }
-            return;
-        }
-
-        if (caravan.pather.curPath != null &&
-            caravan.pather.curPath.Found &&
-            caravan.pather.lastPathedTargetTile == destTile &&
-            !tileChanged)
-        {
-            return;
-        }
-
-        if (caravan.pather.curPath != null)
-        {
-            caravan.pather.curPath.ReleaseToPool();
-            caravan.pather.curPath = null;
-        }
-        caravan.pather.lastPathedTargetTile = destTile;
-        if (curTile.Valid && Current.Game?.World?.grid != null && curTile.Layer?.Pather != null)
-        {
-            caravan.pather.curPath = curTile.Layer.Pather.FindPath(curTile, destTile, caravan);
-        }
-    }
-
-    private static void WriteCustomPatherTileField(object target, FieldInfo? field, int tileId, int layerId)
-    {
-        if (field == null) return;
-        if (field.FieldType == typeof(PlanetTile))
-            field.SetValue(target, BuildPlanetTile(tileId, layerId));
-        else if (field.FieldType == typeof(int))
-            field.SetValue(target, tileId);
-    }
-
-    private static void WriteCustomPatherFloatField(object target, FieldInfo? field, float value)
-    {
-        if (field == null) return;
-        if (field.FieldType == typeof(float))
-            field.SetValue(target, value);
-        else if (field.FieldType == typeof(int))
-            field.SetValue(target, (int)Math.Round(value));
-    }
-
-    internal static bool TryResolveIncomingModComponentXml(
-        IExposable comp,
-        string incomingXml,
-        out string resolvedXml)
-    {
-        if (string.IsNullOrEmpty(incomingXml))
-        {
-            resolvedXml = string.Empty;
-            return false;
-        }
-
-        if (incomingXml.StartsWith(HostSyncPublisher.ModComponentDiffPrefix, StringComparison.Ordinal))
-        {
-            string diffXml = incomingXml.Substring(HostSyncPublisher.ModComponentDiffPrefix.Length);
-            if (!LocalUiScribeFilter.StripLocalUiFieldsFromDiff(diffXml, out diffXml))
-            {
-                resolvedXml = string.Empty;
-                return false;
-            }
-            if (!ThingScribeSerializer.TrySerializeExposable(comp, out string liveXml))
-            {
-                resolvedXml = string.Empty;
-                return false;
-            }
-            if (!ThingScribeSerializer.TryMergeExposableTopLevelDiff(liveXml, diffXml, out resolvedXml))
-                return false;
-            // An optimistic edit can reach the mirror before its authoritative
-            // delta. Re-loading it would repeat the component's post-load hooks.
-            return !string.Equals(liveXml, resolvedXml, StringComparison.Ordinal);
-        }
-
-        if (ThingScribeSerializer.TrySerializeExposable(comp, out string currentLiveXml))
-        {
-            resolvedXml = LocalUiScribeFilter.PreserveRecipientLocalUiFields(incomingXml, currentLiveXml);
-            return !string.Equals(currentLiveXml, resolvedXml, StringComparison.Ordinal);
-        }
-
-        resolvedXml = incomingXml;
-        return true;
-    }
-
-    private sealed record AppliedModComponentFingerprint(string RemoteHash, string LocalHash);
-
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IExposable, AppliedModComponentFingerprint>
-        AppliedModComponentFingerprints = new();
-
-    private static string ComputeModComponentXmlHash(string xml) =>
-        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(xml)));
-
-    private static bool OverridesComponentFinalizeInit(IExposable component)
-    {
-        if (component is not (MapComponent or GameComponent or WorldComponent))
-            return false;
-
-        return ComponentOverridesFinalizeInitCache.GetOrAdd(component.GetType(), static t =>
-        {
-            if (typeof(MapComponent).IsAssignableFrom(t))
-            {
-                var m = t.GetMethod(nameof(MapComponent.FinalizeInit), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-                return m != null && m.DeclaringType != typeof(MapComponent);
-            }
-            if (typeof(GameComponent).IsAssignableFrom(t))
-            {
-                var m = t.GetMethod(nameof(GameComponent.FinalizeInit), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-                return m != null && m.DeclaringType != typeof(GameComponent);
-            }
-            if (typeof(WorldComponent).IsAssignableFrom(t))
-            {
-                var m = t.GetMethod(nameof(WorldComponent.FinalizeInit), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
-                return m != null && m.DeclaringType != typeof(WorldComponent);
-            }
-            return false;
-        });
-    }
-
-    private static FieldInfo[] GetGizmoScanFields(Type type)
-    {
-        return GizmoScanFieldsCache.GetOrAdd(type, static t =>
-        {
-            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-            var list = new List<FieldInfo>(8);
-            for (Type? cur = t; cur != null && cur != typeof(object) && cur != typeof(MapComponent) && cur != typeof(GameComponent) && cur != typeof(WorldComponent); cur = cur.BaseType)
-            {
-                var fields = cur.GetFields(Flags);
-                for (int i = 0; i < fields.Length; i++)
-                {
-                    var ft = fields[i].FieldType;
-                    if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string) || ft == typeof(decimal) ||
-                        ft == typeof(DateTime) || typeof(Delegate).IsAssignableFrom(ft) ||
-                        typeof(MemberInfo).IsAssignableFrom(ft) || typeof(UnityEngine.Object).IsAssignableFrom(ft) ||
-                        typeof(Map).IsAssignableFrom(ft) || typeof(World).IsAssignableFrom(ft) ||
-                        typeof(Game).IsAssignableFrom(ft) || typeof(Thing).IsAssignableFrom(ft) ||
-                        typeof(Def).IsAssignableFrom(ft) || typeof(Faction).IsAssignableFrom(ft) ||
-                        typeof(Ideo).IsAssignableFrom(ft) || typeof(Zone).IsAssignableFrom(ft))
-                    {
-                        continue;
-                    }
-                    if (typeof(Gizmo).IsAssignableFrom(ft) ||
-                        typeof(System.Collections.IDictionary).IsAssignableFrom(ft) ||
-                        typeof(System.Collections.IEnumerable).IsAssignableFrom(ft) ||
-                        typeof(IExposable).IsAssignableFrom(ft) ||
-                        ThingScribeSerializer.IsNonCoreModType(ft))
-                    {
-                        list.Add(fields[i]);
-                    }
-                }
-            }
-            return list.Count == 0 ? Array.Empty<FieldInfo>() : list.ToArray();
-        });
-    }
-
-    internal static bool HasNonNullGizmoReference(object? root)
-    {
-        if (root == null) return false;
-        InspectGizmoReferences(root, out bool hasNonNull, out _);
-        return hasNonNull;
-    }
-
-    private static void InspectGizmoReferences(object root, out bool hasNonNullGizmo, out bool hasNullGizmoField)
-    {
-        hasNonNullGizmo = false;
-        hasNullGizmoField = false;
-        var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        var queue = new Queue<(object Obj, int Depth)>(16);
-        visited.Add(root);
-        queue.Enqueue((root, 0));
-        int budget = 256;
-
-        while (queue.Count > 0 && budget-- > 0)
-        {
-            var (cur, depth) = queue.Dequeue();
-            if (cur is Gizmo)
-            {
-                hasNonNullGizmo = true;
-                return;
-            }
-            if (depth >= 3) continue;
-
-            if (cur is System.Collections.IDictionary dict)
-            {
-                int taken = 0;
-                foreach (var val in dict.Values)
-                {
-                    if (val == null) continue;
-                    if (val is Gizmo) { hasNonNullGizmo = true; return; }
-                    if (visited.Add(val))
-                        queue.Enqueue((val, depth + 1));
-                    if (++taken >= 64) break;
-                }
-                continue;
-            }
-
-            if (cur is System.Collections.IEnumerable seq && cur is not string)
-            {
-                int taken = 0;
-                foreach (var item in seq)
-                {
-                    if (item == null) continue;
-                    if (item is Gizmo) { hasNonNullGizmo = true; return; }
-                    if (visited.Add(item))
-                        queue.Enqueue((item, depth + 1));
-                    if (++taken >= 64) break;
-                }
-                continue;
-            }
-
-            var fields = GetGizmoScanFields(cur.GetType());
-            for (int i = 0; i < fields.Length; i++)
-            {
-                var f = fields[i];
-                object? val;
-                try { val = f.GetValue(cur); }
-                catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch6", ex); continue; }
-
-                if (val == null)
-                {
-                    if (typeof(Gizmo).IsAssignableFrom(f.FieldType))
-                        hasNullGizmoField = true;
-                    continue;
-                }
-                if (val is Gizmo)
-                {
-                    hasNonNullGizmo = true;
-                    return;
-                }
-                if (!val.GetType().IsValueType && visited.Add(val))
-                    queue.Enqueue((val, depth + 1));
-            }
-        }
-    }
-
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, MethodInfo?> GizmoRefreshMethodCache = new();
-
-    private static MethodInfo? GetGizmoRefreshMethod(Type type)
-    {
-        return GizmoRefreshMethodCache.GetOrAdd(type, static t =>
-        {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            for (Type? cur = t; cur != null && cur != typeof(object); cur = cur.BaseType)
-            {
-                var m = cur.GetMethod("UpdateGizmos", flags, null, Type.EmptyTypes, null)
-                     ?? cur.GetMethod("RefreshGizmos", flags, null, Type.EmptyTypes, null)
-                     ?? cur.GetMethod("RebuildGizmos", flags, null, Type.EmptyTypes, null);
-                if (m != null && m.ReturnType == typeof(void))
-                    return m;
-            }
-            return null;
-        });
-    }
-
-    private static List<(FieldInfo Field, Dictionary<object, IExposable> Entries)>? SnapshotGizmoDictionaryEntries(object component)
-    {
-        List<(FieldInfo, Dictionary<object, IExposable>)>? snapshots = null;
-        var fields = GetGizmoScanFields(component.GetType());
-        for (int i = 0; i < fields.Length; i++)
-        {
-            var f = fields[i];
-            if (!typeof(System.Collections.IDictionary).IsAssignableFrom(f.FieldType))
-                continue;
-            System.Collections.IDictionary? dict;
-            try { dict = f.GetValue(component) as System.Collections.IDictionary; }
-            catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch7", ex); continue; }
-            if (dict == null || dict.Count == 0)
-                continue;
-
-            Dictionary<object, IExposable>? liveEntries = null;
-            int taken = 0;
-            foreach (System.Collections.DictionaryEntry de in dict)
-            {
-                if (de.Key != null && de.Value is IExposable exp && HasNonNullGizmoReference(exp))
-                {
-                    liveEntries ??= new Dictionary<object, IExposable>();
-                    liveEntries[de.Key] = exp;
-                }
-                if (++taken >= 256) break;
-            }
-            if (liveEntries != null)
-            {
-                snapshots ??= new List<(FieldInfo, Dictionary<object, IExposable>)>(2);
-                snapshots.Add((f, liveEntries));
-            }
-        }
-        return snapshots;
-    }
-
-    private static bool ReconcilePreservedGizmoDictionaryEntries(
-        object component,
-        List<(FieldInfo Field, Dictionary<object, IExposable> Entries)> snapshots,
-        Map? map)
-    {
-        bool hasNewUninitializedEntry = false;
-        for (int i = 0; i < snapshots.Count; i++)
-        {
-            var (field, oldEntries) = snapshots[i];
-            System.Collections.IDictionary? newDict;
-            try { newDict = field.GetValue(component) as System.Collections.IDictionary; }
-            catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch8", ex); continue; }
-            if (newDict == null || newDict.Count == 0)
-                continue;
-
-            var keysToCheck = new List<object>(newDict.Count);
-            foreach (var k in newDict.Keys)
-            {
-                if (k != null)
-                    keysToCheck.Add(k);
-            }
-
-            for (int kIdx = 0; kIdx < keysToCheck.Count; kIdx++)
-            {
-                object key = keysToCheck[kIdx];
-                if (newDict[key] is not IExposable newExp)
-                    continue;
-
-                if (oldEntries.TryGetValue(key, out IExposable? oldExp))
-                {
-                    if (ReferenceEquals(newExp, oldExp) ||
-                        newExp.GetType() != oldExp.GetType() ||
-                        HasNonNullGizmoReference(newExp))
-                    {
-                        continue;
-                    }
-
-                    if (ThingScribeSerializer.TrySerializeExposable(newExp, out string newValXml) &&
-                        ThingScribeSerializer.TryRefreshExposableInPlace(oldExp, newValXml, map))
-                    {
-                        newDict[key] = oldExp;
-                        var refreshMethod = GetGizmoRefreshMethod(oldExp.GetType());
-                        if (refreshMethod != null)
-                        {
-                            try { refreshMethod.Invoke(oldExp, null); }
-                            catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch9", ex); }
-                        }
-                    }
-                    else
-                    {
-                        hasNewUninitializedEntry = true;
-                    }
-                }
-                else if (!HasNonNullGizmoReference(newExp))
-                {
-                    InspectGizmoReferences(newExp, out _, out bool newEntryHasNullGizmo);
-                    if (newEntryHasNullGizmo)
-                        hasNewUninitializedEntry = true;
-                }
-            }
-        }
-        return hasNewUninitializedEntry;
-    }
-
-    internal static bool FinalizeInitMutatesDynamicDefs(Type? componentType)
-    {
-        if (componentType == null || !ThingScribeSerializer.IsNonCoreModType(componentType))
-            return false;
-
-        return ComponentFinalizeInitMutatesDynamicDefsCache.GetOrAdd(componentType, static t =>
-        {
-            MethodInfo? root = null;
-            if (typeof(WorldComponent).IsAssignableFrom(t))
-                root = t.GetMethod(nameof(WorldComponent.FinalizeInit), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
-            else if (typeof(MapComponent).IsAssignableFrom(t))
-                root = t.GetMethod(nameof(MapComponent.FinalizeInit), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-            else if (typeof(GameComponent).IsAssignableFrom(t))
-                root = t.GetMethod(nameof(GameComponent.FinalizeInit), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-            if (root == null || root.IsAbstract || root.DeclaringType == typeof(WorldComponent) ||
-                root.DeclaringType == typeof(MapComponent) || root.DeclaringType == typeof(GameComponent))
-                return false;
-
-            var visited = new HashSet<MethodBase> { root };
-            var queue = new Queue<(MethodBase Method, int Depth)>();
-            queue.Enqueue((root, 0));
-            int inspected = 0;
-            while (queue.Count > 0 && inspected < 128)
-            {
-                var (method, depth) = queue.Dequeue();
-                inspected++;
-                List<CodeInstruction> instructions;
-                try { instructions = PatchProcessor.GetCurrentInstructions(method); }
-                catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch10", ex); continue; }
-                for (int i = 0; i < instructions.Count; i++)
-                {
-                    var ins = instructions[i];
-                    if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Ldftn) &&
-                        ins.operand is MethodBase callee)
-                    {
-                        var decl = callee.DeclaringType;
-                        if (decl != null && decl.IsGenericType && decl.GetGenericTypeDefinition() == typeof(DefDatabase<>) &&
-                            (callee.Name == "Add" || callee.Name == "Remove" || callee.Name == "Clear"))
-                        {
-                            var defArg = decl.GetGenericArguments()[0];
-                            if (defArg == typeof(TimeAssignmentDef) ||
-                                (ThingScribeSerializer.IsNonCoreModType(defArg) && defArg.Assembly == t.Assembly))
-                            {
-                                return true;
-                            }
-                        }
-                        if (depth < 3 &&
-                            callee is MethodInfo helper &&
-                            helper.DeclaringType != null &&
-                            helper.DeclaringType.Assembly == t.Assembly &&
-                            !helper.IsAbstract)
-                        {
-                            bool hasBody;
-                            try { hasBody = helper.GetMethodBody() != null; }
-                            catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch11", ex); hasBody = false; }
-                            if (hasBody && visited.Add(helper))
-                                queue.Enqueue((helper, depth + 1));
-                        }
-                    }
-                }
-            }
-            return false;
-        });
-    }
-
-    internal static bool TryRefreshModComponentPreservingGizmos(IExposable component, string xml, Map? map)
-    {
-        bool canFinalize = OverridesComponentFinalizeInit(component);
-        var preservedDicts = canFinalize ? SnapshotGizmoDictionaryEntries(component) : null;
-        bool hadGizmosBefore = canFinalize && (preservedDicts != null || HasNonNullGizmoReference(component));
-
-        if (!DynamicDefinitionLifecycle.TryBefore(component, out var finishDefinitions)) return false;
-        if (!ThingScribeSerializer.TryRefreshExposableInPlace(component, xml, map))
-            return false;
-        if (finishDefinitions?.Invoke() == false) return false;
-
-        if (canFinalize)
-        {
-            bool hasNewUninitializedEntry = preservedDicts != null &&
-                ReconcilePreservedGizmoDictionaryEntries(component, preservedDicts, map);
-
-            InspectGizmoReferences(component, out bool hasGizmosAfter, out bool hasNullGizmoFieldAfter);
-            if ((!hasGizmosAfter && (hadGizmosBefore || hasNullGizmoFieldAfter)) ||
-                hasNewUninitializedEntry ||
-                FinalizeInitMutatesDynamicDefs(component.GetType()))
-            {
-                try
-                {
-                    switch (component)
-                    {
-                        case MapComponent mc:
-                            mc.FinalizeInit();
-                            break;
-                        case GameComponent gc:
-                            gc.FinalizeInit();
-                            break;
-                        case WorldComponent wc:
-                            wc.FinalizeInit(fromLoad: true);
-                            break;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log.Warning($"[RimCoop.Sync.Client] Post-refresh FinalizeInit failed for '{component.GetType().FullName}': {ex.GetType().Name}: {ex.Message}");
-                }
-            }
-        }
-        return true;
-    }
-
-    private static void ApplyComponentRecord(ModComponentStateEntry entry, IExposable component, Map? map)
-    {
-        int mapId = entry.Scope == 2 ? map?.uniqueID ?? -1 : -1;
-        bool isFull = !entry.Xml.StartsWith(HostSyncPublisher.ModComponentDiffPrefix, StringComparison.Ordinal);
-        bool canCacheFull = isFull && entry.Xml.Length <= ModComponentBaselines.MaxRefreshBytes;
-        int? prevAnomalyLevel = null;
-        MonolithLevelDef? prevAnomalyLevelDef = null;
-        if (component is GameComponent_Anomaly preAnomaly)
-        {
-            prevAnomalyLevel = preAnomaly.Level;
-            prevAnomalyLevelDef = preAnomaly.LevelDef;
-        }
-
-        // A local draft is not an acknowledgement. Merge host deltas into the
-        // last acknowledged snapshot before reapplying the window's local edits.
-        if (Commands.UniversalConfigDialogRelay.OpenComponentSnapshots(entry.Scope, mapId, entry.TypeFullName, component)
-            is { } snapshots)
-        {
-            string authoritative = entry.Xml;
-            if (!isFull)
-            {
-                string rawDiff = entry.Xml[HostSyncPublisher.ModComponentDiffPrefix.Length..];
-                if (!LocalUiScribeFilter.StripLocalUiFieldsFromDiff(rawDiff, out rawDiff))
-                    return;
-                if (!ThingScribeSerializer.TryMergeExposableTopLevelDiff(snapshots[^1].BeforeXml, rawDiff, out authoritative))
-                    return;
-            }
-            else if (ThingScribeSerializer.TrySerializeExposable(component, out var liveForOpen))
-            {
-                authoritative = LocalUiScribeFilter.PreserveRecipientLocalUiFields(authoritative, liveForOpen);
-            }
-            if (Commands.UniversalConfigDialogRelay.RebaseComponentWindows(snapshots, authoritative, map))
-            {
-                AppliedModComponentFingerprints.Remove(component);
-                NotifyAnomalyMonolithMeshIfChanged(component, prevAnomalyLevel, prevAnomalyLevelDef);
-            }
-            return;
-        }
-
-        // Skip identical full records without running load hooks.
-        // Comparing against both the last applied remote hash and the resulting local
-        // hash prevents 60s re-deserialization loops when a destroyed ID resolves to
-        // null locally, while still letting drifted local fields self-heal.
-        if (canCacheFull && ThingScribeSerializer.TrySerializeExposable(component, out var live))
-        {
-            string strippedLive = LocalUiScribeFilter.StripLocalUiFields(live);
-            string strippedRemote = LocalUiScribeFilter.StripLocalUiFields(entry.Xml);
-            if (string.Equals(strippedLive, strippedRemote, StringComparison.Ordinal))
-                return;
-
-            string remoteHash = ComputeModComponentXmlHash(strippedRemote);
-            string liveHash = ComputeModComponentXmlHash(strippedLive);
-            if (AppliedModComponentFingerprints.TryGetValue(component, out var prev) &&
-                string.Equals(prev.RemoteHash, remoteHash, StringComparison.Ordinal) &&
-                string.Equals(prev.LocalHash, liveHash, StringComparison.Ordinal))
-            {
-                return;
-            }
-        }
-
-        if (TryResolveIncomingModComponentXml(component, entry.Xml, out string resolved) &&
-            TryRefreshModComponentPreservingGizmos(component, resolved, map))
-        {
-            NotifyAnomalyMonolithMeshIfChanged(component, prevAnomalyLevel, prevAnomalyLevelDef);
-            if (canCacheFull && ThingScribeSerializer.TrySerializeExposable(component, out var afterLive))
-            {
-                AppliedModComponentFingerprints.Remove(component);
-                AppliedModComponentFingerprints.Add(component, new AppliedModComponentFingerprint(
-                    ComputeModComponentXmlHash(LocalUiScribeFilter.StripLocalUiFields(entry.Xml)),
-                    ComputeModComponentXmlHash(LocalUiScribeFilter.StripLocalUiFields(afterLive))));
-            }
-        }
-    }
-
-    private static void NotifyAnomalyMonolithMeshIfChanged(
-        IExposable component,
-        int? prevLevel,
-        MonolithLevelDef? prevLevelDef)
-    {
-        if (component is GameComponent_Anomaly postAnomaly &&
-            (postAnomaly.Level != prevLevel || !ReferenceEquals(postAnomaly.LevelDef, prevLevelDef)) &&
-            postAnomaly.monolith is { Spawned: true, Map: not null } mono)
-        {
-            mono.Map.mapDrawer?.MapMeshDirty(mono.Position, MapMeshFlagDefOf.Things);
-        }
-    }
-
-    private static void ApplyModComponentsBundle(string payload, Map? targetMap)
-    {
-        if (!SyncWireCodec.TryUnpackModComponentsXml(payload, out var entries))
-            return;
-
-        for (int i = 0; i < entries.Count; i++)
-        {
-            var e = entries[i];
-            switch (e.Scope)
-            {
-                case 0:
-                case 1:
-                case 2:
-                {
-                    var component = ComponentIdentity.ResolveModComponent(e.Scope, targetMap, e.TypeFullName);
-                    if (component != null)
-                        ApplyComponentRecord(e, component, targetMap);
-                    break;
-                }
-
-                case HostSyncPublisher.PassiveModHudScope:
-                {
-                    if (string.Equals(e.TypeFullName, HostSyncPublisher.PassiveModHudEntryKey, StringComparison.Ordinal))
-                    {
-                        ReconcilePassiveModHudWindows(e.Xml);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    /// <summary>
-    /// PLAY-11: Reconciles passive non-core Mod <see cref="WindowLayer.GameUI"/> HUD windows on the Mirror Client
-    /// (such as <c>SuperSword.BloodmoonClockHUD</c>) whose Host counterparts are mounted from blocked Tick loops.
-    /// </summary>
-    internal static void ReconcilePassiveModHudWindows(string? payload)
-    {
-        var windowStack = Find.WindowStack;
-        if (windowStack == null) return;
-
-        var desired = new HashSet<string>(StringComparer.Ordinal);
-        if (!string.IsNullOrWhiteSpace(payload))
-        {
-            string[] lines = payload.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            for (int i = 0; i < lines.Length; i++)
-            {
-                if (!string.Equals(lines[i], "<none/>", StringComparison.Ordinal))
-                    desired.Add(lines[i]);
-            }
-        }
-
-        if (ClientDismissedPassiveHudTypes.Count > 0)
-        {
-            ClientDismissedPassiveHudTypes.RemoveWhere(key => !desired.Contains(key));
-        }
-
-        if (SyncedPassiveModHudWindows.Count > 0)
-        {
-            List<string>? toRemove = null;
-            List<string>? dismissedLocally = null;
-            foreach (var kv in SyncedPassiveModHudWindows)
-            {
-                if (!desired.Contains(kv.Key))
-                {
-                    toRemove ??= new List<string>(2);
-                    toRemove.Add(kv.Key);
-                }
-                else if (kv.Value == null || !windowStack.IsOpen(kv.Value))
-                {
-                    dismissedLocally ??= new List<string>(2);
-                    dismissedLocally.Add(kv.Key);
-                }
-            }
-            if (dismissedLocally != null)
-            {
-                for (int i = 0; i < dismissedLocally.Count; i++)
-                {
-                    string key = dismissedLocally[i];
-                    SyncedPassiveModHudWindows.Remove(key);
-                    ClientDismissedPassiveHudTypes.Add(key);
-                }
-            }
-            if (toRemove != null)
-            {
-                for (int i = 0; i < toRemove.Count; i++)
-                {
-                    string key = toRemove[i];
-                    ClientDismissedPassiveHudTypes.Remove(key);
-                    if (SyncedPassiveModHudWindows.TryGetValue(key, out var oldWin))
-                    {
-                        SyncedPassiveModHudWindows.Remove(key);
-                        if (oldWin != null && windowStack.IsOpen(oldWin))
-                        {
-                            MirrorSyncRuntime.RunAsRemoteApply(() => windowStack.TryRemove(oldWin, doCloseSound: false));
-                        }
-                    }
-                }
-            }
-        }
-
-        foreach (string typeFullName in desired)
-        {
-            if (FaultedPassiveModHudTypes.Contains(typeFullName) ||
-                ClientDismissedPassiveHudTypes.Contains(typeFullName) ||
-                SyncedPassiveModHudWindows.ContainsKey(typeFullName))
-            {
-                continue;
-            }
-
-            var hudType = ThingScribeSerializer.ResolveTypeInLoadedAssemblies(typeFullName);
-            if (hudType == null || hudType.IsAbstract || !typeof(Window).IsAssignableFrom(hudType) ||
-                !ThingScribeSerializer.IsNonCoreModType(hudType))
-            {
-                continue;
-            }
-
-            bool alreadyOpen = false;
-            var openWins = windowStack.Windows;
-            if (openWins != null)
-            {
-                for (int i = 0; i < openWins.Count; i++)
-                {
-                    if (openWins[i]?.GetType() == hudType)
-                    {
-                        // Never adopt a pre-existing Client-opened window so Host closing its own copy
-                        // never forcibly closes the Client's locally opened HUD.
-                        alreadyOpen = true;
-                        break;
-                    }
-                }
-            }
-            if (alreadyOpen) continue;
-
-            try
-            {
-                MirrorClientPatches.RunWithinMirrorModComponentScope(() =>
-                {
-                    if (Activator.CreateInstance(hudType, nonPublic: true) is Window created &&
-                        HostSyncPublisher.IsPassiveModHudWindow(created))
-                    {
-                        MirrorSyncRuntime.RunAsRemoteApply(() => windowStack.Add(created));
-                        SyncedPassiveModHudWindows[typeFullName] = created;
-                    }
-                });
-            }
-            catch (Exception ex)
-            {
-                FaultedPassiveModHudTypes.Add(typeFullName);
-                Log.Warning($"[RimCoop.Sync.Client] Disabled passive Mod HUD mirror for '{typeFullName}' after instantiation fault: {ex.GetType().Name}: {ex.Message}");
-            }
-        }
-    }
-
-    private static void ClearSyncedPassiveModHudWindows()
-    {
-        if (SyncedPassiveModHudWindows.Count == 0) return;
-        var windowStack = Find.WindowStack;
-        if (windowStack != null)
-        {
-            foreach (var kv in SyncedPassiveModHudWindows)
-            {
-                if (kv.Value != null && windowStack.IsOpen(kv.Value))
-                {
-                    try { windowStack.TryRemove(kv.Value, doCloseSound: false); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch12", ex); }
-                }
-            }
-        }
-        SyncedPassiveModHudWindows.Clear();
-    }
-
-    internal static void ReconcileStorageGroupMembers(Map? map)
-    {
-        if (map?.storageGroups?.StorageGroupsForReading == null) return;
-        var groups = map.storageGroups.StorageGroupsForReading;
-        var memberToGroup = new Dictionary<IStorageGroupMember, StorageGroup>();
-        for (int i = 0; i < groups.Count; i++)
-        {
-            var g = groups[i];
-            if (g?.members == null) continue;
-            for (int m = g.members.Count - 1; m >= 0; m--)
-            {
-                var mem = g.members[m];
-                if (mem == null)
-                {
-                    g.members.RemoveAt(m);
-                    continue;
-                }
-                memberToGroup[mem] = g;
-            }
-        }
-
-        static void ReconcileCandidateList(System.Collections.IList? list, Dictionary<IStorageGroupMember, StorageGroup> expectedMap)
-        {
-            if (list == null) return;
-            for (int i = 0; i < list.Count; i++)
-            {
-                if (list[i] is IStorageGroupMember member)
-                {
-                    expectedMap.TryGetValue(member, out var expected);
-                    if (!ReferenceEquals(member.Group, expected))
-                    {
-                        member.Group = expected;
-                        if (member is IStoreSettingsParent parent)
-                            parent.Notify_SettingsChanged();
-                    }
-                }
-            }
-        }
-
-        // Clear stale group links on buildings, Blueprint_Storage, and Frame no longer belonging to any synced StorageGroup (#179-U3).
-        ReconcileCandidateList(map.listerBuildings?.allBuildingsColonist, memberToGroup);
-        ReconcileCandidateList(map.listerThings?.ThingsInGroup(ThingRequestGroup.Blueprint), memberToGroup);
-        ReconcileCandidateList(map.listerThings?.ThingsInGroup(ThingRequestGroup.BuildingFrame), memberToGroup);
-
-        foreach (var kv in memberToGroup)
-        {
-            if (!ReferenceEquals(kv.Key.Group, kv.Value))
-            {
-                kv.Key.Group = kv.Value;
-                if (kv.Key is IStoreSettingsParent parent)
-                    parent.Notify_SettingsChanged();
-            }
-        }
-    }
-
-    private static string GetBillMatchKey(Bill bill)
-    {
-        if (bill.recipe != null)
-            return bill.GetUniqueLoadID();
-        int id = BillLoadIdField?.GetValue(bill) is int v ? v : -1;
-        return $"Bill_null_{id}";
-    }
-
-    internal static int ReconcileOpenBillDialogs(IBillGiver? giver, IList<Window>? windowsOverride = null)
-    {
-        var bills = giver?.BillStack?.Bills;
-        if (giver == null || bills == null) return 0;
-
-        var windows = windowsOverride ?? Find.WindowStack?.Windows;
-        if (windows == null || windows.Count == 0) return 0;
-
-        var liveById = new Dictionary<string, Bill>(bills.Count, StringComparer.Ordinal);
-        for (int i = 0; i < bills.Count; i++)
-        {
-            var b = bills[i];
-            if (b != null)
-                liveById[GetBillMatchKey(b)] = b;
-        }
-
-        int updated = 0;
-        var snapshot = new List<Window>(windows);
-        for (int i = 0; i < snapshot.Count; i++)
-        {
-            var win = snapshot[i];
-            if (win is Dialog_BillConfig cfg &&
-                DialogBillConfigBillField?.GetValue(cfg) is Bill_Production curBill &&
-                ReferenceEquals(curBill.billStack, giver.BillStack))
-            {
-                string id = GetBillMatchKey(curBill);
-                if (liveById.TryGetValue(id, out var live) && live is Bill_Production liveProd)
-                {
-                    if (!ReferenceEquals(curBill, liveProd))
-                    {
-                        DialogBillConfigBillField.SetValue(cfg, liveProd);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(cfg);
-                    else cfg.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-            else if (win is Dialog_RenameBill ren &&
-                     DialogRenameBillField?.GetValue(ren) is Bill_Production curRen &&
-                     ReferenceEquals(curRen.billStack, giver.BillStack))
-            {
-                string id = GetBillMatchKey(curRen);
-                if (liveById.TryGetValue(id, out var live) && live is Bill_Production liveProd)
-                {
-                    if (!ReferenceEquals(curRen, liveProd))
-                    {
-                        DialogRenameBillField.SetValue(ren, liveProd);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(ren);
-                    else ren.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-        }
-        return updated;
-    }
-
-    internal static int ReconcileOpenAreaUi(Map? map, Dictionary<int, Area> byId, IList<Window>? windowsOverride = null)
-    {
-        if (map == null) return 0;
-        int updated = 0;
-
-        var selArea = Designator_AreaAllowed.selectedArea;
-        if (selArea != null && selArea.Map == map)
-        {
-            if (byId.TryGetValue(selArea.ID, out var liveSel))
-            {
-                if (!ReferenceEquals(selArea, liveSel))
-                {
-                    Designator_AreaAllowed.selectedArea = liveSel;
-                    updated++;
-                }
-            }
-            else
-            {
-                Designator_AreaAllowed.selectedArea = null;
-                updated++;
-            }
-        }
-
-        var windows = windowsOverride ?? Find.WindowStack?.Windows;
-        if (windows == null || windows.Count == 0) return updated;
-
-        var snapshot = new List<Window>(windows);
-        for (int i = 0; i < snapshot.Count; i++)
-        {
-            var win = snapshot[i];
-            if (win is Dialog_AllowedAreaColorPicker picker &&
-                DialogAreaColorPickerField?.GetValue(picker) is Area curArea &&
-                curArea.Map == map)
-            {
-                if (byId.TryGetValue(curArea.ID, out var live))
-                {
-                    if (!ReferenceEquals(curArea, live))
-                    {
-                        DialogAreaColorPickerField.SetValue(picker, live);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(picker);
-                    else picker.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-            else if (win is Dialog_RenameArea ren &&
-                     DialogRenameAreaField?.GetValue(ren) is Area curRen &&
-                     curRen.Map == map)
-            {
-                if (byId.TryGetValue(curRen.ID, out var live))
-                {
-                    if (!ReferenceEquals(curRen, live))
-                    {
-                        DialogRenameAreaField.SetValue(ren, live);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(ren);
-                    else ren.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-        }
-        return updated;
-    }
-
-    internal static int ReconcileOpenPolicyDialogs<T>(Dictionary<int, T> byId, FieldInfo? policyIntField, IList<Window>? windowsOverride = null)
-        where T : Policy
-    {
-        var windows = windowsOverride ?? Find.WindowStack?.Windows;
-        if (windows == null || windows.Count == 0) return 0;
-
-        int updated = 0;
-        var snapshot = new List<Window>(windows);
-        for (int i = 0; i < snapshot.Count; i++)
-        {
-            var win = snapshot[i];
-            if (win is Dialog_ManagePolicies<T> dlg && policyIntField != null)
-            {
-                if (policyIntField.GetValue(dlg) is T curPol)
-                {
-                    if (byId.TryGetValue(curPol.id, out var live))
-                    {
-                        if (!ReferenceEquals(curPol, live))
-                        {
-                            policyIntField.SetValue(dlg, live);
-                            updated++;
-                        }
-                    }
-                    else
-                    {
-                        policyIntField.SetValue(dlg, null);
-                        updated++;
-                    }
-                }
-            }
-            else if (win is Dialog_RenamePolicy ren &&
-                     DialogRenamePolicyField?.GetValue(ren) is T curRen)
-            {
-                if (byId.TryGetValue(curRen.id, out var live))
-                {
-                    if (!ReferenceEquals(curRen, live))
-                    {
-                        DialogRenamePolicyField.SetValue(ren, live);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(ren);
-                    else ren.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-        }
-        return updated;
-    }
-
-    /// <summary>
-    /// Rebinds live Pawns' <see cref="Pawn_PlayerSettings"/> allowed-area dictionary entries by <see cref="Area.ID"/>
-    /// after <see cref="AreaManager"/> Scribe deserialization replaces all Area instances with fresh heap objects.
-    /// </summary>
-    internal static int ReconcilePawnAreaReferences(Map? map)
-    {
-        var areas = map?.areaManager?.AllAreas;
-        if (map == null || areas == null) return 0;
-        int rebound = 0;
-        rebound += ReconcilePawnAreaReferences(map, map.mapPawns?.AllPawns);
-        rebound += ReconcilePawnAreaReferences(map, Find.WorldPawns?.AllPawnsAlive);
-
-        var byId = new Dictionary<int, Area>(areas.Count);
-        for (int i = 0; i < areas.Count; i++)
-            if (areas[i] != null) byId[areas[i].ID] = areas[i];
-        rebound += ReconcileOpenAreaUi(map, byId);
-        return rebound;
-    }
-
-    internal static int ReconcilePawnAreaReferences(Map? map, IList<Pawn>? pawns)
-    {
-        var areas = map?.areaManager?.AllAreas;
-        if (map == null || areas == null || pawns == null || pawns.Count == 0) return 0;
-
-        var byId = new Dictionary<int, Area>(areas.Count);
-        for (int i = 0; i < areas.Count; i++)
-        {
-            var a = areas[i];
-            if (a != null) byId[a.ID] = a;
-        }
-
-        int rebound = 0;
-        MirrorSyncRuntime.RunAsRemoteApply(() =>
-        {
-            for (int i = 0; i < pawns.Count; i++)
-            {
-                var ps = pawns[i]?.playerSettings;
-                if (ps == null) continue;
-                if (PlayerSettingsAllowedAreasField?.GetValue(ps) is Dictionary<Map, Area> dict &&
-                    dict.TryGetValue(map, out var curArea) && curArea != null)
-                {
-                    if (byId.TryGetValue(curArea.ID, out var liveArea))
-                    {
-                        if (!ReferenceEquals(curArea, liveArea))
-                        {
-                            dict[map] = liveArea;
-                            rebound++;
-                        }
-                    }
-                    else
-                    {
-                        dict.Remove(map);
-                        rebound++;
-                    }
-                }
-            }
-        });
-        return rebound;
-    }
-
-    /// <summary>
-    /// Rebinds live Pawns' policy references (<see cref="ApparelPolicy"/>, <see cref="FoodPolicy"/>,
-    /// <see cref="DrugPolicy"/>, <see cref="ReadingPolicy"/>) by <see cref="Policy.id"/> after
-    /// <c>PolicyDatabaseScribe</c> replaces database lists with freshly deserialized Policy instances.
-    /// </summary>
-    internal static int ReconcilePawnPolicyReferences(string policyKind)
-    {
-        var game = Current.Game;
-        if (game == null || string.IsNullOrEmpty(policyKind)) return 0;
-
-        int rebound = 0;
-        var seen = new HashSet<Pawn>(ReferenceEqualityComparer.Instance);
-
-        void VisitPawns(Action<Pawn> visitor)
-        {
-            var maps = game.Maps;
-            if (maps != null)
-            {
-                for (int m = 0; m < maps.Count; m++)
-                {
-                    var list = maps[m]?.mapPawns?.AllPawns;
-                    if (list == null) continue;
-                    for (int i = 0; i < list.Count; i++)
-                    {
-                        var p = list[i];
-                        if (p != null && seen.Add(p)) visitor(p);
-                    }
-                }
-            }
-            var worldPawns = Find.WorldPawns?.AllPawnsAlive;
-            if (worldPawns != null)
-            {
-                for (int i = 0; i < worldPawns.Count; i++)
-                {
-                    var p = worldPawns[i];
-                    if (p != null && seen.Add(p)) visitor(p);
-                }
-            }
-        }
-
-        // Wrap rebinding inside RunAsRemoteApply so setter hooks on CurrentApparelPolicy /
-        // CurrentFoodPolicy / CurrentPolicy never emit spurious UniversalActionRelay broadcasts
-        // or suppress PolicyDatabaseScribe host echo.
-        MirrorSyncRuntime.RunAsRemoteApply(() =>
-        {
-            switch (policyKind)
-            {
-                case "apparel":
-                {
-                    var all = game.outfitDatabase?.AllOutfits;
-                    if (all == null) return;
-                    var byId = new Dictionary<int, ApparelPolicy>(all.Count);
-                    for (int i = 0; i < all.Count; i++)
-                        if (all[i] != null) byId[all[i].id] = all[i];
-                    var fallback = game.outfitDatabase!.DefaultOutfit();
-                    VisitPawns(p =>
-                    {
-                        var cur = p.outfits?.CurrentApparelPolicy;
-                        if (cur == null) return;
-                        if (byId.TryGetValue(cur.id, out var live))
-                        {
-                            if (!ReferenceEquals(cur, live)) { p.outfits!.CurrentApparelPolicy = live; rebound++; }
-                        }
-                        else if (fallback != null && !ReferenceEquals(cur, fallback))
-                        {
-                            p.outfits!.CurrentApparelPolicy = fallback;
-                            rebound++;
-                        }
-                    });
-                    rebound += ReconcileOpenPolicyDialogs(byId, DialogManageApparelPolicyField);
-                    return;
-                }
-                case "food":
-                {
-                    var all = game.foodRestrictionDatabase?.AllFoodRestrictions;
-                    if (all == null) return;
-                    var byId = new Dictionary<int, FoodPolicy>(all.Count);
-                    for (int i = 0; i < all.Count; i++)
-                        if (all[i] != null) byId[all[i].id] = all[i];
-                    var fallback = game.foodRestrictionDatabase!.DefaultFoodRestriction();
-                    VisitPawns(p =>
-                    {
-                        var cur = p.foodRestriction?.CurrentFoodPolicy;
-                        if (cur == null) return;
-                        if (byId.TryGetValue(cur.id, out var live))
-                        {
-                            if (!ReferenceEquals(cur, live)) { p.foodRestriction!.CurrentFoodPolicy = live; rebound++; }
-                        }
-                        else if (fallback != null && !ReferenceEquals(cur, fallback))
-                        {
-                            p.foodRestriction!.CurrentFoodPolicy = fallback;
-                            rebound++;
-                        }
-                    });
-                    rebound += ReconcileOpenPolicyDialogs(byId, DialogManageFoodPolicyField);
-                    return;
-                }
-                case "drug":
-                {
-                    var all = game.drugPolicyDatabase?.AllPolicies;
-                    if (all == null) return;
-                    var byId = new Dictionary<int, DrugPolicy>(all.Count);
-                    for (int i = 0; i < all.Count; i++)
-                        if (all[i] != null) byId[all[i].id] = all[i];
-                    var fallback = game.drugPolicyDatabase!.DefaultDrugPolicy();
-                    VisitPawns(p =>
-                    {
-                        var cur = p.drugs?.CurrentPolicy;
-                        if (cur == null) return;
-                        if (byId.TryGetValue(cur.id, out var live))
-                        {
-                            if (!ReferenceEquals(cur, live)) { p.drugs!.CurrentPolicy = live; rebound++; }
-                        }
-                        else if (fallback != null && !ReferenceEquals(cur, fallback))
-                        {
-                            p.drugs!.CurrentPolicy = fallback;
-                            rebound++;
-                        }
-                    });
-                    rebound += ReconcileOpenPolicyDialogs(byId, DialogManageDrugPolicyField);
-                    return;
-                }
-                case "reading":
-                {
-                    var all = game.readingPolicyDatabase?.AllReadingPolicies;
-                    if (all == null) return;
-                    var byId = new Dictionary<int, ReadingPolicy>(all.Count);
-                    for (int i = 0; i < all.Count; i++)
-                        if (all[i] != null) byId[all[i].id] = all[i];
-                    var fallback = game.readingPolicyDatabase!.DefaultReadingPolicy();
-                    VisitPawns(p =>
-                    {
-                        var cur = p.reading?.CurrentPolicy;
-                        if (cur == null) return;
-                        if (byId.TryGetValue(cur.id, out var live))
-                        {
-                            if (!ReferenceEquals(cur, live)) { p.reading!.CurrentPolicy = live; rebound++; }
-                        }
-                        else if (fallback != null && !ReferenceEquals(cur, fallback))
-                        {
-                            p.reading!.CurrentPolicy = fallback;
-                            rebound++;
-                        }
-                    });
-                    rebound += ReconcileOpenPolicyDialogs(byId, DialogManageReadingPolicyField);
-                    return;
-                }
-            }
-        });
-        return rebound;
-    }
-
-    /// <summary>
-    /// Refreshes <see cref="Find.IdeoManager"/> in place from Scribe XML and rebinds every live
-    /// <see cref="Ideo"/> and <see cref="Precept"/> reference across Factions, map/world Pawns,
-    /// <see cref="CompStyleable"/> buildings, and active rituals, then invalidates style/buildable caches.
-    /// </summary>
-    internal static bool TryRefreshIdeoManagerInPlace(string xml, Map? targetMap, bool isHost)
-    {
-        var im = Find.IdeoManager;
-        if (im == null || string.IsNullOrEmpty(xml)) return false;
-
-        var priorRoleHolders = new Dictionary<int, List<Pawn>>();
-        var priorRelics = new Dictionary<int, Precept_Relic>();
-        var priorIdeos = im.IdeosListForReading;
-        if (priorIdeos != null)
-        {
-            for (int i = 0; i < priorIdeos.Count; i++)
-            {
-                var precepts = priorIdeos[i]?.PreceptsListForReading;
-                if (precepts == null) continue;
-                for (int p = 0; p < precepts.Count; p++)
-                {
-                    if (precepts[p] is Precept_Role role)
-                    {
-                        var holders = new List<Pawn>();
-                        foreach (var hp in role.ChosenPawns())
-                        {
-                            if (hp != null) holders.Add(hp);
-                        }
-                        if (holders.Count > 0)
-                            priorRoleHolders[role.Id] = holders;
-                    }
-                    else if (precepts[p] is Precept_Relic relic)
-                    {
-                        priorRelics[relic.Id] = relic;
-                    }
-                }
-            }
-        }
-
-        if (!ThingScribeSerializer.TryRefreshExposableInPlace(im, xml, targetMap))
-            return false;
-
-        ReconcileIdeoReferences(im, isHost);
-
-        var livePreceptIds = new HashSet<int>();
-        var ideos = im.IdeosListForReading;
-        if (ideos != null)
-        {
-            for (int i = 0; i < ideos.Count; i++)
-            {
-                var ideo = ideos[i];
-                if (ideo == null) continue;
-                var precepts = ideo.PreceptsListForReading;
-                if (precepts != null)
-                {
-                    for (int p = 0; p < precepts.Count; p++)
-                        if (precepts[p] != null) livePreceptIds.Add(precepts[p].Id);
-                }
-                ideo.style?.ResetStylesForThingDef();
-                ideo.RecachePossibleBuildables();
-                ThingScribeSerializer.TryRecacheIdeoBelieverCount(ideo, isHost);
-            }
-        }
-
-        foreach (var kv in priorRoleHolders)
-        {
-            if (livePreceptIds.Contains(kv.Key)) continue;
-            for (int i = 0; i < kv.Value.Count; i++)
-            {
-                try { kv.Value[i].Notify_DisabledWorkTypesChanged(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch13", ex); }
-            }
-        }
-
-        if (isHost)
-        {
-            bool removedAnyRelic = false;
-            foreach (var kv in priorRelics)
-            {
-                if (livePreceptIds.Contains(kv.Key)) continue;
-                try { kv.Value.Notify_RemovedByReforming(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch14", ex); }
-                removedAnyRelic = true;
-            }
-            if (removedAnyRelic)
-            {
-                try { MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.Quests); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch15", ex); }
-            }
-        }
-
-        var maps = Current.Game?.Maps;
-        if (maps != null)
-        {
-            for (int m = 0; m < maps.Count; m++)
-            {
-                var map = maps[m];
-                var spawnedPawns = map?.mapPawns?.AllPawnsSpawned;
-                if (spawnedPawns != null)
-                {
-                    for (int p = 0; p < spawnedPawns.Count; p++)
-                    {
-                        var pawn = spawnedPawns[p];
-                        if (pawn != null && pawn.RaceProps?.Humanlike == true)
-                            ThingScribeSerializer.RefreshSituationalThoughts(pawn);
-                    }
-                }
-                var allThings = map?.listerThings?.AllThings;
-                if (allThings != null && map != null)
-                {
-                    for (int t = 0; t < allThings.Count; t++)
-                    {
-                        if (allThings[t] is ThingWithComps twc && twc.Spawned && twc.GetComp<CompStyleable>() != null)
-                        {
-                            try { twc.DirtyMapMesh(map); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch16", ex); }
-                        }
-                    }
-                }
-            }
-        }
-        foreach (var desCat in DefDatabase<DesignationCategoryDef>.AllDefsListForReading)
-            desCat?.DirtyCache();
-        return true;
-    }
-
-    internal static int ReconcileIdeoReferences(IdeoManager im, bool isHost)
-    {
-        var allPawns = new List<Pawn>();
-        var seen = new HashSet<Pawn>(ReferenceEqualityComparer.Instance);
-        var maps = Current.Game?.Maps;
-        if (maps != null)
-        {
-            for (int m = 0; m < maps.Count; m++)
-            {
-                var mp = maps[m]?.mapPawns?.AllPawns;
-                if (mp == null) continue;
-                for (int i = 0; i < mp.Count; i++)
-                    if (mp[i] != null && seen.Add(mp[i])) allPawns.Add(mp[i]);
-            }
-        }
-        var wp = Find.WorldPawns?.AllPawnsAliveOrDead;
-        if (wp != null)
-        {
-            for (int i = 0; i < wp.Count; i++)
-                if (wp[i] != null && seen.Add(wp[i])) allPawns.Add(wp[i]);
-        }
-
-        int rebound = ReconcileIdeoReferences(im, Find.FactionManager?.AllFactionsListForReading, allPawns);
-
-        var ideos = im.IdeosListForReading;
-        if (ideos != null && maps != null)
-        {
-            var preceptById = new Dictionary<int, Precept>();
-            for (int i = 0; i < ideos.Count; i++)
-            {
-                var precepts = ideos[i]?.PreceptsListForReading;
-                if (precepts == null) continue;
-                for (int j = 0; j < precepts.Count; j++)
-                    if (precepts[j] != null) preceptById[precepts[j].Id] = precepts[j];
-            }
-
-            MirrorSyncRuntime.RunAsRemoteApply(() =>
-            {
-                for (int m = 0; m < maps.Count; m++)
-                {
-                    var map = maps[m];
-                    var things = map?.listerThings?.AllThings;
-                    if (things != null && CompStyleableSourcePreceptField != null)
-                    {
-                        for (int i = 0; i < things.Count; i++)
-                        {
-                            if (things[i] is not ThingWithComps twc) continue;
-                            var styleComp = twc.GetComp<CompStyleable>();
-                            if (styleComp == null) continue;
-                            if (CompStyleableSourcePreceptField.GetValue(styleComp) is Precept_ThingStyle curPrecept)
-                            {
-                                if (preceptById.TryGetValue(curPrecept.Id, out var live) && live is Precept_ThingStyle livePt)
-                                {
-                                    if (!ReferenceEquals(curPrecept, livePt))
-                                    {
-                                        CompStyleableSourcePreceptField.SetValue(styleComp, livePt);
-                                        rebound++;
-                                    }
-                                }
-                                else
-                                {
-                                    CompStyleableSourcePreceptField.SetValue(styleComp, null);
-                                    rebound++;
-                                }
-                            }
-                        }
-                    }
-
-                    if (isHost && map?.lordManager?.lords != null)
-                    {
-                        var lords = map.lordManager.lords;
-                        for (int i = lords.Count - 1; i >= 0; i--)
-                        {
-                            if (lords[i]?.LordJob is LordJob_Ritual ljr &&
-                                ljr.Ritual != null &&
-                                !preceptById.ContainsKey(ljr.Ritual.Id))
-                            {
-                                ljr.Cancel();
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        return rebound;
-    }
-
-    internal static int ReconcileIdeoReferences(IdeoManager? im, IList<Faction>? factions, IList<Pawn>? pawns, IList<Window>? windowsOverride = null)
-    {
-        var ideos = im?.IdeosListForReading;
-        if (ideos == null || ideos.Count == 0) return 0;
-
-        var ideoById = new Dictionary<int, Ideo>(ideos.Count);
-        for (int i = 0; i < ideos.Count; i++)
-            if (ideos[i] != null) ideoById[ideos[i].id] = ideos[i];
-
-        int rebound = 0;
-        MirrorSyncRuntime.RunAsRemoteApply(() =>
-        {
-            if (factions != null)
-            {
-                for (int i = 0; i < factions.Count; i++)
-                {
-                    var tracker = factions[i]?.ideos;
-                    if (tracker == null) continue;
-                    if (FactionIdeosPrimaryField?.GetValue(tracker) is Ideo primary &&
-                        ideoById.TryGetValue(primary.id, out var livePrimary) &&
-                        !ReferenceEquals(primary, livePrimary))
-                    {
-                        FactionIdeosPrimaryField.SetValue(tracker, livePrimary);
-                        rebound++;
-                    }
-                    if (FactionIdeosMinorField?.GetValue(tracker) is List<Ideo> minor)
-                    {
-                        for (int j = minor.Count - 1; j >= 0; j--)
-                        {
-                            var m = minor[j];
-                            if (m == null) continue;
-                            if (ideoById.TryGetValue(m.id, out var liveMinor))
-                            {
-                                if (!ReferenceEquals(m, liveMinor))
-                                {
-                                    minor[j] = liveMinor;
-                                    rebound++;
-                                }
-                            }
-                            else
-                            {
-                                minor.RemoveAt(j);
-                                rebound++;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (pawns != null)
-            {
-                for (int i = 0; i < pawns.Count; i++)
-                {
-                    var tracker = pawns[i]?.ideo;
-                    if (tracker == null) continue;
-                    if (PawnIdeoField?.GetValue(tracker) is Ideo cur &&
-                        ideoById.TryGetValue(cur.id, out var liveIdeo) &&
-                        !ReferenceEquals(cur, liveIdeo))
-                    {
-                        PawnIdeoField.SetValue(tracker, liveIdeo);
-                        rebound++;
-                    }
-                    if (PawnPreviousIdeosField?.GetValue(tracker) is List<Ideo> prev)
-                    {
-                        for (int j = prev.Count - 1; j >= 0; j--)
-                        {
-                            var pi = prev[j];
-                            if (pi == null) continue;
-                            if (ideoById.TryGetValue(pi.id, out var livePrev))
-                            {
-                                if (!ReferenceEquals(pi, livePrev))
-                                {
-                                    prev[j] = livePrev;
-                                    rebound++;
-                                }
-                            }
-                            else
-                            {
-                                prev.RemoveAt(j);
-                                rebound++;
-                            }
-                        }
-                    }
-                    if (PawnBabyIdeoExposureField?.GetValue(tracker) is List<Pawn_IdeoTracker.IdeoExposureWeight> exposures)
-                    {
-                        for (int j = exposures.Count - 1; j >= 0; j--)
-                        {
-                            var exp = exposures[j];
-                            if (exp?.ideo == null) continue;
-                            if (ideoById.TryGetValue(exp.ideo.id, out var liveExp))
-                            {
-                                if (!ReferenceEquals(exp.ideo, liveExp))
-                                {
-                                    exp.ideo = liveExp;
-                                    rebound++;
-                                }
-                            }
-                            else
-                            {
-                                exposures.RemoveAt(j);
-                                rebound++;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (IdeoUIUtility.selected != null)
-            {
-                if (ideoById.TryGetValue(IdeoUIUtility.selected.id, out var liveSelected))
-                {
-                    if (!ReferenceEquals(IdeoUIUtility.selected, liveSelected))
-                    {
-                        IdeoUIUtility.selected = liveSelected;
-                        rebound++;
-                    }
-                }
-                else
-                {
-                    IdeoUIUtility.selected = null;
-                    rebound++;
-                }
-            }
-
-            var windows = windowsOverride ?? Find.WindowStack?.Windows;
-            if (windows != null && windows.Count > 0)
-            {
-                var snapshot = new List<Window>(windows);
-                List<Ideo>? openReformDraftIdeos = null;
-                for (int i = 0; i < snapshot.Count; i++)
-                {
-                    if (snapshot[i] is Dialog_ReformIdeo reformWin &&
-                        DialogReformIdeoNewIdeoField?.GetValue(reformWin) is Ideo draftIdeo)
-                    {
-                        openReformDraftIdeos ??= new List<Ideo>(2);
-                        openReformDraftIdeos.Add(draftIdeo);
-                    }
-                }
-
-                for (int i = 0; i < snapshot.Count; i++)
-                {
-                    var win = snapshot[i];
-                    if (win is Dialog_ReformIdeo reform &&
-                        DialogReformIdeoField?.GetValue(reform) is Ideo curReform)
-                    {
-                        if (ideoById.TryGetValue(curReform.id, out var liveReform))
-                        {
-                            if (!ReferenceEquals(curReform, liveReform))
-                            {
-                                DialogReformIdeoField.SetValue(reform, liveReform);
-                                rebound++;
-                            }
-                        }
-                        else
-                        {
-                            if (windowsOverride != null) windowsOverride.Remove(reform);
-                            else reform.Close(doCloseSound: false);
-                            rebound++;
-                        }
-                    }
-                    else if (win is Dialog_EditIdeoStyleItems styleDlg &&
-                             DialogEditIdeoStyleItemsField?.GetValue(styleDlg) is Ideo curStyleIdeo)
-                    {
-                        bool isDraftIdeo = false;
-                        if (openReformDraftIdeos != null)
-                        {
-                            for (int d = 0; d < openReformDraftIdeos.Count; d++)
-                            {
-                                if (ReferenceEquals(openReformDraftIdeos[d], curStyleIdeo))
-                                {
-                                    isDraftIdeo = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (isDraftIdeo)
-                            continue;
-
-                        if (ideoById.TryGetValue(curStyleIdeo.id, out var liveStyleIdeo))
-                        {
-                            if (!ReferenceEquals(curStyleIdeo, liveStyleIdeo))
-                            {
-                                DialogEditIdeoStyleItemsField.SetValue(styleDlg, liveStyleIdeo);
-                                rebound++;
-                            }
-                        }
-                        else
-                        {
-                            var styleEditMode = DialogEditIdeoStyleItemsEditModeField?.GetValue(styleDlg) is IdeoEditMode m
-                                ? m
-                                : IdeoEditMode.None;
-                            if (styleEditMode != IdeoEditMode.None)
-                                continue;
-
-                            if (windowsOverride != null) windowsOverride.Remove(styleDlg);
-                            else styleDlg.Close(doCloseSound: false);
-                            rebound++;
-                        }
-                    }
-                }
-            }
-        });
-
-        return rebound;
-    }
-
-    internal static bool RemoveDuplicatePawnOutsideTargetMap(Pawn incomingPawn, Map targetMap)
-    {
-        if (incomingPawn == null) return false;
-        int id = incomingPawn.thingIDNumber;
-        bool removedDistinct = false;
-
-        var worldPawns = Find.WorldPawns;
-        if (worldPawns != null)
-        {
-            var allWorld = worldPawns.AllPawnsAliveOrDead;
-            if (allWorld != null && allWorld.Count > 0)
-            {
-                List<Pawn>? toRemove = null;
-                for (int i = 0; i < allWorld.Count; i++)
-                {
-                    var wp = allWorld[i];
-                    if (wp != null && wp.thingIDNumber == id)
-                    {
-                        if (!ReferenceEquals(wp, incomingPawn))
-                            removedDistinct = true;
-                        (toRemove ??= new List<Pawn>(2)).Add(wp);
-                    }
-                }
-                if (toRemove != null)
-                {
-                    for (int i = 0; i < toRemove.Count; i++)
-                        worldPawns.RemovePawn(toRemove[i]);
-                }
-            }
-        }
-
-        var maps = Current.Game?.Maps;
-        if (maps != null)
-        {
-            for (int m = 0; m < maps.Count; m++)
-            {
-                var otherMap = maps[m];
-                if (otherMap == null || ReferenceEquals(otherMap, targetMap)) continue;
-                var dup = EntityLookup.FindThingOnMap(otherMap, id) as Pawn;
-                if (dup != null && !ReferenceEquals(dup, incomingPawn) && dup.Spawned)
-                {
-                    removedDistinct = true;
-                    dup.DeSpawn(DestroyMode.Vanish);
-                    ReconcileMapTooltipGiverList(otherMap);
-                }
-            }
-        }
-        return removedDistinct;
-    }
-
-    internal static int RebindReplacedPawnReferences(Pawn? replacementPawn)
-    {
-        if (replacementPawn == null)
-            return 0;
-        int targetId = replacementPawn.thingIDNumber;
-        int rebound = 0;
-
-        void RebindOnPawn(Pawn? other)
-        {
-            if (other == null) return;
-            var rels = other.relations?.DirectRelations;
-            if (rels != null)
-            {
-                for (int i = 0; i < rels.Count; i++)
-                {
-                    var rel = rels[i];
-                    if (rel?.otherPawn != null && rel.otherPawn.thingIDNumber == targetId && !ReferenceEquals(rel.otherPawn, replacementPawn))
-                    {
-                        rel.otherPawn = replacementPawn;
-                        rebound++;
-                    }
-                }
-            }
-            var mems = other.needs?.mood?.thoughts?.memories?.Memories;
-            if (mems != null)
-            {
-                for (int i = 0; i < mems.Count; i++)
-                {
-                    var mem = mems[i];
-                    if (mem?.otherPawn != null && mem.otherPawn.thingIDNumber == targetId && !ReferenceEquals(mem.otherPawn, replacementPawn))
-                    {
-                        mem.otherPawn = replacementPawn;
-                        rebound++;
-                    }
-                }
-            }
-            if (other.playerSettings != null &&
-                PawnPlayerSettingsMasterField?.GetValue(other.playerSettings) is Pawn masterPawn &&
-                masterPawn.thingIDNumber == targetId &&
-                !ReferenceEquals(masterPawn, replacementPawn))
-            {
-                PawnPlayerSettingsMasterField.SetValue(other.playerSettings, replacementPawn);
-                rebound++;
-            }
-        }
-
-        void RebindPawnList(List<Pawn>? list)
-        {
-            if (list == null) return;
-            for (int i = 0; i < list.Count; i++)
-            {
-                var p = list[i];
-                if (p != null && p.thingIDNumber == targetId && !ReferenceEquals(p, replacementPawn))
-                {
-                    list[i] = replacementPawn;
-                    rebound++;
-                }
-            }
-        }
-
-        void RebindBuildingAssignables(IReadOnlyList<Building>? buildings)
-        {
-            if (buildings == null) return;
-            for (int i = 0; i < buildings.Count; i++)
-            {
-                var b = buildings[i];
-                if (b?.AllComps == null) continue;
-                var cap = b.GetComp<CompAssignableToPawn>();
-                if (cap == null) continue;
-                RebindPawnList(CompAssignableAssignedPawnsField?.GetValue(cap) as List<Pawn>);
-                RebindPawnList(CompAssignableUninstalledAssignedPawnsField?.GetValue(cap) as List<Pawn>);
-            }
-        }
-
-        var maps = Current.Game?.Maps;
-        if (maps != null)
-        {
-            for (int m = 0; m < maps.Count; m++)
-            {
-                var map = maps[m];
-                if (map == null) continue;
-                var spawnedPawns = map.mapPawns?.AllPawnsSpawned;
-                if (spawnedPawns != null)
-                {
-                    for (int i = 0; i < spawnedPawns.Count; i++)
-                        RebindOnPawn(spawnedPawns[i]);
-                }
-                if (UnityData.IsInMainThread && map.mapPawns != null)
-                {
-                    var unspawnedPawns = map.mapPawns.AllPawnsUnspawned;
-                    if (unspawnedPawns != null)
-                    {
-                        for (int i = 0; i < unspawnedPawns.Count; i++)
-                            RebindOnPawn(unspawnedPawns[i]);
-                    }
-                }
-                if (map.listerBuildings != null)
-                {
-                    RebindBuildingAssignables(map.listerBuildings.allBuildingsColonist);
-                    RebindBuildingAssignables(map.listerBuildings.allBuildingsNonColonist);
-                }
-            }
-        }
-
-        var worldPawns = Find.WorldPawns?.AllPawnsAliveOrDead;
-        if (worldPawns != null)
-        {
-            for (int i = 0; i < worldPawns.Count; i++)
-                RebindOnPawn(worldPawns[i]);
-        }
-
-        var ideos = Find.IdeoManager?.IdeosListForReading;
-        if (ideos != null)
-        {
-            for (int i = 0; i < ideos.Count; i++)
-            {
-                var precepts = ideos[i]?.PreceptsListForReading;
-                if (precepts == null) continue;
-                for (int p = 0; p < precepts.Count; p++)
-                {
-                    if (precepts[p] is Precept_RoleSingle single &&
-                        single.chosenPawn?.pawn != null &&
-                        single.chosenPawn.pawn.thingIDNumber == targetId &&
-                        !ReferenceEquals(single.chosenPawn.pawn, replacementPawn))
-                    {
-                        single.chosenPawn.pawn = replacementPawn;
-                        rebound++;
-                    }
-                    else if (precepts[p] is Precept_RoleMulti multi && multi.chosenPawns != null)
-                    {
-                        for (int c = 0; c < multi.chosenPawns.Count; c++)
-                        {
-                            var inst = multi.chosenPawns[c];
-                            if (inst?.pawn != null && inst.pawn.thingIDNumber == targetId && !ReferenceEquals(inst.pawn, replacementPawn))
-                            {
-                                inst.pawn = replacementPawn;
-                                rebound++;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return rebound;
-    }
-
-    internal static int ReconcileOpenRenameZoneDialogs(ZoneManager? zm, IList<Window>? windowsOverride = null)
-    {
-        var allZones = zm?.AllZones;
-        if (zm == null || allZones == null) return 0;
-        var windows = windowsOverride ?? Find.WindowStack?.Windows;
-        if (windows == null || windows.Count == 0) return 0;
-
-        var byId = new Dictionary<int, Zone>(allZones.Count);
-        for (int i = 0; i < allZones.Count; i++)
-            if (allZones[i] != null) byId[allZones[i].ID] = allZones[i];
-
-        int updated = 0;
-        var snapshot = new List<Window>(windows);
-        for (int i = 0; i < snapshot.Count; i++)
-        {
-            if (snapshot[i] is Dialog_RenameZone ren &&
-                DialogRenameZoneField?.GetValue(ren) is Zone cur &&
-                ReferenceEquals(cur.zoneManager, zm))
-            {
-                if (byId.TryGetValue(cur.ID, out var live))
-                {
-                    if (!ReferenceEquals(cur, live))
-                    {
-                        DialogRenameZoneField.SetValue(ren, live);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(ren);
-                    else ren.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-        }
-        return updated;
-    }
-
-    internal static int ReconcileOpenRenameStorageGroupDialogs(Map? map, IList<Window>? windowsOverride = null)
-    {
-        var groups = map?.storageGroups?.StorageGroupsForReading;
-        if (map == null || groups == null) return 0;
-        var windows = windowsOverride ?? Find.WindowStack?.Windows;
-        if (windows == null || windows.Count == 0) return 0;
-
-        var byId = new Dictionary<string, StorageGroup>(groups.Count, StringComparer.Ordinal);
-        for (int i = 0; i < groups.Count; i++)
-            if (groups[i] != null) byId[groups[i].GetUniqueLoadID()] = groups[i];
-
-        int updated = 0;
-        var snapshot = new List<Window>(windows);
-        for (int i = 0; i < snapshot.Count; i++)
-        {
-            if (snapshot[i] is Dialog_RenameBuildingStorage ren &&
-                DialogRenameStorageField?.GetValue(ren) is StorageGroup cur &&
-                ReferenceEquals(cur.Map, map))
-            {
-                if (byId.TryGetValue(cur.GetUniqueLoadID(), out var live))
-                {
-                    if (!ReferenceEquals(cur, live))
-                    {
-                        DialogRenameStorageField.SetValue(ren, live);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(ren);
-                    else ren.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-        }
-        return updated;
-    }
-
-    internal static int ReconcileOpenRenamePlanDialogs(PlanManager? pm, IList<Window>? windowsOverride = null)
-    {
-        var plans = pm?.AllPlans;
-        if (pm == null || plans == null) return 0;
-        var windows = windowsOverride ?? Find.WindowStack?.Windows;
-        if (windows == null || windows.Count == 0) return 0;
-
-        var byId = new Dictionary<string, Plan>(plans.Count, StringComparer.Ordinal);
-        for (int i = 0; i < plans.Count; i++)
-            if (plans[i] != null) byId[plans[i].GetUniqueLoadID()] = plans[i];
-
-        int updated = 0;
-        var snapshot = new List<Window>(windows);
-        for (int i = 0; i < snapshot.Count; i++)
-        {
-            if (snapshot[i] is Dialog_RenameBuildingStorage ren &&
-                DialogRenameStorageField?.GetValue(ren) is Plan cur &&
-                ReferenceEquals(cur.planManager, pm))
-            {
-                if (byId.TryGetValue(cur.GetUniqueLoadID(), out var live))
-                {
-                    if (!ReferenceEquals(cur, live))
-                    {
-                        DialogRenameStorageField.SetValue(ren, live);
-                        updated++;
-                    }
-                }
-                else
-                {
-                    if (windowsOverride != null) windowsOverride.Remove(ren);
-                    else ren.Close(doCloseSound: false);
-                    updated++;
-                }
-            }
-        }
-        return updated;
-    }
+	private sealed record AppliedModComponentFingerprint(string RemoteHash, string LocalHash);
+
+	private const double SlowSubstateThresholdMs = 4.0;
+
+	private const long SlowSubstateLogThrottleMs = 5000L;
+
+	private static readonly Dictionary<MapSubstateKind, long> LastSlowSubstateLogTicks = new Dictionary<MapSubstateKind, long>();
+
+	private static readonly Dictionary<(int MapId, MapSubstateKind Kind), (int Length, ulong Hash, System.WeakReference<Game> GameRef)> LastAppliedHeavySubstateHashes = new Dictionary<(int, MapSubstateKind), (int, ulong, System.WeakReference<Game>)>();
+
+	private static readonly ConditionalWeakTable<IExposable, AppliedModComponentFingerprint> AppliedModComponentFingerprints = new ConditionalWeakTable<IExposable, AppliedModComponentFingerprint>();
+
+	private static readonly ConcurrentDictionary<Type, MethodInfo?> GizmoRefreshMethodCache = new ConcurrentDictionary<Type, MethodInfo>();
+
+	private bool ApplyWorkReservations(Map map, string payload, int attempts)
+	{
+		_pendingWork.Remove(map.uniqueID);
+		if (!WorkReservationSync.TryApply(map, payload, out var unresolved)) return false;
+		if (unresolved && attempts > 0)
+		{
+			_pendingWork[map.uniqueID] = (payload, Environment.TickCount64 + 350, attempts - 1);
+		}
+		return !unresolved;
+	}
+
+	private static ulong ComputeSubstatePayloadHash(string payload)
+	{
+		ulong num = 14695981039346656037uL;
+		for (int i = 0; i < payload.Length; i++)
+		{
+			num ^= payload[i];
+			num *= 1099511628211L;
+		}
+		return num;
+	}
+
+	private static bool ShouldSkipDuplicateHeavySubstate(MapSubstateKind kind, int mapId, string? payload, out ulong hash)
+	{
+		hash = 0uL;
+		if (payload != null)
+		{
+			Game game = Current.Game;
+			if (game != null)
+			{
+				hash = ComputeSubstatePayloadHash(payload);
+				if (LastAppliedHeavySubstateHashes.TryGetValue((mapId, kind), out (int, ulong, System.WeakReference<Game>) value) && value.Item1 == payload.Length && value.Item2 == hash && value.Item3.TryGetTarget(out var target) && target == game)
+				{
+					return true;
+				}
+				return false;
+			}
+		}
+		return false;
+	}
+
+	private static void RecordAppliedHeavySubstate(MapSubstateKind kind, int mapId, string payload, ulong hash)
+	{
+		Game game = Current.Game;
+		if (game != null)
+		{
+			LastAppliedHeavySubstateHashes[(mapId, kind)] = (payload.Length, hash, new System.WeakReference<Game>(game));
+		}
+	}
+
+	private ClientApplyResult ApplyMapSubstateScribe(MapSubstateScribeMessage msg)
+	{
+		long timestamp = Stopwatch.GetTimestamp();
+		try
+		{
+			Map map = FindMapById(msg.MapId);
+			bool applied = false;
+			bool unavailable = false;
+			MirrorSyncRuntime.RunAsRemoteApply(delegate
+			{
+				switch (msg.Kind)
+				{
+				case MapSubstateKind.WorldReferences:
+				{
+					applied = true; // Identical state already applied in this Game.
+					if (!ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out var hash))
+					{
+						if (new WorldReferenceBatch().Apply(msg.XmlPayload, _stagedArrivals))
+						{
+							if (msg.XmlPayload != null)
+							{
+								RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, hash);
+							}
+							int referenceBatchesApplied = ReferenceBatchesApplied;
+							ReferenceBatchesApplied = referenceBatchesApplied + 1;
+							List<Map> list = Current.Game?.Maps;
+							if (list != null)
+							{
+								for (int i = 0; i < list.Count; i++)
+								{
+									ReconcileMapTooltipGiverList(list[i]);
+								}
+							}
+						}
+						else
+						{
+							applied = false;
+							if (!ShortDisconnectReplayService.Shared.IsClientCatchingUp)
+								RimCoopSession.ClientConnection?.Reconnect();
+						}
+					}
+					break;
+				}
+				case MapSubstateKind.WorkReservations:
+					if (map != null)
+					{
+						applied = ApplyWorkReservations(map, msg.XmlPayload, 3);
+					}
+					break;
+				case MapSubstateKind.Zones:
+					if (map?.zoneManager != null && ThingScribeSerializer.TryRefreshZoneManagerInPlace(map.zoneManager, msg.XmlPayload, map))
+					{
+						applied = true;
+						ReconcileOpenRenameZoneDialogs(map.zoneManager);
+						_dirtyResourceMapIds.Add(map.uniqueID);
+					}
+					break;
+				case MapSubstateKind.Areas:
+					if (map?.areaManager != null && ThingScribeSerializer.TryRefreshExposableInPlace(map.areaManager, msg.XmlPayload, map))
+					{
+						applied = true;
+						List<Area> allAreas = map.areaManager.AllAreas;
+						for (int l = 0; l < allAreas.Count; l++)
+						{
+							(AreaDrawerField?.GetValue(allAreas[l]) as CellBoolDrawer)?.SetDirty();
+						}
+						ReconcilePawnAreaReferences(map);
+					}
+					break;
+				case MapSubstateKind.StorageGroups:
+					if (map?.storageGroups != null && ThingScribeSerializer.TryRefreshExposableInPlace(map.storageGroups, msg.XmlPayload, map))
+					{
+						applied = true;
+						ReconcileStorageGroupMembers(map);
+						ReconcileOpenRenameStorageGroupDialogs(map);
+					}
+					break;
+				case MapSubstateKind.Plans:
+					if (map?.planManager != null)
+					{
+						HashSet<IntVec3> hashSet = new HashSet<IntVec3>();
+						List<Plan> allPlans = map.planManager.AllPlans;
+						if (allPlans != null)
+						{
+							for (int j = 0; j < allPlans.Count; j++)
+							{
+								Plan plan = allPlans[j];
+								if (plan != null)
+								{
+									foreach (IntVec3 item in plan)
+									{
+										hashSet.Add(item);
+									}
+								}
+							}
+						}
+						Plan plan2 = Find.Selector?.SelectedPlan;
+						string text = ((plan2 != null && plan2.planManager == map.planManager) ? plan2.GetUniqueLoadID() : null);
+						if (ThingScribeSerializer.TryRefreshExposableInPlace(map.planManager, msg.XmlPayload, map))
+						{
+							applied = true;
+							ReconcileOpenRenamePlanDialogs(map.planManager);
+							List<Plan> allPlans2 = map.planManager.AllPlans;
+							Plan plan3 = null;
+							if (allPlans2 != null)
+							{
+								for (int k = 0; k < allPlans2.Count; k++)
+								{
+									Plan plan4 = allPlans2[k];
+									if (plan4 != null)
+									{
+										if (text != null && plan4.GetUniqueLoadID() == text)
+										{
+											plan3 = plan4;
+										}
+										foreach (IntVec3 item2 in plan4)
+										{
+											hashSet.Add(item2);
+										}
+									}
+								}
+							}
+							if (map.mapDrawer != null)
+							{
+								foreach (IntVec3 item3 in hashSet)
+								{
+									if (item3.InBounds(map))
+									{
+										map.mapDrawer.MapMeshDirty(item3, MapMeshFlagDefOf.Plan);
+									}
+								}
+							}
+							if (text != null && Find.Selector != null)
+							{
+								Find.Selector.ClearSelection();
+								if (plan3 != null)
+								{
+									Find.Selector.Select(plan3, playSound: false, forceDesignatorDeselect: false);
+								}
+							}
+						}
+					}
+					break;
+				case MapSubstateKind.Research:
+					if (Find.ResearchManager != null)
+					{
+						if (msg.XmlPayload.StartsWith("RESDELTA:", StringComparison.Ordinal))
+						{
+							if (TryApplyResearchDeltaPayload(Find.ResearchManager, msg.XmlPayload))
+							{
+								applied = true;
+								int referenceBatchesApplied = ResearchDeltasApplied;
+								ResearchDeltasApplied = referenceBatchesApplied + 1;
+							}
+						}
+						else if (ThingScribeSerializer.TryRefreshExposableInPlace(Find.ResearchManager, msg.XmlPayload, map))
+						{
+							applied = true;
+							try
+							{
+								Find.ResearchManager.ReapplyAllMods();
+								break;
+							}
+							catch (Exception ex2)
+							{
+								SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch1", ex2, null, 10000L);
+								break;
+							}
+						}
+					}
+					break;
+				case MapSubstateKind.Weather:
+					if (map?.weatherManager != null)
+					{
+						try
+						{
+							map.weatherManager.EndAllSustainers();
+						}
+						catch (Exception ex)
+						{
+							SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch2", ex, null, 10000L);
+						}
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(map.weatherManager, msg.XmlPayload, map);
+					}
+					break;
+				case MapSubstateKind.GameConditions:
+					if (map?.gameConditionManager != null)
+					{
+						float mapBrightness = map.gameConditionManager.MapBrightness;
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(map.gameConditionManager, msg.XmlPayload, map);
+						if (Math.Abs(map.gameConditionManager.MapBrightness - mapBrightness) > 0.001f)
+						{
+							map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.GroundGlow);
+						}
+						int valueOrDefault2 = (Current.Game?.tickManager?.TicksGame).GetValueOrDefault();
+						RefreshMirrorTileTemperatures(valueOrDefault2, valueOrDefault2, forceClear: true);
+					}
+					break;
+				case MapSubstateKind.WorldConditions:
+					if (Find.World?.gameConditionManager != null)
+					{
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(Find.World.gameConditionManager, msg.XmlPayload, map);
+						int valueOrDefault = (Current.Game?.tickManager?.TicksGame).GetValueOrDefault();
+						RefreshMirrorTileTemperatures(valueOrDefault, valueOrDefault, forceClear: true);
+						RecalculateGoodwillSituationsSafe();
+					}
+					break;
+				case MapSubstateKind.Quests:
+					applied = WorldEventSync.ApplyQuestManagerOnClient(msg.XmlPayload, bundled: true);
+					break;
+				case MapSubstateKind.WorldPawns:
+					if (Find.WorldPawns != null)
+					{
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(Find.WorldPawns, msg.XmlPayload, map);
+					}
+					break;
+				case MapSubstateKind.WorldObjects:
+					if (Find.WorldObjects != null)
+					{
+						if (msg.XmlPayload.StartsWith("WORLDMOVE:", StringComparison.Ordinal))
+						{
+							if (TryApplyWorldObjectMovePayload(Find.WorldObjects, msg.XmlPayload))
+							{
+								applied = true;
+								int referenceBatchesApplied = WorldObjectMoveDeltasApplied;
+								WorldObjectMoveDeltasApplied = referenceBatchesApplied + 1;
+							}
+						}
+						else
+						{
+							if (UniversalConfigDialogRelay.HasActiveWindowSnapshots)
+							{
+								applied = UniversalConfigDialogRelay.RefreshRemoteWorldObjectsWithWindowRebase(Find.WorldObjects, msg.XmlPayload, map);
+							}
+							else
+							{
+								applied = ThingScribeSerializer.TryRefreshWorldObjectsInPlace(Find.WorldObjects, msg.XmlPayload, map);
+							}
+							RecalculateGoodwillSituationsSafe();
+						}
+					}
+					break;
+				case MapSubstateKind.ModComponents:
+					applied = ApplyModComponentsBundle(msg.XmlPayload, map, out unavailable);
+					break;
+				case MapSubstateKind.Lords:
+				{
+					if (map?.lordManager == null) break;
+					applied = true; // Identical state already applied in this Game.
+					if (!ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out var hash2))
+					{
+						if (!ThingScribeSerializer.TryRefreshLordManagerInPlace(map.lordManager, msg.XmlPayload, map))
+						{
+							applied = false;
+							if (!ShortDisconnectReplayService.Shared.IsClientCatchingUp)
+								RimCoopSession.ClientConnection?.Reconnect();
+						}
+						else
+						{
+							if (msg.XmlPayload != null)
+							{
+								RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, hash2);
+							}
+							int referenceBatchesApplied = LordRefreshesApplied;
+							LordRefreshesApplied = referenceBatchesApplied + 1;
+						}
+					}
+					break;
+				}
+				case MapSubstateKind.PassingShips:
+					if (map?.passingShipManager != null)
+					{
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(map.passingShipManager, msg.XmlPayload, map);
+					}
+					break;
+				case MapSubstateKind.Ideos:
+				{
+					applied = true; // Identical state already applied in this Game.
+					if (!ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out var hash3))
+					{
+						applied = false;
+						if (TryRefreshIdeoManagerInPlace(msg.XmlPayload, map, isHost: false) && msg.XmlPayload != null)
+						{
+							applied = true;
+							RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, hash3);
+							UniversalConfigDialogRelay.RecordAppliedConfigHash(ColonyStateActionKind.IdeoManagerScribe, -1, string.Empty, msg.XmlPayload);
+						}
+						RecalculateGoodwillSituationsSafe();
+					}
+					break;
+				}
+				case MapSubstateKind.EntityCodex:
+					if (Find.EntityCodex != null)
+					{
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(Find.EntityCodex, msg.XmlPayload, map);
+					}
+					break;
+				case MapSubstateKind.Analysis:
+					if (Find.AnalysisManager != null)
+					{
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(Find.AnalysisManager, msg.XmlPayload, map);
+					}
+					break;
+				case MapSubstateKind.HiddenItems:
+					if (Find.HiddenItemsManager != null)
+					{
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(Find.HiddenItemsManager, msg.XmlPayload, map);
+					}
+					break;
+				case MapSubstateKind.HistoryStats:
+					if (Find.History != null || Find.StoryWatcher != null)
+					{
+						applied = ThingScribeSerializer.TryRefreshExposableInPlace(new ThingScribeSerializer.HistoryStatsSyncProxy(Find.History, Find.StoryWatcher), msg.XmlPayload, map);
+					}
+					break;
+				case MapSubstateKind.GasGrid:
+					applied = ApplyGasGrid(map, msg.XmlPayload);
+					break;
+				case MapSubstateKind.RoomTemperatures:
+					if (map != null)
+					{
+						applied = ApplyRoomTemperaturesPayload(map, msg.XmlPayload);
+					}
+					break;
+				case MapSubstateKind.WaterBodies:
+					if (map != null && ModsConfig.OdysseyActive)
+					{
+						applied = ApplyWaterBodiesPayload(map, msg.XmlPayload);
+					}
+					break;
+				case MapSubstateKind.Letters:
+					break;
+				}
+			});
+			if (!applied && msg.Kind == MapSubstateKind.WorkReservations && _pendingWork.ContainsKey(msg.MapId))
+				return new ClientApplyResult(ClientApplyOutcome.Deferred, msg.MapId, Reason: "reservationQueued");
+			if (unavailable && applied)
+				return new ClientApplyResult(MirrorCompatibilityRegistry.IsClientCompatibilityActive
+					? ClientApplyOutcome.DegradedPlaceholder : ClientApplyOutcome.MissingDependency,
+					msg.MapId, Reason: "componentUnavailable");
+			return applied ? new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId)
+				: new ClientApplyResult(ClientApplyOutcome.Failed, msg.MapId, Reason: $"substate:{msg.Kind}");
+		}
+		finally
+		{
+		double num = (double)(Stopwatch.GetTimestamp() - timestamp) * 1000.0 / (double)Stopwatch.Frequency;
+		if (num > PeakSubstateApplyMs)
+		{
+		PeakSubstateApplyMs = num;
+		PeakSubstateApplyKind = msg.Kind.ToString();
+		}
+		if (msg.Kind == MapSubstateKind.WorldReferences)
+		{
+		LastWorldRefsApplyMs = num;
+		 if (num > MaxWorldRefsApplyMs) MaxWorldRefsApplyMs = num;
+		 }
+				else if (msg.Kind == MapSubstateKind.Lords)
+				{
+					LastLordsApplyMs = num;
+					if (num > MaxLordsApplyMs) MaxLordsApplyMs = num;
+				}
+				if (num > 4.0)
+				{
+					long tickCount = Environment.TickCount64;
+					if (!LastSlowSubstateLogTicks.TryGetValue(msg.Kind, out var value) || tickCount - value >= 5000)
+					{
+						LastSlowSubstateLogTicks[msg.Kind] = tickCount;
+						if (msg.Kind == MapSubstateKind.Lords)
+						{
+							var lt = ThingScribeSerializer.LastLordRefreshTiming;
+							Log.Message($"[RimCoop.Perf] Slow ApplyMapSubstateScribe kind=Lords map={msg.MapId} elapsed={num:F2}ms payloadLen={msg.XmlPayload?.Length ?? 0} mode={(lt.UsedIncrementalPath ? "incremental" : "full")} unbindMs={lt.UnbindMs:F2} deserMs={lt.DeserializeMs:F2} graphMs={lt.GraphRebuildMs:F2} rebindMs={lt.RebindMs:F2} gc=({lt.GcGen0Delta},{lt.GcGen1Delta},{lt.GcGen2Delta}) allocB={lt.AllocBytes} lords=(total={lt.TotalLords},kept={lt.KeptUnchangedCount},changed={lt.ChangedOrAddedCount},removed={lt.RemovedCount})");
+						}
+						else
+						{
+							Log.Message($"[RimCoop.Perf] Slow ApplyMapSubstateScribe kind={msg.Kind} map={msg.MapId} elapsed={num:F2}ms payloadLen={msg.XmlPayload?.Length ?? 0}");
+						}
+					}
+				}
+			}
+	}
+
+	// Match vanilla GasGrid.SetDirect/MapMeshDirty semantics for sparse changes.
+	// A dense update takes the original full redraw path, with bounded scratch space.
+	internal static int ChangedGasCells(GasGrid grid, ReadOnlySpan<uint> before, Span<int> changes)
+	{
+		int count = 0;
+		for (int i = 0; i < before.Length; i++)
+		{
+			if (before[i] == grid.GetDirect(i)) continue;
+			if (count == changes.Length) return -1;
+			changes[count++] = i;
+		}
+		return count;
+	}
+
+	private static bool ApplyGasGrid(Map? map, string xml)
+	{
+		if (map?.gasGrid is not { } grid) return false;
+		int cells = map.cellIndices.NumGridCells;
+		bool partial = map.mapDrawer != null && Current.ProgramState == ProgramState.Playing;
+		uint[] before = partial ? System.Buffers.ArrayPool<uint>.Shared.Rent(cells) : null;
+		try
+		{
+			if (partial)
+				for (int i = 0; i < cells; i++) before[i] = grid.GetDirect(i);
+			long start = Stopwatch.GetTimestamp();
+			if (!ThingScribeSerializer.TryRefreshExposableInPlace(grid, xml, map)) return false;
+			long refreshed = Stopwatch.GetTimestamp();
+			grid.RecalculateEverHadGas();
+			Span<int> changes = stackalloc int[256];
+			int count = partial ? ChangedGasCells(grid, before.AsSpan(0, cells), changes) : -1;
+			if (count < 0)
+			map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.Gas);
+			else
+			for (int i = 0; i < count; i++)
+			map.mapDrawer.MapMeshDirty(map.cellIndices.IndexToCell(changes[i]), MapMeshFlagDefOf.Gas);
+			double scribeMs = Stopwatch.GetElapsedTime(start, refreshed).TotalMilliseconds;
+			double meshMs = Stopwatch.GetElapsedTime(refreshed).TotalMilliseconds;
+			GasGridApplies++;
+				LastGasGridScribeMs = scribeMs;
+				if (scribeMs > MaxGasGridScribeMs) MaxGasGridScribeMs = scribeMs;
+				LastGasGridMeshMs = meshMs;
+				if (meshMs > MaxGasGridMeshMs) MaxGasGridMeshMs = meshMs;
+				LastGasGridDirtyCells = count;
+				if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 100)
+					Log.Message($"[RimCoop.Perf] GasGrid map={map.uniqueID} scribeMs={scribeMs:F2} gridAndMeshMs={meshMs:F2} dirtyCells={count}");
+				return true;
+		}
+		finally
+		{
+			if (before != null) System.Buffers.ArrayPool<uint>.Shared.Return(before);
+		}
+	}
+
+	internal static void RecalculateGoodwillSituationsSafe()
+	{
+		if (Current.Game?.World?.factionManager == null)
+		{
+			return;
+		}
+		try
+		{
+			Find.GoodwillSituationManager?.RecalculateAll(canSendHostilityChangedLetter: false);
+		}
+		catch (Exception ex)
+		{
+			SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch3", ex, null, 10000L);
+		}
+	}
+
+	private sealed class LastThoughtRoomSample
+	{
+	 public float Temperature;
+
+	 public float Vacuum;
+
+	 public bool Initialized;
+	}
+
+	private sealed class PawnRoomThoughtState
+		{
+			public System.WeakReference<Room>? LastRoom;
+
+			public bool Dirty;
+
+			public bool RoomInitialized;
+		}
+
+		private static readonly ConditionalWeakTable<Room, LastThoughtRoomSample> RoomThoughtSamples = new ConditionalWeakTable<Room, LastThoughtRoomSample>();
+
+		private static readonly ConditionalWeakTable<Pawn, PawnRoomThoughtState> PawnRoomThoughts = new ConditionalWeakTable<Pawn, PawnRoomThoughtState>();
+
+		[ThreadStatic]
+		private static bool _isFlushingRoomTempThoughts;
+
+		internal static void ResetRoomTemperatureThoughtDiagnostics()
+		{
+			RoomTempPawnsScanned = 0;
+			RoomTempPawnsInvalidated = 0;
+			RoomTempThoughtsRecomputed = 0;
+		}
+
+		internal static bool IsPawnRoomTempThoughtDirty(Pawn? pawn)
+		{
+			if (pawn == null)
+			{
+				return false;
+			}
+			return PawnRoomThoughts.TryGetValue(pawn, out PawnRoomThoughtState? state) && state.Dirty;
+		}
+
+		internal static void MarkPawnRoomTempThoughtsDirty(Pawn pawn, Room? currentRoom)
+		{
+			PawnRoomThoughtState state = PawnRoomThoughts.GetOrCreateValue(pawn);
+			state.LastRoom = (currentRoom != null) ? new System.WeakReference<Room>(currentRoom) : null;
+			state.RoomInitialized = true;
+			if (!state.Dirty)
+			{
+				state.Dirty = true;
+				RoomTempPawnsInvalidated++;
+			}
+			pawn.needs?.mood?.thoughts?.situational?.Notify_SituationalThoughtsDirty();
+		}
+
+		internal static bool FlushPendingRoomTempThoughtsForRead(Pawn? pawn)
+		{
+			if (_isFlushingRoomTempThoughts || pawn == null || pawn.Destroyed || !pawn.Spawned)
+			{
+				return false;
+			}
+			Map? map = pawn.Map;
+			if (map == null || !pawn.Position.InBounds(map))
+			{
+				return false;
+			}
+			Room? currentRoom = pawn.Position.GetRoom(map);
+			PawnRoomThoughtState state = PawnRoomThoughts.GetOrCreateValue(pawn);
+			if (!state.RoomInitialized)
+			{
+				state.LastRoom = (currentRoom != null) ? new System.WeakReference<Room>(currentRoom) : null;
+				state.RoomInitialized = true;
+			}
+			else
+			{
+				Room? prevRoom = null;
+				if (state.LastRoom != null)
+				{
+					state.LastRoom.TryGetTarget(out prevRoom);
+				}
+				if (!ReferenceEquals(prevRoom, currentRoom))
+				{
+				state.LastRoom = (currentRoom != null) ? new System.WeakReference<Room>(currentRoom) : null;
+				if (!state.Dirty)
+				{
+				  state.Dirty = true;
+							RoomTempPawnsInvalidated++;
+						}
+					}
+			}
+			if (!state.Dirty)
+			{
+				return false;
+			}
+			state.Dirty = false;
+			_isFlushingRoomTempThoughts = true;
+			try
+			{
+				ThingScribeSerializer.RefreshSituationalThoughts(pawn);
+				RoomTempThoughtsRecomputed++;
+				return true;
+			}
+			finally
+			{
+				_isFlushingRoomTempThoughts = false;
+			}
+		}
+
+	private static readonly float[] RoomTemperatureThoughtThresholds = new float[9] { -20f, -10f, 0f, 11f, 16f, 26f, 32f, 42f, 52f };
+
+	private static readonly float[] RoomVacuumThoughtThresholds = new float[4] { 0.05f, 0.25f, 0.5f, 0.75f };
+
+	internal static bool ShouldRefreshRoomTemperatureThoughts(float prevTemp, float newTemp, float prevVacuum, float newVacuum)
+	{
+	if (MathF.Abs(newTemp - prevTemp) >= 0.95f || MathF.Abs(newVacuum - prevVacuum) >= 0.03f)
+	{
+	return true;
+	}
+	for (int i = 0; i < RoomTemperatureThoughtThresholds.Length; i++)
+	{
+	float threshold = RoomTemperatureThoughtThresholds[i];
+	if ((prevTemp < threshold - 0.35f && newTemp >= threshold + 0.35f) ||
+	    (prevTemp >= threshold + 0.35f && newTemp < threshold - 0.35f))
+	 {
+	  return true;
+	 }
+	}
+	for (int j = 0; j < RoomVacuumThoughtThresholds.Length; j++)
+	{
+	 float vThreshold = RoomVacuumThoughtThresholds[j];
+	 if ((prevVacuum < vThreshold - 0.01f && newVacuum >= vThreshold + 0.01f) ||
+	    (prevVacuum >= vThreshold + 0.01f && newVacuum < vThreshold - 0.01f))
+	 {
+	  return true;
+	 }
+	}
+	return false;
+	}
+
+	internal static bool ApplyRoomTemperaturesPayload(Map map, string payload)
+	{
+	if (map == null || string.IsNullOrEmpty(payload))
+	{
+	return false;
+	}
+	bool flag = false;
+	HashSet<Room> affectedThoughtRooms = null;
+	string[] array = payload.Split(';', StringSplitOptions.RemoveEmptyEntries);
+	for (int i = 0; i < array.Length; i++)
+	{
+	 string[] array2 = array[i].Split(',');
+	 if (array2.Length < 4 || !int.TryParse(array2[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result) || !int.TryParse(array2[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result2) || !float.TryParse(array2[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var result3) || !float.TryParse(array2[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var result4) || !float.IsFinite(result3) || !float.IsFinite(result4))
+	 {
+	 continue;
+	}
+	IntVec3 intVec = new IntVec3(result, 0, result2);
+	if (intVec.InBounds(map))
+	 {
+	   Room room = intVec.GetRoom(map);
+					if (room != null && !room.UsesOutdoorTemperature)
+					{
+						float prevTemp = room.Temperature;
+						float clampedVac = Mathf.Clamp(result4, -0.1f, 1f);
+						float prevVac = ((HostSyncPublisher.RoomVacuumField?.GetValue(room) is float v) ? v : 0f);
+						room.Temperature = result3;
+						HostSyncPublisher.RoomVacuumField?.SetValue(room, clampedVac);
+						flag = true;
+						LastThoughtRoomSample sample = RoomThoughtSamples.GetOrCreateValue(room);
+						if (!sample.Initialized)
+						{
+							sample.Temperature = prevTemp;
+							sample.Vacuum = prevVac;
+							sample.Initialized = true;
+						}
+						if (ShouldRefreshRoomTemperatureThoughts(sample.Temperature, result3, sample.Vacuum, clampedVac))
+						{
+							sample.Temperature = result3;
+							sample.Vacuum = clampedVac;
+							affectedThoughtRooms ??= new HashSet<Room>(ReferenceEqualityComparer.Instance);
+							affectedThoughtRooms.Add(room);
+						}
+					}
+				}
+			}
+			if (!flag)
+			{
+				return false;
+			}
+			PlaySettings playSettings = Find.PlaySettings;
+			if (playSettings != null && playSettings.showTemperatureOverlay)
+			{
+				map.mapTemperature?.Drawer?.SetDirty();
+			}
+			BiomeDef? biome = (Current.Game?.World?.grid != null) ? map.Biome : null;
+			if (biome != null && biome.inVacuum)
+			{
+				VacuumComponent component = map.GetComponent<VacuumComponent>();
+				if (component != null)
+				{
+					try
+					{
+						component.RebuildData();
+						component.SetDrawerDirty();
+					}
+					catch (Exception ex)
+					{
+						SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch4", ex, null, 10000L);
+					}
+				}
+			}
+			if (affectedThoughtRooms == null || affectedThoughtRooms.Count == 0)
+			{
+			return true;
+			}
+			MarkOutdoorRoomTempThoughtsForRooms(affectedThoughtRooms, map);
+			return true;
+			}
+
+			internal static int MarkOutdoorRoomTempThoughtsIfNeeded(Map? map, float outdoorTemp)
+			{
+			if (map?.regionGrid?.AllRooms is not { } rooms || !float.IsFinite(outdoorTemp))
+			{
+			return 0;
+			}
+			HashSet<Room>? affectedOutdoorRooms = null;
+			for (int i = 0; i < rooms.Count; i++)
+			{
+			Room room = rooms[i];
+			if (room == null || !room.UsesOutdoorTemperature)
+			{
+			continue;
+			}
+			float prevVac = ((HostSyncPublisher.RoomVacuumField?.GetValue(room) is float v) ? v : 0f);
+				LastThoughtRoomSample sample = RoomThoughtSamples.GetOrCreateValue(room);
+				if (!sample.Initialized)
+				{
+					sample.Temperature = outdoorTemp;
+					sample.Vacuum = prevVac;
+					sample.Initialized = true;
+					affectedOutdoorRooms ??= new HashSet<Room>(ReferenceEqualityComparer.Instance);
+					affectedOutdoorRooms.Add(room);
+					continue;
+				}
+				if (ShouldRefreshRoomTemperatureThoughts(sample.Temperature, outdoorTemp, sample.Vacuum, prevVac))
+				{
+					sample.Temperature = outdoorTemp;
+					sample.Vacuum = prevVac;
+					affectedOutdoorRooms ??= new HashSet<Room>(ReferenceEqualityComparer.Instance);
+					affectedOutdoorRooms.Add(room);
+				}
+			}
+			if (affectedOutdoorRooms == null || affectedOutdoorRooms.Count == 0)
+			{
+				return 0;
+			}
+			return MarkOutdoorRoomTempThoughtsForRooms(affectedOutdoorRooms, map);
+		}
+
+		private static int MarkOutdoorRoomTempThoughtsForRooms(HashSet<Room> affectedRooms, Map map)
+		{
+			int invalidated = 0;
+			List<Pawn>? list = map.mapPawns?.AllHumanlikeSpawned;
+			if (list == null)
+			{
+				return 0;
+			}
+			for (int j = 0; j < list.Count; j++)
+			{
+				Pawn pawn = list[j];
+				if (pawn != null && pawn.Spawned && pawn.Position.InBounds(map))
+				{
+					RoomTempPawnsScanned++;
+					Room pawnRoom = pawn.Position.GetRoom(map);
+					if (pawnRoom != null && affectedRooms.Contains(pawnRoom))
+					{
+						if (!IsPawnRoomTempThoughtDirty(pawn))
+						{
+							invalidated++;
+						}
+						MarkPawnRoomTempThoughtsDirty(pawn, pawnRoom);
+					}
+				}
+			}
+			return invalidated;
+		}
+
+	internal static bool ApplyWaterBodiesPayload(Map map, string payload)
+	{
+		WaterBodyTracker waterBodyTracker = map?.waterBodyTracker;
+		if (waterBodyTracker == null || string.IsNullOrEmpty(payload))
+		{
+			return false;
+		}
+		bool applied = false;
+		string[] array = payload.Split(';', StringSplitOptions.RemoveEmptyEntries);
+		for (int i = 0; i < array.Length; i++)
+		{
+			string[] array2 = array[i].Split(',');
+			if (array2.Length >= 3 && int.TryParse(array2[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result) && int.TryParse(array2[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result2) && float.TryParse(array2[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var result3) && float.IsFinite(result3))
+			{
+				IntVec3 c = new IntVec3(result, 0, result2);
+				if (c.InBounds(map) && waterBodyTracker.TryGetWaterBodyAt(c, out var body) && body != null)
+				{
+					applied = true;
+					body.Population = result3;
+				}
+			}
+		}
+		return applied;
+	}
+
+	internal static bool TryApplyResearchDeltaPayload(ResearchManager? rm, string payload)
+	{
+		if (rm == null || string.IsNullOrEmpty(payload) || !payload.StartsWith("RESDELTA:", StringComparison.Ordinal))
+		{
+			return false;
+		}
+		string[] array = payload.Substring("RESDELTA:".Length).Split('\n');
+		string text = ((array.Length != 0) ? array[0].Trim() : string.Empty);
+		if (ResearchCurrentProjField != null)
+		{
+			ResearchProjectDef value = (string.IsNullOrEmpty(text) ? null : DefDatabase<ResearchProjectDef>.GetNamedSilentFail(text));
+			ResearchCurrentProjField.SetValue(rm, value);
+		}
+		if (array.Length > 1 && ResearchProgressField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary)
+		{
+			for (int i = 1; i < array.Length; i++)
+			{
+				string text2 = array[i];
+				if (string.IsNullOrEmpty(text2))
+				{
+					continue;
+				}
+				int num = text2.IndexOf('=');
+				if (num <= 0 || num >= text2.Length - 1)
+				{
+					continue;
+				}
+				string defName = text2.Substring(0, num);
+				if (int.TryParse(text2.Substring(num + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var result))
+				{
+					ResearchProjectDef namedSilentFail = DefDatabase<ResearchProjectDef>.GetNamedSilentFail(defName);
+					if (namedSilentFail != null)
+					{
+						dictionary[namedSilentFail] = BitConverter.Int32BitsToSingle(result);
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	private static PlanetTile BuildPlanetTile(int tileId, int layerId)
+	{
+		if (tileId >= 0)
+		{
+			return new PlanetTile(tileId, layerId);
+		}
+		return PlanetTile.Invalid;
+	}
+
+	internal static bool TryApplyWorldObjectMovePayload(WorldObjectsHolder? holder, string payload)
+	{
+		List<WorldObject> list = holder?.AllWorldObjects;
+		if (list == null || string.IsNullOrEmpty(payload) || !payload.StartsWith("WORLDMOVE:", StringComparison.Ordinal))
+		{
+			return false;
+		}
+		string[] array = payload.Substring("WORLDMOVE:".Length).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+		if (array.Length == 0)
+		{
+			return false;
+		}
+		int num = 0;
+		for (int i = 0; i < array.Length; i++)
+		{
+			string[] array2 = array[i].Split('|');
+			int num2 = array2.Length;
+			bool flag = (((uint)(num2 - 11) <= 1u || num2 == 15) ? true : false);
+			if (!flag || !int.TryParse(array2[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result) || !int.TryParse(array2[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result2) || !int.TryParse(array2[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result3))
+			{
+				continue;
+			}
+			bool flag2 = array2[3] == "1";
+			string text = array2[3];
+			flag = ((text == "0" || text == "1") ? true : false);
+			bool flag3 = !flag;
+			if (!flag3)
+			{
+				bool flag4 = array2.Length > 11;
+				if (flag4)
+				{
+					string text2 = array2[11];
+					bool flag5 = ((text2 == "0" || text2 == "1") ? true : false);
+					flag4 = !flag5;
+				}
+				flag3 = flag4;
+			}
+			if (flag3 || !int.TryParse(array2[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result4) || !int.TryParse(array2[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result5) || !int.TryParse(array2[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result6) || !int.TryParse(array2[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result7) || !int.TryParse(array2[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result8) || !int.TryParse(array2[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result9) || !int.TryParse(array2[10], NumberStyles.Integer, CultureInfo.InvariantCulture, out var result10))
+			{
+				continue;
+			}
+			bool flag6 = array2.Length == 15;
+			int result11 = 0;
+			int result12 = 0;
+			int result13 = 0;
+			if (flag6)
+			{
+				if (!int.TryParse(array2[12], NumberStyles.Integer, CultureInfo.InvariantCulture, out result11) || !int.TryParse(array2[13], NumberStyles.Integer, CultureInfo.InvariantCulture, out result12) || !int.TryParse(array2[14], NumberStyles.Integer, CultureInfo.InvariantCulture, out result13))
+				{
+					continue;
+				}
+				float f = BitConverter.Int32BitsToSingle(result11);
+				float f2 = BitConverter.Int32BitsToSingle(result12);
+				float f3 = BitConverter.Int32BitsToSingle(result13);
+				if (!float.IsFinite(f) || !float.IsFinite(f2) || !float.IsFinite(f3))
+				{
+					continue;
+				}
+			}
+			WorldObject worldObject = null;
+			for (int j = 0; j < list.Count; j++)
+			{
+				if (list[j] != null && list[j].ID == result)
+				{
+					worldObject = list[j];
+					break;
+				}
+			}
+			if (worldObject == null)
+			{
+				continue;
+			}
+			PlanetTile planetTile = BuildPlanetTile(result2, result3);
+			bool flag7 = worldObject.Tile != planetTile;
+			if (flag7)
+			{
+				if (Find.World?.worldObjects != null)
+				{
+					worldObject.Tile = planetTile;
+				}
+				else
+				{
+					WorldObjectTileField?.SetValue(worldObject, planetTile);
+				}
+			}
+			object patherObj;
+			HostSyncPublisher.CustomWorldPatherMeta meta;
+			if (worldObject is Caravan { pather: not null } caravan)
+			{
+				CaravanPatherMovingField?.SetValue(caravan.pather, flag2);
+				if (!flag2 || array2.Length > 11)
+				{
+					bool flag8 = flag2 && array2[11] == "1";
+					if (HostSyncPublisher.CaravanPatherPausedField?.GetValue(caravan.pather) is bool flag9 && flag9 != flag8)
+					{
+						HostSyncPublisher.CaravanPatherPausedField.SetValue(caravan.pather, flag8);
+						caravan.Notify_DestinationOrPauseStatusChanged();
+					}
+				}
+				PlanetTile planetTile2 = BuildPlanetTile(result4, result5);
+				CaravanPatherDestTileField?.SetValue(caravan.pather, planetTile2);
+				CaravanPatherNextTileField?.SetValue(caravan.pather, BuildPlanetTile(result6, result7));
+				CaravanPatherCostLeftField?.SetValue(caravan.pather, BitConverter.Int32BitsToSingle(result8));
+				CaravanPatherCostTotalField?.SetValue(caravan.pather, BitConverter.Int32BitsToSingle(result9));
+				ReconcileCaravanMirrorPath(caravan, planetTile, planetTile2, flag2, flag7);
+				if (flag6 && caravan.tweener != null)
+				{
+					Vector3 vector = new Vector3(BitConverter.Int32BitsToSingle(result11), BitConverter.Int32BitsToSingle(result12), BitConverter.Int32BitsToSingle(result13));
+					CaravanTweenerPosField?.SetValue(caravan.tweener, vector);
+					CaravanTweenerLastTickSpringPosField?.SetValue(caravan.tweener, vector);
+				}
+			}
+			else if (HostSyncPublisher.TryGetCustomWorldPather(worldObject, out patherObj, out meta) && patherObj != null && meta != null)
+			{
+				try
+				{
+					meta.MovingField?.SetValue(patherObj, flag2);
+					if (meta.PausedField != null && (!flag2 || array2.Length > 11))
+					{
+						meta.PausedField.SetValue(patherObj, flag2 && array2[11] == "1");
+					}
+					WriteCustomPatherTileField(patherObj, meta.DestTileField, result4, result5);
+					WriteCustomPatherTileField(patherObj, meta.NextTileField, result6, result7);
+					WriteCustomPatherFloatField(patherObj, meta.CostLeftField, BitConverter.Int32BitsToSingle(result8));
+					WriteCustomPatherFloatField(patherObj, meta.CostTotalField, BitConverter.Int32BitsToSingle(result9));
+				}
+				catch (Exception ex)
+				{
+					SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch5", ex, null, 10000L);
+				}
+			}
+			else
+			{
+				float num3 = BitConverter.Int32BitsToSingle(result10);
+				if (!float.IsNaN(num3))
+				{
+					if (worldObject is TravellingTransporters)
+					{
+						TransporterTraveledPctField?.SetValue(worldObject, num3);
+					}
+					else
+					{
+						Type type = worldObject.GetType();
+						if (!CustomWorldTraveledPctCache.TryGetValue(type, out FieldInfo value))
+						{
+							Type type2 = type;
+							while (type2 != null && type2 != typeof(WorldObject) && type2 != typeof(object))
+							{
+								FieldInfo field = type2.GetField("traveledPct", BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+								if (field != null && field.FieldType == typeof(float))
+								{
+									value = field;
+									break;
+								}
+								type2 = type2.BaseType;
+							}
+							CustomWorldTraveledPctCache[type] = value;
+						}
+						value?.SetValue(worldObject, num3);
+					}
+				}
+			}
+			num++;
+		}
+		return num > 0;
+	}
+
+	internal static void ReconcileCaravanMirrorPath(Caravan caravan, PlanetTile curTile, PlanetTile destTile, bool moving, bool tileChanged)
+	{
+		if (caravan?.pather == null)
+		{
+			return;
+		}
+		if (!moving || !destTile.Valid)
+		{
+			if (caravan.pather.curPath != null)
+			{
+				caravan.pather.curPath.ReleaseToPool();
+				caravan.pather.curPath = null;
+			}
+		}
+		else if (caravan.pather.curPath == null || !caravan.pather.curPath.Found || !(caravan.pather.lastPathedTargetTile == destTile) || tileChanged)
+		{
+			if (caravan.pather.curPath != null)
+			{
+				caravan.pather.curPath.ReleaseToPool();
+				caravan.pather.curPath = null;
+			}
+			caravan.pather.lastPathedTargetTile = destTile;
+			if (curTile.Valid && Current.Game?.World?.grid != null && curTile.Layer?.Pather != null)
+			{
+				caravan.pather.curPath = curTile.Layer.Pather.FindPath(curTile, destTile, caravan);
+			}
+		}
+	}
+
+	private static void WriteCustomPatherTileField(object target, FieldInfo? field, int tileId, int layerId)
+	{
+		if (!(field == null))
+		{
+			if (field.FieldType == typeof(PlanetTile))
+			{
+				field.SetValue(target, BuildPlanetTile(tileId, layerId));
+			}
+			else if (field.FieldType == typeof(int))
+			{
+				field.SetValue(target, tileId);
+			}
+		}
+	}
+
+	private static void WriteCustomPatherFloatField(object target, FieldInfo? field, float value)
+	{
+		if (!(field == null))
+		{
+			if (field.FieldType == typeof(float))
+			{
+				field.SetValue(target, value);
+			}
+			else if (field.FieldType == typeof(int))
+			{
+				field.SetValue(target, (int)Math.Round(value));
+			}
+		}
+	}
+
+	internal static bool TryResolveIncomingModComponentXml(IExposable comp, string incomingXml, out string resolvedXml) =>
+		TryResolveComponentChange(comp, incomingXml, out resolvedXml, out _);
+
+	private static bool TryResolveComponentChange(IExposable comp, string incomingXml, out string resolvedXml, out bool unchanged)
+	{
+		unchanged = false;
+		if (string.IsNullOrEmpty(incomingXml))
+		{
+			resolvedXml = string.Empty;
+			return false;
+		}
+		if (incomingXml.StartsWith("DIFF:", StringComparison.Ordinal))
+		{
+			string filteredDiffXml = incomingXml.Substring("DIFF:".Length);
+			if (!LocalUiScribeFilter.StripLocalUiFieldsFromDiff(filteredDiffXml, out filteredDiffXml))
+			{
+				resolvedXml = string.Empty;
+				return false;
+			}
+			if (!ThingScribeSerializer.TrySerializeExposable(comp, out string xml))
+			{
+				resolvedXml = string.Empty;
+				return false;
+			}
+			if (!ThingScribeSerializer.TryMergeExposableTopLevelDiff(xml, filteredDiffXml, out resolvedXml))
+			{
+				return false;
+			}
+			unchanged = string.Equals(xml, resolvedXml, StringComparison.Ordinal);
+			return !unchanged;
+		}
+		if (ThingScribeSerializer.TrySerializeExposable(comp, out string xml2))
+		{
+			resolvedXml = LocalUiScribeFilter.PreserveRecipientLocalUiFields(incomingXml, xml2);
+			unchanged = string.Equals(xml2, resolvedXml, StringComparison.Ordinal);
+			return !unchanged;
+		}
+		resolvedXml = incomingXml;
+		return true;
+	}
+
+	private static string ComputeModComponentXmlHash(string xml)
+	{
+		return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(xml)));
+	}
+
+	private static bool OverridesComponentFinalizeInit(IExposable component)
+	{
+		if ((!(component is MapComponent) && !(component is GameComponent) && !(component is WorldComponent)) || 1 == 0)
+		{
+			return false;
+		}
+		return ComponentOverridesFinalizeInitCache.GetOrAdd(component.GetType(), delegate(Type t)
+		{
+			if (typeof(MapComponent).IsAssignableFrom(t))
+			{
+				MethodInfo method = t.GetMethod("FinalizeInit", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+				if (method != null)
+				{
+					return method.DeclaringType != typeof(MapComponent);
+				}
+				return false;
+			}
+			if (typeof(GameComponent).IsAssignableFrom(t))
+			{
+				MethodInfo method2 = t.GetMethod("FinalizeInit", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+				if (method2 != null)
+				{
+					return method2.DeclaringType != typeof(GameComponent);
+				}
+				return false;
+			}
+			if (typeof(WorldComponent).IsAssignableFrom(t))
+			{
+				MethodInfo method3 = t.GetMethod("FinalizeInit", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new Type[1] { typeof(bool) }, null);
+				if (method3 != null)
+				{
+					return method3.DeclaringType != typeof(WorldComponent);
+				}
+				return false;
+			}
+			return false;
+		});
+	}
+
+	private static FieldInfo[] GetGizmoScanFields(Type type)
+	{
+		return GizmoScanFieldsCache.GetOrAdd(type, delegate(Type t)
+		{
+			List<FieldInfo> list = new List<FieldInfo>(8);
+			Type type2 = t;
+			while (type2 != null && type2 != typeof(object) && type2 != typeof(MapComponent) && type2 != typeof(GameComponent) && type2 != typeof(WorldComponent))
+			{
+				FieldInfo[] fields = type2.GetFields(BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				for (int i = 0; i < fields.Length; i++)
+				{
+					Type fieldType = fields[i].FieldType;
+					if (!fieldType.IsPrimitive && !fieldType.IsEnum && !(fieldType == typeof(string)) && !(fieldType == typeof(decimal)) && !(fieldType == typeof(DateTime)) && !typeof(Delegate).IsAssignableFrom(fieldType) && !typeof(MemberInfo).IsAssignableFrom(fieldType) && !typeof(UnityEngine.Object).IsAssignableFrom(fieldType) && !typeof(Map).IsAssignableFrom(fieldType) && !typeof(World).IsAssignableFrom(fieldType) && !typeof(Game).IsAssignableFrom(fieldType) && !typeof(Thing).IsAssignableFrom(fieldType) && !typeof(Def).IsAssignableFrom(fieldType) && !typeof(Faction).IsAssignableFrom(fieldType) && !typeof(Ideo).IsAssignableFrom(fieldType) && !typeof(Zone).IsAssignableFrom(fieldType) && (typeof(Gizmo).IsAssignableFrom(fieldType) || typeof(IDictionary).IsAssignableFrom(fieldType) || typeof(IEnumerable).IsAssignableFrom(fieldType) || typeof(IExposable).IsAssignableFrom(fieldType) || ThingScribeSerializer.IsNonCoreModType(fieldType)))
+					{
+						list.Add(fields[i]);
+					}
+				}
+				type2 = type2.BaseType;
+			}
+			return (list.Count != 0) ? list.ToArray() : Array.Empty<FieldInfo>();
+		});
+	}
+
+	internal static bool HasNonNullGizmoReference(object? root)
+	{
+		if (root == null)
+		{
+			return false;
+		}
+		InspectGizmoReferences(root, out var hasNonNullGizmo, out var _);
+		return hasNonNullGizmo;
+	}
+
+	private static void InspectGizmoReferences(object root, out bool hasNonNullGizmo, out bool hasNullGizmoField)
+	{
+		hasNonNullGizmo = false;
+		hasNullGizmoField = false;
+		HashSet<object> hashSet = new HashSet<object>(ReferenceEqualityComparer.Instance);
+		Queue<(object, int)> queue = new Queue<(object, int)>(16);
+		hashSet.Add(root);
+		queue.Enqueue((root, 0));
+		int num = 256;
+		while (queue.Count > 0 && num-- > 0)
+		{
+			var (obj, num2) = queue.Dequeue();
+			if (obj is Gizmo)
+			{
+				hasNonNullGizmo = true;
+				break;
+			}
+			if (num2 >= 3)
+			{
+				continue;
+			}
+			if (obj is IDictionary dictionary)
+			{
+				int num3 = 0;
+				foreach (object value2 in dictionary.Values)
+				{
+					if (value2 != null)
+					{
+						if (value2 is Gizmo)
+						{
+							hasNonNullGizmo = true;
+							return;
+						}
+						if (hashSet.Add(value2))
+						{
+							queue.Enqueue((value2, num2 + 1));
+						}
+						if (++num3 >= 64)
+						{
+							break;
+						}
+					}
+				}
+				continue;
+			}
+			if (obj is IEnumerable enumerable && !(obj is string))
+			{
+				int num4 = 0;
+				foreach (object item in enumerable)
+				{
+					if (item != null)
+					{
+						if (item is Gizmo)
+						{
+							hasNonNullGizmo = true;
+							return;
+						}
+						if (hashSet.Add(item))
+						{
+							queue.Enqueue((item, num2 + 1));
+						}
+						if (++num4 >= 64)
+						{
+							break;
+						}
+					}
+				}
+				continue;
+			}
+			FieldInfo[] gizmoScanFields = GetGizmoScanFields(obj.GetType());
+			foreach (FieldInfo fieldInfo in gizmoScanFields)
+			{
+				object value;
+				try
+				{
+					value = fieldInfo.GetValue(obj);
+				}
+				catch (Exception ex)
+				{
+					SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch6", ex, null, 10000L);
+					continue;
+				}
+				if (value == null)
+				{
+					if (typeof(Gizmo).IsAssignableFrom(fieldInfo.FieldType))
+					{
+						hasNullGizmoField = true;
+					}
+					continue;
+				}
+				if (value is Gizmo)
+				{
+					hasNonNullGizmo = true;
+					return;
+				}
+				if (!value.GetType().IsValueType && hashSet.Add(value))
+				{
+					queue.Enqueue((value, num2 + 1));
+				}
+			}
+		}
+	}
+
+	private static MethodInfo? GetGizmoRefreshMethod(Type type)
+	{
+		return GizmoRefreshMethodCache.GetOrAdd(type, delegate(Type t)
+		{
+			Type type2 = t;
+			while (type2 != null && type2 != typeof(object))
+			{
+				MethodInfo methodInfo = type2.GetMethod("UpdateGizmos", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) ?? type2.GetMethod("RefreshGizmos", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) ?? type2.GetMethod("RebuildGizmos", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+				if (methodInfo != null && methodInfo.ReturnType == typeof(void))
+				{
+					return methodInfo;
+				}
+				type2 = type2.BaseType;
+			}
+			return (MethodInfo?)null;
+		});
+	}
+
+	private static List<(FieldInfo Field, Dictionary<object, IExposable> Entries)>? SnapshotGizmoDictionaryEntries(object component)
+	{
+		List<(FieldInfo, Dictionary<object, IExposable>)> list = null;
+		FieldInfo[] gizmoScanFields = GetGizmoScanFields(component.GetType());
+		foreach (FieldInfo fieldInfo in gizmoScanFields)
+		{
+			if (!typeof(IDictionary).IsAssignableFrom(fieldInfo.FieldType))
+			{
+				continue;
+			}
+			IDictionary dictionary;
+			try
+			{
+				dictionary = fieldInfo.GetValue(component) as IDictionary;
+			}
+			catch (Exception ex)
+			{
+				SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch7", ex, null, 10000L);
+				continue;
+			}
+			if (dictionary == null || dictionary.Count == 0)
+			{
+				continue;
+			}
+			Dictionary<object, IExposable> dictionary2 = null;
+			int num = 0;
+			foreach (DictionaryEntry item in dictionary)
+			{
+				if (item.Key != null && item.Value is IExposable exposable && HasNonNullGizmoReference(exposable))
+				{
+					if (dictionary2 == null)
+					{
+						dictionary2 = new Dictionary<object, IExposable>();
+					}
+					dictionary2[item.Key] = exposable;
+				}
+				if (++num >= 256)
+				{
+					break;
+				}
+			}
+			if (dictionary2 != null)
+			{
+				if (list == null)
+				{
+					list = new List<(FieldInfo, Dictionary<object, IExposable>)>(2);
+				}
+				list.Add((fieldInfo, dictionary2));
+			}
+		}
+		return list;
+	}
+
+	private static bool ReconcilePreservedGizmoDictionaryEntries(object component, List<(FieldInfo Field, Dictionary<object, IExposable> Entries)> snapshots, Map? map)
+	{
+		bool result = false;
+		for (int i = 0; i < snapshots.Count; i++)
+		{
+			var (fieldInfo, dictionary) = snapshots[i];
+			IDictionary dictionary2;
+			try
+			{
+				dictionary2 = fieldInfo.GetValue(component) as IDictionary;
+			}
+			catch (Exception ex)
+			{
+				SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch8", ex, null, 10000L);
+				continue;
+			}
+			if (dictionary2 == null || dictionary2.Count == 0)
+			{
+				continue;
+			}
+			List<object> list = new List<object>(dictionary2.Count);
+			foreach (object key2 in dictionary2.Keys)
+			{
+				if (key2 != null)
+				{
+					list.Add(key2);
+				}
+			}
+			for (int j = 0; j < list.Count; j++)
+			{
+				object key = list[j];
+				if (!(dictionary2[key] is IExposable exposable))
+				{
+					continue;
+				}
+				if (dictionary.TryGetValue(key, out var value))
+				{
+					if (exposable == value || exposable.GetType() != value.GetType() || HasNonNullGizmoReference(exposable))
+					{
+						continue;
+					}
+					if (ThingScribeSerializer.TrySerializeExposable(exposable, out string xml) && ThingScribeSerializer.TryRefreshExposableInPlace(value, xml, map))
+					{
+						dictionary2[key] = value;
+						MethodInfo gizmoRefreshMethod = GetGizmoRefreshMethod(value.GetType());
+						if (gizmoRefreshMethod != null)
+						{
+							try
+							{
+								gizmoRefreshMethod.Invoke(value, null);
+							}
+							catch (Exception ex2)
+							{
+								SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch9", ex2, null, 10000L);
+							}
+						}
+					}
+					else
+					{
+						result = true;
+					}
+				}
+				else if (!HasNonNullGizmoReference(exposable))
+				{
+					InspectGizmoReferences(exposable, out var _, out var hasNullGizmoField);
+					if (hasNullGizmoField)
+					{
+						result = true;
+					}
+				}
+			}
+		}
+		return result;
+	}
+
+	internal static bool FinalizeInitMutatesDynamicDefs(Type? componentType)
+	{
+		if (componentType == null || !ThingScribeSerializer.IsNonCoreModType(componentType))
+		{
+			return false;
+		}
+		return ComponentFinalizeInitMutatesDynamicDefsCache.GetOrAdd(componentType, delegate(Type t)
+		{
+			MethodInfo methodInfo = null;
+			if (typeof(WorldComponent).IsAssignableFrom(t))
+			{
+				methodInfo = t.GetMethod("FinalizeInit", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new Type[1] { typeof(bool) }, null);
+			}
+			else if (typeof(MapComponent).IsAssignableFrom(t))
+			{
+				methodInfo = t.GetMethod("FinalizeInit", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+			}
+			else if (typeof(GameComponent).IsAssignableFrom(t))
+			{
+				methodInfo = t.GetMethod("FinalizeInit", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+			}
+			if (methodInfo == null || methodInfo.IsAbstract || methodInfo.DeclaringType == typeof(WorldComponent) || methodInfo.DeclaringType == typeof(MapComponent) || methodInfo.DeclaringType == typeof(GameComponent))
+			{
+				return false;
+			}
+			HashSet<MethodBase> hashSet = new HashSet<MethodBase> { methodInfo };
+			Queue<(MethodBase, int)> queue = new Queue<(MethodBase, int)>();
+			queue.Enqueue((methodInfo, 0));
+			int num = 0;
+			while (queue.Count > 0 && num < 128)
+			{
+				(MethodBase, int) tuple = queue.Dequeue();
+				MethodBase item = tuple.Item1;
+				int item2 = tuple.Item2;
+				num++;
+				List<CodeInstruction> currentInstructions;
+				try
+				{
+					currentInstructions = PatchProcessor.GetCurrentInstructions(item);
+				}
+				catch (Exception ex)
+				{
+					SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch10", ex, null, 10000L);
+					continue;
+				}
+				for (int i = 0; i < currentInstructions.Count; i++)
+				{
+					CodeInstruction codeInstruction = currentInstructions[i];
+					if ((codeInstruction.opcode == OpCodes.Call || codeInstruction.opcode == OpCodes.Callvirt || codeInstruction.opcode == OpCodes.Ldftn) && codeInstruction.operand is MethodBase methodBase)
+					{
+						Type declaringType = methodBase.DeclaringType;
+						if (declaringType != null && declaringType.IsGenericType && declaringType.GetGenericTypeDefinition() == typeof(DefDatabase<>) && (methodBase.Name == "Add" || methodBase.Name == "Remove" || methodBase.Name == "Clear"))
+						{
+							Type type = declaringType.GetGenericArguments()[0];
+							if (type == typeof(TimeAssignmentDef) || (ThingScribeSerializer.IsNonCoreModType(type) && type.Assembly == t.Assembly))
+							{
+								return true;
+							}
+						}
+						if (item2 < 3 && methodBase is MethodInfo methodInfo2 && methodInfo2.DeclaringType != null && methodInfo2.DeclaringType.Assembly == t.Assembly && !methodInfo2.IsAbstract)
+						{
+							bool flag;
+							try
+							{
+								flag = methodInfo2.GetMethodBody() != null;
+							}
+							catch (Exception ex2)
+							{
+								SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch11", ex2, null, 10000L);
+								flag = false;
+							}
+							if (flag && hashSet.Add(methodInfo2))
+							{
+								queue.Enqueue((methodInfo2, item2 + 1));
+							}
+						}
+					}
+				}
+			}
+			return false;
+		});
+	}
+
+	internal static bool TryRefreshModComponentPreservingGizmos(IExposable component, string xml, Map? map)
+	{
+		bool flag = OverridesComponentFinalizeInit(component);
+		List<(FieldInfo, Dictionary<object, IExposable>)> list = (flag ? SnapshotGizmoDictionaryEntries(component) : null);
+		bool flag2 = flag && (list != null || HasNonNullGizmoReference(component));
+		if (!DynamicDefinitionLifecycle.TryBefore(component, out Func<bool> finish))
+		{
+			return false;
+		}
+		if (!ThingScribeSerializer.TryRefreshExposableInPlace(component, xml, map))
+		{
+			return false;
+		}
+		if (finish != null && !finish())
+		{
+			return false;
+		}
+		if (flag)
+		{
+			bool flag3 = list != null && ReconcilePreservedGizmoDictionaryEntries(component, list, map);
+			InspectGizmoReferences(component, out var hasNonNullGizmo, out var hasNullGizmoField);
+			if ((!hasNonNullGizmo && (flag2 || hasNullGizmoField)) || flag3 || FinalizeInitMutatesDynamicDefs(component.GetType()))
+			{
+				try
+				{
+					if (!(component is MapComponent mapComponent))
+					{
+						if (!(component is GameComponent gameComponent))
+						{
+							if (component is WorldComponent worldComponent)
+							{
+								worldComponent.FinalizeInit(fromLoad: true);
+							}
+						}
+						else
+						{
+							gameComponent.FinalizeInit();
+						}
+					}
+					else
+					{
+						mapComponent.FinalizeInit();
+					}
+				}
+				catch (Exception ex)
+				{
+					Log.Warning($"[RimCoop.Sync.Client] Post-refresh FinalizeInit failed for '{component.GetType().FullName}': {ex.GetType().Name}: {ex.Message}");
+				}
+			}
+		}
+		return true;
+	}
+
+	private static bool ApplyComponentRecord(ModComponentStateEntry entry, IExposable component, Map? map)
+	{
+		int mapId = ((entry.Scope != 2) ? (-1) : (map?.uniqueID ?? (-1)));
+		bool flag = !entry.Xml.StartsWith("DIFF:", StringComparison.Ordinal);
+		bool flag2 = flag && entry.Xml.Length <= 65536;
+		int? prevLevel = null;
+		MonolithLevelDef prevLevelDef = null;
+		if (component is GameComponent_Anomaly gameComponent_Anomaly)
+		{
+			prevLevel = gameComponent_Anomaly.Level;
+			prevLevelDef = gameComponent_Anomaly.LevelDef;
+		}
+		List<ExposableDiffSession.GlobalCompSnap> list = UniversalConfigDialogRelay.OpenComponentSnapshots(entry.Scope, mapId, entry.TypeFullName, component);
+		if (list != null)
+		{
+			string mergedXml = entry.Xml;
+			string xml;
+			if (!flag)
+			{
+				string filteredDiffXml = entry.Xml.Substring("DIFF:".Length);
+				if (!LocalUiScribeFilter.StripLocalUiFieldsFromDiff(filteredDiffXml, out filteredDiffXml))
+				{
+					return false;
+				}
+				if (!ThingScribeSerializer.TryMergeExposableTopLevelDiff(list[list.Count - 1].BeforeXml, filteredDiffXml, out mergedXml))
+				{
+					return false;
+				}
+			}
+			else if (ThingScribeSerializer.TrySerializeExposable(component, out xml))
+			{
+				mergedXml = LocalUiScribeFilter.PreserveRecipientLocalUiFields(mergedXml, xml);
+			}
+			if (UniversalConfigDialogRelay.RebaseComponentWindows(list, mergedXml, map))
+			{
+				AppliedModComponentFingerprints.Remove(component);
+				NotifyAnomalyMonolithMeshIfChanged(component, prevLevel, prevLevelDef);
+				return true;
+			}
+			return false;
+		}
+		if (flag2 && ThingScribeSerializer.TrySerializeExposable(component, out string xml2))
+		{
+			string text = LocalUiScribeFilter.StripLocalUiFields(xml2);
+			string text2 = LocalUiScribeFilter.StripLocalUiFields(entry.Xml);
+			if (string.Equals(text, text2, StringComparison.Ordinal))
+			{
+				return true;
+			}
+			string b = ComputeModComponentXmlHash(text2);
+			string b2 = ComputeModComponentXmlHash(text);
+			if (AppliedModComponentFingerprints.TryGetValue(component, out AppliedModComponentFingerprint value) && string.Equals(value.RemoteHash, b, StringComparison.Ordinal) && string.Equals(value.LocalHash, b2, StringComparison.Ordinal))
+			{
+				return true;
+			}
+		}
+		if (!TryResolveComponentChange(component, entry.Xml, out string resolvedXml, out bool unchanged))
+			return unchanged;
+		if (TryRefreshModComponentPreservingGizmos(component, resolvedXml, map))
+		{
+			NotifyAnomalyMonolithMeshIfChanged(component, prevLevel, prevLevelDef);
+			if (flag2 && ThingScribeSerializer.TrySerializeExposable(component, out string xml3))
+			{
+				AppliedModComponentFingerprints.Remove(component);
+				AppliedModComponentFingerprints.Add(component, new AppliedModComponentFingerprint(ComputeModComponentXmlHash(LocalUiScribeFilter.StripLocalUiFields(entry.Xml)), ComputeModComponentXmlHash(LocalUiScribeFilter.StripLocalUiFields(xml3))));
+			}
+			return true;
+		}
+		return false;
+	}
+
+	private static void NotifyAnomalyMonolithMeshIfChanged(IExposable component, int? prevLevel, MonolithLevelDef? prevLevelDef)
+	{
+		if (component is GameComponent_Anomaly { Level: var level } gameComponent_Anomaly && (level != prevLevel || gameComponent_Anomaly.LevelDef != prevLevelDef))
+		{
+			Building_VoidMonolith monolith = gameComponent_Anomaly.monolith;
+			if (monolith != null && monolith.Spawned && monolith.Map != null)
+			{
+				monolith.Map.mapDrawer?.MapMeshDirty(monolith.Position, MapMeshFlagDefOf.Things);
+			}
+		}
+	}
+
+	private static bool ApplyModComponentsBundle(string payload, Map? targetMap, out bool unavailable)
+	{
+		unavailable = false;
+		if (!SyncWireCodec.TryUnpackModComponentsXml(payload, out List<ModComponentStateEntry> entries))
+		{
+			return false;
+		}
+		bool ok = true;
+		for (int i = 0; i < entries.Count; i++)
+		{
+			ModComponentStateEntry entry = entries[i];
+			switch (entry.Scope)
+			{
+			case 0:
+			case 1:
+			case 2:
+			{
+				IExposable exposable = ComponentIdentity.ResolveModComponent(entry.Scope, targetMap, entry.TypeFullName);
+				if (exposable != null)
+				{
+					ok &= ApplyComponentRecord(entry, exposable, targetMap);
+				}
+				else unavailable = true;
+				break;
+			}
+			case 3:
+				if (string.Equals(entry.TypeFullName, "__RimCoop.PassiveModHudWindows__", StringComparison.Ordinal))
+				{
+					ReconcilePassiveModHudWindows(entry.Xml);
+				}
+				else ok = false;
+				break;
+			default:
+				ok = false;
+				break;
+			}
+		}
+		return ok;
+	}
+
+	internal static void ReconcilePassiveModHudWindows(string? payload)
+	{
+		WindowStack windowStack = Find.WindowStack;
+		if (windowStack == null)
+		{
+			return;
+		}
+		HashSet<string> desired = new HashSet<string>(StringComparer.Ordinal);
+		if (!string.IsNullOrWhiteSpace(payload))
+		{
+			string[] array = payload.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+			for (int i = 0; i < array.Length; i++)
+			{
+				if (!string.Equals(array[i], "<none/>", StringComparison.Ordinal))
+				{
+					desired.Add(array[i]);
+				}
+			}
+		}
+		if (ClientDismissedPassiveHudTypes.Count > 0)
+		{
+			ClientDismissedPassiveHudTypes.RemoveWhere((string key) => !desired.Contains(key));
+		}
+		if (SyncedPassiveModHudWindows.Count > 0)
+		{
+			List<string> list = null;
+			List<string> list2 = null;
+			foreach (KeyValuePair<string, Window> syncedPassiveModHudWindow in SyncedPassiveModHudWindows)
+			{
+				if (!desired.Contains(syncedPassiveModHudWindow.Key))
+				{
+					if (list == null)
+					{
+						list = new List<string>(2);
+					}
+					list.Add(syncedPassiveModHudWindow.Key);
+				}
+				else if (syncedPassiveModHudWindow.Value == null || !windowStack.IsOpen(syncedPassiveModHudWindow.Value))
+				{
+					if (list2 == null)
+					{
+						list2 = new List<string>(2);
+					}
+					list2.Add(syncedPassiveModHudWindow.Key);
+				}
+			}
+			if (list2 != null)
+			{
+				for (int num = 0; num < list2.Count; num++)
+				{
+					string text = list2[num];
+					SyncedPassiveModHudWindows.Remove(text);
+					ClientDismissedPassiveHudTypes.Add(text);
+				}
+			}
+			if (list != null)
+			{
+				for (int num2 = 0; num2 < list.Count; num2++)
+				{
+					string text2 = list[num2];
+					ClientDismissedPassiveHudTypes.Remove(text2);
+					if (!SyncedPassiveModHudWindows.TryGetValue(text2, out Window oldWin))
+					{
+						continue;
+					}
+					SyncedPassiveModHudWindows.Remove(text2);
+					if (oldWin != null && windowStack.IsOpen(oldWin))
+					{
+						MirrorSyncRuntime.RunAsRemoteApply(delegate
+						{
+							windowStack.TryRemove(oldWin, doCloseSound: false);
+						});
+					}
+				}
+			}
+		}
+		foreach (string typeFullName in desired)
+		{
+			if (FaultedPassiveModHudTypes.Contains(typeFullName) || ClientDismissedPassiveHudTypes.Contains(typeFullName) || SyncedPassiveModHudWindows.ContainsKey(typeFullName))
+			{
+				continue;
+			}
+			Type hudType = ThingScribeSerializer.ResolveTypeInLoadedAssemblies(typeFullName);
+			if (hudType == null || hudType.IsAbstract || !typeof(Window).IsAssignableFrom(hudType) || !ThingScribeSerializer.IsNonCoreModType(hudType))
+			{
+				continue;
+			}
+			bool flag = false;
+			IList<Window> windows = windowStack.Windows;
+			if (windows != null)
+			{
+				for (int num3 = 0; num3 < windows.Count; num3++)
+				{
+					if (windows[num3]?.GetType() == hudType)
+					{
+						flag = true;
+						break;
+					}
+				}
+			}
+			if (flag)
+			{
+				continue;
+			}
+			try
+			{
+				MirrorClientPatches.RunWithinMirrorModComponentScope(delegate
+				{
+					object obj = Activator.CreateInstance(hudType, nonPublic: true);
+					Window created = obj as Window;
+					if (created != null && HostSyncPublisher.IsPassiveModHudWindow(created))
+					{
+						MirrorSyncRuntime.RunAsRemoteApply(delegate
+						{
+							windowStack.Add(created);
+						});
+						SyncedPassiveModHudWindows[typeFullName] = created;
+					}
+				});
+			}
+			catch (Exception ex)
+			{
+				FaultedPassiveModHudTypes.Add(typeFullName);
+				Log.Warning($"[RimCoop.Sync.Client] Disabled passive Mod HUD mirror for '{typeFullName}' after instantiation fault: {ex.GetType().Name}: {ex.Message}");
+			}
+		}
+	}
+
+	private static void ClearSyncedPassiveModHudWindows()
+	{
+		if (SyncedPassiveModHudWindows.Count == 0)
+		{
+			return;
+		}
+		WindowStack windowStack = Find.WindowStack;
+		if (windowStack != null)
+		{
+			foreach (KeyValuePair<string, Window> syncedPassiveModHudWindow in SyncedPassiveModHudWindows)
+			{
+				if (syncedPassiveModHudWindow.Value != null && windowStack.IsOpen(syncedPassiveModHudWindow.Value))
+				{
+					try
+					{
+						windowStack.TryRemove(syncedPassiveModHudWindow.Value, doCloseSound: false);
+					}
+					catch (Exception ex)
+					{
+						SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch12", ex, null, 10000L);
+					}
+				}
+			}
+		}
+		SyncedPassiveModHudWindows.Clear();
+	}
+
+	internal static void ReconcileStorageGroupMembers(Map? map)
+	{
+		if (map?.storageGroups?.StorageGroupsForReading == null)
+		{
+			return;
+		}
+		List<StorageGroup> storageGroupsForReading = map.storageGroups.StorageGroupsForReading;
+		Dictionary<IStorageGroupMember, StorageGroup> dictionary = new Dictionary<IStorageGroupMember, StorageGroup>();
+		for (int i = 0; i < storageGroupsForReading.Count; i++)
+		{
+			StorageGroup storageGroup = storageGroupsForReading[i];
+			if (storageGroup?.members == null)
+			{
+				continue;
+			}
+			for (int num = storageGroup.members.Count - 1; num >= 0; num--)
+			{
+				IStorageGroupMember storageGroupMember = storageGroup.members[num];
+				if (storageGroupMember == null)
+				{
+					storageGroup.members.RemoveAt(num);
+				}
+				else
+				{
+					dictionary[storageGroupMember] = storageGroup;
+				}
+			}
+		}
+		ReconcileCandidateList(map.listerBuildings?.allBuildingsColonist, dictionary);
+		ReconcileCandidateList(map.listerThings?.ThingsInGroup(ThingRequestGroup.Blueprint), dictionary);
+		ReconcileCandidateList(map.listerThings?.ThingsInGroup(ThingRequestGroup.BuildingFrame), dictionary);
+		foreach (KeyValuePair<IStorageGroupMember, StorageGroup> item in dictionary)
+		{
+			if (item.Key.Group != item.Value)
+			{
+				item.Key.Group = item.Value;
+				if (item.Key is IStoreSettingsParent storeSettingsParent)
+				{
+					storeSettingsParent.Notify_SettingsChanged();
+				}
+			}
+		}
+		static void ReconcileCandidateList(IList? list, Dictionary<IStorageGroupMember, StorageGroup> expectedMap)
+		{
+			if (list != null)
+			{
+				for (int j = 0; j < list.Count; j++)
+				{
+					if (list[j] is IStorageGroupMember storageGroupMember2)
+					{
+						expectedMap.TryGetValue(storageGroupMember2, out StorageGroup value);
+						if (storageGroupMember2.Group != value)
+						{
+							storageGroupMember2.Group = value;
+							if (storageGroupMember2 is IStoreSettingsParent storeSettingsParent2)
+							{
+								storeSettingsParent2.Notify_SettingsChanged();
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static string GetBillMatchKey(Bill bill)
+	{
+		if (bill.recipe != null)
+		{
+			return bill.GetUniqueLoadID();
+		}
+		int value = ((BillLoadIdField?.GetValue(bill) is int num) ? num : (-1));
+		return $"Bill_null_{value}";
+	}
+
+	internal static int ReconcileOpenBillDialogs(IBillGiver? giver, IList<Window>? windowsOverride = null)
+	{
+		List<Bill> list = giver?.BillStack?.Bills;
+		if (giver == null || list == null)
+		{
+			return 0;
+		}
+		IList<Window> list2 = windowsOverride ?? Find.WindowStack?.Windows;
+		if (list2 == null || list2.Count == 0)
+		{
+			return 0;
+		}
+		Dictionary<string, Bill> dictionary = new Dictionary<string, Bill>(list.Count, StringComparer.Ordinal);
+		for (int i = 0; i < list.Count; i++)
+		{
+			Bill bill = list[i];
+			if (bill != null)
+			{
+				dictionary[GetBillMatchKey(bill)] = bill;
+			}
+		}
+		int num = 0;
+		List<Window> list3 = new List<Window>(list2);
+		for (int j = 0; j < list3.Count; j++)
+		{
+			Window window = list3[j];
+			if (window is Dialog_BillConfig dialog_BillConfig && DialogBillConfigBillField?.GetValue(dialog_BillConfig) is Bill_Production bill_Production && bill_Production.billStack == giver.BillStack)
+			{
+				string billMatchKey = GetBillMatchKey(bill_Production);
+				if (dictionary.TryGetValue(billMatchKey, out var value) && value is Bill_Production bill_Production2)
+				{
+					if (bill_Production != bill_Production2)
+					{
+						DialogBillConfigBillField.SetValue(dialog_BillConfig, bill_Production2);
+						num++;
+					}
+				}
+				else
+				{
+					if (windowsOverride != null)
+					{
+						windowsOverride.Remove(dialog_BillConfig);
+					}
+					else
+					{
+						dialog_BillConfig.Close(doCloseSound: false);
+					}
+					num++;
+				}
+			}
+			else
+			{
+				if (!(window is Dialog_RenameBill dialog_RenameBill) || !(DialogRenameBillField?.GetValue(dialog_RenameBill) is Bill_Production bill_Production3) || bill_Production3.billStack != giver.BillStack)
+				{
+					continue;
+				}
+				string billMatchKey2 = GetBillMatchKey(bill_Production3);
+				if (dictionary.TryGetValue(billMatchKey2, out var value2) && value2 is Bill_Production bill_Production4)
+				{
+					if (bill_Production3 != bill_Production4)
+					{
+						DialogRenameBillField.SetValue(dialog_RenameBill, bill_Production4);
+						num++;
+					}
+				}
+				else
+				{
+					if (windowsOverride != null)
+					{
+						windowsOverride.Remove(dialog_RenameBill);
+					}
+					else
+					{
+						dialog_RenameBill.Close(doCloseSound: false);
+					}
+					num++;
+				}
+			}
+		}
+		return num;
+	}
+
+	internal static int ReconcileOpenAreaUi(Map? map, Dictionary<int, Area> byId, IList<Window>? windowsOverride = null)
+	{
+		if (map == null)
+		{
+			return 0;
+		}
+		int num = 0;
+		Area selectedArea = Designator_AreaAllowed.selectedArea;
+		if (selectedArea != null && selectedArea.Map == map)
+		{
+			if (byId.TryGetValue(selectedArea.ID, out Area value))
+			{
+				if (selectedArea != value)
+				{
+					Designator_AreaAllowed.selectedArea = value;
+					num++;
+				}
+			}
+			else
+			{
+				Designator_AreaAllowed.selectedArea = null;
+				num++;
+			}
+		}
+		IList<Window> list = windowsOverride ?? Find.WindowStack?.Windows;
+		if (list == null || list.Count == 0)
+		{
+			return num;
+		}
+		List<Window> list2 = new List<Window>(list);
+		for (int i = 0; i < list2.Count; i++)
+		{
+			Window window = list2[i];
+			if (window is Dialog_AllowedAreaColorPicker dialog_AllowedAreaColorPicker && DialogAreaColorPickerField?.GetValue(dialog_AllowedAreaColorPicker) is Area area && area.Map == map)
+			{
+				if (byId.TryGetValue(area.ID, out Area value2))
+				{
+					if (area != value2)
+					{
+						DialogAreaColorPickerField.SetValue(dialog_AllowedAreaColorPicker, value2);
+						num++;
+					}
+				}
+				else
+				{
+					if (windowsOverride != null)
+					{
+						windowsOverride.Remove(dialog_AllowedAreaColorPicker);
+					}
+					else
+					{
+						dialog_AllowedAreaColorPicker.Close(doCloseSound: false);
+					}
+					num++;
+				}
+			}
+			else
+			{
+				if (!(window is Dialog_RenameArea dialog_RenameArea) || !(DialogRenameAreaField?.GetValue(dialog_RenameArea) is Area area2) || area2.Map != map)
+				{
+					continue;
+				}
+				if (byId.TryGetValue(area2.ID, out Area value3))
+				{
+					if (area2 != value3)
+					{
+						DialogRenameAreaField.SetValue(dialog_RenameArea, value3);
+						num++;
+					}
+				}
+				else
+				{
+					if (windowsOverride != null)
+					{
+						windowsOverride.Remove(dialog_RenameArea);
+					}
+					else
+					{
+						dialog_RenameArea.Close(doCloseSound: false);
+					}
+					num++;
+				}
+			}
+		}
+		return num;
+	}
+
+	internal static int ReconcileOpenPolicyDialogs<T>(Dictionary<int, T> byId, FieldInfo? policyIntField, IList<Window>? windowsOverride = null) where T : Policy
+	{
+		IList<Window> list = windowsOverride ?? Find.WindowStack?.Windows;
+		if (list == null || list.Count == 0)
+		{
+			return 0;
+		}
+		int num = 0;
+		List<Window> list2 = new List<Window>(list);
+		for (int i = 0; i < list2.Count; i++)
+		{
+			Window window = list2[i];
+			if (window is Dialog_ManagePolicies<T> obj && policyIntField != null)
+			{
+				if (!(policyIntField.GetValue(obj) is T val))
+				{
+					continue;
+				}
+				if (byId.TryGetValue(val.id, out T value))
+				{
+					if (val != value)
+					{
+						policyIntField.SetValue(obj, value);
+						num++;
+					}
+				}
+				else
+				{
+					policyIntField.SetValue(obj, null);
+					num++;
+				}
+			}
+			else
+			{
+				if (!(window is Dialog_RenamePolicy dialog_RenamePolicy) || !(DialogRenamePolicyField?.GetValue(dialog_RenamePolicy) is T val2))
+				{
+					continue;
+				}
+				if (byId.TryGetValue(val2.id, out T value2))
+				{
+					if (val2 != value2)
+					{
+						DialogRenamePolicyField.SetValue(dialog_RenamePolicy, value2);
+						num++;
+					}
+				}
+				else
+				{
+					if (windowsOverride != null)
+					{
+						windowsOverride.Remove(dialog_RenamePolicy);
+					}
+					else
+					{
+						dialog_RenamePolicy.Close(doCloseSound: false);
+					}
+					num++;
+				}
+			}
+		}
+		return num;
+	}
+
+	internal static int ReconcilePawnAreaReferences(Map? map)
+	{
+		List<Area> list = map?.areaManager?.AllAreas;
+		if (map == null || list == null)
+		{
+			return 0;
+		}
+		int num = 0;
+		num += ReconcilePawnAreaReferences(map, map.mapPawns?.AllPawns);
+		num += ReconcilePawnAreaReferences(map, Find.WorldPawns?.AllPawnsAlive);
+		Dictionary<int, Area> dictionary = new Dictionary<int, Area>(list.Count);
+		for (int i = 0; i < list.Count; i++)
+		{
+			if (list[i] != null)
+			{
+				dictionary[list[i].ID] = list[i];
+			}
+		}
+		return num + ReconcileOpenAreaUi(map, dictionary);
+	}
+
+	internal static int ReconcilePawnAreaReferences(Map? map, IList<Pawn>? pawns)
+	{
+		List<Area> list = map?.areaManager?.AllAreas;
+		if (map == null || list == null || pawns == null || pawns.Count == 0)
+		{
+			return 0;
+		}
+		Dictionary<int, Area> byId = new Dictionary<int, Area>(list.Count);
+		for (int i = 0; i < list.Count; i++)
+		{
+			Area area = list[i];
+			if (area != null)
+			{
+				byId[area.ID] = area;
+			}
+		}
+		int rebound = 0;
+		MirrorSyncRuntime.RunAsRemoteApply(delegate
+		{
+			for (int j = 0; j < pawns.Count; j++)
+			{
+				Pawn_PlayerSettings pawn_PlayerSettings = pawns[j]?.playerSettings;
+				if (pawn_PlayerSettings != null && PlayerSettingsAllowedAreasField?.GetValue(pawn_PlayerSettings) is Dictionary<Map, Area> dictionary && dictionary.TryGetValue(map, out var value) && value != null)
+				{
+					if (byId.TryGetValue(value.ID, out Area value2))
+					{
+						if (value != value2)
+						{
+							dictionary[map] = value2;
+							rebound++;
+						}
+					}
+					else
+					{
+						dictionary.Remove(map);
+						rebound++;
+					}
+				}
+			}
+		});
+		return rebound;
+	}
+
+	internal static int ReconcilePawnPolicyReferences(string policyKind)
+	{
+		Game game = Current.Game;
+		if (game == null || string.IsNullOrEmpty(policyKind))
+		{
+			return 0;
+		}
+		int rebound = 0;
+		HashSet<Pawn> seen = new HashSet<Pawn>(ReferenceEqualityComparer.Instance);
+		MirrorSyncRuntime.RunAsRemoteApply(delegate
+		{
+			switch (policyKind)
+			{
+			case "apparel":
+			{
+				List<ApparelPolicy> list2 = game.outfitDatabase?.AllOutfits;
+				if (list2 != null)
+				{
+					Dictionary<int, ApparelPolicy> byId2 = new Dictionary<int, ApparelPolicy>(list2.Count);
+					for (int num = 0; num < list2.Count; num++)
+					{
+						if (list2[num] != null)
+						{
+							byId2[list2[num].id] = list2[num];
+						}
+					}
+					ApparelPolicy fallback2 = game.outfitDatabase.DefaultOutfit();
+					VisitPawns(delegate(Pawn p)
+					{
+						ApparelPolicy apparelPolicy = p.outfits?.CurrentApparelPolicy;
+						if (apparelPolicy != null)
+						{
+							if (byId2.TryGetValue(apparelPolicy.id, out ApparelPolicy value))
+							{
+								if (apparelPolicy != value)
+								{
+									p.outfits.CurrentApparelPolicy = value;
+									int num4 = rebound;
+									rebound = num4 + 1;
+								}
+							}
+							else if (fallback2 != null && apparelPolicy != fallback2)
+							{
+								p.outfits.CurrentApparelPolicy = fallback2;
+								int num4 = rebound;
+								rebound = num4 + 1;
+							}
+						}
+					});
+					rebound += ReconcileOpenPolicyDialogs(byId2, DialogManageApparelPolicyField);
+				}
+				break;
+			}
+			case "food":
+			{
+				List<FoodPolicy> list3 = game.foodRestrictionDatabase?.AllFoodRestrictions;
+				if (list3 != null)
+				{
+					Dictionary<int, FoodPolicy> byId3 = new Dictionary<int, FoodPolicy>(list3.Count);
+					for (int num2 = 0; num2 < list3.Count; num2++)
+					{
+						if (list3[num2] != null)
+						{
+							byId3[list3[num2].id] = list3[num2];
+						}
+					}
+					FoodPolicy fallback3 = game.foodRestrictionDatabase.DefaultFoodRestriction();
+					VisitPawns(delegate(Pawn p)
+					{
+						FoodPolicy foodPolicy = p.foodRestriction?.CurrentFoodPolicy;
+						if (foodPolicy != null)
+						{
+							if (byId3.TryGetValue(foodPolicy.id, out FoodPolicy value))
+							{
+								if (foodPolicy != value)
+								{
+									p.foodRestriction.CurrentFoodPolicy = value;
+									int num4 = rebound;
+									rebound = num4 + 1;
+								}
+							}
+							else if (fallback3 != null && foodPolicy != fallback3)
+							{
+								p.foodRestriction.CurrentFoodPolicy = fallback3;
+								int num4 = rebound;
+								rebound = num4 + 1;
+							}
+						}
+					});
+					rebound += ReconcileOpenPolicyDialogs(byId3, DialogManageFoodPolicyField);
+				}
+				break;
+			}
+			case "drug":
+			{
+				List<DrugPolicy> list4 = game.drugPolicyDatabase?.AllPolicies;
+				if (list4 != null)
+				{
+					Dictionary<int, DrugPolicy> byId4 = new Dictionary<int, DrugPolicy>(list4.Count);
+					for (int num3 = 0; num3 < list4.Count; num3++)
+					{
+						if (list4[num3] != null)
+						{
+							byId4[list4[num3].id] = list4[num3];
+						}
+					}
+					DrugPolicy fallback4 = game.drugPolicyDatabase.DefaultDrugPolicy();
+					VisitPawns(delegate(Pawn p)
+					{
+						DrugPolicy drugPolicy = p.drugs?.CurrentPolicy;
+						if (drugPolicy != null)
+						{
+							if (byId4.TryGetValue(drugPolicy.id, out DrugPolicy value))
+							{
+								if (drugPolicy != value)
+								{
+									p.drugs.CurrentPolicy = value;
+									int num4 = rebound;
+									rebound = num4 + 1;
+								}
+							}
+							else if (fallback4 != null && drugPolicy != fallback4)
+							{
+								p.drugs.CurrentPolicy = fallback4;
+								int num4 = rebound;
+								rebound = num4 + 1;
+							}
+						}
+					});
+					rebound += ReconcileOpenPolicyDialogs(byId4, DialogManageDrugPolicyField);
+				}
+				break;
+			}
+			case "reading":
+			{
+				List<ReadingPolicy> list = game.readingPolicyDatabase?.AllReadingPolicies;
+				if (list != null)
+				{
+					Dictionary<int, ReadingPolicy> byId = new Dictionary<int, ReadingPolicy>(list.Count);
+					for (int i = 0; i < list.Count; i++)
+					{
+						if (list[i] != null)
+						{
+							byId[list[i].id] = list[i];
+						}
+					}
+					ReadingPolicy fallback = game.readingPolicyDatabase.DefaultReadingPolicy();
+					VisitPawns(delegate(Pawn p)
+					{
+						ReadingPolicy readingPolicy = p.reading?.CurrentPolicy;
+						if (readingPolicy != null)
+						{
+							if (byId.TryGetValue(readingPolicy.id, out ReadingPolicy value))
+							{
+								if (readingPolicy != value)
+								{
+									p.reading.CurrentPolicy = value;
+									int num4 = rebound;
+									rebound = num4 + 1;
+								}
+							}
+							else if (fallback != null && readingPolicy != fallback)
+							{
+								p.reading.CurrentPolicy = fallback;
+								int num4 = rebound;
+								rebound = num4 + 1;
+							}
+						}
+					});
+					rebound += ReconcileOpenPolicyDialogs(byId, DialogManageReadingPolicyField);
+				}
+				break;
+			}
+			}
+		});
+		return rebound;
+		void VisitPawns(Action<Pawn> visitor)
+		{
+			List<Map> maps = game.Maps;
+			if (maps != null)
+			{
+				for (int i = 0; i < maps.Count; i++)
+				{
+					List<Pawn> list = maps[i]?.mapPawns?.AllPawns;
+					if (list != null)
+					{
+						for (int j = 0; j < list.Count; j++)
+						{
+							Pawn pawn = list[j];
+							if (pawn != null && seen.Add(pawn))
+							{
+								visitor(pawn);
+							}
+						}
+					}
+				}
+			}
+			List<Pawn> list2 = Find.WorldPawns?.AllPawnsAlive;
+			if (list2 != null)
+			{
+				for (int k = 0; k < list2.Count; k++)
+				{
+					Pawn pawn2 = list2[k];
+					if (pawn2 != null && seen.Add(pawn2))
+					{
+						visitor(pawn2);
+					}
+				}
+			}
+		}
+	}
+
+	internal static bool TryRefreshIdeoManagerInPlace(string xml, Map? targetMap, bool isHost)
+	{
+		IdeoManager ideoManager = Find.IdeoManager;
+		if (ideoManager == null || string.IsNullOrEmpty(xml))
+		{
+			return false;
+		}
+		Dictionary<int, List<Pawn>> dictionary = new Dictionary<int, List<Pawn>>();
+		Dictionary<int, Precept_Relic> dictionary2 = new Dictionary<int, Precept_Relic>();
+		List<Ideo> ideosListForReading = ideoManager.IdeosListForReading;
+		if (ideosListForReading != null)
+		{
+			for (int i = 0; i < ideosListForReading.Count; i++)
+			{
+				List<Precept> list = ideosListForReading[i]?.PreceptsListForReading;
+				if (list == null)
+				{
+					continue;
+				}
+				for (int j = 0; j < list.Count; j++)
+				{
+					if (list[j] is Precept_Role precept_Role)
+					{
+						List<Pawn> list2 = new List<Pawn>();
+						foreach (Pawn item in precept_Role.ChosenPawns())
+						{
+							if (item != null)
+							{
+								list2.Add(item);
+							}
+						}
+						if (list2.Count > 0)
+						{
+							dictionary[precept_Role.Id] = list2;
+						}
+					}
+					else if (list[j] is Precept_Relic precept_Relic)
+					{
+						dictionary2[precept_Relic.Id] = precept_Relic;
+					}
+				}
+			}
+		}
+		if (!ThingScribeSerializer.TryRefreshExposableInPlace(ideoManager, xml, targetMap))
+		{
+			return false;
+		}
+		ReconcileIdeoReferences(ideoManager, isHost);
+		HashSet<int> hashSet = new HashSet<int>();
+		List<Ideo> ideosListForReading2 = ideoManager.IdeosListForReading;
+		if (ideosListForReading2 != null)
+		{
+			for (int k = 0; k < ideosListForReading2.Count; k++)
+			{
+				Ideo ideo = ideosListForReading2[k];
+				if (ideo == null)
+				{
+					continue;
+				}
+				List<Precept> preceptsListForReading = ideo.PreceptsListForReading;
+				if (preceptsListForReading != null)
+				{
+					for (int l = 0; l < preceptsListForReading.Count; l++)
+					{
+						if (preceptsListForReading[l] != null)
+						{
+							hashSet.Add(preceptsListForReading[l].Id);
+						}
+					}
+				}
+				ideo.style?.ResetStylesForThingDef();
+				ideo.RecachePossibleBuildables();
+				ThingScribeSerializer.TryRecacheIdeoBelieverCount(ideo, isHost);
+			}
+		}
+		foreach (KeyValuePair<int, List<Pawn>> item2 in dictionary)
+		{
+			if (hashSet.Contains(item2.Key))
+			{
+				continue;
+			}
+			for (int m = 0; m < item2.Value.Count; m++)
+			{
+				try
+				{
+					item2.Value[m].Notify_DisabledWorkTypesChanged();
+				}
+				catch (Exception ex)
+				{
+					SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch13", ex, null, 10000L);
+				}
+			}
+		}
+		if (isHost)
+		{
+			bool flag = false;
+			foreach (KeyValuePair<int, Precept_Relic> item3 in dictionary2)
+			{
+				if (!hashSet.Contains(item3.Key))
+				{
+					try
+					{
+						item3.Value.Notify_RemovedByReforming();
+					}
+					catch (Exception ex2)
+					{
+						SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch14", ex2, null, 10000L);
+					}
+					flag = true;
+				}
+			}
+			if (flag)
+			{
+				try
+				{
+					MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.Quests);
+				}
+				catch (Exception ex3)
+				{
+					SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch15", ex3, null, 10000L);
+				}
+			}
+		}
+		List<Map> list3 = Current.Game?.Maps;
+		if (list3 != null)
+		{
+			for (int n = 0; n < list3.Count; n++)
+			{
+				Map map = list3[n];
+				IReadOnlyList<Pawn> readOnlyList = map?.mapPawns?.AllPawnsSpawned;
+				if (readOnlyList != null)
+				{
+					for (int num = 0; num < readOnlyList.Count; num++)
+					{
+						Pawn pawn = readOnlyList[num];
+						if (pawn != null)
+						{
+							RaceProperties raceProps = pawn.RaceProps;
+							if (raceProps != null && raceProps.Humanlike)
+							{
+								ThingScribeSerializer.RefreshSituationalThoughts(pawn);
+							}
+						}
+					}
+				}
+				List<Thing> list4 = map?.listerThings?.AllThings;
+				if (list4 == null || map == null)
+				{
+					continue;
+				}
+				for (int num2 = 0; num2 < list4.Count; num2++)
+				{
+					if (list4[num2] is ThingWithComps { Spawned: not false } thingWithComps && thingWithComps.GetComp<CompStyleable>() != null)
+					{
+						try
+						{
+							thingWithComps.DirtyMapMesh(map);
+						}
+						catch (Exception ex4)
+						{
+							SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ClientSyncApplier.Reconcile.Catch16", ex4, null, 10000L);
+						}
+					}
+				}
+			}
+		}
+		foreach (DesignationCategoryDef item4 in DefDatabase<DesignationCategoryDef>.AllDefsListForReading)
+		{
+			item4?.DirtyCache();
+		}
+		return true;
+	}
+
+	internal static int ReconcileIdeoReferences(IdeoManager im, bool isHost)
+	{
+		List<Pawn> list = new List<Pawn>();
+		HashSet<Pawn> hashSet = new HashSet<Pawn>(ReferenceEqualityComparer.Instance);
+		List<Map> maps = Current.Game?.Maps;
+		if (maps != null)
+		{
+			for (int i = 0; i < maps.Count; i++)
+			{
+				List<Pawn> list2 = maps[i]?.mapPawns?.AllPawns;
+				if (list2 == null)
+				{
+					continue;
+				}
+				for (int j = 0; j < list2.Count; j++)
+				{
+					if (list2[j] != null && hashSet.Add(list2[j]))
+					{
+						list.Add(list2[j]);
+					}
+				}
+			}
+		}
+		List<Pawn> list3 = Find.WorldPawns?.AllPawnsAliveOrDead;
+		if (list3 != null)
+		{
+			for (int k = 0; k < list3.Count; k++)
+			{
+				if (list3[k] != null && hashSet.Add(list3[k]))
+				{
+					list.Add(list3[k]);
+				}
+			}
+		}
+		int rebound = ReconcileIdeoReferences(im, Find.FactionManager?.AllFactionsListForReading, list);
+		List<Ideo> ideosListForReading = im.IdeosListForReading;
+		if (ideosListForReading != null && maps != null)
+		{
+			Dictionary<int, Precept> preceptById = new Dictionary<int, Precept>();
+			for (int l = 0; l < ideosListForReading.Count; l++)
+			{
+				List<Precept> list4 = ideosListForReading[l]?.PreceptsListForReading;
+				if (list4 == null)
+				{
+					continue;
+				}
+				for (int m = 0; m < list4.Count; m++)
+				{
+					if (list4[m] != null)
+					{
+						preceptById[list4[m].Id] = list4[m];
+					}
+				}
+			}
+			MirrorSyncRuntime.RunAsRemoteApply(delegate
+			{
+				for (int n = 0; n < maps.Count; n++)
+				{
+					Map map = maps[n];
+					List<Thing> list5 = map?.listerThings?.AllThings;
+					if (list5 != null && CompStyleableSourcePreceptField != null)
+					{
+						for (int num = 0; num < list5.Count; num++)
+						{
+							if (list5[num] is ThingWithComps thingWithComps)
+							{
+								CompStyleable comp = thingWithComps.GetComp<CompStyleable>();
+								if (comp != null && CompStyleableSourcePreceptField.GetValue(comp) is Precept_ThingStyle precept_ThingStyle)
+								{
+									if (preceptById.TryGetValue(precept_ThingStyle.Id, out Precept value) && value is Precept_ThingStyle precept_ThingStyle2)
+									{
+										if (precept_ThingStyle != precept_ThingStyle2)
+										{
+											CompStyleableSourcePreceptField.SetValue(comp, precept_ThingStyle2);
+											rebound++;
+										}
+									}
+									else
+									{
+										CompStyleableSourcePreceptField.SetValue(comp, null);
+										rebound++;
+									}
+								}
+							}
+						}
+					}
+					if (isHost && map?.lordManager?.lords != null)
+					{
+						List<Lord> lords = map.lordManager.lords;
+						for (int num2 = lords.Count - 1; num2 >= 0; num2--)
+						{
+							if (lords[num2]?.LordJob is LordJob_Ritual { Ritual: not null } lordJob_Ritual && !preceptById.ContainsKey(lordJob_Ritual.Ritual.Id))
+							{
+								lordJob_Ritual.Cancel();
+							}
+						}
+					}
+				}
+			});
+		}
+		return rebound;
+	}
+
+	internal static int ReconcileIdeoReferences(IdeoManager? im, IList<Faction>? factions, IList<Pawn>? pawns, IList<Window>? windowsOverride = null)
+	{
+		List<Ideo> list = im?.IdeosListForReading;
+		if (list == null || list.Count == 0)
+		{
+			return 0;
+		}
+		Dictionary<int, Ideo> ideoById = new Dictionary<int, Ideo>(list.Count);
+		for (int i = 0; i < list.Count; i++)
+		{
+			if (list[i] != null)
+			{
+				ideoById[list[i].id] = list[i];
+			}
+		}
+		int rebound = 0;
+		MirrorSyncRuntime.RunAsRemoteApply(delegate
+		{
+			if (factions != null)
+			{
+				for (int j = 0; j < factions.Count; j++)
+				{
+					FactionIdeosTracker factionIdeosTracker = factions[j]?.ideos;
+					if (factionIdeosTracker != null)
+					{
+						if (FactionIdeosPrimaryField?.GetValue(factionIdeosTracker) is Ideo ideo && ideoById.TryGetValue(ideo.id, out Ideo value) && ideo != value)
+						{
+							FactionIdeosPrimaryField.SetValue(factionIdeosTracker, value);
+							rebound++;
+						}
+						if (FactionIdeosMinorField?.GetValue(factionIdeosTracker) is List<Ideo> list2)
+						{
+							for (int num = list2.Count - 1; num >= 0; num--)
+							{
+								Ideo ideo2 = list2[num];
+								if (ideo2 != null)
+								{
+									if (ideoById.TryGetValue(ideo2.id, out Ideo value2))
+									{
+										if (ideo2 != value2)
+										{
+											list2[num] = value2;
+											rebound++;
+										}
+									}
+									else
+									{
+										list2.RemoveAt(num);
+										rebound++;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if (pawns != null)
+			{
+				for (int k = 0; k < pawns.Count; k++)
+				{
+					Pawn_IdeoTracker pawn_IdeoTracker = pawns[k]?.ideo;
+					if (pawn_IdeoTracker != null)
+					{
+						if (PawnIdeoField?.GetValue(pawn_IdeoTracker) is Ideo ideo3 && ideoById.TryGetValue(ideo3.id, out Ideo value3) && ideo3 != value3)
+						{
+							PawnIdeoField.SetValue(pawn_IdeoTracker, value3);
+							rebound++;
+						}
+						if (PawnPreviousIdeosField?.GetValue(pawn_IdeoTracker) is List<Ideo> list3)
+						{
+							for (int num2 = list3.Count - 1; num2 >= 0; num2--)
+							{
+								Ideo ideo4 = list3[num2];
+								if (ideo4 != null)
+								{
+									if (ideoById.TryGetValue(ideo4.id, out Ideo value4))
+									{
+										if (ideo4 != value4)
+										{
+											list3[num2] = value4;
+											rebound++;
+										}
+									}
+									else
+									{
+										list3.RemoveAt(num2);
+										rebound++;
+									}
+								}
+							}
+						}
+						if (PawnBabyIdeoExposureField?.GetValue(pawn_IdeoTracker) is List<Pawn_IdeoTracker.IdeoExposureWeight> list4)
+						{
+							for (int num3 = list4.Count - 1; num3 >= 0; num3--)
+							{
+								Pawn_IdeoTracker.IdeoExposureWeight ideoExposureWeight = list4[num3];
+								if (ideoExposureWeight?.ideo != null)
+								{
+									if (ideoById.TryGetValue(ideoExposureWeight.ideo.id, out Ideo value5))
+									{
+										if (ideoExposureWeight.ideo != value5)
+										{
+											ideoExposureWeight.ideo = value5;
+											rebound++;
+										}
+									}
+									else
+									{
+										list4.RemoveAt(num3);
+										rebound++;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if (IdeoUIUtility.selected != null)
+			{
+				if (ideoById.TryGetValue(IdeoUIUtility.selected.id, out Ideo value6))
+				{
+					if (IdeoUIUtility.selected != value6)
+					{
+						IdeoUIUtility.selected = value6;
+						rebound++;
+					}
+				}
+				else
+				{
+					IdeoUIUtility.selected = null;
+					rebound++;
+				}
+			}
+			IList<Window> list5 = windowsOverride ?? Find.WindowStack?.Windows;
+			if (list5 != null && list5.Count > 0)
+			{
+				List<Window> list6 = new List<Window>(list5);
+				List<Ideo> list7 = null;
+				for (int l = 0; l < list6.Count; l++)
+				{
+					if (list6[l] is Dialog_ReformIdeo obj && DialogReformIdeoNewIdeoField?.GetValue(obj) is Ideo item)
+					{
+						if (list7 == null)
+						{
+							list7 = new List<Ideo>(2);
+						}
+						list7.Add(item);
+					}
+				}
+				for (int m = 0; m < list6.Count; m++)
+				{
+					Window window = list6[m];
+					if (window is Dialog_ReformIdeo dialog_ReformIdeo && DialogReformIdeoField?.GetValue(dialog_ReformIdeo) is Ideo ideo5)
+					{
+						if (ideoById.TryGetValue(ideo5.id, out Ideo value7))
+						{
+							if (ideo5 != value7)
+							{
+								DialogReformIdeoField.SetValue(dialog_ReformIdeo, value7);
+								rebound++;
+							}
+						}
+						else
+						{
+							if (windowsOverride != null)
+							{
+								windowsOverride.Remove(dialog_ReformIdeo);
+							}
+							else
+							{
+								dialog_ReformIdeo.Close(doCloseSound: false);
+							}
+							rebound++;
+						}
+					}
+					else if (window is Dialog_EditIdeoStyleItems dialog_EditIdeoStyleItems && DialogEditIdeoStyleItemsField?.GetValue(dialog_EditIdeoStyleItems) is Ideo ideo6)
+					{
+						bool flag = false;
+						if (list7 != null)
+						{
+							for (int n = 0; n < list7.Count; n++)
+							{
+								if (list7[n] == ideo6)
+								{
+									flag = true;
+									break;
+								}
+							}
+						}
+						if (!flag)
+						{
+							if (ideoById.TryGetValue(ideo6.id, out Ideo value8))
+							{
+								if (ideo6 != value8)
+								{
+									DialogEditIdeoStyleItemsField.SetValue(dialog_EditIdeoStyleItems, value8);
+									rebound++;
+								}
+							}
+							else if (!(DialogEditIdeoStyleItemsEditModeField?.GetValue(dialog_EditIdeoStyleItems) is IdeoEditMode ideoEditMode) || ideoEditMode == IdeoEditMode.None)
+							{
+								if (windowsOverride != null)
+								{
+									windowsOverride.Remove(dialog_EditIdeoStyleItems);
+								}
+								else
+								{
+									dialog_EditIdeoStyleItems.Close(doCloseSound: false);
+								}
+								rebound++;
+							}
+						}
+					}
+				}
+			}
+		});
+		return rebound;
+	}
+
+	internal static bool RemoveDuplicatePawnOutsideTargetMap(Pawn incomingPawn, Map targetMap)
+	{
+		if (incomingPawn == null)
+		{
+			return false;
+		}
+		int thingIDNumber = incomingPawn.thingIDNumber;
+		bool result = false;
+		WorldPawns worldPawns = Find.WorldPawns;
+		if (worldPawns != null)
+		{
+			List<Pawn> allPawnsAliveOrDead = worldPawns.AllPawnsAliveOrDead;
+			if (allPawnsAliveOrDead != null && allPawnsAliveOrDead.Count > 0)
+			{
+				List<Pawn> list = null;
+				for (int i = 0; i < allPawnsAliveOrDead.Count; i++)
+				{
+					Pawn pawn = allPawnsAliveOrDead[i];
+					if (pawn != null && pawn.thingIDNumber == thingIDNumber)
+					{
+						if (pawn != incomingPawn)
+						{
+							result = true;
+						}
+						(list ?? (list = new List<Pawn>(2))).Add(pawn);
+					}
+				}
+				if (list != null)
+				{
+					for (int j = 0; j < list.Count; j++)
+					{
+						worldPawns.RemovePawn(list[j]);
+					}
+				}
+			}
+		}
+		List<Map> list2 = Current.Game?.Maps;
+		if (list2 != null)
+		{
+			for (int k = 0; k < list2.Count; k++)
+			{
+				Map map = list2[k];
+				if (map != null && map != targetMap && EntityLookup.FindThingOnMap(map, thingIDNumber) is Pawn pawn2 && pawn2 != incomingPawn && pawn2.Spawned)
+				{
+					result = true;
+					pawn2.DeSpawn();
+					ReconcileMapTooltipGiverList(map);
+				}
+			}
+		}
+		return result;
+	}
+
+	internal static int RebindReplacedPawnReferences(Pawn? replacementPawn)
+	{
+		if (replacementPawn == null)
+		{
+			return 0;
+		}
+		int targetId = replacementPawn.thingIDNumber;
+		int rebound = 0;
+		List<Map> list = Current.Game?.Maps;
+		if (list != null)
+		{
+			for (int i = 0; i < list.Count; i++)
+			{
+				Map map = list[i];
+				if (map == null)
+				{
+					continue;
+				}
+				IReadOnlyList<Pawn> readOnlyList = map.mapPawns?.AllPawnsSpawned;
+				if (readOnlyList != null)
+				{
+					for (int j = 0; j < readOnlyList.Count; j++)
+					{
+						RebindOnPawn(readOnlyList[j]);
+					}
+				}
+				if (UnityData.IsInMainThread && map.mapPawns != null)
+				{
+					List<Pawn> allPawnsUnspawned = map.mapPawns.AllPawnsUnspawned;
+					if (allPawnsUnspawned != null)
+					{
+						for (int k = 0; k < allPawnsUnspawned.Count; k++)
+						{
+							RebindOnPawn(allPawnsUnspawned[k]);
+						}
+					}
+				}
+				if (map.listerBuildings != null)
+				{
+					RebindBuildingAssignables(map.listerBuildings.allBuildingsColonist);
+					RebindBuildingAssignables(map.listerBuildings.allBuildingsNonColonist);
+				}
+			}
+		}
+		List<Pawn> list2 = Find.WorldPawns?.AllPawnsAliveOrDead;
+		if (list2 != null)
+		{
+			for (int l = 0; l < list2.Count; l++)
+			{
+				RebindOnPawn(list2[l]);
+			}
+		}
+		List<Ideo> list3 = Find.IdeoManager?.IdeosListForReading;
+		if (list3 != null)
+		{
+			for (int m = 0; m < list3.Count; m++)
+			{
+				List<Precept> list4 = list3[m]?.PreceptsListForReading;
+				if (list4 == null)
+				{
+					continue;
+				}
+				for (int n = 0; n < list4.Count; n++)
+				{
+					if (list4[n] is Precept_RoleSingle precept_RoleSingle && precept_RoleSingle.chosenPawn?.pawn != null && precept_RoleSingle.chosenPawn.pawn.thingIDNumber == targetId && precept_RoleSingle.chosenPawn.pawn != replacementPawn)
+					{
+						precept_RoleSingle.chosenPawn.pawn = replacementPawn;
+						rebound++;
+					}
+					else
+					{
+						if (!(list4[n] is Precept_RoleMulti { chosenPawns: not null } precept_RoleMulti))
+						{
+							continue;
+						}
+						for (int num = 0; num < precept_RoleMulti.chosenPawns.Count; num++)
+						{
+							IdeoRoleInstance ideoRoleInstance = precept_RoleMulti.chosenPawns[num];
+							if (ideoRoleInstance?.pawn != null && ideoRoleInstance.pawn.thingIDNumber == targetId && ideoRoleInstance.pawn != replacementPawn)
+							{
+								ideoRoleInstance.pawn = replacementPawn;
+								rebound++;
+							}
+						}
+					}
+				}
+			}
+		}
+		return rebound;
+		void RebindBuildingAssignables(IReadOnlyList<Building>? buildings)
+		{
+			if (buildings != null)
+			{
+				for (int num2 = 0; num2 < buildings.Count; num2++)
+				{
+					Building building = buildings[num2];
+					if (building?.AllComps != null)
+					{
+						CompAssignableToPawn comp = building.GetComp<CompAssignableToPawn>();
+						if (comp != null)
+						{
+							RebindPawnList(CompAssignableAssignedPawnsField?.GetValue(comp) as List<Pawn>);
+							RebindPawnList(CompAssignableUninstalledAssignedPawnsField?.GetValue(comp) as List<Pawn>);
+						}
+					}
+				}
+			}
+		}
+		void RebindOnPawn(Pawn? other)
+		{
+			if (other != null)
+			{
+				List<DirectPawnRelation> list5 = other.relations?.DirectRelations;
+				if (list5 != null)
+				{
+					for (int num2 = 0; num2 < list5.Count; num2++)
+					{
+						DirectPawnRelation directPawnRelation = list5[num2];
+						if (directPawnRelation?.otherPawn != null && directPawnRelation.otherPawn.thingIDNumber == targetId && directPawnRelation.otherPawn != replacementPawn)
+						{
+							directPawnRelation.otherPawn = replacementPawn;
+							rebound++;
+						}
+					}
+				}
+				List<Thought_Memory> list6 = other.needs?.mood?.thoughts?.memories?.Memories;
+				if (list6 != null)
+				{
+					for (int num3 = 0; num3 < list6.Count; num3++)
+					{
+						Thought_Memory thought_Memory = list6[num3];
+						if (thought_Memory?.otherPawn != null && thought_Memory.otherPawn.thingIDNumber == targetId && thought_Memory.otherPawn != replacementPawn)
+						{
+							thought_Memory.otherPawn = replacementPawn;
+							rebound++;
+						}
+					}
+				}
+				if (other.playerSettings != null && PawnPlayerSettingsMasterField?.GetValue(other.playerSettings) is Pawn pawn && pawn.thingIDNumber == targetId && pawn != replacementPawn)
+				{
+					PawnPlayerSettingsMasterField.SetValue(other.playerSettings, replacementPawn);
+					rebound++;
+				}
+			}
+		}
+		void RebindPawnList(List<Pawn>? list5)
+		{
+			if (list5 != null)
+			{
+				for (int num2 = 0; num2 < list5.Count; num2++)
+				{
+					Pawn pawn = list5[num2];
+					if (pawn != null && pawn.thingIDNumber == targetId && pawn != replacementPawn)
+					{
+						list5[num2] = replacementPawn;
+						rebound++;
+					}
+				}
+			}
+		}
+	}
+
+	internal static int ReconcileOpenRenameZoneDialogs(ZoneManager? zm, IList<Window>? windowsOverride = null)
+	{
+		List<Zone> list = zm?.AllZones;
+		if (zm == null || list == null)
+		{
+			return 0;
+		}
+		IList<Window> list2 = windowsOverride ?? Find.WindowStack?.Windows;
+		if (list2 == null || list2.Count == 0)
+		{
+			return 0;
+		}
+		Dictionary<int, Zone> dictionary = new Dictionary<int, Zone>(list.Count);
+		for (int i = 0; i < list.Count; i++)
+		{
+			if (list[i] != null)
+			{
+				dictionary[list[i].ID] = list[i];
+			}
+		}
+		int num = 0;
+		List<Window> list3 = new List<Window>(list2);
+		for (int j = 0; j < list3.Count; j++)
+		{
+			if (!(list3[j] is Dialog_RenameZone dialog_RenameZone) || !(DialogRenameZoneField?.GetValue(dialog_RenameZone) is Zone zone) || zone.zoneManager != zm)
+			{
+				continue;
+			}
+			if (dictionary.TryGetValue(zone.ID, out var value))
+			{
+				if (zone != value)
+				{
+					DialogRenameZoneField.SetValue(dialog_RenameZone, value);
+					num++;
+				}
+			}
+			else
+			{
+				if (windowsOverride != null)
+				{
+					windowsOverride.Remove(dialog_RenameZone);
+				}
+				else
+				{
+					dialog_RenameZone.Close(doCloseSound: false);
+				}
+				num++;
+			}
+		}
+		return num;
+	}
+
+	internal static int ReconcileOpenRenameStorageGroupDialogs(Map? map, IList<Window>? windowsOverride = null)
+	{
+		List<StorageGroup> list = map?.storageGroups?.StorageGroupsForReading;
+		if (map == null || list == null)
+		{
+			return 0;
+		}
+		IList<Window> list2 = windowsOverride ?? Find.WindowStack?.Windows;
+		if (list2 == null || list2.Count == 0)
+		{
+			return 0;
+		}
+		Dictionary<string, StorageGroup> dictionary = new Dictionary<string, StorageGroup>(list.Count, StringComparer.Ordinal);
+		for (int i = 0; i < list.Count; i++)
+		{
+			if (list[i] != null)
+			{
+				dictionary[list[i].GetUniqueLoadID()] = list[i];
+			}
+		}
+		int num = 0;
+		List<Window> list3 = new List<Window>(list2);
+		for (int j = 0; j < list3.Count; j++)
+		{
+			if (!(list3[j] is Dialog_RenameBuildingStorage dialog_RenameBuildingStorage) || !(DialogRenameStorageField?.GetValue(dialog_RenameBuildingStorage) is StorageGroup storageGroup) || storageGroup.Map != map)
+			{
+				continue;
+			}
+			if (dictionary.TryGetValue(storageGroup.GetUniqueLoadID(), out var value))
+			{
+				if (storageGroup != value)
+				{
+					DialogRenameStorageField.SetValue(dialog_RenameBuildingStorage, value);
+					num++;
+				}
+			}
+			else
+			{
+				if (windowsOverride != null)
+				{
+					windowsOverride.Remove(dialog_RenameBuildingStorage);
+				}
+				else
+				{
+					dialog_RenameBuildingStorage.Close(doCloseSound: false);
+				}
+				num++;
+			}
+		}
+		return num;
+	}
+
+	internal static int ReconcileOpenRenamePlanDialogs(PlanManager? pm, IList<Window>? windowsOverride = null)
+	{
+		List<Plan> list = pm?.AllPlans;
+		if (pm == null || list == null)
+		{
+			return 0;
+		}
+		IList<Window> list2 = windowsOverride ?? Find.WindowStack?.Windows;
+		if (list2 == null || list2.Count == 0)
+		{
+			return 0;
+		}
+		Dictionary<string, Plan> dictionary = new Dictionary<string, Plan>(list.Count, StringComparer.Ordinal);
+		for (int i = 0; i < list.Count; i++)
+		{
+			if (list[i] != null)
+			{
+				dictionary[list[i].GetUniqueLoadID()] = list[i];
+			}
+		}
+		int num = 0;
+		List<Window> list3 = new List<Window>(list2);
+		for (int j = 0; j < list3.Count; j++)
+		{
+			if (!(list3[j] is Dialog_RenameBuildingStorage dialog_RenameBuildingStorage) || !(DialogRenameStorageField?.GetValue(dialog_RenameBuildingStorage) is Plan plan) || plan.planManager != pm)
+			{
+				continue;
+			}
+			if (dictionary.TryGetValue(plan.GetUniqueLoadID(), out var value))
+			{
+				if (plan != value)
+				{
+					DialogRenameStorageField.SetValue(dialog_RenameBuildingStorage, value);
+					num++;
+				}
+			}
+			else
+			{
+				if (windowsOverride != null)
+				{
+					windowsOverride.Remove(dialog_RenameBuildingStorage);
+				}
+				else
+				{
+					dialog_RenameBuildingStorage.Close(doCloseSound: false);
+				}
+				num++;
+			}
+		}
+		return num;
+	}
 }

@@ -61,8 +61,11 @@ internal static class AgentTestHarness
             "clear_feature_fault" => ClearFeatureFault(args),
             "drop_client_socket" => DropClientSocket(),
             "slider_candidates" => ScanSliderGizmoCandidates(args),
+            "suppress_inspect" => SuppressClientInspect(args),
+            "notify_host_refresh" => NotifyHostRefresh(args),
+            "gas_probe" => HandleGasProbe(args),
             _ => AgentHttpMcpServer.ErrorJson(
-                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates.")
+                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe.")
         };
     }
 
@@ -847,5 +850,145 @@ internal static class AgentTestHarness
         {
             // Ignore third-party GetGizmos faults during read-only scan
         }
+    }
+
+    private static readonly FieldInfo? GasGridDensityField =
+        typeof(GasGrid).GetField("gasDensity", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? GasGridEverAddedField =
+        typeof(GasGrid).GetField("anyGasEverAdded", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static JsonObject SuppressClientInspect(JsonObject args)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return AgentHttpMcpServer.ErrorJson("suppress_inspect is only valid on Mirror Client.");
+        int thingId = AgentPerception.ReadInt(args, "thingId", -1);
+        int durationMs = Math.Clamp(AgentPerception.ReadInt(args, "durationMs", 350), 50, 5000);
+        if (thingId <= 0)
+            return AgentHttpMcpServer.ErrorJson("thingId > 0 is required for suppress_inspect.");
+        MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(thingId, durationMs);
+        long nowMs = Environment.TickCount64;
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["thingId"] = thingId,
+            ["durationMs"] = durationMs,
+            ["isSuppressed"] = MirrorSyncRuntime.ClientApplier.IsInspectSuppressed(thingId, nowMs),
+            ["deferredSuppressedCount"] = MirrorSyncRuntime.ClientApplier.DeferredSuppressedCount
+        };
+    }
+
+    private static JsonObject NotifyHostRefresh(JsonObject args)
+    {
+        if (!RimCoopSession.IsHost)
+            return AgentHttpMcpServer.ErrorJson("notify_host_refresh is only valid on Host.");
+        var map = AgentPerception.ResolveMap(args);
+        if (map == null)
+            return AgentHttpMcpServer.ErrorJson("No active map.");
+        int thingId = AgentPerception.ReadInt(args, "thingId", -1);
+        if (thingId <= 0)
+            return AgentHttpMcpServer.ErrorJson("thingId > 0 is required.");
+        Thing? target = null;
+        var all = map.listerThings?.AllThings;
+        if (all != null)
+        {
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i] != null && all[i].thingIDNumber == thingId)
+                {
+                    target = all[i];
+                    break;
+                }
+            }
+        }
+        if (target == null || !target.Spawned)
+            return AgentHttpMcpServer.ErrorJson($"Spawned Thing {thingId} not found on map {map.uniqueID}.");
+        MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(target, map);
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["mapId"] = map.uniqueID,
+            ["thingId"] = thingId,
+            ["defName"] = target.def?.defName ?? string.Empty
+        };
+    }
+
+    private static JsonObject HandleGasProbe(JsonObject args)
+    {
+        var map = AgentPerception.ResolveMap(args);
+        if (map?.gasGrid is not { } grid)
+            return AgentHttpMcpServer.ErrorJson("No active map with gasGrid.");
+
+        string mode = AgentPerception.ReadString(args, "mode", "status").Trim().ToLowerInvariant();
+        int cx = Math.Clamp(AgentPerception.ReadInt(args, "centerX", 128), 2, map.Size.x - 3);
+        int cz = Math.Clamp(AgentPerception.ReadInt(args, "centerZ", 128), 2, map.Size.z - 3);
+
+        if (mode is "add_sparse" or "add_dense" or "clear")
+        {
+            if (!RimCoopSession.IsHost)
+                return AgentHttpMcpServer.ErrorJson($"gas_probe mode='{mode}' is only valid on Host.");
+
+            if (mode == "clear")
+            {
+                if (GasGridDensityField?.GetValue(grid) is uint[] arr)
+                    Array.Clear(arr, 0, arr.Length);
+                GasGridEverAddedField?.SetValue(grid, false);
+                grid.RecalculateEverHadGas();
+                map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.Gas);
+            }
+            else
+            {
+                int half = mode == "add_sparse" ? 1 : 9; // 3x3 = 9 cells (<=256 sparse) vs 19x19 = 361 cells (>256 dense)
+                uint[]? arr = GasGridDensityField?.GetValue(grid) as uint[];
+                for (int dz = -half; dz <= half; dz++)
+                {
+                    for (int dx = -half; dx <= half; dx++)
+                    {
+                        var cell = new IntVec3(cx + dx, 0, cz + dz);
+                        if (!cell.InBounds(map) || cell.Impassable(map)) continue;
+                        if (arr != null)
+                        {
+                            int idx = map.cellIndices.CellToIndex(cell);
+                            if ((uint)idx < (uint)arr.Length)
+                                arr[idx] = (arr[idx] & ~0xFFu) | 220u; // BlindSmoke byte
+                        }
+                        map.mapDrawer?.MapMeshDirty(cell, MapMeshFlagDefOf.Gas);
+                    }
+                }
+                GasGridEverAddedField?.SetValue(grid, true);
+                grid.RecalculateEverHadGas();
+            }
+        }
+
+        int totalCells = map.cellIndices.NumGridCells;
+        int nonZeroCells = 0;
+        long densitySum = 0;
+        for (int i = 0; i < totalCells; i++)
+        {
+            uint val = grid.GetDirect(i);
+            if (val != 0)
+            {
+                nonZeroCells++;
+                densitySum += val & 0xFFu;
+            }
+        }
+        var boundary = new JsonObject();
+        foreach (var (bx, bz) in new[] { (cx - 1, cz - 1), (cx, cz - 1), (cx - 1, cz), (cx, cz) })
+        {
+            var bc = new IntVec3(bx, 0, bz);
+            if (bc.InBounds(map))
+                boundary[$"{bx}_{bz}"] = grid.DensityAt(bc, GasType.BlindSmoke);
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["mode"] = mode,
+            ["mapId"] = map.uniqueID,
+            ["centerX"] = cx,
+            ["centerZ"] = cz,
+            ["nonZeroGasCells"] = nonZeroCells,
+            ["blindSmokeDensitySum"] = densitySum,
+            ["boundarySmokeDensities"] = boundary
+        };
     }
 }

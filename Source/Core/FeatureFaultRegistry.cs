@@ -29,8 +29,10 @@ public readonly record struct FeatureFaultKey(
     string Capability,
     string OperationStage)
 {
+    public int MapId { get; init; } = -1;
+    public int TargetId { get; init; } = -1;
     internal string ProjectedKey => string.Create(System.Globalization.CultureInfo.InvariantCulture,
-        $"{SessionId}|{(byte)Role}|{SourcePackageId}|{RuntimeTypeName}|{Capability}|{OperationStage}");
+        $"{SessionId}|{(byte)Role}|{SourcePackageId}|{RuntimeTypeName}|{Capability}|{OperationStage}|{MapId}|{TargetId}");
 }
 
 public sealed record FeatureFaultSnapshot(
@@ -63,12 +65,15 @@ public sealed class FeatureFaultRegistry
         public long LastRecoveryMs;
         public long FirstFailureMs = -1;
         public long LastTouchedMs;
+        public bool RequiresReconciliation;
+        public long RequiredStateSeq;
     }
 
     private readonly object _gate = new();
-    private readonly Dictionary<string, FaultEntry> _entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<FeatureFaultKey, FaultEntry> _entries = new();
     private readonly int _failureThreshold;
     private readonly int _maxEntries;
+    private int _entryCount;
     private long _changeVersion;
 
     public FeatureFaultRegistry(int failureThreshold = DefaultFailureThreshold, int maxEntries = DefaultMaxEntries)
@@ -81,13 +86,15 @@ public sealed class FeatureFaultRegistry
 
     public static FeatureFaultRegistry Shared { get; } = new();
     public long ChangeVersion => Interlocked.Read(ref _changeVersion);
-    public int Count { get { lock (_gate) return _entries.Count; } }
+    public int Count => Volatile.Read(ref _entryCount);
 
     public bool IsProbeInFlight(FeatureFaultKey key)
     {
+        if (Volatile.Read(ref _entryCount) == 0)
+            return false;
         lock (_gate)
         {
-            return _entries.TryGetValue(key.ProjectedKey, out var entry) && entry.ProbeInFlight;
+            return _entries.TryGetValue(key, out var entry) && entry.ProbeInFlight;
         }
     }
 
@@ -98,24 +105,30 @@ public sealed class FeatureFaultRegistry
             int active = 0;
             foreach (var entry in _entries.Values)
             {
-                if (entry.BackoffUntilMs > nowMs || entry.ProbeInFlight)
+                if (entry.RequiresReconciliation || entry.BackoffUntilMs > nowMs || entry.ProbeInFlight)
                     active++;
             }
             return active;
         }
     }
 
-    public bool ReportFailure(FeatureFaultKey key, string reason, long nowMs, FeatureFaultOperation certainty)
+    public bool ReportFailure(FeatureFaultKey key, string reason, long nowMs, FeatureFaultOperation certainty,
+        long requiredStateSeq = 0)
     {
         Validate(key, nowMs);
         lock (_gate)
         {
-            var entry = GetOrAdd(key.ProjectedKey, nowMs);
+            var entry = GetOrAdd(key, nowMs);
             if (entry.FirstFailureMs < 0) entry.FirstFailureMs = nowMs;
             entry.TotalFailures++;
             entry.ConsecutiveFailures++;
             entry.LastReason = Bound(reason);
             entry.LastTouchedMs = nowMs;
+            if (certainty == FeatureFaultOperation.MayHaveExecuted)
+            {
+                entry.RequiresReconciliation = true;
+                entry.RequiredStateSeq = Math.Max(0, requiredStateSeq);
+            }
             if (entry.ConsecutiveFailures >= _failureThreshold || certainty == FeatureFaultOperation.MayHaveExecuted)
             {
                 int exponent = Math.Min(4, Math.Max(0, entry.ConsecutiveFailures - _failureThreshold));
@@ -132,11 +145,13 @@ public sealed class FeatureFaultRegistry
     {
         Validate(key, nowMs);
         requiresReconciliation = false;
+        if (Volatile.Read(ref _entryCount) == 0)
+            return FeatureIsolationAction.Allowed;
         lock (_gate)
         {
-            if (!_entries.TryGetValue(key.ProjectedKey, out var entry)) return FeatureIsolationAction.Allowed;
+            if (!_entries.TryGetValue(key, out var entry)) return FeatureIsolationAction.Allowed;
             if (entry.BackoffUntilMs <= 0) return FeatureIsolationAction.Allowed;
-            if (certainty == FeatureFaultOperation.MayHaveExecuted)
+            if (entry.RequiresReconciliation || certainty == FeatureFaultOperation.MayHaveExecuted)
             {
                 requiresReconciliation = true;
                 return FeatureIsolationAction.Paused;
@@ -154,11 +169,12 @@ public sealed class FeatureFaultRegistry
         Validate(key, nowMs);
         lock (_gate)
         {
-            if (!_entries.TryGetValue(key.ProjectedKey, out var entry)) return;
+            if (!_entries.TryGetValue(key, out var entry)) return;
             entry.ProbeInFlight = false;
             entry.LastTouchedMs = nowMs;
             if (recovered)
             {
+                entry.RequiresReconciliation = false;
                 entry.BackoffUntilMs = 0;
                 entry.ConsecutiveFailures = 0;
                 entry.LastRecoveryMs = nowMs;
@@ -212,13 +228,10 @@ public sealed class FeatureFaultRegistry
     {
         lock (_gate)
         {
-            var rows = new List<FeatureFaultSnapshot>();
-            foreach (var (key, entry) in _entries)
+            var rows = new List<FeatureFaultSnapshot>(_entries.Count);
+            foreach (var (identity, entry) in _entries)
             {
-                if (packageId != null && !EntryBelongsToPackage(key, packageId)) continue;
-                var parts = key.Split('|');
-                var identity = new FeatureFaultKey(parts[0], (FeatureFaultRole)byte.Parse(parts[1]),
-                    parts[2], parts[3], parts[4], parts[5]);
+                if (packageId != null && !string.Equals(identity.SourcePackageId, packageId, StringComparison.Ordinal)) continue;
                 rows.Add(new(identity, entry.ConsecutiveFailures, entry.TotalFailures, entry.LastReason,
                     entry.BackoffUntilMs, entry.ProbeInFlight ? 1 : 0, entry.LastRecoveryMs, entry.FirstFailureMs));
             }
@@ -233,10 +246,61 @@ public sealed class FeatureFaultRegistry
             if (sessionId == null) _entries.Clear();
             else
             {
-                foreach (string key in _entries.Keys.Where(k => k.StartsWith(sessionId + "|", StringComparison.Ordinal)).ToArray())
+                foreach (var key in _entries.Keys.Where(k => string.Equals(k.SessionId, sessionId, StringComparison.Ordinal)).ToArray())
                     _entries.Remove(key);
             }
+            Volatile.Write(ref _entryCount, _entries.Count);
             _changeVersion++;
+        }
+    }
+
+    /// <summary>
+    /// Clears reconciliation-blocked (<see cref="FeatureFaultOperation.MayHaveExecuted"/>) fault entries
+    /// once authoritative state reconciliation (sector/full-map digest convergence or snapshot reload) confirms
+    /// Host and Client state are back in sync and the entry's cooldown window has elapsed.
+    /// </summary>
+    public int NotifyAuthoritativeReconciliationConverged(
+        long nowMs,
+        string? sessionId = null,
+        FeatureFaultRole? role = null,
+        bool ignoreBackoff = false,
+        Func<FeatureFaultKey, bool>? verified = null,
+        long verifiedThrough = 0)
+    {
+        if (nowMs < 0) throw new ArgumentOutOfRangeException(nameof(nowMs));
+        if (Volatile.Read(ref _entryCount) == 0)
+            return 0;
+
+        lock (_gate)
+        {
+            int cleared = 0;
+            foreach (var (key, entry) in _entries)
+            {
+                if (!entry.RequiresReconciliation || entry.BackoffUntilMs <= 0)
+                    continue;
+                if (sessionId != null && !string.Equals(key.SessionId, sessionId, StringComparison.Ordinal))
+                    continue;
+                if (role.HasValue && key.Role != role.Value)
+                    continue;
+                if (!ignoreBackoff && nowMs < entry.BackoffUntilMs)
+                    continue;
+                if (verifiedThrough < entry.RequiredStateSeq)
+                    continue;
+                if (verified != null && !verified(key))
+                    continue;
+
+                entry.RequiresReconciliation = false;
+                entry.BackoffUntilMs = 0;
+                entry.ConsecutiveFailures = 0;
+                entry.ProbeInFlight = false;
+                entry.LastRecoveryMs = nowMs;
+                entry.LastTouchedMs = nowMs;
+                entry.LastReason = string.Empty;
+                cleared++;
+            }
+            if (cleared > 0)
+                _changeVersion++;
+            return cleared;
         }
     }
 
@@ -247,26 +311,39 @@ public sealed class FeatureFaultRegistry
             int removed = 0;
             foreach (var pair in _entries.Where(kv => kv.Value.LastTouchedMs < nowMs - olderThanMs).ToArray())
                 removed += _entries.Remove(pair.Key) ? 1 : 0;
-            if (removed > 0) _changeVersion++;
+            if (removed > 0)
+            {
+                Volatile.Write(ref _entryCount, _entries.Count);
+                _changeVersion++;
+            }
             return removed;
         }
     }
 
-    private FaultEntry GetOrAdd(string key, long nowMs)
+    private FaultEntry GetOrAdd(FeatureFaultKey key, long nowMs)
     {
         if (_entries.TryGetValue(key, out var entry)) return entry;
         if (_entries.Count >= _maxEntries)
         {
-            string? oldest = _entries.OrderBy(kv => kv.Value.LastTouchedMs).FirstOrDefault().Key;
-            if (oldest != null) _entries.Remove(oldest);
+            FeatureFaultKey oldestKey = default;
+            long oldestMs = long.MaxValue;
+            bool hasOldest = false;
+            foreach (var kv in _entries)
+            {
+                if (!hasOldest || kv.Value.LastTouchedMs < oldestMs)
+                {
+                    oldestMs = kv.Value.LastTouchedMs;
+                    oldestKey = kv.Key;
+                    hasOldest = true;
+                }
+            }
+            if (hasOldest) _entries.Remove(oldestKey);
         }
         entry = new FaultEntry { LastTouchedMs = nowMs };
         _entries[key] = entry;
+        Volatile.Write(ref _entryCount, _entries.Count);
         return entry;
     }
-
-    private static bool EntryBelongsToPackage(string projectedKey, string packageId) =>
-        projectedKey.Split('|')[2].Equals(packageId, StringComparison.Ordinal);
 
     private static string Bound(string? text) => string.IsNullOrWhiteSpace(text) ? "Unknown fault" : text.Length <= 240 ? text : text[..240];
 
@@ -275,12 +352,12 @@ public sealed class FeatureFaultRegistry
     private static void Validate(FeatureFaultKey key, long nowMs)
     {
         if (nowMs < 0) throw new ArgumentOutOfRangeException(nameof(nowMs));
-        if (string.IsNullOrWhiteSpace(key.SessionId) || key.SessionId.Contains('|') ||
-            string.IsNullOrWhiteSpace(key.SourcePackageId) || key.SourcePackageId.Contains('|') ||
-            string.IsNullOrWhiteSpace(key.RuntimeTypeName) || key.RuntimeTypeName.Contains('|') ||
-            string.IsNullOrWhiteSpace(key.Capability) || key.Capability.Contains('|') ||
-            string.IsNullOrWhiteSpace(key.OperationStage) || key.OperationStage.Contains('|'))
-            throw new ArgumentException("Fault keys must be non-empty and must not contain the protocol delimiter", nameof(key));
+        if (string.IsNullOrWhiteSpace(key.SessionId) ||
+            string.IsNullOrWhiteSpace(key.SourcePackageId) ||
+            string.IsNullOrWhiteSpace(key.RuntimeTypeName) ||
+            string.IsNullOrWhiteSpace(key.Capability) ||
+            string.IsNullOrWhiteSpace(key.OperationStage))
+            throw new ArgumentException("Fault key fields must be non-empty", nameof(key));
     }
 
     private static readonly ThreadLocal<bool> _inProbe = new(() => false);

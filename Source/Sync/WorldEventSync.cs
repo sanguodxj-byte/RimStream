@@ -89,6 +89,7 @@ public static class WorldEventSync
     private static readonly List<PlayLogHook> PlayLogHooks = new();
     private const int MaxPlayLogEntryChars = 64 * 1024;
     private const int MaxPlayLogCompanionChars = 32 * 1024;
+    private const string MultiHookCompanionPrefix = "\u001eRCPLM1\u001e";
 
     private static bool _patched;
     private static int _nextDialogId = 1;
@@ -569,28 +570,35 @@ public static class WorldEventSync
         }
     }
 
-    public static void HandleOnClient(long expectedEpoch, ReadOnlySpan<byte> payload)
+    public static void HandleOnClient(long expectedEpoch, ReadOnlySpan<byte> payload) =>
+        ApplyClientEvent(expectedEpoch, payload);
+
+    internal static ClientApplyResult ApplyClientEvent(long expectedEpoch, ReadOnlySpan<byte> payload)
     {
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || Current.ProgramState != ProgramState.Playing || Current.Game == null)
-            return;
-        if (!WorldEventProtocol.TryDecode(payload, out var msg)) return;
-        if (msg.HostEpoch != expectedEpoch) return;
+            return new(ClientApplyOutcome.MissingDependency, Reason: "eventMirrorNotReady");
+        if (!WorldEventProtocol.TryDecode(payload, out var msg) || msg.HostEpoch != expectedEpoch)
+            return new(ClientApplyOutcome.Failed, Reason: "eventDecodeOrEpoch");
 
         switch (msg.Kind)
         {
             case WorldEventKind.LetterReceive:
+                if (Find.LetterStack == null) return new(ClientApplyOutcome.MissingDependency, Reason: "letterStack");
                 ApplyLetterReceiveOnClient(msg);
                 break;
 
             case WorldEventKind.LetterRemove:
+                if (Find.LetterStack == null) return new(ClientApplyOutcome.MissingDependency, Reason: "letterStack");
                 ApplyLetterRemoveOnClient(msg.PrimaryId);
                 break;
 
             case WorldEventKind.QuestManagerScribe:
-                ApplyQuestManagerOnClient(msg.Text);
+                if (!ApplyQuestManagerOnClient(msg.Text))
+                    return new(ClientApplyOutcome.Failed, Reason: "questRefresh");
                 break;
 
             case WorldEventKind.DialogOpen:
+                if (Find.WindowStack == null) return new(ClientApplyOutcome.MissingDependency, Reason: "windowStack");
                 ApplyDialogOpenOnClient(msg);
                 break;
 
@@ -599,9 +607,15 @@ public static class WorldEventSync
                 break;
 
             case WorldEventKind.PlayLogEntryAdded:
-                ApplyPlayLogEntryAddedOnClient(msg);
+                if (!ApplyPlayLogEntryAddedOnClient(msg))
+                    return ContainsPlayLogEntry(msg.PrimaryId)
+                        ? new(ClientApplyOutcome.AlreadyAtTarget)
+                        : new(ClientApplyOutcome.Failed, Reason: "playLogEntry");
                 break;
+            default:
+                return new(ClientApplyOutcome.Failed, Reason: "unsupportedClientEvent");
         }
+        return new(ClientApplyOutcome.Applied);
     }
 
     internal static void RegisterPlayLogHooks(
@@ -769,9 +783,10 @@ public static class WorldEventSync
         return rebound;
     }
 
-    internal static void ApplyQuestManagerOnClient(string xml, bool bundled = false)
+    internal static bool ApplyQuestManagerOnClient(string xml, bool bundled = false)
     {
-        if (string.IsNullOrEmpty(xml) || Find.QuestManager == null) return;
+        if (string.IsNullOrEmpty(xml) || Find.QuestManager == null) return false;
+        bool applied = false;
         MirrorSyncRuntime.RunAsRemoteApply(() =>
         {
             var letters = Find.LetterStack?.LettersListForReading;
@@ -787,7 +802,8 @@ public static class WorldEventSync
             IExposable target = bundled ? new ThingScribeSerializer.QuestSnapshot(false) : Find.QuestManager;
             if (!ThingScribeSerializer.TryRefreshExposableInPlace(target, xml, Current.Game?.CurrentMap))
             {
-                RimCoopSession.ClientConnection?.Reconnect();
+                if (!ShortDisconnectReplayService.Shared.IsClientCatchingUp)
+                    RimCoopSession.ClientConnection?.Reconnect();
                 return;
             }
             foreach (var old in oldQuests) Find.SignalManager.DeregisterReceiver(old);
@@ -795,7 +811,9 @@ public static class WorldEventSync
             var liveQuests = Find.QuestManager.QuestsListForReading;
             RebindLettersToLiveQuests(letters, liveQuests, ClientLetterQuestIds);
             RebindOpenQuestsWindowSelection(liveQuests);
+            applied = true;
         });
+        return applied;
     }
 
     internal static bool RebindOpenQuestsWindowSelection(IList<Quest>? liveQuests)
@@ -975,7 +993,7 @@ public static class WorldEventSync
         msg = default;
         if (entry == null || hostEpoch <= 0) return false;
 
-        string companionMeta = string.Empty;
+        List<(string Key, string Value)>? producedEntries = null;
         for (int i = 0; i < PlayLogHooks.Count; i++)
         {
             var hook = PlayLogHooks[i].BeforeHostPublish;
@@ -985,10 +1003,10 @@ public static class WorldEventSync
                 string? produced = hook(entry);
                 if (!string.IsNullOrEmpty(produced))
                 {
-                    companionMeta = produced.Length <= MaxPlayLogCompanionChars
+                    string bounded = produced.Length <= MaxPlayLogCompanionChars
                         ? produced
                         : produced.Substring(0, MaxPlayLogCompanionChars);
-                    break;
+                    (producedEntries ??= new()).Add((PlayLogHooks[i].Key, bounded));
                 }
             }
             catch (Exception ex)
@@ -996,6 +1014,7 @@ public static class WorldEventSync
                 Log.Warning($"[RimCoop.WorldEvent] PlayLog publish hook '{PlayLogHooks[i].Key}' failed: {ex.Message}");
             }
         }
+        string companionMeta = EncodePlayLogCompanion(producedEntries);
 
         if (!ThingScribeSerializer.TrySerializeDeepExposable(entry, out string xml) ||
             string.IsNullOrEmpty(xml) ||
@@ -1032,20 +1051,22 @@ public static class WorldEventSync
         return true;
     }
 
+    private static bool ContainsPlayLogEntry(int id)
+    {
+        if (id <= 0 || Find.PlayLog?.AllEntries is not { } existing) return false;
+        for (int i = 0; i < existing.Count; i++)
+            if (existing[i] != null && LogEntryLogIdField?.GetValue(existing[i]) is int eid && eid == id)
+                return true;
+        return false;
+    }
+
     internal static bool ApplyPlayLogEntryAddedOnClient(in WorldEventMessage msg)
     {
         var playLog = Find.PlayLog;
         if (playLog == null || string.IsNullOrEmpty(msg.Text) || msg.Text.Length > MaxPlayLogEntryChars)
             return false;
 
-        if (msg.PrimaryId > 0 && playLog.AllEntries is { } existing)
-        {
-            for (int i = 0; i < existing.Count; i++)
-            {
-                if (existing[i] != null && LogEntryLogIdField?.GetValue(existing[i]) is int eid && eid == msg.PrimaryId)
-                    return false;
-            }
-        }
+        if (ContainsPlayLogEntry(msg.PrimaryId)) return false;
 
         var targetMap = (msg.MapId >= 0 ? EntityLookup.FindMap(msg.MapId) : null) ?? Find.CurrentMap;
         bool added = false;
@@ -1077,12 +1098,16 @@ public static class WorldEventSync
                 LogEntryLogIdField.SetValue(entry, message.PrimaryId);
 
             string companion = message.Title ?? string.Empty;
+            var keyedCompanion = DecodePlayLogCompanion(companion);
             int spokenTick = Math.Max(1, message.SecondaryId);
             for (int i = 0; i < PlayLogHooks.Count; i++)
             {
                 var before = PlayLogHooks[i].BeforeClientAdd;
                 if (before == null) continue;
-                try { before(entry, companion, spokenTick); }
+                string slice = keyedCompanion != null
+                    ? (keyedCompanion.TryGetValue(PlayLogHooks[i].Key, out var value) ? value : string.Empty)
+                    : companion;
+                try { before(entry, slice, spokenTick); }
                 catch (Exception ex)
                 {
                     Log.Warning($"[RimCoop.WorldEvent] PlayLog pre-add hook '{PlayLogHooks[i].Key}' failed: {ex.Message}");
@@ -1096,7 +1121,10 @@ public static class WorldEventSync
             {
                 var after = PlayLogHooks[i].AfterClientAdd;
                 if (after == null) continue;
-                try { after(entry, companion, spokenTick); }
+                string slice = keyedCompanion != null
+                    ? (keyedCompanion.TryGetValue(PlayLogHooks[i].Key, out var value) ? value : string.Empty)
+                    : companion;
+                try { after(entry, slice, spokenTick); }
                 catch (Exception ex)
                 {
                     Log.Warning($"[RimCoop.WorldEvent] PlayLog post-add hook '{PlayLogHooks[i].Key}' failed: {ex.Message}");
@@ -1104,6 +1132,51 @@ public static class WorldEventSync
             }
         });
         return added;
+    }
+
+    private static string EncodePlayLogCompanion(List<(string Key, string Value)>? entries)
+    {
+        if (entries == null || entries.Count == 0) return string.Empty;
+        if (entries.Count == 1) return entries[0].Value;
+        var sb = new System.Text.StringBuilder(MultiHookCompanionPrefix);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (key, value) = entries[i];
+            string entryText = $"{key.Length}:{key}{value.Length}:{value};";
+            if (sb.Length + entryText.Length > MaxPlayLogCompanionChars) break;
+            sb.Append(entryText);
+        }
+        return sb.ToString();
+    }
+
+    private static Dictionary<string, string>? DecodePlayLogCompanion(string companion)
+    {
+        if (!companion.StartsWith(MultiHookCompanionPrefix, StringComparison.Ordinal)) return null;
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        int pos = MultiHookCompanionPrefix.Length;
+        while (pos < companion.Length)
+        {
+            if (!TryReadLengthPrefixed(companion, ref pos, out string key) ||
+                !TryReadLengthPrefixed(companion, ref pos, out string value) ||
+                pos >= companion.Length || companion[pos] != ';')
+                return map;
+            pos++;
+            map[key] = value;
+        }
+        return map;
+    }
+
+    private static bool TryReadLengthPrefixed(string text, ref int pos, out string value)
+    {
+        value = string.Empty;
+        int colon = text.IndexOf(':', pos);
+        if (colon <= pos || !int.TryParse(text.AsSpan(pos, colon - pos), out int len) || len < 0)
+            return false;
+        int start = colon + 1;
+        if (start + len > text.Length) return false;
+        value = text.Substring(start, len);
+        pos = start + len;
+        return true;
     }
 
     [ThreadStatic]

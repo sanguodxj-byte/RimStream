@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
+using HarmonyLib;
 using RimCoop.Core;
 using RimCoop.Mirror;
 using Verse;
@@ -29,14 +30,31 @@ public static class ClientAnimationDriver
     internal const float FallbackDiagonalMoveCostTicks = 18.384776f;
 
     private static readonly FieldInfo? ExistingDrawer = typeof(Pawn).GetField("drawer", BindingFlags.Instance | BindingFlags.NonPublic);
-    private static readonly FieldInfo? LastMovedTickField =
-        typeof(Pawn_PathFollower).GetField("lastMovedTick", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly AccessTools.FieldRef<Pawn_PathFollower, int>? LastMovedTickRef = CreateLastMovedTickRef();
+
+    private static AccessTools.FieldRef<Pawn_PathFollower, int>? CreateLastMovedTickRef()
+    {
+        try
+        {
+            return typeof(Pawn_PathFollower).GetField("lastMovedTick", BindingFlags.Instance | BindingFlags.NonPublic) != null
+                ? AccessTools.FieldRefAccess<Pawn_PathFollower, int>("lastMovedTick")
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
     private static readonly ConditionalWeakTable<Pawn_PathFollower, object> ShortHostMoves = new();
     private static readonly object[] BoxedFalseArg = [false];
     private static readonly Dictionary<Type, bool> VisualRenderNodeCompTypeCache = new();
     private static readonly Dictionary<Type, Action<ThingComp>?> VisualCompMainThreadFlushCache = new();
     private static readonly Dictionary<Type, int> VisualCompFaultCounts = new();
     private static readonly HashSet<Type> FaultedVisualCompTypes = new();
+    private static readonly Dictionary<Type, FeatureFaultKey> VisualCompFaultKeyCache = new();
+    private static long _cachedVisualFaultEpoch = long.MinValue;
+    private static FeatureFaultRole _cachedVisualFaultRole;
+    private static string _cachedVisualFaultSessionId = string.Empty;
     private static readonly object CacheLock = new();
     private static int _mirrorVisualCompTickDepth;
 
@@ -93,6 +111,9 @@ public static class ClientAnimationDriver
         {
             VisualCompFaultCounts.Clear();
             FaultedVisualCompTypes.Clear();
+            VisualCompFaultKeyCache.Clear();
+            _cachedVisualFaultEpoch = long.MinValue;
+            _cachedVisualFaultSessionId = string.Empty;
         }
         ShortHostMoves.Clear();
         PawnVisualRegistry.Reset();
@@ -176,12 +197,12 @@ public static class ClientAnimationDriver
             changed = true;
         }
 
-        if (!isPaused && LastMovedTickField != null)
+        if (!isPaused && LastMovedTickRef != null)
         {
-            int lastMoved = LastMovedTickField.GetValue(pather) is int v ? v : 0;
+            ref int lastMoved = ref LastMovedTickRef(pather);
             if (lastMoved < currentTick)
             {
-                LastMovedTickField.SetValue(pather, currentTick);
+                lastMoved = currentTick;
                 changed = true;
             }
         }
@@ -329,13 +350,33 @@ public static class ClientAnimationDriver
         }
     }
 
-    private static FeatureFaultKey VisualCompFaultKey(Type compType) => new(
-        RimCoopSession.HostEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
-        RimCoopSession.IsHost ? FeatureFaultRole.Host : FeatureFaultRole.Client,
-        compType.Assembly.GetName().Name ?? "unknown",
-        compType.FullName ?? compType.Name,
-        "VisualRenderNodeTick",
-        "mirror-visual");
+    private static FeatureFaultKey VisualCompFaultKey(Type compType)
+    {
+        long epoch = RimCoopSession.HostEpoch;
+        var role = RimCoopSession.IsHost ? FeatureFaultRole.Host : FeatureFaultRole.Client;
+        lock (CacheLock)
+        {
+            if (_cachedVisualFaultEpoch != epoch || _cachedVisualFaultRole != role)
+            {
+                VisualCompFaultKeyCache.Clear();
+                _cachedVisualFaultEpoch = epoch;
+                _cachedVisualFaultRole = role;
+                _cachedVisualFaultSessionId = epoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            if (VisualCompFaultKeyCache.TryGetValue(compType, out var cached))
+                return cached;
+
+            var created = new FeatureFaultKey(
+                _cachedVisualFaultSessionId,
+                role,
+                compType.Assembly.GetName().Name ?? "unknown",
+                compType.FullName ?? compType.Name,
+                "VisualRenderNodeTick",
+                "mirror-visual");
+            VisualCompFaultKeyCache[compType] = created;
+            return created;
+        }
+    }
 
     /// <summary>
     /// Runs a visual callback inside both MirrorClientPatches' Mod component scope

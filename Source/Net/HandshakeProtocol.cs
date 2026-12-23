@@ -512,13 +512,17 @@ public static class HandshakeCodec
         return true;
     }
 
-    private static string TruncateUtf8(string value, int maxBytes)
+    internal static string TruncateUtf8(string value, int maxBytes)
     {
+        if (maxBytes <= 0 || string.IsNullOrEmpty(value)) return string.Empty;
         byte[] utf8 = Encoding.UTF8.GetBytes(value);
         if (utf8.Length <= maxBytes) return value;
         int len = maxBytes;
-        while (len > 0 && (utf8[len - 1] & 0xC0) == 0x80) len--;
-        if (len > 0 && (utf8[len - 1] & 0x80) != 0) len--;
+        if ((utf8[len] & 0xC0) == 0x80)
+        {
+            while (len > 0 && (utf8[len - 1] & 0xC0) == 0x80) len--;
+            if (len > 0) len--;
+        }
         return Encoding.UTF8.GetString(utf8, 0, len);
     }
 }

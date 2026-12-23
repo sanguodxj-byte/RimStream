@@ -69,6 +69,18 @@ public static class MultiplayerApiShim
         {
             Log.Message($"[RimCoop.MPShim] 0MultiplayerAPI universal bridge active ({BridgedMethodCount} sync methods, {BridgedFieldCount} sync fields).");
         }
+
+        RimCoopSession.NetworkPumped += ResetLeakedWatchScope;
+        CommandSessionBridge.SessionReset += ResetLeakedWatchScope;
+    }
+
+    internal static void ResetLeakedWatchScope()
+    {
+        if (_watchDepth > 0 || ActiveWatchSamples.Count > 0)
+        {
+            _watchDepth = 0;
+            ActiveWatchSamples.Clear();
+        }
     }
 
     public static int ScanAssembly(Assembly? assembly)
@@ -165,13 +177,13 @@ public static class MultiplayerApiShim
         return true;
     }
 
-    public static bool TryRegisterMpSyncMethod(MethodInfo? method, int syncContext = 0)
+    internal static bool TryRegisterMpSyncMethod(MethodInfo? method, int syncContext = 0)
     {
         if (!IsEligibleMpSyncMethod(method))
             return false;
 
-        // SyncContext.MapSelected == 2 in 0MultiplayerAPI (operates implicitly on selected map pawn/building/object)
-        bool registered = (syncContext == 2 && method!.IsStatic && method.GetParameters().Length > 0)
+        // SyncContext is a [Flags] enum in 0MultiplayerAPI (MapSelected == 2).
+        bool registered = ((syncContext & 2) != 0 && method!.IsStatic && method.GetParameters().Length > 0)
             ? UniversalActionRelay.RegisterMapSelectedAction(method, mode: RelayMode.HostOnly)
             : UniversalActionRelay.Register(method!, RelayMode.HostOnly);
 
@@ -180,7 +192,7 @@ public static class MultiplayerApiShim
         return registered;
     }
 
-    public static bool TryRegisterMpSyncField(Type? targetType, string? memberPath)
+    internal static bool TryRegisterMpSyncField(Type? targetType, string? memberPath)
     {
         if (targetType == null || string.IsNullOrWhiteSpace(memberPath))
             return false;
@@ -558,12 +570,32 @@ public static class MultiplayerApiShim
             if (string.Equals(fullName, "Multiplayer.API." + shortAttrName, StringComparison.Ordinal) ||
                 fullName.EndsWith("." + shortAttrName, StringComparison.Ordinal))
             {
-                if (attrs[i].ConstructorArguments.Count > 0 && attrs[i].ConstructorArguments[0].Value is int ctx)
+                if (attrs[i].ConstructorArguments.Count > 0 && TryConvertSyncContext(attrs[i].ConstructorArguments[0].Value, out int ctx))
                     syncContext = ctx;
+                foreach (var named in attrs[i].NamedArguments)
+                {
+                    if (string.Equals(named.MemberName, "context", StringComparison.OrdinalIgnoreCase) &&
+                        TryConvertSyncContext(named.TypedValue.Value, out int namedCtx))
+                    {
+                        syncContext = namedCtx;
+                    }
+                }
                 return true;
             }
         }
         return false;
+    }
+
+    private static bool TryConvertSyncContext(object? value, out int syncContext)
+    {
+        syncContext = 0;
+        if (value == null) return false;
+        try
+        {
+            syncContext = Convert.ToInt32(value);
+            return true;
+        }
+        catch { return false; }
     }
 
     private static bool TryResolveFieldChain(Type rootType, string memberPath, out FieldInfo[] chain)

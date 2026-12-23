@@ -63,6 +63,7 @@ internal static class RelayIdentityChecks
         run("Contract.Relay.CaravanArrivalValue", () => WithHost(CaravanArrivalValue));
         run("Contract.Relay.AmbiguousTracker", () => WithHost(AmbiguousTracker));
         run("Contract.Relay.ReorderedModules", () => WithHost(ReorderedModules));
+        run("Contract.Relay.RestrictedConfigIdentityAndScope", () => WithHost(RestrictedConfigIdentityAndScope));
         run("Contract.Relay.IncompatibleValues", IncompatibleValues);
         run("Contract.Relay.MissingType", MissingType);
         run("Contract.Relay.PolymorphicModParameters", PolymorphicModParameters);
@@ -342,5 +343,21 @@ internal static class RelayIdentityChecks
         caravan.ExtraPath = new Caravan_PathFollower(caravan);
         Require(!UniversalActionRelay.TryDecodeValue(value, typeof(Caravan_PathFollower), -1, out _),
             "two different path followers selected by field order");
+    }
+
+    private static void RestrictedConfigIdentityAndScope(Fixture fixture)
+    {
+        Require(RestrictedConfigCatalog.Entries.Count == RestrictedConfigCatalog.ExpectedScribeActionCount,
+            "all 12 *Scribe actions must remain cataloged");
+        Require(RestrictedConfigCatalog.IsNonConfigModGlobalScope((int)ModGlobalComponentScope.WindowIncident) &&
+                RestrictedConfigCatalog.IsNonConfigModGlobalScope((int)ModGlobalComponentScope.WindowDropPodOrSpawn) &&
+                RestrictedConfigCatalog.IsNonConfigModGlobalScope((int)ModGlobalComponentScope.WindowLaunchThingsOfType) &&
+                !RestrictedConfigCatalog.IsNonConfigModGlobalScope((int)ModGlobalComponentScope.FactionMeta),
+            "ModGlobalComponentScribe non-config scopes must be explicitly separated");
+        var badPolicy = new ColonyStateActionPayload(708, -1, 1, ColonyStateActionKind.PolicyDatabaseScribe, 0, 0,
+            "unknown_policy", "<outfitDatabase />");
+        Require(!UniversalConfigDialogRelay.TryExecuteRestrictedConfig(badPolicy, isHost: true, sourcePeerId: 0, out var handled, out var reason) &&
+                handled && reason == "TargetNotFound",
+            "unknown policy database DefName must be rejected cleanly");
     }
 }

@@ -1128,6 +1128,168 @@ public static class SyncWireCodec
         value = Encoding.UTF8.GetString(bytes);
         return true;
     }
+
+    public static byte[] EncodeComponentScalarDelta(ComponentScalarDeltaMessage msg)
+    {
+        if (msg.HostEpoch <= 0 || msg.TargetRevision <= msg.BaseRevision ||
+            msg.Fields == null || msg.Fields.Count == 0 || msg.Fields.Count > ComponentScalarDeltaSync.MaxFieldsPerDelta)
+            throw new ArgumentException("Invalid ComponentScalarDeltaMessage.", nameof(msg));
+        if (string.IsNullOrEmpty(msg.ComponentKey))
+            throw new ArgumentException("ComponentKey required.", nameof(msg));
+
+        byte[] keyBytes = Encoding.UTF8.GetBytes(msg.ComponentKey);
+        if (keyBytes.Length > ComponentScalarDeltaSync.MaxComponentKeyBytes)
+            throw new InvalidDataException($"ComponentKey length {keyBytes.Length} exceeds limit {ComponentScalarDeltaSync.MaxComponentKeyBytes}.");
+
+        int size = 39 + keyBytes.Length;
+        ulong seenFieldMask = 0;
+        for (int i = 0; i < msg.Fields.Count; i++)
+        {
+            var f = msg.Fields[i];
+            if (f.FieldIndex >= ComponentScalarDeltaSync.MaxFieldsPerDelta)
+                throw new ArgumentException($"FieldIndex {f.FieldIndex} out of range.", nameof(msg));
+            ulong bit = 1UL << f.FieldIndex;
+            if ((seenFieldMask & bit) != 0)
+                throw new ArgumentException($"Duplicate FieldIndex {f.FieldIndex} in ComponentScalarDeltaMessage.", nameof(msg));
+            seenFieldMask |= bit;
+            if (!ComponentScalarDeltaSync.IsFiniteScalar(f))
+                throw new ArgumentException($"Non-finite float value at FieldIndex {f.FieldIndex}.", nameof(msg));
+            size += 3;
+            size += f.Kind switch
+            {
+                ScalarFieldKind.Int32 => 4,
+                ScalarFieldKind.Single => 4,
+                ScalarFieldKind.Boolean => 1,
+                ScalarFieldKind.EnumInt32 => 4,
+                ScalarFieldKind.IntRange => 8,
+                ScalarFieldKind.FloatRange => 8,
+                _ => throw new ArgumentException($"Unsupported ScalarFieldKind {msg.Fields[i].Kind}.", nameof(msg))
+            };
+        }
+
+        byte[] buf = new byte[size];
+        var span = buf.AsSpan();
+        int offset = 0;
+        BinaryPrimitives.WriteInt64LittleEndian(span[offset..], msg.HostEpoch); offset += 8;
+        BinaryPrimitives.WriteInt32LittleEndian(span[offset..], msg.MapId); offset += 4;
+        BinaryPrimitives.WriteInt32LittleEndian(span[offset..], msg.ThingId); offset += 4;
+        BinaryPrimitives.WriteUInt32LittleEndian(span[offset..], msg.ThingSpawnGen); offset += 4;
+        BinaryPrimitives.WriteUInt64LittleEndian(span[offset..], msg.SchemaHash); offset += 8;
+        BinaryPrimitives.WriteUInt32LittleEndian(span[offset..], msg.BaseRevision); offset += 4;
+        BinaryPrimitives.WriteUInt32LittleEndian(span[offset..], msg.TargetRevision); offset += 4;
+        BinaryPrimitives.WriteUInt16LittleEndian(span[offset..], (ushort)keyBytes.Length); offset += 2;
+        keyBytes.CopyTo(span[offset..]); offset += keyBytes.Length;
+        span[offset++] = (byte)msg.Fields.Count;
+
+        for (int i = 0; i < msg.Fields.Count; i++)
+        {
+            var f = msg.Fields[i];
+            BinaryPrimitives.WriteUInt16LittleEndian(span[offset..], f.FieldIndex); offset += 2;
+            span[offset++] = (byte)f.Kind;
+            switch (f.Kind)
+            {
+                case ScalarFieldKind.Int32:
+                case ScalarFieldKind.EnumInt32:
+                    BinaryPrimitives.WriteInt32LittleEndian(span[offset..], f.IntA); offset += 4;
+                    break;
+                case ScalarFieldKind.Single:
+                    BinaryPrimitives.WriteInt32LittleEndian(span[offset..], BitConverter.SingleToInt32Bits(f.FloatA)); offset += 4;
+                    break;
+                case ScalarFieldKind.Boolean:
+                    span[offset++] = (byte)(f.IntA != 0 ? 1 : 0);
+                    break;
+                case ScalarFieldKind.IntRange:
+                    BinaryPrimitives.WriteInt32LittleEndian(span[offset..], f.IntA); offset += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(span[offset..], f.IntB); offset += 4;
+                    break;
+                case ScalarFieldKind.FloatRange:
+                    BinaryPrimitives.WriteInt32LittleEndian(span[offset..], BitConverter.SingleToInt32Bits(f.FloatA)); offset += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(span[offset..], BitConverter.SingleToInt32Bits(f.FloatB)); offset += 4;
+                    break;
+            }
+        }
+        return buf;
+    }
+
+    public static bool TryDecodeComponentScalarDelta(ReadOnlySpan<byte> payload, out ComponentScalarDeltaMessage? msg)
+    {
+        msg = null;
+        if (payload.Length < 44) return false;
+        int offset = 0;
+        long epoch = BinaryPrimitives.ReadInt64LittleEndian(payload[offset..]); offset += 8;
+        if (epoch <= 0) return false;
+        int mapId = BinaryPrimitives.ReadInt32LittleEndian(payload[offset..]); offset += 4;
+        int thingId = BinaryPrimitives.ReadInt32LittleEndian(payload[offset..]); offset += 4;
+        uint spawnGen = BinaryPrimitives.ReadUInt32LittleEndian(payload[offset..]); offset += 4;
+        ulong schemaHash = BinaryPrimitives.ReadUInt64LittleEndian(payload[offset..]); offset += 8;
+        uint baseRev = BinaryPrimitives.ReadUInt32LittleEndian(payload[offset..]); offset += 4;
+        uint targetRev = BinaryPrimitives.ReadUInt32LittleEndian(payload[offset..]); offset += 4;
+        if (targetRev <= baseRev) return false;
+        ushort keyLen = BinaryPrimitives.ReadUInt16LittleEndian(payload[offset..]); offset += 2;
+        if (keyLen == 0 || keyLen > ComponentScalarDeltaSync.MaxComponentKeyBytes || offset + keyLen + 1 > payload.Length)
+            return false;
+        string compKey = Encoding.UTF8.GetString(payload.Slice(offset, keyLen)); offset += keyLen;
+        byte fieldCount = payload[offset++];
+        if (fieldCount == 0 || fieldCount > ComponentScalarDeltaSync.MaxFieldsPerDelta)
+            return false;
+
+        var fields = new List<ScalarFieldValue>(fieldCount);
+        ulong seenFieldMask = 0;
+        for (int i = 0; i < fieldCount; i++)
+        {
+            if (offset + 3 > payload.Length) return false;
+            ushort idx = BinaryPrimitives.ReadUInt16LittleEndian(payload[offset..]); offset += 2;
+            if (idx >= ComponentScalarDeltaSync.MaxFieldsPerDelta) return false;
+            ulong bit = 1UL << idx;
+            if ((seenFieldMask & bit) != 0) return false;
+            seenFieldMask |= bit;
+            var kind = (ScalarFieldKind)payload[offset++];
+            switch (kind)
+            {
+                case ScalarFieldKind.Int32:
+                    if (offset + 4 > payload.Length) return false;
+                    fields.Add(ScalarFieldValue.FromInt32(idx, BinaryPrimitives.ReadInt32LittleEndian(payload[offset..])));
+                    offset += 4;
+                    break;
+                case ScalarFieldKind.EnumInt32:
+                    if (offset + 4 > payload.Length) return false;
+                    fields.Add(ScalarFieldValue.FromEnum(idx, BinaryPrimitives.ReadInt32LittleEndian(payload[offset..])));
+                    offset += 4;
+                    break;
+                case ScalarFieldKind.Single:
+                    if (offset + 4 > payload.Length) return false;
+                    float fVal = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(payload[offset..]));
+                    if (!float.IsFinite(fVal)) return false;
+                    fields.Add(ScalarFieldValue.FromSingle(idx, fVal));
+                    offset += 4;
+                    break;
+                case ScalarFieldKind.Boolean:
+                    if (offset + 1 > payload.Length) return false;
+                    fields.Add(ScalarFieldValue.FromBoolean(idx, payload[offset++] != 0));
+                    break;
+                case ScalarFieldKind.IntRange:
+                    if (offset + 8 > payload.Length) return false;
+                    int iMin = BinaryPrimitives.ReadInt32LittleEndian(payload[offset..]); offset += 4;
+                    int iMax = BinaryPrimitives.ReadInt32LittleEndian(payload[offset..]); offset += 4;
+                    fields.Add(ScalarFieldValue.FromIntRange(idx, new Verse.IntRange(iMin, iMax)));
+                    break;
+                case ScalarFieldKind.FloatRange:
+                    if (offset + 8 > payload.Length) return false;
+                    float fMin = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(payload[offset..])); offset += 4;
+                    float fMax = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(payload[offset..])); offset += 4;
+                    if (!float.IsFinite(fMin) || !float.IsFinite(fMax)) return false;
+                    fields.Add(ScalarFieldValue.FromFloatRange(idx, new Verse.FloatRange(fMin, fMax)));
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        if (offset != payload.Length)
+            return false;
+        msg = new ComponentScalarDeltaMessage(epoch, mapId, thingId, spawnGen, compKey, schemaHash, baseRev, targetRev, fields);
+        return true;
+    }
 }
 
 // Substates are emitted contiguously over the ordered, per-connection stream.

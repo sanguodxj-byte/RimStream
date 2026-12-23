@@ -13,13 +13,24 @@ internal enum WindowSettlementPhase { Unbound, AwaitingBinding, Bound, Terminati
 internal enum WindowSettlementActionResult { Accepted, DuplicateOrKnown, RefusedKeepBound, Stale }
 internal enum WindowSettlementStatus { Bound, Complete, Rejected, Cancelled, Unknown }
 internal readonly record struct WindowSettlementReceipt(WindowSettlementStatus Status, Guid OperationId);
+internal readonly record struct WindowSettlementParams(int SelectionIndex, int Quantity, string? OptionKey = null)
+{
+    internal bool Valid => SelectionIndex >= 0 && Quantity >= 0 && (OptionKey == null || OptionKey.Length <= 64);
+}
+internal sealed record WindowSettlementOutcome(
+    bool Accepted,
+    bool AlreadyCommitted,
+    WindowSettlementStatus Status,
+    int[] AllocatedThingIds,
+    string? Reason = null);
 internal readonly record struct WindowSettlementSource(int MapId, int SourceThingId, int OwnerId, int ExpectedRevision)
 {
     internal bool Valid => MapId >= 0 && SourceThingId >= 0 && OwnerId >= 0 && ExpectedRevision >= 0;
     internal InteractionOrder Order(string action, string key) => new(action, MapId, OwnerId, SourceThingId, 0, ExpectedRevision, key);
 }
 internal sealed record WindowSettlementBinding(long HostEpoch, int Generation, int MapId, int SourceThingId,
-    int OwnerId, int ExpectedRevision, string Correlation, WindowSettlementSemantics Semantics, object? Parent = null)
+    int OwnerId, int ExpectedRevision, string Correlation, WindowSettlementSemantics Semantics, object? Parent = null,
+    Type? ProviderType = null)
 {
     internal WindowSettlementSource Source => new(MapId, SourceThingId, OwnerId, ExpectedRevision);
 }
@@ -39,13 +50,15 @@ internal sealed class HostWindowSettlementStore
 
     private sealed record Session(Guid Id, int Peer, long Epoch, WindowSettlementSource Source,
         WindowSettlementSemantics Semantics, string Correlation, WindowSettlementStatus Status,
-        long LastActivityAt, long CompletedAt);
+        long LastActivityAt, long CompletedAt, Type? ProviderType = null);
     private readonly Dictionary<Guid, Session> sessions = new();
     private readonly Dictionary<(int Peer, string Correlation), Guid> correlations = new();
+    private readonly Dictionary<(long Epoch, int MapId, int SourceThingId, int ExpectedRevision), Guid> committedSources = new();
 
     internal int ActiveSessionCount => sessions.Values.Count(s => s.Status == WindowSettlementStatus.Bound);
     internal int SessionCount => sessions.Count;
     internal int CorrelationCount => correlations.Count;
+    internal int CommittedSourceCount => committedSources.Count;
     internal bool ContainsOperation(Guid operationId) => sessions.ContainsKey(operationId);
 
     internal bool TryBind(int peer, long epoch, WindowSettlementBinding binding, out Guid operationId, out bool duplicate, long? nowMsOverride = null)
@@ -60,7 +73,8 @@ internal sealed class HostWindowSettlementStore
         if (correlations.TryGetValue(correlation, out Guid existing))
         {
             if (!sessions.TryGetValue(existing, out var previous) || previous.Epoch != epoch ||
-                previous.Source != binding.Source || previous.Semantics != binding.Semantics) return false;
+                previous.Source != binding.Source || previous.Semantics != binding.Semantics ||
+                previous.ProviderType != binding.ProviderType) return false;
             if (previous.Status == WindowSettlementStatus.Bound)
                 sessions[existing] = previous with { LastActivityAt = Math.Max(previous.LastActivityAt, nowMs) };
             operationId = existing;
@@ -74,7 +88,7 @@ internal sealed class HostWindowSettlementStore
         }
         operationId = Guid.NewGuid();
         sessions.Add(operationId, new(operationId, peer, epoch, binding.Source, binding.Semantics,
-            binding.Correlation, WindowSettlementStatus.Bound, nowMs, 0));
+            binding.Correlation, WindowSettlementStatus.Bound, nowMs, 0, binding.ProviderType));
         correlations.Add(correlation, operationId);
         return true;
     }
@@ -99,20 +113,50 @@ internal sealed class HostWindowSettlementStore
             entry.Semantics == WindowSettlementSemantics.CloseSettles && cause is not WindowSettlementCause.Close and not WindowSettlementCause.Cancel ||
             cause == WindowSettlementCause.ParentDestroyed) return false;
         var result = cause == WindowSettlementCause.Cancel ? WindowSettlementStatus.Cancelled : WindowSettlementStatus.Complete;
+        var sourceKey = (entry.Epoch, entry.Source.MapId, entry.Source.SourceThingId, entry.Source.ExpectedRevision);
+        // Exclusive source-revision contention guard: when two peers race on the exact same
+        // (Epoch, MapId, SourceThingId, ExpectedRevision), only the first Complete/Unknown winner holds it.
+        if (result == WindowSettlementStatus.Complete && entry.Source.SourceThingId > 0 &&
+            committedSources.TryGetValue(sourceKey, out Guid existingWinner) && existingWinner != operationId)
+        {
+            sessions[operationId] = entry with { Status = WindowSettlementStatus.Rejected, LastActivityAt = nowMs, CompletedAt = nowMs };
+            status = WindowSettlementStatus.Rejected;
+            return false;
+        }
         try
         {
             if (!validate()) return false;
             // The binding is terminal before a native commit can re-enter this API.
             sessions[operationId] = entry with { Status = result, LastActivityAt = nowMs, CompletedAt = nowMs };
+            if (result == WindowSettlementStatus.Complete && entry.Source.SourceThingId > 0)
+                committedSources[sourceKey] = operationId;
             status = result;
             return true;
         }
         catch
         {
             sessions[operationId] = entry with { Status = WindowSettlementStatus.Unknown, LastActivityAt = nowMs, CompletedAt = nowMs };
+            if (result == WindowSettlementStatus.Complete && entry.Source.SourceThingId > 0)
+                committedSources[sourceKey] = operationId;
             status = WindowSettlementStatus.Unknown;
             return true;
         }
+    }
+
+    internal bool TryReconcileOperation(int peer, long epoch, Guid operationId,
+        out WindowSettlementStatus status, out Guid sourceWinnerId)
+    {
+        status = WindowSettlementStatus.Rejected;
+        sourceWinnerId = Guid.Empty;
+        if (!sessions.TryGetValue(operationId, out var session) || session.Peer != peer || session.Epoch != epoch)
+            return false;
+        status = session.Status;
+        if (session.Source.SourceThingId > 0)
+        {
+            var sourceKey = (session.Epoch, session.Source.MapId, session.Source.SourceThingId, session.Source.ExpectedRevision);
+            committedSources.TryGetValue(sourceKey, out sourceWinnerId);
+        }
+        return true;
     }
 
     internal bool TryGetKnownStatus(int peer, long epoch, Guid operationId, out WindowSettlementStatus status)
@@ -123,13 +167,18 @@ internal sealed class HostWindowSettlementStore
         return true;
     }
 
-    internal bool TryResolveSource(int peer, long epoch, Guid operationId, out WindowSettlementSource source, out WindowSettlementSemantics semantics)
+    internal bool TryResolveSource(int peer, long epoch, Guid operationId, out WindowSettlementSource source, out WindowSettlementSemantics semantics) =>
+        TryResolveSource(peer, epoch, operationId, out source, out semantics, out _);
+
+    internal bool TryResolveSource(int peer, long epoch, Guid operationId, out WindowSettlementSource source, out WindowSettlementSemantics semantics, out Type? providerType)
     {
         source = default;
         semantics = WindowSettlementSemantics.ReadOnly;
+        providerType = null;
         if (!sessions.TryGetValue(operationId, out var entry) || entry.Peer != peer || entry.Epoch != epoch) return false;
         source = entry.Source;
         semantics = entry.Semantics;
+        providerType = entry.ProviderType;
         return true;
     }
 
@@ -190,9 +239,16 @@ internal sealed class HostWindowSettlementStore
             foreach (var corr in correlations.Where(c => !sessions.ContainsKey(c.Value)).ToArray())
                 correlations.Remove(corr.Key);
         }
+
+        // 4. Prune committed source-revision claims whose owning session has expired/evicted.
+        if (committedSources.Count > 0)
+        {
+            foreach (var claim in committedSources.Where(c => !sessions.ContainsKey(c.Value)).ToArray())
+                committedSources.Remove(claim.Key);
+        }
     }
 
-    internal void Clear() { sessions.Clear(); correlations.Clear(); }
+    internal void Clear() { sessions.Clear(); correlations.Clear(); committedSources.Clear(); }
 }
 
 /// <summary>One window has one host operation. Keyboard/button/animation/close share this session.</summary>
@@ -496,7 +552,9 @@ internal sealed record WindowSettlementProvider(Type WindowType, WindowSettlemen
     Func<int, Map, WindowSettlementSource, HostInteractionBus.Outcome>? Commit,
     bool AutoClose, Action<Window>? CloseAfterReceipt, Func<Window, Window?>? Preview,
     Func<Window, Event, WindowSettlementCause?>? ClassifyInput = null,
-    Func<WindowSettlementSource, bool>? MatchSource = null);
+    Func<WindowSettlementSource, bool>? MatchSource = null,
+    Func<int, Map, WindowSettlementSource, HostInteractionBus.Outcome>? Cancel = null,
+    Func<int, Map, WindowSettlementSource, TransactionResource[]>? Resources = null);
 
 /// <summary>
 /// Versioned over the existing Interaction channel. Binding receipts carry a host-generated Guid;
@@ -510,6 +568,7 @@ internal static class WindowSettlementSession
     private static HostWindowSettlementStore Store { get; } = new();
     private static readonly List<WindowSettlementProvider> Providers = new();
     private static readonly Dictionary<(int Peer, Guid Correlation), AssignmentRecord> Assignments = new();
+    private static readonly Dictionary<(int Scope, string DefName), string> ClosedLegacyScopes = new();
     private static WindowSettlementClient? client;
     private static bool hostWired;
     private static bool uiWired;
@@ -517,8 +576,55 @@ internal static class WindowSettlementSession
     internal static int ActiveHostSessionCount => Store.ActiveSessionCount;
     internal static int HostSessionCount => Store.SessionCount;
     internal static int HostCorrelationCount => Store.CorrelationCount;
+    internal static int HostCommittedSourceCount => Store.CommittedSourceCount;
     internal static int HostAssignmentCount => Assignments.Count;
     internal static int ClientSessionCount => client?.SessionCount ?? 0;
+
+    internal static void CloseLegacySideEffectScope(int scope, string reason, string? defName = null)
+    {
+        if (scope is < 6 or > 8) return;
+        string normalizedDef = defName ?? string.Empty;
+        ClosedLegacyScopes[(scope, normalizedDef)] = string.IsNullOrWhiteSpace(reason)
+            ? $"Migrated to authoritative host settlement (scope {scope})"
+            : reason;
+    }
+
+    internal static bool IsLegacySideEffectScopeClosed(int scope, string? defName, out string? reason)
+    {
+        reason = null;
+        if (scope is < 6 or > 8) return false;
+        if (ClosedLegacyScopes.TryGetValue((scope, string.Empty), out string? wholeScopeReason))
+        {
+            reason = wholeScopeReason;
+            return true;
+        }
+        if (!string.IsNullOrEmpty(defName) && ClosedLegacyScopes.TryGetValue((scope, defName), out string? defReason))
+        {
+            reason = defReason;
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool IsWindowManagedBySettlement(Window? window) =>
+        window != null && TryLocalProvider(window, out var provider) && provider.Semantics != WindowSettlementSemantics.ReadOnly;
+
+    internal static bool IsLegacyScopeClosedForWindow(Window? window, int scope, string? defName, out string? reason)
+    {
+        if (IsLegacySideEffectScopeClosed(scope, defName, out reason))
+            return true;
+        if (IsWindowManagedBySettlement(window))
+        {
+            reason = $"Active window '{window!.GetType().Name}' is managed by WindowSettlementSession; legacy scope {scope} suppressed.";
+            return true;
+        }
+        reason = null;
+        return false;
+    }
+
+    internal static bool TryReconcileHostOperation(int peer, long epoch, Guid operationId,
+        out WindowSettlementStatus status, out Guid sourceWinnerId) =>
+        Store.TryReconcileOperation(peer, epoch, operationId, out status, out sourceWinnerId);
 
     internal static void Register<TWindow>(WindowSettlementSemantics semantics,
         Func<TWindow, WindowSettlementBinding?> describe,
@@ -530,7 +636,9 @@ internal static class WindowSettlementSession
         Action<TWindow>? closeAfterReceipt = null,
         Func<TWindow, Window?>? readonlyPreview = null,
         Func<TWindow, Event, WindowSettlementCause?>? classifyInput = null,
-        Func<WindowSettlementSource, bool>? matchSource = null) where TWindow : Window
+        Func<WindowSettlementSource, bool>? matchSource = null,
+        Func<int, Map, WindowSettlementSource, HostInteractionBus.Outcome>? onCancel = null,
+        Func<int, Map, WindowSettlementSource, TransactionResource[]>? resources = null) where TWindow : Window
     {
         ArgumentNullException.ThrowIfNull(describe);
         ArgumentNullException.ThrowIfNull(validate);
@@ -544,7 +652,9 @@ internal static class WindowSettlementSession
             closeAfterReceipt == null ? null : w => closeAfterReceipt((TWindow)w),
             canSettle ? null : w => readonlyPreview?.Invoke((TWindow)w) ?? new Dialog_MessageBox("RimCoop_InteractionRejected".Translate()),
             classifyInput == null ? null : (w, ev) => classifyInput((TWindow)w, ev),
-            matchSource);
+            matchSource,
+            effectiveSemantics == WindowSettlementSemantics.ReadOnly ? null : onCancel,
+            effectiveSemantics == WindowSettlementSemantics.ReadOnly ? null : resources);
         Providers.RemoveAll(p => p.WindowType == typeof(TWindow));
         Providers.Add(provider);
         EnsureHostWired();
@@ -628,6 +738,21 @@ internal static class WindowSettlementSession
 
     private static TransactionResource[] Resources(int peer, Map map, InteractionOrder order)
     {
+        if (order.Action is "window.confirm" or "window.close" or "window.cancel" &&
+            Guid.TryParseExact(order.Key, "N", out var operation) &&
+            Store.TryResolveSource(peer, RimCoopSession.HostEpoch, operation, out var source, out _, out var providerType) &&
+            TryFindRegisteredProvider(providerType, out var provider) && provider.Resources != null)
+        {
+            try
+            {
+                var declared = provider.Resources(peer, map, source);
+                if (declared != null && declared.Length > 0) return declared;
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "WindowSettlement.Resources", ex);
+            }
+        }
         if (order.Action is "window.bind" or "window.touch" && order.OwnerId > 0) return [TransactionResource.Entity(order.OwnerId, shared: true)];
         if (order.SourceId > 0) return [TransactionResource.Entity(order.SourceId)];
         return [new TransactionResource("rimcoop.window", order.MapId)];
@@ -637,11 +762,11 @@ internal static class WindowSettlementSession
     {
         if (!Guid.TryParseExact(order.Key, "N", out var correlation)) return HostInteractionBus.Outcome.Denied;
         var source = new WindowSettlementSource(order.MapId, order.SourceId, order.OwnerId, order.Expected);
-        if (!TryGetProvider(peer, map, source, out _, out var semantics) || semantics == WindowSettlementSemantics.ReadOnly)
+        if (!TryGetProvider(peer, map, source, out var provider, out var semantics) || semantics == WindowSettlementSemantics.ReadOnly)
             return HostInteractionBus.Outcome.Denied;
         long nowMs = Environment.TickCount64;
         var binding = new WindowSettlementBinding(RimCoopSession.HostEpoch, peer, source.MapId, source.SourceThingId,
-            source.OwnerId, source.ExpectedRevision, order.Key, semantics);
+            source.OwnerId, source.ExpectedRevision, order.Key, semantics, ProviderType: provider.WindowType);
         if (!Store.TryBind(peer, RimCoopSession.HostEpoch, binding, out var id, out _, nowMs))
             return HostInteractionBus.Outcome.Denied;
         Assignments[(peer, correlation)] = new AssignmentRecord(id, nowMs);
@@ -663,10 +788,23 @@ internal static class WindowSettlementSession
     private static HostInteractionBus.Outcome Settle(int peer, Map map, InteractionOrder order, WindowSettlementCause cause)
     {
         if (!Guid.TryParseExact(order.Key, "N", out var operation) ||
-            !Store.TryResolveSource(peer, RimCoopSession.HostEpoch, operation, out var source, out var semantics)) return HostInteractionBus.Outcome.Denied;
+            !Store.TryResolveSource(peer, RimCoopSession.HostEpoch, operation, out var source, out var semantics, out var providerType))
+            return HostInteractionBus.Outcome.Denied;
         if (source.MapId != order.MapId || source.SourceThingId != order.SourceId || source.OwnerId != order.OwnerId || source.ExpectedRevision != order.Expected)
             return HostInteractionBus.Outcome.Denied;
-        if (!TryGetProvider(peer, map, source, out var provider, out var providerSemantics) || providerSemantics != semantics || provider.Commit == null)
+        WindowSettlementProvider provider;
+        if (providerType != null)
+        {
+            if (!TryFindRegisteredProvider(providerType, out provider) || provider.Semantics != semantics ||
+                (provider.MatchSource != null && !provider.MatchSource(source)) ||
+                !SafeValidate(provider, peer, map, source))
+                return HostInteractionBus.Outcome.Denied;
+        }
+        else if (!TryGetProvider(peer, map, source, out provider, out var providerSemantics) || providerSemantics != semantics)
+        {
+            return HostInteractionBus.Outcome.Denied;
+        }
+        if (cause != WindowSettlementCause.Cancel && provider.Commit == null)
             return HostInteractionBus.Outcome.Denied;
         if (!Store.TrySettle(peer, RimCoopSession.HostEpoch, operation, cause, static () => true, out var status))
             return HostInteractionBus.Outcome.Denied;
@@ -675,9 +813,40 @@ internal static class WindowSettlementSession
             SyncFaultTracker.RecordRecoverable(SyncFaultCategory.AuthoritativeExecution, "WindowSettlement.Native", new InvalidOperationException("Settlement entered an unknown outcome."));
             return HostInteractionBus.Outcome.Uncertain;
         }
+        if (cause == WindowSettlementCause.Cancel)
+        {
+            if (provider.Cancel == null) return HostInteractionBus.Outcome.Done;
+            try
+            {
+                var cancelResult = provider.Cancel(peer, map, source);
+                if (!cancelResult.Accepted)
+                {
+                    Store.NoteUnknown(peer, RimCoopSession.HostEpoch, operation);
+                    return HostInteractionBus.Outcome.Uncertain;
+                }
+                if (cancelResult.Settled != null)
+                {
+                    Store.NoteUnknown(peer, RimCoopSession.HostEpoch, operation);
+                    var settled = cancelResult.Settled;
+                    cancelResult = cancelResult with { Settled = () =>
+                    {
+                        if (!settled()) return false;
+                        Store.NoteComplete(peer, RimCoopSession.HostEpoch, operation, WindowSettlementStatus.Cancelled);
+                        return true;
+                    } };
+                }
+                return cancelResult;
+            }
+            catch (Exception ex)
+            {
+                Store.NoteUnknown(peer, RimCoopSession.HostEpoch, operation);
+                SyncFaultTracker.RecordCritical(SyncFaultCategory.AuthoritativeExecution, "WindowSettlement.Cancel", ex);
+                return HostInteractionBus.Outcome.Uncertain;
+            }
+        }
         try
         {
-            var result = provider.Commit(peer, map, source);
+            var result = provider.Commit!(peer, map, source);
             if (!result.Accepted)
             {
                 Store.NoteUnknown(peer, RimCoopSession.HostEpoch, operation);
@@ -704,6 +873,25 @@ internal static class WindowSettlementSession
         }
     }
 
+    private static bool TryFindRegisteredProvider(Type? windowType, out WindowSettlementProvider provider)
+    {
+        provider = null!;
+        if (windowType == null) return false;
+        foreach (var candidate in Providers)
+            if (candidate.WindowType == windowType) { provider = candidate; return true; }
+        return false;
+    }
+
+    private static bool SafeValidate(WindowSettlementProvider candidate, int peer, Map map, WindowSettlementSource source)
+    {
+        try { return candidate.Validate(peer, map, source); }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "WindowSettlement.Validate", ex);
+            return false;
+        }
+    }
+
     private static bool TryGetProvider(int peer, Map map, WindowSettlementSource source,
         out WindowSettlementProvider provider, out WindowSettlementSemantics semantics)
     {
@@ -714,14 +902,7 @@ internal static class WindowSettlementSession
         {
             if (candidate.MatchSource != null && !candidate.MatchSource(source))
                 continue;
-            bool valid;
-            try { valid = candidate.Validate(peer, map, source); }
-            catch (Exception ex)
-            {
-                SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "WindowSettlement.Validate", ex);
-                continue;
-            }
-            if (!valid) continue;
+            if (!SafeValidate(candidate, peer, map, source)) continue;
             if (++matches > 1) return false;
             provider = candidate;
             semantics = candidate.Semantics;
@@ -927,6 +1108,7 @@ internal static class WindowSettlementSession
     {
         Reset();
         Providers.Clear();
+        ClosedLegacyScopes.Clear();
         client = null;
         // Bus/Hub subscriptions are process-wide and retain unique keys; never re-register duplicate routes.
     }

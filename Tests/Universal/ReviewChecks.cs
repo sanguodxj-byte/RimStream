@@ -23,7 +23,7 @@ internal static class ReviewChecks
         run("Review_SpectatorResumeRetainsLatestPermission", () => WithHost(Resume));
         run("Review_ConnectionBindingsSurviveHostMapChange", () => WithHost(MapSwitch));
         run("Review_SnapshotBecomesStaleDuringTransfer", () => WithHost(StaleMap));
-        run("Review_ComponentBaselineCommittedAfterEnqueue", () => WithHost(ComponentRetry));
+        run("Review_ComponentBaselineCommittedAfterEnqueue", () => WithHostQueue(ComponentRetry));
         run("Review_OversizedSubstateReassemblesExactly", Fragments);
         run("Review_AbortedLoadCannotFreezeSinglePlayer", InterruptedLoad);
         run("Review_MirrorLoadBindsOnlyResolvedToken", LoadToken);
@@ -34,8 +34,8 @@ internal static class ReviewChecks
         run("Review_SharedAdaptersAndMirrorSaveIsolation", () => WithMirror(Adapters));
         run("Review_RelayFailedPatchCanRetry", FailedPatch);
         run("Review_RelaySubmissionReflectsTransport", () => WithMirror(Submission));
-        run("Review_RelayCancelledOriginalCannotEcho", () => WithHost(Cancelled));
-        run("Review_AsymmetricExposableOverwriteRejectedWithUnicastOnlyCorrection", () => WithHost(AsymmetricExposableProtection));
+        run("Review_RelayCancelledOriginalCannotEcho", () => WithHostQueue(Cancelled));
+        run("Review_AsymmetricExposableOverwriteRejectedWithUnicastOnlyCorrection", () => WithHostQueue(AsymmetricExposableProtection));
     }
 
     private static bool rejectPatch;
@@ -86,7 +86,7 @@ internal static class ReviewChecks
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool Submit(int value) => throw new InvalidOperationException("mirror executed a host action");
 
-    private static void Submission(BlockingCollection<byte[]> queue)
+    private static void Submission(Queue<StreamPeer.QueuedFrame> queue)
     {
         var h = new Harmony("rimcoop.review.submission");
         UniversalActionRelay.Initialize(h);
@@ -116,7 +116,7 @@ internal static class ReviewChecks
     private static void Cancellable(int n) => executed += n;
     private static bool AllowPositive(int n) => n > 0;
 
-    private static void Cancelled(Fixture fixture)
+    private static void Cancelled(QueueFixture fixture)
     {
         var h = new Harmony("rimcoop.review.cancelled");
         UniversalActionRelay.Initialize(h);
@@ -229,7 +229,7 @@ internal static class ReviewChecks
         Check(MirrorWorldBootstrap.CanControl(1), "latest snapshot refused");
     }
 
-    private static void ComponentRetry(Fixture f)
+    private static void ComponentRetry(QueueFixture f)
     {
         var comp = new StatefulModMapComponent(f.Map) { Energy = 10f };
         Set(typeof(Map), "components", new List<MapComponent> { comp }, f.Map);
@@ -324,12 +324,12 @@ internal static class ReviewChecks
         Check(Scribe.saver.savingForDebug == previous && set.Contains(t) && t.thingIDNumber == 12345, "identity or saver changed");
     }
 
-    private static void WithMirror(Action<BlockingCollection<byte[]>> test)
+    private static void WithMirror(Action<Queue<StreamPeer.QueuedFrame>> test)
     {
         var game = Current.Game;
         var state = Current.ProgramState;
         var trade = (TradeSession.trader, TradeSession.playerNegotiator, TradeSession.deal, TradeSession.giftMode);
-        using var q = new BlockingCollection<byte[]>(256);
+        var q = new Queue<StreamPeer.QueuedFrame>();
         using var codec = new StatefulFrameCodec();
         try
         {
@@ -389,7 +389,7 @@ internal static class ReviewChecks
         Check(ColonyStateSync.TryPrepareTrade(rows, [a, b]) && second.CountToTransfer == 1, "valid offer rejected");
     }
 
-    private static void TradeRollback(BlockingCollection<byte[]> _)
+    private static void TradeRollback(Queue<StreamPeer.QueuedFrame> _)
     {
         var original = TradeSession.deal = Bare<TradeDeal>();
         var trader = TradeSession.trader = Bare<Settlement>();
@@ -409,7 +409,7 @@ internal static class ReviewChecks
             TradeSession.playerNegotiator == negotiator && TradeSession.giftMode, "host session overwritten");
     }
 
-    private static void Trade(BlockingCollection<byte[]> q)
+    private static void Trade(Queue<StreamPeer.QueuedFrame> q)
     {
         var harmony = new Harmony("rimcoop.review.trade");
         try
@@ -462,7 +462,7 @@ internal static class ReviewChecks
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Event(int n) { }
 
-    private static void Adapters(BlockingCollection<byte[]> _)
+    private static void Adapters(Queue<StreamPeer.QueuedFrame> _)
     {
         Check(!(bool)Call(typeof(MirrorClientPatches), "BlockDuringMirrorLoad_Prefix")!, "permadeath rename allowed");
         object?[] args = { false };
@@ -503,7 +503,7 @@ internal static class ReviewChecks
         public void ExposeData() => Scribe_Collections.Look(ref Entries, "entries", LookMode.Value);
     }
 
-    private static void AsymmetricExposableProtection(Fixture f)
+    private static void AsymmetricExposableProtection(QueueFixture f)
     {
         ThingDef? hiddenDef = null;
         try
@@ -537,7 +537,7 @@ internal static class ReviewChecks
             Check(!MirrorPartialStateGuard.ValidateHostFullExposableWrite(f.Peer.PeerId, badAct, live),
                 "ValidateHostFullExposableWrite must reject partial payload dropping hidden mod def");
             Check(f.Queue.Count == 1, "ValidateHostFullExposableWrite must unicast authoritative correction to origin peer");
-            while (f.Queue.TryTake(out _)) { }
+            while (f.Queue.TryDequeue(out _)) { }
 
             var okAct = badAct with { XmlPayload = fullXml };
             Check(MirrorPartialStateGuard.ValidateHostFullExposableWrite(f.Peer.PeerId, okAct, live) && f.Queue.Count == 0,

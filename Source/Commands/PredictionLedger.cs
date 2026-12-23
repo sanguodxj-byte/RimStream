@@ -58,6 +58,21 @@ public sealed record PredictionView(
     long ExpiresAtMs,
     int? NumericValue = null);
 
+public sealed record PredictionBacklogStats(
+    int PendingCount,
+    int AwaitingDecisionCount,
+    int AwaitingAuthorityCount,
+    int OutcomeUnknownCount,
+    long OldestPendingAgeMs,
+    long MaxStateLagVersion,
+    int ConfirmSampleCount,
+    double? ConfirmP50Ms,
+    double? ConfirmP95Ms,
+    int VisibleSampleCount,
+    double? VisibleP50Ms,
+    double? VisibleP95Ms,
+    bool IsPaused);
+
 /// <summary>
 /// Display-only prediction ledger. Preview values never enter ThingGrid, work queues, saves,
 /// or authoritative simulation. Every request is bound to the confirmed host/snapshot/map generation.
@@ -70,7 +85,9 @@ public sealed class PredictionLedger
         public required PredictionPhase Phase;
         public required string DisplayText;
         public required string TargetField;
+        public required long CreatedAtMs;
         public required long ExpiresAtMs;
+        public long? DecisionAtMs;
         public int? NumericValue;
         public IntentDecision? Decision;
         public long DecisionVersion;
@@ -78,8 +95,11 @@ public sealed class PredictionLedger
         public PredictionCell[] Cells = Array.Empty<PredictionCell>();
     }
 
+    private const int MaxTimingSamples = 64;
     private readonly Dictionary<PredictionKey, Entry> _entries = new();
     private readonly Dictionary<PredictionScope, long> _scopeAuthorityWatermarks = new();
+    private readonly Queue<double> _confirmSamplesMs = new();
+    private readonly Queue<double> _visibleSamplesMs = new();
     private readonly int _capacity;
     private readonly long _timeoutMs;
     private int _version;
@@ -135,6 +155,7 @@ public sealed class PredictionLedger
                 Phase = PredictionPhase.AwaitingDecision,
                 DisplayText = Bound(displayText),
                 TargetField = boundedTarget,
+                CreatedAtMs = nowMs,
                 ExpiresAtMs = expiresAt,
                 NumericValue = numericValue,
                 AuthorityVersion = observedWatermark,
@@ -157,13 +178,16 @@ public sealed class PredictionLedger
             }
             else if (decision == IntentDecision.Rejected)
             {
+                RecordTimingSampleLocked(_confirmSamplesMs, nowMs - entry.CreatedAtMs);
                 _entries.Remove(key);
             }
             else
             {
                 entry.Decision = decision;
+                entry.DecisionAtMs ??= nowMs;
                 entry.DecisionVersion = authorityVersion;
                 entry.Phase = PredictionPhase.AwaitingAuthority;
+                RecordTimingSampleLocked(_confirmSamplesMs, nowMs - entry.CreatedAtMs);
                 if (decision == IntentDecision.PartiallyAccepted && acceptedCellMask is { Length: > 0 } mask &&
                     mask.Length == (entry.Cells.Length + 7) / 8)
                 {
@@ -175,6 +199,7 @@ public sealed class PredictionLedger
                 entry.AuthorityVersion = effectiveObserved;
                 if (effectiveObserved > 0 && effectiveObserved >= entry.DecisionVersion)
                 {
+                    RecordTimingSampleLocked(_visibleSamplesMs, nowMs - entry.CreatedAtMs);
                     _entries.Remove(key);
                 }
             }
@@ -182,7 +207,13 @@ public sealed class PredictionLedger
         }
     }
 
-    public void RecordAuthority(PredictionKey key, long authorityVersion)
+    public void RecordAuthority(PredictionKey key, long authorityVersion) =>
+        RecordAuthorityCore(key, authorityVersion, nowMs: null);
+
+    public void RecordAuthority(PredictionKey key, long authorityVersion, long nowMs) =>
+        RecordAuthorityCore(key, authorityVersion, nowMs >= 0 ? nowMs : null);
+
+    private void RecordAuthorityCore(PredictionKey key, long authorityVersion, long? nowMs)
     {
         if (authorityVersion < 0) return;
         lock (_entries)
@@ -191,12 +222,22 @@ public sealed class PredictionLedger
             if (authorityVersion >= entry.AuthorityVersion) entry.AuthorityVersion = authorityVersion;
             if (entry.Decision is IntentDecision.Accepted or IntentDecision.PartiallyAccepted &&
                 entry.AuthorityVersion >= entry.DecisionVersion)
+            {
+                if (nowMs.HasValue)
+                    RecordTimingSampleLocked(_visibleSamplesMs, nowMs.Value - entry.CreatedAtMs);
                 _entries.Remove(key);
+            }
             _version++;
         }
     }
 
-    public void RecordScopeAuthority(PredictionScope scope, long authorityVersion)
+    public void RecordScopeAuthority(PredictionScope scope, long authorityVersion) =>
+        RecordScopeAuthorityCore(scope, authorityVersion, nowMs: null);
+
+    public void RecordScopeAuthority(PredictionScope scope, long authorityVersion, long nowMs) =>
+        RecordScopeAuthorityCore(scope, authorityVersion, nowMs >= 0 ? nowMs : null);
+
+    private void RecordScopeAuthorityCore(PredictionScope scope, long authorityVersion, long? nowMs)
     {
         if (authorityVersion <= 0) return;
         lock (_entries)
@@ -218,12 +259,83 @@ public sealed class PredictionLedger
                 if (entry.Decision is IntentDecision.Accepted or IntentDecision.PartiallyAccepted &&
                     entry.AuthorityVersion >= entry.DecisionVersion)
                 {
+                    if (nowMs.HasValue)
+                        RecordTimingSampleLocked(_visibleSamplesMs, nowMs.Value - entry.CreatedAtMs);
                     _entries.Remove(pair.Key);
                     changed = true;
                 }
             }
             if (changed) _version++;
         }
+    }
+
+    /// <summary>
+    /// Computes backlog and timing statistics using the caller's monotonic clock (nowMs).
+    /// Pause state is recorded explicitly so game Tick deltas are never mistaken for backlog.
+    /// </summary>
+    public PredictionBacklogStats GetBacklogStats(long nowMs, bool isPaused = false)
+    {
+        int pending = 0;
+        int awaitingDecision = 0;
+        int awaitingAuthority = 0;
+        int outcomeUnknown = 0;
+        long oldestAgeMs = 0;
+        long maxLagVersion = 0;
+        List<double> confirmCopy;
+        List<double> visibleCopy;
+
+        lock (_entries)
+        {
+            foreach (var entry in _entries.Values)
+            {
+                if (entry.Phase == PredictionPhase.OutcomeUnknown)
+                {
+                    outcomeUnknown++;
+                    continue;
+                }
+
+                pending++;
+                if (entry.Phase == PredictionPhase.AwaitingDecision)
+                    awaitingDecision++;
+                else if (entry.Phase == PredictionPhase.AwaitingAuthority)
+                {
+                    awaitingAuthority++;
+                    long lag = entry.DecisionVersion - entry.AuthorityVersion;
+                    if (lag > maxLagVersion) maxLagVersion = lag;
+                }
+
+                long age = nowMs >= entry.CreatedAtMs ? nowMs - entry.CreatedAtMs : 0;
+                if (age > oldestAgeMs) oldestAgeMs = age;
+            }
+
+            confirmCopy = new List<double>(_confirmSamplesMs);
+            visibleCopy = new List<double>(_visibleSamplesMs);
+        }
+
+        var confirmPct = ModOperationTracer.ComputePercentiles(confirmCopy);
+        var visiblePct = ModOperationTracer.ComputePercentiles(visibleCopy);
+        return new PredictionBacklogStats(
+            pending,
+            awaitingDecision,
+            awaitingAuthority,
+            outcomeUnknown,
+            oldestAgeMs,
+            maxLagVersion,
+            confirmPct.SampleCount,
+            confirmPct.P50Ms,
+            confirmPct.P95Ms,
+            visiblePct.SampleCount,
+            visiblePct.P50Ms,
+            visiblePct.P95Ms,
+            isPaused);
+    }
+
+    private static void RecordTimingSampleLocked(Queue<double> ring, long elapsedMs)
+    {
+        if (elapsedMs < 0) return;
+        while (ring.Count >= MaxTimingSamples)
+            ring.Dequeue();
+        ring.Enqueue(elapsedMs);
     }
 
     public bool TryGetPredictedNumericValue(PredictionScope scope, string targetField, long nowMs, out int numericValue)
@@ -330,6 +442,8 @@ public sealed class PredictionLedger
         {
             _entries.Clear();
             _scopeAuthorityWatermarks.Clear();
+            _confirmSamplesMs.Clear();
+            _visibleSamplesMs.Clear();
             _version++;
         }
     }

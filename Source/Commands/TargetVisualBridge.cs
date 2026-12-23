@@ -19,30 +19,45 @@ internal static class TargetVisualBridge
     }
 
     private static readonly Dictionary<ushort, Provider> Channels = new();
-    private static readonly Dictionary<Assembly, Provider> Providers = new();
+    private static readonly Dictionary<Assembly, List<Provider>> Providers = new();
 
     internal static bool Register(Provider provider)
     {
-        if (provider.Channel == 0 || Channels.ContainsKey(provider.Channel) ||
-            Providers.ContainsKey(provider.Assembly)) return false;
-        Channels.Add(provider.Channel, provider);
-        Providers.Add(provider.Assembly, provider);
+        if (provider.Channel == 0 || !Channels.TryAdd(provider.Channel, provider)) return false;
+        if (!Providers.TryGetValue(provider.Assembly, out var group))
+            Providers[provider.Assembly] = group = new();
+        group.Add(provider);
         return true;
+    }
+
+    internal static void Unregister(Provider provider)
+    {
+        if (!Channels.TryGetValue(provider.Channel, out var bound) || !ReferenceEquals(bound, provider)) return;
+        Channels.Remove(provider.Channel);
+        var group = Providers[provider.Assembly];
+        group.Remove(provider);
+        if (group.Count == 0) Providers.Remove(provider.Assembly);
     }
 
     internal static TargetVisualHint? Capture(Delegate? action, Pawn? caster)
     {
         if (caster == null || action?.Method.DeclaringType is not { } owner ||
-            !Providers.TryGetValue(owner.Assembly, out var provider)) return null;
-        try
+            !Providers.TryGetValue(owner.Assembly, out var group)) return null;
+        TargetVisualHint? match = null;
+        foreach (var provider in group)
         {
-            var hint = provider.Capture(action, caster);
-            if (hint == null || hint.Channel != provider.Channel || string.IsNullOrEmpty(hint.Definition) ||
-                Encoding.UTF8.GetByteCount(hint.Definition) > 128 || hint.StartX < -1 || hint.StartZ < -1 ||
-                (hint.StartX == -1) != (hint.StartZ == -1)) return null;
-            return hint;
+            try
+            {
+                var hint = provider.Capture(action, caster);
+                if (hint == null || hint.Channel != provider.Channel || string.IsNullOrEmpty(hint.Definition) ||
+                    Encoding.UTF8.GetByteCount(hint.Definition) > 128 || hint.StartX < -1 || hint.StartZ < -1 ||
+                    (hint.StartX == -1) != (hint.StartZ == -1)) continue;
+                if (match != null) return null;
+                match = hint;
+            }
+            catch (Exception ex) { Warn(provider.Channel, ex); }
         }
-        catch (Exception ex) { Warn(provider.Channel, ex); return null; }
+        return match;
     }
 
     internal static Preview? Resolve(TargetVisualHint? hint, Pawn? caster, Map map)

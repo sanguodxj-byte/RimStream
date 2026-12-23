@@ -155,6 +155,10 @@ public static partial class ThingScribeSerializer
         InvalidateLiveCrossReferenceCache();
         ResetLiveCrossReferenceDiagnostics();
         LoggedUnresolvedCrossRefParentTypes.Clear();
+        ClearCrossRefSanitizationStamp();
+        ResetCrossRefSanitizationDiagnostics();
+        ResetScribeTimingDiagnostics();
+        ResetLordRefreshState();
         _keepCompsTarget = null;
         Volatile.Write(ref _inPlaceExposableRefreshDepth, 0);
     }
@@ -344,13 +348,20 @@ public static partial class ThingScribeSerializer
             return false;
 
         ProgramState prevState = Current.ProgramState;
+        long totalStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+        long buildsBefore = LiveCrossRefFullRebuildCount;
+        double xmlParseMs = 0, loadVarsMs = 0, dirSeedMs = 0, sanitizeMs = 0, finalizeMs = 0;
+
         using var postLongEventScope = BeginDeferredPostLongEventScope();
         using var mirrorScope = useMirrorScope ? ClientScribeScopeHook?.Invoke() : null;
+        using var batchScope = BeginCrossRefBatchScope(useMirrorScope ? CrossRefBatchMode.MirrorIncremental : CrossRefBatchMode.NormalLoad);
         try
         {
             if (forceMapInitState && prevState == ProgramState.Playing)
                 Current.ProgramState = ProgramState.MapInitializing;
 
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             if (sanitize)
                 xml = ClientXmlSanitizerHook?.Invoke(xml) ?? xml;
 
@@ -364,29 +375,43 @@ public static partial class ThingScribeSerializer
                 if (xml.IndexOf("<keys>", StringComparison.Ordinal) >= 0)
                     PruneNullDictionaryKeyEntriesInXml(root);
             }
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            xmlParseMs = (double)(t1 - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
             if (!loadVars(root))
             {
                 Scribe.ForceStop();
                 return false;
             }
+            long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            loadVarsMs = (double)(t2 - t1) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
             SeedLiveCrossReferenceDirectory(targetMap);
+            long t3 = System.Diagnostics.Stopwatch.GetTimestamp();
+            dirSeedMs = (double)(t3 - t2) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
             PrepareCrossReferencingExposablesBeforeFinalize(Scribe.loader.crossRefs);
             beforeFinalize?.Invoke(root);
-            SanitizeUnresolvedLogEntryRefsBeforeFinalize(Scribe.loader.crossRefs);
-            if (useMirrorScope)
-            {
-                SanitizeUnresolvedDirectRelationsBeforeFinalize(Scribe.loader.crossRefs);
-                SanitizeUnresolvedCrossRefsBeforeFinalize(Scribe.loader.crossRefs);
-            }
+            SanitizeCrossRefsBatchBeforeFinalize(
+                Scribe.loader.crossRefs,
+                includeMirrorPolicies: useMirrorScope,
+                mode: useMirrorScope ? CrossRefBatchMode.MirrorIncremental : CrossRefBatchMode.NormalLoad);
+            long t4 = System.Diagnostics.Stopwatch.GetTimestamp();
+            sanitizeMs = (double)(t4 - t3) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
             Scribe.loader.FinalizeLoading();
             postFinalize?.Invoke(root);
+            long t5 = System.Diagnostics.Stopwatch.GetTimestamp();
+            finalizeMs = (double)(t5 - t4) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+            batchScope.MarkSucceeded();
             postLongEventScope.MarkSucceeded();
             return true;
         }
         catch (Exception ex)
         {
+            ClearCrossRefSanitizationStamp();
+            InvalidateLiveCrossReferenceCache();
             SyncFaultTracker.RecordCritical(
                 SyncFaultCategory.Serialization,
                 string.IsNullOrEmpty(warnLabel) ? "ThingScribeSerializer.TryLoadXml" : $"ThingScribeSerializer.TryLoadXml.{warnLabel}",
@@ -396,6 +421,18 @@ public static partial class ThingScribeSerializer
         }
         finally
         {
+            double totalMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - totalStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            long allocDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocStart);
+            RecordScribeTiming(
+                isElementRefresh: false,
+                xmlParseMs,
+                loadVarsMs,
+                dirSeedMs,
+                sanitizeMs,
+                finalizeMs,
+                totalMs,
+                allocDelta,
+                LiveCrossRefFullRebuildCount - buildsBefore);
             if (Current.ProgramState != prevState)
                 Current.ProgramState = prevState;
         }
@@ -877,12 +914,19 @@ public static partial class ThingScribeSerializer
             return false;
 
         ProgramState prevState = Current.ProgramState;
+        long totalStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+        long buildsBefore = LiveCrossRefFullRebuildCount;
+        double loadVarsMs = 0, dirSeedMs = 0, sanitizeMs = 0, finalizeMs = 0;
+
         using var postLongEventScope = BeginDeferredPostLongEventScope();
+        using var batchScope = BeginCrossRefBatchScope(CrossRefBatchMode.NormalLoad);
         try
         {
             if (prevState == ProgramState.Playing)
                 Current.ProgramState = ProgramState.MapInitializing;
 
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             Scribe.loader.curXmlParent = node;
             Scribe.loader.curParent = target;
             Scribe.loader.curPathRelToParent = null;
@@ -891,21 +935,47 @@ public static partial class ThingScribeSerializer
             target.ExposeData();
             Scribe.loader.crossRefs.RegisterForCrossRefResolve(target);
             Scribe.loader.initer.RegisterForPostLoadInit(target);
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            loadVarsMs = (double)(t1 - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
             SeedLiveCrossReferenceDirectory(targetMap);
+            long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            dirSeedMs = (double)(t2 - t1) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
             PrepareCrossReferencingExposablesBeforeFinalize(Scribe.loader.crossRefs);
+            long t3 = System.Diagnostics.Stopwatch.GetTimestamp();
+            sanitizeMs = (double)(t3 - t2) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
             Scribe.loader.FinalizeLoading();
+            long t4 = System.Diagnostics.Stopwatch.GetTimestamp();
+            finalizeMs = (double)(t4 - t3) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+            batchScope.MarkSucceeded();
             postLongEventScope.MarkSucceeded();
             return true;
         }
         catch (Exception ex)
         {
+            ClearCrossRefSanitizationStamp();
+            InvalidateLiveCrossReferenceCache();
             Log.Warning($"[RimCoop.Sync] Failed to refresh Pawn tracker {target.GetType().Name}: {ex.Message}");
             Scribe.ForceStop();
             return false;
         }
         finally
         {
+            double totalMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - totalStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            long allocDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocStart);
+            RecordScribeTiming(
+                isElementRefresh: true,
+                xmlParseMs: 0,
+                loadVarsMs,
+                dirSeedMs,
+                sanitizeMs,
+                finalizeMs,
+                totalMs,
+                allocDelta,
+                LiveCrossRefFullRebuildCount - buildsBefore);
             Current.ProgramState = prevState;
         }
     }

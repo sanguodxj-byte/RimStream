@@ -95,6 +95,234 @@ public enum ColonyStateActionKind : byte
     OpenRemoteDialogStylingStation = 68
 }
 
+/// <summary>
+/// T6-08a classification of restricted config/state edit categories for the 12 *Scribe actions.
+/// </summary>
+public enum ConfigEditCategory : byte
+{
+    PureConfig = 0,
+    SpecializedConfig = 1,
+    DynamicEntityState = 2,
+    NonConfigSideEffect = 3
+}
+
+public enum ConfigEditMergeMode : byte
+{
+    Full = 0,
+    Diff = 1,
+    FullOrDiff = 2
+}
+
+public enum ConfigEditConflictPolicy : byte
+{
+    RevisionAndFieldMerge = 0,
+    RejectOnInvisibleLoss = 1,
+    HostAuthoritativeOverwrite = 2,
+    HostAuthoritativeExecute = 3
+}
+
+/// <summary>
+/// Explicit scope split for <see cref="ColonyStateActionKind.ModGlobalComponentScribe"/> (60).
+/// Scopes 6..8 are non-config side effects and must not be treated as config edits.
+/// </summary>
+public enum ModGlobalComponentScope : int
+{
+    GameComponent = 0,
+    WorldComponent = 1,
+    MapComponent = 2,
+    WorldObject = 3,
+    PlaySettingsUseWorkPriorities = 4,
+    FactionMeta = 5,
+    WindowIncident = 6,
+    WindowDropPodOrSpawn = 7,
+    WindowLaunchThingsOfType = 8
+}
+
+public readonly record struct RestrictedConfigDescriptor(
+    ColonyStateActionKind Kind,
+    ConfigEditCategory Category,
+    string TargetIdentity,
+    string EditableFields,
+    string Preconditions,
+    ConfigEditMergeMode MergeMode,
+    ConfigEditConflictPolicy ConflictPolicy,
+    string SideEffects,
+    bool MigratedToSharedPipeline,
+    string RetainedReason);
+
+/// <summary>
+/// Authoritative T6-08a/08c registry covering all 12 legacy *Scribe action kinds.
+/// Preserves all legacy wire IDs and domain-specific validation rules.
+/// </summary>
+public static class RestrictedConfigCatalog
+{
+    public const int ExpectedScribeActionCount = 12;
+
+    public static bool IsNonConfigModGlobalScope(int intParam) =>
+        intParam is (int)ModGlobalComponentScope.WindowIncident
+            or (int)ModGlobalComponentScope.WindowDropPodOrSpawn
+            or (int)ModGlobalComponentScope.WindowLaunchThingsOfType;
+
+    public static bool IsConfigModGlobalScope(int intParam) =>
+        intParam is >= (int)ModGlobalComponentScope.GameComponent
+            and <= (int)ModGlobalComponentScope.FactionMeta;
+
+    public static readonly IReadOnlyList<RestrictedConfigDescriptor> Entries =
+    [
+        new(
+            ColonyStateActionKind.BillStackScribe,
+            ConfigEditCategory.SpecializedConfig,
+            "Map(MapId).Thing(TargetId):IBillGiver.BillStack",
+            "bills[] (recipe, loadID, repeatMode, repeatCount, ingredientFilter)",
+            "Valid map & IBillGiver; asymmetric peer cannot lose incompatible recipes/ingredientDefs; well-formed recipes",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.RejectOnInvisibleLoss,
+            "ReconcileOpenBillDialogs; Host unicast correction on reject; broadcast authoritative XML",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Recipe/loadID/ingredientFilter validation and open Dialog_BillConfig reconciliation"),
+        new(
+            ColonyStateActionKind.StorageSettingsScribe,
+            ConfigEditCategory.SpecializedConfig,
+            "Map(MapId).(Zone|StorageGroup|ThingComp|TurretGunComp|Thing)(TargetId,IntParam,DefName)",
+            "priority, filter (allowedDefs, hitPoints, quality)",
+            "Valid parent by IntParam 0..4; asymmetric peer cannot lose invisible ThingDefs",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.RejectOnInvisibleLoss,
+            "Notify_SettingsChanged(); MapSubstateKind.Zones/StorageGroups dirty or Thing refresh",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Multi-parent resolution (Zone/StorageGroup/ThingComp/TurretGunComp/Thing) and substate dirty hooks"),
+        new(
+            ColonyStateActionKind.GuestTrackerScribe,
+            ConfigEditCategory.DynamicEntityState,
+            "Map(MapId).Pawn(TargetId).guest",
+            "Pawn_GuestTracker exposed fields",
+            "Valid pawn; Host peer entity mutation permission",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.HostAuthoritativeOverwrite,
+            "In-place exposable refresh",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Pawn tracker lifecycle with entity mutation permission"),
+        new(
+            ColonyStateActionKind.MechanitorTrackerScribe,
+            ConfigEditCategory.DynamicEntityState,
+            "Map(MapId).Pawn(TargetId).mechanitor",
+            "Pawn_MechanitorTracker exposed fields (controlGroups, assignments)",
+            "Valid mechanitor pawn; Host peer entity mutation permission",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.HostAuthoritativeOverwrite,
+            "In-place exposable refresh",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Control-group assignment semantics tied to ExecuteMechanitorControlGroupOnHost"),
+        new(
+            ColonyStateActionKind.AutoSlaughterScribe,
+            ConfigEditCategory.PureConfig,
+            "Map(MapId).autoSlaughterManager (TargetId=0, IntParam=0)",
+            "configs[] (animal, maxTotal, maxMales, maxMalesYoung, maxFemales, maxFemalesYoung, allowSlaughterPregnant, allowSlaughterBonded)",
+            "Valid MapId, TargetId=0, IntParam=0, bounded DTD-free XML, allowed top-level fields only, no invisible Def loss",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.RevisionAndFieldMerge,
+            "Notify_ConfigChanged(); RecordAppliedConfigHash; Host echo & confirmation once",
+            MigratedToSharedPipeline: true,
+            RetainedReason: string.Empty),
+        new(
+            ColonyStateActionKind.PolicyDatabaseScribe,
+            ConfigEditCategory.PureConfig,
+            "Current.Game.(outfitDatabase|foodRestrictionDatabase|drugPolicyDatabase|readingPolicyDatabase) by DefName (MapId=-1, TargetId=0, IntParam=0)",
+            "policies/outfits/foodRestrictions/drugPolicies/readingPolicies & nextId",
+            "DefName in {apparel,food,drug,reading}, MapId=-1, TargetId=0, IntParam=0, bounded DTD-free XML, allowed top-level fields only, no invisible Def loss",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.RevisionAndFieldMerge,
+            "ReconcilePawnPolicyReferences(DefName); RecordAppliedConfigHash; Host echo & confirmation once",
+            MigratedToSharedPipeline: true,
+            RetainedReason: string.Empty),
+        new(
+            ColonyStateActionKind.CompAutoCutScribe,
+            ConfigEditCategory.SpecializedConfig,
+            "Map(MapId).(Zone|Thing)(TargetId).CompAutoCut",
+            "autoCutFilter / enabled state",
+            "Valid map & auto-cut owner; domain filter validation",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.RejectOnInvisibleLoss,
+            "Auto-cut designation update",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Tied to Zone/PlantGrower auto-cut designation semantics"),
+        new(
+            ColonyStateActionKind.ThingCompScribe,
+            ConfigEditCategory.DynamicEntityState,
+            "Map(MapId).ThingWithComps(TargetId).Comp(ComponentIdentity)",
+            "Non-core ThingComp top-level diff fields",
+            "Unique ComponentIdentity; Host peer entity mutation & dynamic def lifecycle checks",
+            ConfigEditMergeMode.FullOrDiff,
+            ConfigEditConflictPolicy.RevisionAndFieldMerge,
+            "ExposableDiffSession rebase; Host unicast correction on reject",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Dynamic ThingComp identity, ExposableDiffSession merge, and open-window rebase"),
+        new(
+            ColonyStateActionKind.PawnHediffScribe,
+            ConfigEditCategory.DynamicEntityState,
+            "Map(MapId).Pawn(TargetId).health.hediffSet.Hediff(loadID)",
+            "Hediff diff/full creation payload",
+            "Valid pawn; loadID merge; Host peer mutation & invisible hediff checks",
+            ConfigEditMergeMode.FullOrDiff,
+            ConfigEditConflictPolicy.RevisionAndFieldMerge,
+            "HostSyncPublisher.PublishPawnCorrection on FULL creation; open pawn hediff baseline sync",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Hediff creation/merge assigns authoritative loadID and publishes PawnCorrection"),
+        new(
+            ColonyStateActionKind.ModGlobalComponentScribe,
+            ConfigEditCategory.DynamicEntityState,
+            "Scope 0..5 config/state (Game/World/MapComponent, WorldObject, PlaySettings, FactionMeta); Scope 6..8 separated as NonConfigSideEffect",
+            "Scope 0..3: component diff XML; Scope 4: useWorkPriorities; Scope 5: FactionMeta; Scope 6..8: incident/spawn/launch",
+            "Scope 0..5 validated via ComponentIdentity & MirrorPartialStateGuard; Scope 6..8 routed to UniversalWindowSideEffectRelay",
+            ConfigEditMergeMode.FullOrDiff,
+            ConfigEditConflictPolicy.RevisionAndFieldMerge,
+            "Scope 0..3: TryRefreshModComponentPreservingGizmos & substate dirty; Scope 6..8: side-effect relay execution",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Multiplexed legacy ID: scopes 6..8 are non-config side effects separated via ModGlobalComponentScope"),
+        new(
+            ColonyStateActionKind.AreaManagerScribe,
+            ConfigEditCategory.SpecializedConfig,
+            "Map(MapId).areaManager",
+            "areas[] (ID, label, color, innerGrid)",
+            "Valid map & areaManager; non-empty XML",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.HostAuthoritativeOverwrite,
+            "Area CellBoolDrawer.SetDirty(); ReconcilePawnAreaReferences; MapSubstateKind.Areas dirty",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Requires CellBoolDrawer dirtying and Pawn area reference reconciliation"),
+        new(
+            ColonyStateActionKind.IdeoManagerScribe,
+            ConfigEditCategory.SpecializedConfig,
+            "Find.IdeoManager",
+            "ideos, classicMode, FluidIdeo state",
+            "Valid IdeoManager; non-empty XML",
+            ConfigEditMergeMode.Full,
+            ConfigEditConflictPolicy.HostAuthoritativeOverwrite,
+            "TryRefreshIdeoManagerInPlace; MapSubstateKind.Ideos dirty; RecordAppliedConfigHash",
+            MigratedToSharedPipeline: false,
+            RetainedReason: "Complex ideology cross-references and MapSubstateKind.Ideos dirtying")
+    ];
+
+    public static bool TryGet(ColonyStateActionKind kind, out RestrictedConfigDescriptor descriptor)
+    {
+        for (int i = 0; i < Entries.Count; i++)
+        {
+            if (Entries[i].Kind == kind)
+            {
+                descriptor = Entries[i];
+                return true;
+            }
+        }
+        descriptor = default;
+        return false;
+    }
+
+    public static bool IsScribeAction(ColonyStateActionKind kind) => TryGet(kind, out _);
+
+    public static bool IsMigratedToSharedPipeline(ColonyStateActionKind kind) =>
+        TryGet(kind, out var d) && d.MigratedToSharedPipeline;
+}
+
 public enum TradeTraderKind : byte
 {
     Pawn = 0,

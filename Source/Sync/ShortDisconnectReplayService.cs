@@ -16,7 +16,9 @@ public enum ReplayResumeWireKind : byte
     ResumeCompleted = 6,
     ResumeRejectedFallback = 7,
     StateSeqWatermark = 8,
-    ResumeRequestFullSnapshot = 9
+    ResumeRequestFullSnapshot = 9,
+    ResumeVerifyReportChunk = 10,
+    ResumeCoalescedFrame = 11
 }
 
 public enum ReplayFallbackReason : byte
@@ -33,12 +35,62 @@ public enum ReplayFallbackReason : byte
     PostCatchupIntegrityMismatch = 9
 }
 
+public enum ReplaySendFailureKind : byte
+{
+    None = 0,
+    QueueFullBackpressure = 1,
+    PeerDisconnected = 2,
+    SendBudgetTimeout = 3,
+    SendRejected = 4
+}
+
+public readonly record struct ReplayQueueSnapshot(
+    int HighPriorityDepth,
+    int NormalDepth,
+    long QueuedBytes,
+    bool IsConnected,
+    bool CanEnqueueReliable,
+    bool Known)
+{
+    public static ReplayQueueSnapshot UnknownConnected => new(0, 0, 0, true, true, false);
+}
+
 public readonly record struct ReplayJournalFrame(
     long StateSeq,
     long TimestampMs,
     int MapId,
     PacketType InnerType,
     byte[] RawPayload);
+
+public readonly record struct CoalescedReplayPlanItem(
+    ReplayJournalFrame Frame,
+    long CoveredFromSeq,
+    long CoveredThroughSeq,
+    bool IsCoalesced,
+    int SupersededCount);
+
+public sealed record ReplayDiagnosticsSnapshot(
+    long HistoryGapCount,
+    long HistoryEvictedByCount,
+    long HistoryEvictedByBytes,
+    long HistoryEvictedByAge,
+    long HistoryResetOversizeFrameCount,
+    long SendQueueBackpressureCount,
+    long SendRejectedCount,
+    long SendDisconnectedCount,
+    long SendTimeoutCount,
+    int LastObservedHighPriorityDepth,
+    int LastObservedNormalDepth,
+    long LastObservedQueuedBytes,
+    ReplaySendFailureKind LastSendFailureKind,
+    long VerificationFailedCount,
+    long CoalescedFramesSavedCount,
+    long CoalescedBatchesSentCount,
+    double LastResumeDurationMs,
+    double MaxResumeDurationMs,
+    long LastResumeTransferredBytes,
+    long TotalResumeTransferredBytes,
+    ReplayFallbackReason LastFallbackReason);
 
 public sealed record ClientResumeTicket(
     Guid ServerId,
@@ -52,11 +104,13 @@ public sealed record ClientResumeTicket(
     long DisconnectedAtMs);
 
 /// <summary>
-/// T2-03: Short-disconnect historical state-frame delta replay service.
+/// T2-03 / T6-07: Short-disconnect historical state-frame delta replay service.
 /// Retains time- and byte-bounded raw (pre-LZ4) reliable state frames on Host, re-encodes missing frames
 /// cleanly through the new TCP connection's fresh StatefulFrameCodec dictionary on same-room reconnect,
-/// verifies world/map/sequence/no-pending-tx invariants, and requires a 0-mismatch T2-01 post-catchup
-/// integrity digest check before re-enabling client control (falling back cleanly to full snapshot otherwise).
+/// verifies world/map/sequence/no-pending-tx invariants, pumps frames under per-peer frame/byte budgets
+/// with queue-full cursor retention and round-robin fairness, coalesces only provably self-contained
+/// contiguous same-object refreshes with explicit covered sequence ranges, and requires a 0-mismatch
+/// T2-01 post-catchup integrity digest check before re-enabling client control.
 /// </summary>
 public sealed class ShortDisconnectReplayService
 {
@@ -67,11 +121,53 @@ public sealed class ShortDisconnectReplayService
     public const int MaxCatchupRepairPayloadBytes = 4 * 1024 * 1024;
     public const long ResumeOfferGraceTimeoutMs = 1_500;
 
+    public const int DefaultFramesPerPumpPerPeer = 32;
+    public const int DefaultBytesPerPumpPerPeer = 256 * 1024;
+    public const long DefaultMaxCatchupDurationMs = 15_000;
+
+    private enum CatchupPhase : byte
+    {
+        SendingInitialBegin = 0,
+        SendingInitialFrames = 1,
+        SendingInitialVerifyRequest = 2,
+        AwaitingVerifyReport = 3,
+        SendingTailBeforeRepair = 4,
+        SendingTailBeforeComplete = 5,
+        SendingCompleted = 6,
+        SendingRepairFrames = 7
+    }
+
+    private sealed class CatchupSession
+    {
+        public int PeerId;
+        public int MapId;
+        public long FromSeq;
+        public long TargetSeq;
+        public long LastSentSeq;
+        public long StartedAtMs;
+        public long StartedStamp;
+        public long LastProgressMs;
+        public long SentBytes;
+        public bool RepairAttempted;
+        public byte PermissionsByte;
+        public CatchupPhase Phase;
+        public List<CoalescedReplayPlanItem> Plan = new();
+        public int PlanIndex;
+        public bool AllowCoalescing = true;
+        public Func<Map, IReadOnlyList<EntityIntegrityDiff>, (bool Sent, int ExtraBytes)>? PendingRepairCallback;
+        public Map? PendingRepairMap;
+        public List<EntityIntegrityDiff>? PendingRepairDiffs;
+    }
+
     private readonly Queue<ReplayJournalFrame> _journal = new();
     private readonly Dictionary<int, long> _awaitingOfferPeersSinceMs = new();
-    private readonly Dictionary<int, (int MapId, long TargetSeq, long StartedAtMs, long SentBytes, bool RepairAttempted)> _catchingUpPeers = new();
+    private readonly Dictionary<int, CatchupSession> _catchingUpPeers = new();
+    private readonly List<int> _roundRobinOrder = new();
+    private int _roundRobinCursor;
+    private readonly SectorIntegrityReconciler.DigestReportReassembler _digestReassembler = new();
     private readonly Dictionary<int, Guid> _hostPeerResumeKeys = new();
     private readonly HashSet<Guid> _interruptedTradeResumeKeys = new();
+    private readonly Dictionary<ReplayFallbackReason, long> _fallbackReasonCounts = new();
 
     private Guid _boundServerId;
     private long _boundHostEpoch;
@@ -94,6 +190,7 @@ public sealed class ShortDisconnectReplayService
     private long _clientLastContiguousSeq;
     private ClientResumeTicket? _pendingResumeTicket;
     private bool _clientCatchupInProgress;
+    private bool _clientCatchupHasGap;
 
     public static ShortDisconnectReplayService Shared { get; } = new();
 
@@ -104,28 +201,92 @@ public sealed class ShortDisconnectReplayService
     public int BufferedJournalFrames => _journal.Count;
     public long PeakBufferedBytes { get; private set; }
     public int PeakBufferedFrames { get; private set; }
+    public int ActiveCatchupPeerCount => _catchingUpPeers.Count;
 
     public long ClientLastContiguousStateSeq => _clientLastContiguousSeq;
     public long ClientWorldRevision => _clientWorldRevision;
     public bool HasResumableClientTicket => _pendingResumeTicket != null;
     public bool IsClientCatchingUp => _clientCatchupInProgress;
+    public bool ClientCatchupHasGap => _clientCatchupHasGap;
 
     // Telemetry
+    private long _lastSuppressedVerifyLogMs;
+
     public long ResumeOffersEvaluated { get; private set; }
     public long ResumeSucceededCount { get; private set; }
     public long ResumeFallbackCount { get; private set; }
     public long CatchupInPlaceRepairsSent { get; private set; }
+    public long PostCatchupSoftDriftAcceptedCount { get; private set; }
     public ReplayFallbackReason LastFallbackReason { get; private set; }
     public long LastResumeTransferredBytes { get; private set; }
+    public long TotalResumeTransferredBytes { get; private set; }
     public double LastResumeDurationMs { get; private set; }
+    public double MaxResumeDurationMs { get; private set; }
+
+    // T6-07a: Distinct diagnostic counters (never conflate queue backpressure/disconnect with history capacity)
+    public long HistoryGapCount { get; private set; }
+    public long HistoryEvictedByCount { get; private set; }
+    public long HistoryEvictedByBytes { get; private set; }
+    public long HistoryEvictedByAge { get; private set; }
+    public long HistoryResetOversizeFrameCount { get; private set; }
+    public long SendQueueBackpressureCount { get; private set; }
+    public long SendRejectedCount { get; private set; }
+    public long SendDisconnectedCount { get; private set; }
+    public long SendTimeoutCount { get; private set; }
+    public int LastObservedHighPriorityDepth { get; private set; }
+    public int LastObservedNormalDepth { get; private set; }
+    public long LastObservedQueuedBytes { get; private set; }
+    public ReplaySendFailureKind LastSendFailureKind { get; private set; }
+    public long VerificationFailedCount { get; private set; }
+    public long CoalescedFramesSavedCount { get; private set; }
+    public long CoalescedBatchesSentCount { get; private set; }
+
+    public bool EnableSafeCoalescing { get; set; } = true;
+
+    public ReplayDiagnosticsSnapshot GetDiagnosticsSnapshot() => new(
+        HistoryGapCount,
+        HistoryEvictedByCount,
+        HistoryEvictedByBytes,
+        HistoryEvictedByAge,
+        HistoryResetOversizeFrameCount,
+        SendQueueBackpressureCount,
+        SendRejectedCount,
+        SendDisconnectedCount,
+        SendTimeoutCount,
+        LastObservedHighPriorityDepth,
+        LastObservedNormalDepth,
+        LastObservedQueuedBytes,
+        LastSendFailureKind,
+        VerificationFailedCount,
+        CoalescedFramesSavedCount,
+        CoalescedBatchesSentCount,
+        LastResumeDurationMs,
+        MaxResumeDurationMs,
+        LastResumeTransferredBytes,
+        TotalResumeTransferredBytes,
+        LastFallbackReason);
+
+    public long GetFallbackReasonCount(ReplayFallbackReason reason) =>
+        _fallbackReasonCounts.TryGetValue(reason, out long count) ? count : 0;
+
+    public string FormatDiagnosticsSummary() =>
+        $"ReplayDiag[histGap={HistoryGapCount}, evictCnt={HistoryEvictedByCount}, evictBytes={HistoryEvictedByBytes}, evictAge={HistoryEvictedByAge}, oversize={HistoryResetOversizeFrameCount}; " +
+        $"sendBackpressure={SendQueueBackpressureCount}, sendReject={SendRejectedCount}, sendDisc={SendDisconnectedCount}, sendTimeout={SendTimeoutCount}, " +
+        $"qHi={LastObservedHighPriorityDepth}, qNorm={LastObservedNormalDepth}, qBytes={LastObservedQueuedBytes}, lastSendFail={LastSendFailureKind}; " +
+        $"verifyFail={VerificationFailedCount}, coalescedSaved={CoalescedFramesSavedCount}, coalescedBatches={CoalescedBatchesSentCount}; " +
+        $"lastDurMs={LastResumeDurationMs:F1}, maxDurMs={MaxResumeDurationMs:F1}, lastBytes={LastResumeTransferredBytes}, fallback={LastFallbackReason}]";
 
     public void ResetAll()
     {
         _journal.Clear();
         _awaitingOfferPeersSinceMs.Clear();
         _catchingUpPeers.Clear();
+        _roundRobinOrder.Clear();
+        _roundRobinCursor = 0;
+        _digestReassembler.ResetAll();
         _hostPeerResumeKeys.Clear();
         _interruptedTradeResumeKeys.Clear();
+        _fallbackReasonCounts.Clear();
         _boundServerId = Guid.Empty;
         _boundHostEpoch = 0;
         _boundWorldRevision = 0;
@@ -144,9 +305,34 @@ public sealed class ShortDisconnectReplayService
         ResumeSucceededCount = 0;
         ResumeFallbackCount = 0;
         CatchupInPlaceRepairsSent = 0;
+        PostCatchupSoftDriftAcceptedCount = 0;
         LastFallbackReason = ReplayFallbackReason.None;
         LastResumeTransferredBytes = 0;
+        TotalResumeTransferredBytes = 0;
         LastResumeDurationMs = 0;
+        MaxResumeDurationMs = 0;
+
+        HistoryGapCount = 0;
+        HistoryEvictedByCount = 0;
+        HistoryEvictedByBytes = 0;
+        HistoryEvictedByAge = 0;
+        HistoryResetOversizeFrameCount = 0;
+        SendQueueBackpressureCount = 0;
+        SendRejectedCount = 0;
+        SendDisconnectedCount = 0;
+        SendTimeoutCount = 0;
+        LastObservedHighPriorityDepth = 0;
+        LastObservedNormalDepth = 0;
+        LastObservedQueuedBytes = 0;
+        LastSendFailureKind = ReplaySendFailureKind.None;
+        VerificationFailedCount = 0;
+        CoalescedFramesSavedCount = 0;
+        CoalescedBatchesSentCount = 0;
+        EnableSafeCoalescing = true;
+        LastPendingOpsUnackedCommands = false;
+        LastPendingOpsActiveTrade = false;
+        LastPendingOpsInterruptedUnresolvedTrade = false;
+        LastVerificationFailureDetail = string.Empty;
     }
 
     public void ClearClientState()
@@ -160,6 +346,7 @@ public sealed class ShortDisconnectReplayService
         _clientLastContiguousSeq = 0;
         _pendingResumeTicket = null;
         _clientCatchupInProgress = false;
+        _clientCatchupHasGap = false;
     }
 
     // ==================== Host Journal Management ====================
@@ -183,6 +370,7 @@ public sealed class ShortDisconnectReplayService
             _mapTopologyGen++;
 
         _journal.Clear();
+        _digestReassembler.ResetAll();
         _bufferedBytes = 0;
         _journalBaseSeq = _currentStateSeq;
     }
@@ -192,6 +380,7 @@ public sealed class ShortDisconnectReplayService
         _mapTopologyGen++;
         _boundSingleMapId = newSingleMapIdOrNegativeIfMulti;
         _journal.Clear();
+        _digestReassembler.ResetAll();
         _bufferedBytes = 0;
         _journalBaseSeq = _currentStateSeq;
     }
@@ -208,6 +397,13 @@ public sealed class ShortDisconnectReplayService
             or PacketType.WorldEventSync
             or PacketType.PawnInspectSync;
 
+    /// <summary>
+    /// T6-07c: All structural, transactional, world-event, grid, designation, substate, and inspect packets
+    /// act as strict order boundaries that cannot be merged across.
+    /// </summary>
+    public static bool IsOrderBoundaryPacket(PacketType type) =>
+        type != PacketType.ThingRefreshScribe;
+
     public long AppendHostStateFrame(PacketType type, int mapId, ReadOnlySpan<byte> rawPayload, long nowMs)
     {
         if (!IsReplayableStatePacket(type))
@@ -222,14 +418,20 @@ public sealed class ShortDisconnectReplayService
             _journal.Clear();
             _bufferedBytes = 0;
             _journalBaseSeq = seq;
+            HistoryResetOversizeFrameCount++;
             return seq;
         }
 
         byte[] copy = rawPayload.ToArray();
         while (_journal.Count >= MaxRetainedFrames || (_journal.Count > 0 && _bufferedBytes + copy.Length > MaxRetainedBytes))
         {
+            bool evictedForCount = _journal.Count >= MaxRetainedFrames;
             var evicted = _journal.Dequeue();
             _bufferedBytes -= evicted.RawPayload.Length;
+            if (evictedForCount)
+                HistoryEvictedByCount++;
+            else
+                HistoryEvictedByBytes++;
         }
 
         _journal.Enqueue(new ReplayJournalFrame(seq, nowMs, mapId, type, copy));
@@ -245,6 +447,7 @@ public sealed class ShortDisconnectReplayService
         {
             var evicted = _journal.Dequeue();
             _bufferedBytes -= evicted.RawPayload.Length;
+            HistoryEvictedByAge++;
         }
     }
 
@@ -281,6 +484,7 @@ public sealed class ShortDisconnectReplayService
         _clientLastContiguousSeq = baselineStateSeq;
         _pendingResumeTicket = null;
         _clientCatchupInProgress = false;
+        _clientCatchupHasGap = false;
     }
 
     public void CaptureClientDisconnectTicket(bool isMirrorGameLive, int activeMapCount, int singleMapId, bool hadPendingOperations, long nowMs)
@@ -379,7 +583,9 @@ public sealed class ShortDisconnectReplayService
     public void RemovePeer(int peerId)
     {
         _awaitingOfferPeersSinceMs.Remove(peerId);
-        _catchingUpPeers.Remove(peerId);
+        if (_catchingUpPeers.Remove(peerId))
+            _roundRobinOrder.Remove(peerId);
+        _digestReassembler.ResetPeer(peerId);
     }
 
     public List<int>? CollectExpiredAwaitingOfferPeers(long nowMs)
@@ -399,7 +605,47 @@ public sealed class ShortDisconnectReplayService
         return expired;
     }
 
+    public List<int>? CollectExpiredDigestChunkPeers(long nowMs, long timeoutMs = SectorIntegrityReconciler.DigestChunkTimeoutMs)
+    {
+        var expired = _digestReassembler.CollectExpiredPeers(nowMs, timeoutMs);
+        if (expired != null)
+        {
+            for (int i = 0; i < expired.Count; i++)
+                RemovePeer(expired[i]);
+        }
+        return expired;
+    }
+
+    internal bool TryGetCatchingUpPeerState(
+        int peerId,
+        out (int MapId, long TargetSeq, long LastSentSeq, long StartedAtMs, long SentBytes, bool RepairAttempted) state)
+    {
+        if (_catchingUpPeers.TryGetValue(peerId, out var session))
+        {
+            state = (session.MapId, session.TargetSeq, session.LastSentSeq, session.StartedStamp, session.SentBytes, session.RepairAttempted);
+            return true;
+        }
+        state = default;
+        return false;
+    }
+
     internal string LastVerificationFailureDetail { get; private set; } = string.Empty;
+    internal bool LastPendingOpsUnackedCommands { get; private set; }
+    internal bool LastPendingOpsActiveTrade { get; private set; }
+    internal bool LastPendingOpsInterruptedUnresolvedTrade { get; private set; }
+
+    private void TrackCatchupSession(CatchupSession session)
+    {
+        if (!_catchingUpPeers.ContainsKey(session.PeerId))
+            _roundRobinOrder.Add(session.PeerId);
+        _catchingUpPeers[session.PeerId] = session;
+    }
+
+    private void RemoveCatchupSession(int peerId)
+    {
+        if (_catchingUpPeers.Remove(peerId))
+            _roundRobinOrder.Remove(peerId);
+    }
 
     public bool HandlePacketOnHost(
         AuthenticatedPeer peer,
@@ -413,7 +659,13 @@ public sealed class ShortDisconnectReplayService
         Func<int, PacketType, byte[], bool> sendToPeer,
         Action<int> promotePeerReady,
         Action<int, ReplayFallbackReason> fallbackToFullSnapshot,
-        Func<Map, IReadOnlyList<EntityIntegrityDiff>, (bool Sent, int ExtraBytes)>? trySendOnePassCatchupRepair = null)
+        Func<Map, IReadOnlyList<EntityIntegrityDiff>, (bool Sent, int ExtraBytes)>? trySendOnePassCatchupRepair = null,
+        Action<Map, IReadOnlyList<EntityIntegrityDiff>>? onPostPass2NonStructuralDrift = null,
+        Func<int, ReplayQueueSnapshot>? queueProbe = null,
+        Func<int, bool>? isPeerConnected = null,
+        int maxFramesPerPump = DefaultFramesPerPumpPerPeer,
+        int maxBytesPerPump = DefaultBytesPerPumpPerPeer,
+        long maxCatchupDurationMs = DefaultMaxCatchupDurationMs)
     {
         if (payload.Length < 1) return false;
         var kind = (ReplayResumeWireKind)payload[0];
@@ -421,7 +673,11 @@ public sealed class ShortDisconnectReplayService
         if (kind == ReplayResumeWireKind.ResumeRequestFullSnapshot)
         {
             if (_awaitingOfferPeersSinceMs.Remove(peer.PeerId))
+            {
+                if (!isPeerApproved)
+                    return RejectWithoutSnapshotFallback(peer.PeerId, ReplayFallbackReason.NotApproved, sendToPeer);
                 fallbackToFullSnapshot(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid);
+            }
             return false;
         }
 
@@ -432,11 +688,14 @@ public sealed class ShortDisconnectReplayService
             PruneExpiredFrames(nowMs);
             bool hadInterruptedTrade = peer.ResumeKey != Guid.Empty && _interruptedTradeResumeKeys.Remove(peer.ResumeKey);
 
-            if (!TryDecodeOffer(payload, out var offer))
-                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
-
             if (!isPeerApproved)
-                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.NotApproved, sendToPeer, fallbackToFullSnapshot);
+                return RejectWithoutSnapshotFallback(peer.PeerId, ReplayFallbackReason.NotApproved, sendToPeer);
+
+            if (!TryDecodeOffer(payload, out var offer))
+            {
+                HistoryGapCount++;
+                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+            }
 
             if (offer.ServerId != _boundServerId || offer.HostEpoch != _boundHostEpoch)
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.ServerOrEpochMismatch, sendToPeer, fallbackToFullSnapshot);
@@ -454,145 +713,852 @@ public sealed class ShortDisconnectReplayService
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.MapTopologyChangedOrMultiMap, sendToPeer, fallbackToFullSnapshot);
             }
 
+            LastPendingOpsUnackedCommands = offer.HadPendingOperations;
+            LastPendingOpsActiveTrade = hasActivePeerTradeOnHost;
+            LastPendingOpsInterruptedUnresolvedTrade = hadInterruptedTrade;
             if (offer.HadPendingOperations || hasActivePeerTradeOnHost || hadInterruptedTrade)
+            {
+                LastVerificationFailureDetail =
+                    $"PendingOperationsAtDisconnect: clientPendingOps={offer.HadPendingOperations}, hostActiveTrade={hasActivePeerTradeOnHost}, hostInterruptedTrade={hadInterruptedTrade}";
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PendingOperationsAtDisconnect, sendToPeer, fallbackToFullSnapshot);
+            }
 
-            // Check contiguous sequence availability
-            long minValidLastSeq = _journal.Count > 0 ? _journal.Peek().StateSeq - 1 : _journalBaseSeq;
-            if (offer.LastSeq < _journalBaseSeq || offer.LastSeq < minValidLastSeq || offer.LastSeq > _currentStateSeq)
+            if (!TryBuildContiguousPlan(offer.LastSeq, _currentStateSeq, EnableSafeCoalescing, out var plan))
+            {
+                HistoryGapCount++;
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
-
-            var missingFrames = new List<ReplayJournalFrame>();
-            foreach (var f in _journal)
-            {
-                if (f.StateSeq > offer.LastSeq)
-                    missingFrames.Add(f);
             }
 
-            // verify strict contiguity (offer.LastSeq + 1 .. _currentStateSeq)
-            long expectedSeq = offer.LastSeq + 1;
-            for (int i = 0; i < missingFrames.Count; i++)
+            var session = new CatchupSession
             {
-                if (missingFrames[i].StateSeq != expectedSeq)
-                    return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
-                expectedSeq++;
-            }
-            if (expectedSeq - 1 != _currentStateSeq)
-                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+                PeerId = peer.PeerId,
+                MapId = hostSingleMap.uniqueID,
+                FromSeq = offer.LastSeq + 1,
+                TargetSeq = _currentStateSeq,
+                LastSentSeq = offer.LastSeq,
+                StartedAtMs = nowMs,
+                StartedStamp = Stopwatch.GetTimestamp(),
+                LastProgressMs = nowMs,
+                SentBytes = 0,
+                RepairAttempted = false,
+                PermissionsByte = currentPermissionsByte,
+                Phase = CatchupPhase.SendingInitialBegin,
+                Plan = plan,
+                PlanIndex = 0,
+                AllowCoalescing = EnableSafeCoalescing
+            };
+            TrackCatchupSession(session);
 
-            long startedStamp = Stopwatch.GetTimestamp();
-            long sentBytes = 0;
-
-            byte[] beginWire = EncodeBegin(_boundHostEpoch, _boundWorldRevision, hostSingleMap.uniqueID, offer.LastSeq + 1, _currentStateSeq, missingFrames.Count);
-            if (!sendToPeer(peer.PeerId, PacketType.ReplayResumeSync, beginWire))
-                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
-            sentBytes += beginWire.Length;
-
-            for (int i = 0; i < missingFrames.Count; i++)
-            {
-                byte[] frameWire = EncodeFrame(missingFrames[i]);
-                if (!sendToPeer(peer.PeerId, PacketType.ReplayResumeSync, frameWire))
-                    return RejectAndFallback(peer.PeerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
-                sentBytes += frameWire.Length;
-            }
-
-            byte[] verifyWire = EncodeVerifyRequest(_boundHostEpoch, hostSingleMap.uniqueID, _currentStateSeq);
-            if (!sendToPeer(peer.PeerId, PacketType.ReplayResumeSync, verifyWire))
-                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
-            sentBytes += verifyWire.Length;
-
-            _catchingUpPeers[peer.PeerId] = (hostSingleMap.uniqueID, _currentStateSeq, startedStamp, sentBytes, RepairAttempted: false);
-            return true;
+            return PumpSingleSession(
+                session,
+                nowMs,
+                sendToPeer,
+                promotePeerReady,
+                fallbackToFullSnapshot,
+                queueProbe,
+                isPeerConnected,
+                maxFramesPerPump,
+                maxBytesPerPump,
+                maxCatchupDurationMs);
         }
 
         if (kind == ReplayResumeWireKind.ResumeVerifyReport)
         {
-            if (!_catchingUpPeers.Remove(peer.PeerId, out var pending))
+            if (!SectorIntegrityReconciler.TryDecodeDigestReport(payload[1..], out var report) || report == null)
             {
-                LastVerificationFailureDetail = $"No active catch-up session for peer {peer.PeerId}";
-                return false;
-            }
-
-            if (hostSingleMap == null || hostSingleMap.Disposed || hostSingleMap.uniqueID != pending.MapId ||
-                !SectorIntegrityReconciler.TryDecodeDigestReport(payload[1..], out var report) || report == null)
-            {
+                VerificationFailedCount++;
                 LastVerificationFailureDetail =
-                    $"Invalid map/report: host={hostSingleMap?.uniqueID}, pending={pending.MapId}, epoch={_boundHostEpoch}, rev={_boundWorldRevision}";
+                    $"Invalid report payload: epoch={_boundHostEpoch}, rev={_boundWorldRevision}";
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
             }
 
-            var diffs = SectorIntegrityReconciler.Shared.EvaluateReport(hostSingleMap, report, _boundHostEpoch, _boundWorldRevision, peer.PeerId);
-            if (diffs.Count > 0)
-            {
-                const IntegrityMismatchFlags CatchupRepairableMask =
-                    IntegrityMismatchFlags.ComponentValueDrift | IntegrityMismatchFlags.PawnHealthDrift;
-                if (!pending.RepairAttempted &&
-                    trySendOnePassCatchupRepair != null &&
-                    diffs.Count <= MaxCatchupRepairEntities &&
-                    diffs.All(static d => d.Flags != IntegrityMismatchFlags.None &&
-                                          (d.Flags & ~CatchupRepairableMask) == 0 &&
-                                          d.HostThing is { Spawned: true }))
-                {
-                    var (repairSent, repairBytes) = trySendOnePassCatchupRepair(hostSingleMap, diffs);
-                    if (repairSent)
-                    {
-                        byte[] reverifyWire = EncodeVerifyRequest(_boundHostEpoch, hostSingleMap.uniqueID, _currentStateSeq);
-                        if (!sendToPeer(peer.PeerId, PacketType.ReplayResumeSync, reverifyWire))
-                            return RejectAndFallback(peer.PeerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
-                        CatchupInPlaceRepairsSent++;
-                        _catchingUpPeers[peer.PeerId] = (
-                            pending.MapId,
-                            _currentStateSeq,
-                            pending.StartedAtMs,
-                            pending.SentBytes + repairBytes + reverifyWire.Length,
-                            RepairAttempted: true);
-                        return true;
-                    }
-                }
+            return EvaluateCompletedVerifyReportOnHost(
+                peer,
+                report,
+                hostSingleMap,
+                currentPermissionsByte,
+                nowMs,
+                sendToPeer,
+                promotePeerReady,
+                fallbackToFullSnapshot,
+                trySendOnePassCatchupRepair,
+                onPostPass2NonStructuralDrift,
+                queueProbe,
+                isPeerConnected,
+                maxFramesPerPump,
+                maxBytesPerPump,
+                maxCatchupDurationMs);
+        }
 
-                LastVerificationFailureDetail = "Detected: " + string.Join(", ", diffs.Take(8).Select(d => $"{d.ThingId}:{d.Flags}"));
+        if (kind == ReplayResumeWireKind.ResumeVerifyReportChunk)
+        {
+            if (!SectorIntegrityReconciler.TryDecodeDigestReportChunk(payload[1..], out var chunk) || chunk == null)
+            {
+                _digestReassembler.ResetPeer(peer.PeerId);
+                VerificationFailedCount++;
+                LastVerificationFailureDetail = $"Invalid digest chunk payload for peer {peer.PeerId}";
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
             }
 
-            LastVerificationFailureDetail = string.Empty;
-            long finalSeq = pending.TargetSeq;
-            long extraSentBytes = 0;
-            if (_currentStateSeq > pending.TargetSeq)
+            var status = _digestReassembler.AddChunk(
+                peer.PeerId,
+                chunk,
+                payload.Length,
+                nowMs,
+                out var completedReport,
+                out string asmReason);
+
+            if (status == SectorIntegrityReconciler.DigestChunkAssemblyStatus.Pending ||
+                status == SectorIntegrityReconciler.DigestChunkAssemblyStatus.DuplicateIgnored)
             {
-                long expectedTail = pending.TargetSeq + 1;
-                foreach (var f in _journal)
-                {
-                    if (f.StateSeq <= pending.TargetSeq) continue;
-                    if (f.StateSeq != expectedTail)
-                        return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
-                    byte[] tailWire = EncodeFrame(f);
-                    if (!sendToPeer(peer.PeerId, PacketType.ReplayResumeSync, tailWire))
-                        return RejectAndFallback(peer.PeerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
-                    extraSentBytes += tailWire.Length;
-                    expectedTail++;
-                }
-                finalSeq = _currentStateSeq;
+                return true;
             }
 
-            byte[] doneWire = EncodeCompleted(_boundHostEpoch, finalSeq, currentPermissionsByte);
-            if (!sendToPeer(peer.PeerId, PacketType.ReplayResumeSync, doneWire))
-                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
+            if (status == SectorIntegrityReconciler.DigestChunkAssemblyStatus.Rejected || completedReport == null)
+            {
+                VerificationFailedCount++;
+                LastVerificationFailureDetail = $"Digest chunk assembly failed: {asmReason}";
+                return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
+            }
 
-            LastResumeTransferredBytes = pending.SentBytes + extraSentBytes + doneWire.Length;
-            LastResumeDurationMs = Stopwatch.GetElapsedTime(pending.StartedAtMs).TotalMilliseconds;
-            LastFallbackReason = ReplayFallbackReason.None;
-            ResumeSucceededCount++;
-            promotePeerReady(peer.PeerId);
-            return true;
+            return EvaluateCompletedVerifyReportOnHost(
+                peer,
+                completedReport,
+                hostSingleMap,
+                currentPermissionsByte,
+                nowMs,
+                sendToPeer,
+                promotePeerReady,
+                fallbackToFullSnapshot,
+                trySendOnePassCatchupRepair,
+                onPostPass2NonStructuralDrift,
+                queueProbe,
+                isPeerConnected,
+                maxFramesPerPump,
+                maxBytesPerPump,
+                maxCatchupDurationMs);
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// T6-07b: Advances pending catch-up sessions in round-robin order under per-peer frame and byte budgets.
+    /// When a peer's send queue is temporarily full, its exact cursor is retained and retried on later pumps.
+    /// </summary>
+    public int PumpCatchups(
+        long nowMs,
+        Func<int, PacketType, byte[], bool> sendToPeer,
+        Action<int> promotePeerReady,
+        Action<int, ReplayFallbackReason> fallbackToFullSnapshot,
+        Func<int, ReplayQueueSnapshot>? queueProbe = null,
+        Func<int, bool>? isPeerConnected = null,
+        int maxFramesPerPeer = DefaultFramesPerPumpPerPeer,
+        int maxBytesPerPeer = DefaultBytesPerPumpPerPeer,
+        long maxCatchupDurationMs = DefaultMaxCatchupDurationMs)
+    {
+        if (_roundRobinOrder.Count == 0)
+            return 0;
+
+        int total = _roundRobinOrder.Count;
+        int start = _roundRobinCursor % total;
+        var snapshot = new List<int>(total);
+        for (int i = 0; i < total; i++)
+            snapshot.Add(_roundRobinOrder[(start + i) % total]);
+
+        _roundRobinCursor = (start + 1) % total;
+
+        int pumped = 0;
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            int peerId = snapshot[i];
+            if (!_catchingUpPeers.TryGetValue(peerId, out var session))
+                continue;
+            if (session.Phase == CatchupPhase.AwaitingVerifyReport)
+                continue;
+
+            pumped++;
+            PumpSingleSession(
+                session,
+                nowMs,
+                sendToPeer,
+                promotePeerReady,
+                fallbackToFullSnapshot,
+                queueProbe,
+                isPeerConnected,
+                maxFramesPerPeer,
+                maxBytesPerPeer,
+                maxCatchupDurationMs);
+        }
+        return pumped;
+    }
+
+    private void RecordQueueSnapshot(ReplayQueueSnapshot q)
+    {
+        if (!q.Known) return;
+        LastObservedHighPriorityDepth = q.HighPriorityDepth;
+        LastObservedNormalDepth = q.NormalDepth;
+        LastObservedQueuedBytes = q.QueuedBytes;
+    }
+
+    private bool PumpSingleSession(
+        CatchupSession session,
+        long nowMs,
+        Func<int, PacketType, byte[], bool> sendToPeer,
+        Action<int> promotePeerReady,
+        Action<int, ReplayFallbackReason> fallbackToFullSnapshot,
+        Func<int, ReplayQueueSnapshot>? queueProbe,
+        Func<int, bool>? isPeerConnected,
+        int maxFramesPerPump,
+        int maxBytesPerPump,
+        long maxCatchupDurationMs)
+    {
+        int peerId = session.PeerId;
+        if (isPeerConnected != null && !isPeerConnected(peerId))
+        {
+            SendDisconnectedCount++;
+            LastSendFailureKind = ReplaySendFailureKind.PeerDisconnected;
+            RemoveCatchupSession(peerId);
+            _digestReassembler.ResetPeer(peerId);
+            return false;
+        }
+
+        if (nowMs - session.StartedAtMs >= maxCatchupDurationMs)
+        {
+            SendTimeoutCount++;
+            LastSendFailureKind = ReplaySendFailureKind.SendBudgetTimeout;
+            return RejectAndFallback(peerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
+        }
+
+        int frameBudget = Math.Max(1, maxFramesPerPump);
+        int byteBudget = Math.Max(1, maxBytesPerPump);
+        int framesSent = 0;
+        int bytesSent = 0;
+
+        bool TryEnqueueWithBackpressure(byte[] wire, bool isCoalesced, int supersededCount, long throughSeq)
+        {
+            if (queueProbe != null)
+            {
+                var q = queueProbe(peerId);
+                RecordQueueSnapshot(q);
+                if (!q.IsConnected)
+                {
+                    SendDisconnectedCount++;
+                    LastSendFailureKind = ReplaySendFailureKind.PeerDisconnected;
+                    RemoveCatchupSession(peerId);
+                    _digestReassembler.ResetPeer(peerId);
+                    return false;
+                }
+                if (!q.CanEnqueueReliable)
+                {
+                    SendQueueBackpressureCount++;
+                    LastSendFailureKind = ReplaySendFailureKind.QueueFullBackpressure;
+                    return false;
+                }
+            }
+
+            bool ok = sendToPeer(peerId, PacketType.ReplayResumeSync, wire);
+            if (!ok)
+            {
+                if (isPeerConnected != null && !isPeerConnected(peerId))
+                {
+                    SendDisconnectedCount++;
+                    LastSendFailureKind = ReplaySendFailureKind.PeerDisconnected;
+                    RemoveCatchupSession(peerId);
+                    _digestReassembler.ResetPeer(peerId);
+                    return false;
+                }
+                // Treat enqueue failure on a live peer as queue-full backpressure when queue probe says full or unknown;
+                // only classify as SendRejected if queueProbe explicitly confirmed capacity was available.
+                if (queueProbe != null)
+                {
+                    var after = queueProbe(peerId);
+                    RecordQueueSnapshot(after);
+                    if (!after.IsConnected)
+                    {
+                        SendDisconnectedCount++;
+                        LastSendFailureKind = ReplaySendFailureKind.PeerDisconnected;
+                        RemoveCatchupSession(peerId);
+                        _digestReassembler.ResetPeer(peerId);
+                        return false;
+                    }
+                    if (!after.CanEnqueueReliable)
+                    {
+                        SendQueueBackpressureCount++;
+                        LastSendFailureKind = ReplaySendFailureKind.QueueFullBackpressure;
+                        return false;
+                    }
+                    SendRejectedCount++;
+                    LastSendFailureKind = ReplaySendFailureKind.SendRejected;
+                    return false;
+                }
+                SendQueueBackpressureCount++;
+                LastSendFailureKind = ReplaySendFailureKind.QueueFullBackpressure;
+                return false;
+            }
+
+            session.SentBytes += wire.Length;
+            session.LastProgressMs = nowMs;
+            bytesSent += wire.Length;
+            framesSent++;
+            if (isCoalesced)
+            {
+                CoalescedBatchesSentCount++;
+                CoalescedFramesSavedCount += supersededCount;
+            }
+            if (throughSeq > session.LastSentSeq)
+                session.LastSentSeq = throughSeq;
+            return true;
+        }
+
+        while (session.Phase != CatchupPhase.AwaitingVerifyReport)
+        {
+            if (session.Phase == CatchupPhase.SendingInitialBegin)
+            {
+                byte[] beginWire = EncodeBegin(
+                    _boundHostEpoch,
+                    _boundWorldRevision,
+                    session.MapId,
+                    session.FromSeq,
+                    session.TargetSeq,
+                    session.Plan.Count);
+                if (!TryEnqueueWithBackpressure(beginWire, false, 0, session.LastSentSeq))
+                {
+                    if (!_catchingUpPeers.ContainsKey(peerId))
+                        return false;
+                    if (LastSendFailureKind == ReplaySendFailureKind.SendRejected)
+                        return RejectAndFallback(peerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
+                    return true; // cursor preserved for next pump
+                }
+                session.Phase = CatchupPhase.SendingInitialFrames;
+                continue;
+            }
+
+            if (session.Phase is CatchupPhase.SendingInitialFrames
+                or CatchupPhase.SendingRepairFrames
+                or CatchupPhase.SendingTailBeforeRepair
+                or CatchupPhase.SendingTailBeforeComplete)
+            {
+                while (session.PlanIndex < session.Plan.Count)
+                {
+                    if (framesSent >= frameBudget || (bytesSent > 0 && bytesSent >= byteBudget))
+                        return true; // budget reached; preserve cursor cleanly for next fair pump
+
+                    var item = session.Plan[session.PlanIndex];
+                    byte[] wire = item.IsCoalesced
+                        ? EncodeCoalescedFrame(item)
+                        : EncodeFrame(item.Frame);
+
+                    if (bytesSent > 0 && bytesSent + wire.Length > byteBudget)
+                        return true; // preserve cursor before exceeding byte budget
+
+                    if (!TryEnqueueWithBackpressure(wire, item.IsCoalesced, item.SupersededCount, item.CoveredThroughSeq))
+                    {
+                        if (!_catchingUpPeers.ContainsKey(peerId))
+                            return false;
+                        if (LastSendFailureKind == ReplaySendFailureKind.SendRejected)
+                            return RejectAndFallback(peerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
+                        return true; // queue full; cursor preserved at PlanIndex
+                    }
+
+                    session.PlanIndex++;
+                }
+
+                if (session.Phase is CatchupPhase.SendingInitialFrames or CatchupPhase.SendingRepairFrames)
+                {
+                    session.Phase = CatchupPhase.SendingInitialVerifyRequest;
+                    continue;
+                }
+
+                if (session.Phase == CatchupPhase.SendingTailBeforeRepair)
+                {
+                    long preRepairSeq = session.LastSentSeq;
+                    bool repairSent = false;
+                    int repairBytes = 0;
+                    if (session.PendingRepairCallback != null &&
+                        session.PendingRepairMap != null &&
+                        session.PendingRepairDiffs is { Count: > 0 })
+                    {
+                        (repairSent, repairBytes) = session.PendingRepairCallback(session.PendingRepairMap, session.PendingRepairDiffs);
+                    }
+                    session.PendingRepairCallback = null;
+                    session.PendingRepairMap = null;
+                    session.PendingRepairDiffs = null;
+
+                    if (repairSent)
+                        CatchupInPlaceRepairsSent++;
+                    session.SentBytes += repairBytes;
+
+                    long nextTargetSeq = _currentStateSeq;
+                    if (nextTargetSeq < preRepairSeq)
+                    {
+                        HistoryGapCount++;
+                        return RejectAndFallback(peerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+                    }
+
+                    session.TargetSeq = nextTargetSeq;
+                    session.RepairAttempted = true;
+
+                    if (nextTargetSeq > preRepairSeq)
+                    {
+                        if (!TryBuildContiguousPlan(preRepairSeq, nextTargetSeq, allowCoalescing: false, out var repairTailPlan))
+                        {
+                            HistoryGapCount++;
+                            return RejectAndFallback(peerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+                        }
+                        session.Plan = repairTailPlan;
+                        session.PlanIndex = 0;
+                        session.Phase = CatchupPhase.SendingRepairFrames;
+                        continue;
+                    }
+
+                    session.LastSentSeq = nextTargetSeq;
+                    session.Phase = CatchupPhase.SendingInitialVerifyRequest;
+                    continue;
+                }
+
+                if (session.Phase == CatchupPhase.SendingTailBeforeComplete)
+                {
+                    // Check if even more frames were appended while draining the tail
+                    if (_currentStateSeq > session.LastSentSeq)
+                    {
+                        if (!TryBuildContiguousPlan(session.LastSentSeq, _currentStateSeq, session.AllowCoalescing, out var extraPlan))
+                        {
+                            HistoryGapCount++;
+                            return RejectAndFallback(peerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+                        }
+                        session.Plan = extraPlan;
+                        session.PlanIndex = 0;
+                        continue;
+                    }
+                    session.Phase = CatchupPhase.SendingCompleted;
+                    continue;
+                }
+            }
+
+            if (session.Phase == CatchupPhase.SendingInitialVerifyRequest)
+            {
+                byte[] verifyWire = EncodeVerifyRequest(_boundHostEpoch, session.MapId, session.TargetSeq, isRepairReverify: session.RepairAttempted);
+                if (!TryEnqueueWithBackpressure(verifyWire, false, 0, session.LastSentSeq))
+                {
+                    if (!_catchingUpPeers.ContainsKey(peerId))
+                        return false;
+                    if (LastSendFailureKind == ReplaySendFailureKind.SendRejected)
+                        return RejectAndFallback(peerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
+                    return true; // cursor preserved
+                }
+                session.Phase = CatchupPhase.AwaitingVerifyReport;
+                return true;
+            }
+
+            if (session.Phase == CatchupPhase.SendingCompleted)
+            {
+                byte[] doneWire = EncodeCompleted(_boundHostEpoch, session.LastSentSeq, session.PermissionsByte);
+                if (!TryEnqueueWithBackpressure(doneWire, false, 0, session.LastSentSeq))
+                {
+                    if (!_catchingUpPeers.ContainsKey(peerId))
+                        return false;
+                    if (LastSendFailureKind == ReplaySendFailureKind.SendRejected)
+                        return RejectAndFallback(peerId, ReplayFallbackReason.TransportSendFailed, sendToPeer, fallbackToFullSnapshot);
+                    return true; // cursor preserved
+                }
+
+                RemoveCatchupSession(peerId);
+                LastVerificationFailureDetail = string.Empty;
+                LastResumeTransferredBytes = session.SentBytes;
+                TotalResumeTransferredBytes += session.SentBytes;
+                double durMs = Stopwatch.GetElapsedTime(session.StartedStamp).TotalMilliseconds;
+                LastResumeDurationMs = durMs;
+                if (durMs > MaxResumeDurationMs) MaxResumeDurationMs = durMs;
+                LastFallbackReason = ReplayFallbackReason.None;
+                LastSendFailureKind = ReplaySendFailureKind.None;
+                ResumeSucceededCount++;
+                promotePeerReady(peerId);
+                return true;
+            }
+        }
+
+        return true;
+    }
+
+    private bool EvaluateCompletedVerifyReportOnHost(
+        AuthenticatedPeer peer,
+        SectorDigestReport report,
+        Map? hostSingleMap,
+        byte currentPermissionsByte,
+        long nowMs,
+        Func<int, PacketType, byte[], bool> sendToPeer,
+        Action<int> promotePeerReady,
+        Action<int, ReplayFallbackReason> fallbackToFullSnapshot,
+        Func<Map, IReadOnlyList<EntityIntegrityDiff>, (bool Sent, int ExtraBytes)>? trySendOnePassCatchupRepair,
+        Action<Map, IReadOnlyList<EntityIntegrityDiff>>? onPostPass2NonStructuralDrift,
+        Func<int, ReplayQueueSnapshot>? queueProbe,
+        Func<int, bool>? isPeerConnected,
+        int maxFramesPerPump,
+        int maxBytesPerPump,
+        long maxCatchupDurationMs)
+    {
+        if (!_catchingUpPeers.TryGetValue(peer.PeerId, out var session))
+        {
+            LastVerificationFailureDetail = $"No active catch-up session for peer {peer.PeerId}";
+            return false;
+        }
+
+        // Ignore late reports belonging to an earlier verification round or unexpected pass-2 flags before repair.
+        if ((session.RepairAttempted && !report.IsReverify) ||
+            (!session.RepairAttempted && report.IsReverify))
+        {
+            LastVerificationFailureDetail =
+                $"Stale/mismatched verify report ignored for peer {peer.PeerId} (reportSeq={report.AppliedStateSeq}, isReverify={report.IsReverify}, targetSeq={session.TargetSeq}, repairAttempted={session.RepairAttempted})";
+            return false;
+        }
+
+        // If the client responds to the *current* verification round with a sequence strictly behind TargetSeq,
+        // the client hit a replay gap or failed to apply a frame. Do not deadlock in AwaitingVerifyReport:
+        // fall back cleanly to a full snapshot.
+        if (report.AppliedStateSeq < session.TargetSeq)
+        {
+            VerificationFailedCount++;
+            LastVerificationFailureDetail =
+                $"Client verify report behind target for peer {peer.PeerId} (reportSeq={report.AppliedStateSeq}, isReverify={report.IsReverify}, targetSeq={session.TargetSeq}, repairAttempted={session.RepairAttempted})";
+            Log.Warning($"[RimCoop.Mirror] Replay catch-up gap detected for peer {peer.PeerId}: {LastVerificationFailureDetail}; falling back to full snapshot.");
+            return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+        }
+
+        if (hostSingleMap == null || hostSingleMap.Disposed || hostSingleMap.uniqueID != session.MapId)
+        {
+            VerificationFailedCount++;
+            LastVerificationFailureDetail =
+                $"Invalid map/context: host={hostSingleMap?.uniqueID}, pending={session.MapId}, epoch={_boundHostEpoch}, rev={_boundWorldRevision}";
+            return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
+        }
+
+        var eval = SectorIntegrityReconciler.Shared.EvaluateReportDetailed(
+            hostSingleMap,
+            report,
+            _boundHostEpoch,
+            _boundWorldRevision,
+            peer.PeerId,
+            expectedSectorIndex: SectorIntegrityReconciler.AllSectorsIndex,
+            expectedAppliedStateSeq: session.TargetSeq);
+
+        if (eval.Status is DigestReportEvaluationStatus.InvalidReport or DigestReportEvaluationStatus.IncomparableContext)
+        {
+            VerificationFailedCount++;
+            LastVerificationFailureDetail = $"Uncomparable/invalid replay report: {eval.Reason}";
+            return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
+        }
+
+        var diffs = eval.Diffs;
+        if (eval.Status == DigestReportEvaluationStatus.ValidWithDiffs || diffs.Count > 0)
+        {
+            List<EntityIntegrityDiff>? suppressedDiffs = null;
+            List<EntityIntegrityDiff>? activeDiffs = null;
+            for (int i = 0; i < diffs.Count; i++)
+            {
+                var d = diffs[i];
+                if (TargetedIntegrityRepairer.Shared.IsSuppressedNonStructuralDrift(
+                        peer.PeerId, session.MapId, d.ThingId, d.Flags, nowMs))
+                {
+                    (suppressedDiffs ??= new List<EntityIntegrityDiff>()).Add(d);
+                }
+                else
+                {
+                    (activeDiffs ??= new List<EntityIntegrityDiff>(diffs.Count)).Add(d);
+                }
+            }
+
+            if (suppressedDiffs is { Count: > 0 } && (nowMs - _lastSuppressedVerifyLogMs >= 5_000 || _lastSuppressedVerifyLogMs == 0))
+            {
+                _lastSuppressedVerifyLogMs = nowMs;
+                string ignoredSummary = string.Join(
+                    ", ",
+                    suppressedDiffs.Take(8).Select(d => $"{d.ThingId}:{d.Flags}(comps={TargetedIntegrityRepairer.DescribeNonCoreComps(d.HostThing)})"));
+                Log.Message($"[RimCoop.Mirror] Replay verify ignored {suppressedDiffs.Count} suppressed non-structural drift entity(ies) for peer {peer.PeerId}: {ignoredSummary}");
+            }
+
+            if (activeDiffs is { Count: > 0 })
+            {
+                diffs = activeDiffs;
+                const IntegrityMismatchFlags CatchupRepairableMask =
+                    IntegrityMismatchFlags.ComponentValueDrift | IntegrityMismatchFlags.PawnHealthDrift;
+                const IntegrityMismatchFlags PawnCatchupRepairableMask =
+                    CatchupRepairableMask | IntegrityMismatchFlags.PawnHoldingDrift;
+                bool hasMidVerifyHostTail = _currentStateSeq > session.LastSentSeq;
+                List<EntityIntegrityDiff>? repairableDiffs = null;
+                if (!session.RepairAttempted)
+                {
+                    for (int i = 0; i < diffs.Count; i++)
+                    {
+                        var d = diffs[i];
+                        var allowedMask = d.HostThing is Pawn ? PawnCatchupRepairableMask : CatchupRepairableMask;
+                        if (d.Flags != IntegrityMismatchFlags.None &&
+                            (d.Flags & ~allowedMask) == 0 &&
+                            d.HostThing is { Spawned: true })
+                        {
+                            (repairableDiffs ??= new List<EntityIntegrityDiff>(diffs.Count)).Add(d);
+                        }
+                    }
+                }
+
+                bool allDiffsDirectlyRepairable =
+                    repairableDiffs != null &&
+                    repairableDiffs.Count == diffs.Count &&
+                    repairableDiffs.Count <= MaxCatchupRepairEntities;
+
+                if (!session.RepairAttempted &&
+                    (hasMidVerifyHostTail || (allDiffsDirectlyRepairable && trySendOnePassCatchupRepair != null)))
+                {
+                    if (!TryBuildContiguousPlan(session.LastSentSeq, _currentStateSeq, session.AllowCoalescing, out var tailPlan))
+                    {
+                        HistoryGapCount++;
+                        return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+                    }
+
+                    session.Plan = tailPlan;
+                    session.PlanIndex = 0;
+                    session.PendingRepairCallback = repairableDiffs is { Count: > 0 } && repairableDiffs.Count <= MaxCatchupRepairEntities ? trySendOnePassCatchupRepair : null;
+                    session.PendingRepairMap = hostSingleMap;
+                    session.PendingRepairDiffs = repairableDiffs;
+                    session.Phase = CatchupPhase.SendingTailBeforeRepair;
+
+                    return PumpSingleSession(
+                        session,
+                        nowMs,
+                        sendToPeer,
+                        promotePeerReady,
+                        fallbackToFullSnapshot,
+                        queueProbe,
+                        isPeerConnected,
+                        maxFramesPerPump,
+                        maxBytesPerPump,
+                        maxCatchupDurationMs);
+                }
+
+                if (session.RepairAttempted &&
+                    onPostPass2NonStructuralDrift != null &&
+                    diffs.Count <= MaxCatchupRepairEntities &&
+                    diffs.All(static d =>
+                    {
+                        var mask = d.HostThing is Pawn ? PawnCatchupRepairableMask : CatchupRepairableMask;
+                        return d.Flags != IntegrityMismatchFlags.None &&
+                               (d.Flags & ~mask) == 0 &&
+                               d.HostThing is { Spawned: true };
+                    }))
+                {
+                    PostCatchupSoftDriftAcceptedCount++;
+                    string softSummary = string.Join(
+                        ", ",
+                        diffs.Take(8).Select(d =>
+                            $"{d.ThingId}:{d.Flags}(comps={TargetedIntegrityRepairer.DescribeNonCoreComps(d.HostThing)})"));
+                    Log.Message($"[RimCoop.Mirror] Replay pass-2 accepted {diffs.Count} pure non-structural drift entity(ies) for peer {peer.PeerId} and scheduled post-resume refresh: {softSummary}");
+                    onPostPass2NonStructuralDrift(hostSingleMap, diffs);
+                }
+                else
+                {
+                    VerificationFailedCount++;
+                    LastVerificationFailureDetail = "Detected: " + string.Join(
+                        ", ",
+                        diffs.Take(8).Select(d =>
+                            $"{d.ThingId}:{d.Flags}(comps={TargetedIntegrityRepairer.DescribeNonCoreComps(d.HostThing)},fields={SectorIntegrityReconciler.DescribeCompDigestFields(d.HostThing, nonCoreOnly: d.HostThing is Pawn, maxEntries: 6)})"));
+                    Log.Warning($"[RimCoop.Mirror] Replay PostCatchupIntegrityMismatch for peer {peer.PeerId}: {LastVerificationFailureDetail}");
+                    return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
+                }
+            }
+        }
+
+        // Valid zero-diff match (or accepted post-pass-2 soft drift) — drain any remaining tail frames under budget then send Completed.
+        if (!TryBuildContiguousPlan(session.LastSentSeq, _currentStateSeq, session.AllowCoalescing, out var finalPlan))
+        {
+            HistoryGapCount++;
+            return RejectAndFallback(peer.PeerId, ReplayFallbackReason.HistoryGapOrBaselineInvalid, sendToPeer, fallbackToFullSnapshot);
+        }
+
+        session.PermissionsByte = currentPermissionsByte;
+        session.Plan = finalPlan;
+        session.PlanIndex = 0;
+        session.Phase = finalPlan.Count > 0 ? CatchupPhase.SendingTailBeforeComplete : CatchupPhase.SendingCompleted;
+
+        return PumpSingleSession(
+            session,
+            nowMs,
+            sendToPeer,
+            promotePeerReady,
+            fallbackToFullSnapshot,
+            queueProbe,
+            isPeerConnected,
+            maxFramesPerPump,
+            maxBytesPerPump,
+            maxCatchupDurationMs);
+    }
+
+    private bool TryBuildContiguousPlan(
+        long afterSeq,
+        long throughSeq,
+        bool allowCoalescing,
+        out List<CoalescedReplayPlanItem> plan)
+    {
+        plan = new List<CoalescedReplayPlanItem>();
+        if (throughSeq <= afterSeq)
+            return true;
+
+        long minValidLastSeq = _journal.Count > 0 ? _journal.Peek().StateSeq - 1 : _journalBaseSeq;
+        if (afterSeq < _journalBaseSeq || afterSeq < minValidLastSeq || afterSeq > _currentStateSeq)
+            return false;
+
+        var rawFrames = new List<ReplayJournalFrame>();
+        long expectedSeq = afterSeq + 1;
+        foreach (var f in _journal)
+        {
+            if (f.StateSeq <= afterSeq) continue;
+            if (f.StateSeq > throughSeq) break;
+            if (f.StateSeq != expectedSeq)
+                return false;
+            rawFrames.Add(f);
+            expectedSeq++;
+        }
+
+        if (expectedSeq - 1 != throughSeq)
+            return false;
+
+        plan = BuildCoalescedReplayPlan(rawFrames, allowCoalescing);
+        return true;
+    }
+
+    /// <summary>
+    /// T6-07c: Coalesces only adjacent, strictly contiguous, provably self-contained ThingRefreshScribe frames
+    /// targeting the exact same (MapId, ThingId). Spawns, despawns, container transfers, cross-object references,
+    /// transactions, world events, grids, designations, substates, and inspect frames are strict order boundaries.
+    /// </summary>
+    internal static List<CoalescedReplayPlanItem> BuildCoalescedReplayPlan(
+        IReadOnlyList<ReplayJournalFrame> orderedContiguousFrames,
+        bool allowCoalescing)
+    {
+        var result = new List<CoalescedReplayPlanItem>(orderedContiguousFrames.Count);
+        int i = 0;
+        while (i < orderedContiguousFrames.Count)
+        {
+            var current = orderedContiguousFrames[i];
+            if (!allowCoalescing || !TryGetCoalescableRefreshKey(current, out var key))
+            {
+                result.Add(new CoalescedReplayPlanItem(current, current.StateSeq, current.StateSeq, false, 0));
+                i++;
+                continue;
+            }
+
+            int j = i + 1;
+            while (j < orderedContiguousFrames.Count)
+            {
+                var next = orderedContiguousFrames[j];
+                if (next.StateSeq != orderedContiguousFrames[j - 1].StateSeq + 1)
+                    break;
+                if (!TryGetCoalescableRefreshKey(next, out var nextKey))
+                    break;
+                if (nextKey.MapId != key.MapId || nextKey.ThingId != key.ThingId)
+                    break;
+                j++;
+            }
+
+            var last = orderedContiguousFrames[j - 1];
+            int count = j - i;
+            result.Add(new CoalescedReplayPlanItem(
+                last,
+                current.StateSeq,
+                last.StateSeq,
+                IsCoalesced: count > 1,
+                SupersededCount: count - 1));
+            i = j;
+        }
+        return result;
+    }
+
+    internal static bool TryGetCoalescableRefreshKey(in ReplayJournalFrame frame, out (int MapId, int ThingId) key)
+    {
+        key = default;
+        if (IsOrderBoundaryPacket(frame.InnerType))
+            return false;
+        if (!SyncWireCodec.TryDecodeThingScribe(frame.RawPayload, out var msg) || msg == null || msg.ThingId <= 0)
+            return false;
+        if (!IsSelfContainedRefreshXml(msg.XmlPayload, msg.ThingId))
+            return false;
+        key = (msg.MapId, msg.ThingId);
+        return true;
+    }
+
+    private static bool IsSelfContainedRefreshXml(string? xml, int thingId)
+    {
+        if (string.IsNullOrEmpty(xml))
+            return false;
+
+        // Container transfer / ownership / nested holding markers act as strict order boundaries.
+        string[] forbiddenMarkers =
+        {
+            "parentHolder",
+            "holdingOwner",
+            "innerContainer",
+            "carriedThing",
+            "inventory",
+            "equipment",
+            "apparel",
+            "tmpHeld",
+            "linkedTarget",
+            "reference"
+        };
+
+        for (int i = 0; i < forbiddenMarkers.Length; i++)
+        {
+            if (xml.IndexOf(forbiddenMarkers[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+        }
+
+        // Reject any explicit cross-object reference value (e.g. Thing_123, Pawn_456, Map_1, Faction_2, Bill_3, WorldObject_4).
+        string selfIdSuffix = thingId.ToString();
+        string[] refPrefixes = { "Thing_", "Pawn_", "Map_", "WorldObject_", "Faction_", "Bill_" };
+        for (int i = 0; i < refPrefixes.Length; i++)
+        {
+            int idx = xml.IndexOf(refPrefixes[i], StringComparison.Ordinal);
+            while (idx >= 0)
+            {
+                int valStart = idx + refPrefixes[i].Length;
+                int valEnd = valStart;
+                while (valEnd < xml.Length && char.IsDigit(xml[valEnd]))
+                    valEnd++;
+                if (valEnd > valStart)
+                {
+                    string num = xml.Substring(valStart, valEnd - valStart);
+                    if (!string.Equals(num, selfIdSuffix, StringComparison.Ordinal))
+                        return false;
+                }
+                idx = xml.IndexOf(refPrefixes[i], valEnd, StringComparison.Ordinal);
+            }
+        }
+
+        return true;
     }
 
     public bool HandlePacketOnClient(
         long expectedEpoch,
         ReadOnlySpan<byte> payload,
         Action<IncomingPacket> applyReplayedInnerPacket,
+        Func<PacketType, byte[], bool> sendToHost,
+        Action onResumeCompletedReady,
+        Action<ReplayFallbackReason> onResumeRejected) =>
+        HandlePacketOnClient(
+            expectedEpoch,
+            payload,
+            pkt =>
+            {
+                applyReplayedInnerPacket(pkt);
+                return true;
+            },
+            sendToHost,
+            onResumeCompletedReady,
+            onResumeRejected);
+
+    public bool HandlePacketOnClient(
+        long expectedEpoch,
+        ReadOnlySpan<byte> payload,
+        Func<IncomingPacket, bool> applyReplayedInnerPacket,
         Func<PacketType, byte[], bool> sendToHost,
         Action onResumeCompletedReady,
         Action<ReplayFallbackReason> onResumeRejected)
@@ -618,7 +1584,7 @@ public sealed class ShortDisconnectReplayService
                 _clientWorldRevision = rev;
                 _clientSingleMapId = mapId;
                 _clientMapTopologyGen = topoGen;
-                if (revChanged || seq > _clientLastContiguousSeq)
+                if (!_clientCatchupInProgress && (revChanged || seq > _clientLastContiguousSeq))
                     _clientLastContiguousSeq = seq;
                 return true;
             }
@@ -632,11 +1598,17 @@ public sealed class ShortDisconnectReplayService
                 long epoch = r.ReadInt64();
                 long rev = r.ReadInt64();
                 int mapId = r.ReadInt32();
-                _ = r.ReadInt64(); // fromSeq
+                long fromSeq = r.ReadInt64();
                 _ = r.ReadInt64(); // toSeq
                 _ = r.ReadInt32(); // count
                 if (epoch != expectedEpoch) return false;
+                if (fromSeq > _clientLastContiguousSeq + 1)
+                {
+                    _clientCatchupHasGap = true;
+                    return false;
+                }
                 _clientCatchupInProgress = true;
+                _clientCatchupHasGap = false;
                 _clientWorldRevision = rev;
                 _clientSingleMapId = mapId;
                 return true;
@@ -654,9 +1626,80 @@ public sealed class ShortDisconnectReplayService
                 if (len < 0 || len > FrameCodec.MaxRawPayloadBytes || ms.Length - ms.Position != len)
                     return false;
                 byte[] innerBytes = r.ReadBytes(len);
-                applyReplayedInnerPacket(new IncomingPacket(0, innerType, innerBytes, len));
-                if (seq == _clientLastContiguousSeq + 1 || seq > _clientLastContiguousSeq)
-                    _clientLastContiguousSeq = seq;
+                if (seq <= _clientLastContiguousSeq)
+                    return true; // Duplicate frame; apply at most once
+                if (seq > _clientLastContiguousSeq + 1)
+                {
+                    _clientCatchupHasGap = true;
+                    Log.Warning($"[RimCoop.Mirror] Replay frame gap on client: got seq={seq}, lastContiguous={_clientLastContiguousSeq}, innerType={innerType}, len={len}");
+                    return false; // Out-of-order/gap; refuse to jump sequence
+                }
+                bool appliedOk;
+                try
+                {
+                    appliedOk = applyReplayedInnerPacket(new IncomingPacket(0, innerType, innerBytes, len));
+                }
+                catch (Exception ex)
+                {
+                    _clientCatchupHasGap = true;
+                    Log.Warning($"[RimCoop.Mirror] Replay frame apply exception on client: seq={seq}, innerType={innerType}, len={len}, err={ex.GetType().Name}: {ex.Message}");
+                    return false;
+                }
+                if (!appliedOk)
+                {
+                    _clientCatchupHasGap = true;
+                    Log.Warning($"[RimCoop.Mirror] Replay frame apply returned false on client: seq={seq}, innerType={innerType}, len={len}");
+                    return false;
+                }
+                _clientLastContiguousSeq = seq;
+                return true;
+            }
+
+            case ReplayResumeWireKind.ResumeCoalescedFrame:
+            {
+                if (payload.Length < 22) return false;
+                using var ms = new MemoryStream(payload.ToArray(), writable: false);
+                using var r = new BinaryReader(ms, Encoding.UTF8);
+                _ = r.ReadByte();
+                long coveredFromSeq = r.ReadInt64();
+                long throughSeq = r.ReadInt64();
+                var innerType = (PacketType)r.ReadByte();
+                int len = r.ReadInt32();
+                if (throughSeq < coveredFromSeq ||
+                    innerType != PacketType.ThingRefreshScribe ||
+                    len < 0 || len > FrameCodec.MaxRawPayloadBytes ||
+                    ms.Length - ms.Position != len)
+                {
+                    _clientCatchupHasGap = true;
+                    return false;
+                }
+                byte[] innerBytes = r.ReadBytes(len);
+                if (throughSeq <= _clientLastContiguousSeq)
+                    return true; // Duplicate covered range; apply at most once
+                if (coveredFromSeq > _clientLastContiguousSeq + 1)
+                {
+                    _clientCatchupHasGap = true;
+                    Log.Warning($"[RimCoop.Mirror] Replay coalesced frame gap on client: from={coveredFromSeq}, through={throughSeq}, lastContiguous={_clientLastContiguousSeq}, innerType={innerType}, len={len}");
+                    return false; // Gap before covered range; refuse to jump sequence
+                }
+                bool appliedOk;
+                try
+                {
+                    appliedOk = applyReplayedInnerPacket(new IncomingPacket(0, innerType, innerBytes, len));
+                }
+                catch (Exception ex)
+                {
+                    _clientCatchupHasGap = true;
+                    Log.Warning($"[RimCoop.Mirror] Replay coalesced frame apply exception on client: from={coveredFromSeq}, through={throughSeq}, innerType={innerType}, len={len}, err={ex.GetType().Name}: {ex.Message}");
+                    return false;
+                }
+                if (!appliedOk)
+                {
+                    _clientCatchupHasGap = true;
+                    Log.Warning($"[RimCoop.Mirror] Replay coalesced frame apply returned false on client: from={coveredFromSeq}, through={throughSeq}, innerType={innerType}, len={len}");
+                    return false;
+                }
+                _clientLastContiguousSeq = throughSeq;
                 return true;
             }
 
@@ -669,22 +1712,43 @@ public sealed class ShortDisconnectReplayService
                 long epoch = r.ReadInt64();
                 int mapId = r.ReadInt32();
                 long targetSeq = r.ReadInt64();
+                bool isReverify = ms.Length - ms.Position >= 1 && r.ReadBoolean();
                 if (epoch != expectedEpoch) return false;
                 var map = EntityLookup.FindMap(mapId);
                 var digests = SectorIntegrityReconciler.Shared.CaptureSectorDigests(map, SectorIntegrityReconciler.AllSectorsIndex);
+                long reportedSeq = _clientLastContiguousSeq;
                 var report = new SectorDigestReport(
                     epoch,
                     _clientWorldRevision,
                     mapId,
                     SectorIntegrityReconciler.AllSectorsIndex,
-                    Math.Max(_clientLastContiguousSeq, targetSeq),
-                    IsReverify: false,
+                    reportedSeq,
+                    IsReverify: isReverify,
                     digests);
-                byte[] reportBody = SectorIntegrityReconciler.EncodeDigestReport(report);
-                byte[] wire = new byte[1 + reportBody.Length];
-                wire[0] = (byte)ReplayResumeWireKind.ResumeVerifyReport;
-                Buffer.BlockCopy(reportBody, 0, wire, 1, reportBody.Length);
-                return sendToHost(PacketType.ReplayResumeSync, wire);
+
+                if (digests.Count <= SectorIntegrityReconciler.MaxEntitiesPerDigestPage)
+                {
+                    byte[] reportBody = SectorIntegrityReconciler.EncodeDigestReport(report);
+                    if (reportBody.Length <= SectorIntegrityReconciler.MaxDigestPageWireBytes)
+                    {
+                        byte[] wire = new byte[1 + reportBody.Length];
+                        wire[0] = (byte)ReplayResumeWireKind.ResumeVerifyReport;
+                        Buffer.BlockCopy(reportBody, 0, wire, 1, reportBody.Length);
+                        return sendToHost(PacketType.ReplayResumeSync, wire);
+                    }
+                }
+
+                var chunks = SectorIntegrityReconciler.PartitionDigestReportIntoChunks(report, reportRoundId: isReverify ? (targetSeq ^ (1L << 62)) : targetSeq);
+                for (int i = 0; i < chunks.Count; i++)
+                {
+                    byte[] chunkBody = SectorIntegrityReconciler.EncodeDigestReportChunk(chunks[i]);
+                    byte[] wire = new byte[1 + chunkBody.Length];
+                    wire[0] = (byte)ReplayResumeWireKind.ResumeVerifyReportChunk;
+                    Buffer.BlockCopy(chunkBody, 0, wire, 1, chunkBody.Length);
+                    if (!sendToHost(PacketType.ReplayResumeSync, wire))
+                        return false;
+                }
+                return true;
             }
 
             case ReplayResumeWireKind.ResumeCompleted:
@@ -697,9 +1761,14 @@ public sealed class ShortDisconnectReplayService
                 long finalSeq = r.ReadInt64();
                 _ = r.ReadByte(); // permissions
                 if (epoch != expectedEpoch) return false;
-                _clientLastContiguousSeq = Math.Max(_clientLastContiguousSeq, finalSeq);
+                if (_clientCatchupHasGap || _clientLastContiguousSeq < finalSeq)
+                {
+                    _clientCatchupHasGap = true;
+                    return false;
+                }
                 _pendingResumeTicket = null;
                 _clientCatchupInProgress = false;
+                _clientCatchupHasGap = false;
                 onResumeCompletedReady();
                 return true;
             }
@@ -715,11 +1784,31 @@ public sealed class ShortDisconnectReplayService
                 if (epoch != expectedEpoch) return false;
                 _pendingResumeTicket = null;
                 _clientCatchupInProgress = false;
+                _clientCatchupHasGap = false;
                 onResumeRejected(reason);
                 return true;
             }
         }
 
+        return false;
+    }
+
+    private bool RejectWithoutSnapshotFallback(
+        int peerId,
+        ReplayFallbackReason reason,
+        Func<int, PacketType, byte[], bool> sendToPeer)
+    {
+        RemoveCatchupSession(peerId);
+        _digestReassembler.ResetPeer(peerId);
+        LastFallbackReason = reason;
+        ResumeFallbackCount++;
+        _fallbackReasonCounts[reason] = GetFallbackReasonCount(reason) + 1;
+        using var ms = new MemoryStream(12);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write((byte)ReplayResumeWireKind.ResumeRejectedFallback);
+        w.Write(_boundHostEpoch);
+        w.Write((byte)reason);
+        sendToPeer(peerId, PacketType.ReplayResumeSync, ms.ToArray());
         return false;
     }
 
@@ -729,14 +1818,7 @@ public sealed class ShortDisconnectReplayService
         Func<int, PacketType, byte[], bool> sendToPeer,
         Action<int, ReplayFallbackReason> fallbackToFullSnapshot)
     {
-        LastFallbackReason = reason;
-        ResumeFallbackCount++;
-        using var ms = new MemoryStream(12);
-        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
-        w.Write((byte)ReplayResumeWireKind.ResumeRejectedFallback);
-        w.Write(_boundHostEpoch);
-        w.Write((byte)reason);
-        sendToPeer(peerId, PacketType.ReplayResumeSync, ms.ToArray());
+        RejectWithoutSnapshotFallback(peerId, reason, sendToPeer);
         fallbackToFullSnapshot(peerId, reason);
         return false;
     }
@@ -788,6 +1870,8 @@ public sealed class ShortDisconnectReplayService
 
     internal static byte[] EncodeReplayFrameForPeer(ReplayJournalFrame frame) => EncodeFrame(frame);
 
+    internal static byte[] EncodeCoalescedReplayFrameForPeer(CoalescedReplayPlanItem item) => EncodeCoalescedFrame(item);
+
     private static byte[] EncodeFrame(ReplayJournalFrame frame)
     {
         using var ms = new MemoryStream(16 + frame.RawPayload.Length);
@@ -800,7 +1884,20 @@ public sealed class ShortDisconnectReplayService
         return ms.ToArray();
     }
 
-    private static byte[] EncodeVerifyRequest(long epoch, int mapId, long targetSeq)
+    private static byte[] EncodeCoalescedFrame(CoalescedReplayPlanItem item)
+    {
+        using var ms = new MemoryStream(24 + item.Frame.RawPayload.Length);
+        using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        w.Write((byte)ReplayResumeWireKind.ResumeCoalescedFrame);
+        w.Write(item.CoveredFromSeq);
+        w.Write(item.CoveredThroughSeq);
+        w.Write((byte)item.Frame.InnerType);
+        w.Write(item.Frame.RawPayload.Length);
+        w.Write(item.Frame.RawPayload);
+        return ms.ToArray();
+    }
+
+    private static byte[] EncodeVerifyRequest(long epoch, int mapId, long targetSeq, bool isRepairReverify = false)
     {
         using var ms = new MemoryStream(24);
         using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
@@ -808,6 +1905,8 @@ public sealed class ShortDisconnectReplayService
         w.Write(epoch);
         w.Write(mapId);
         w.Write(targetSeq);
+        if (isRepairReverify)
+            w.Write(true);
         return ms.ToArray();
     }
 

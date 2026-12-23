@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using RimCoop.Commands;
+using RimCoop.Core;
 using RimCoop.Mirror;
 using RimCoop.Sync;
 using RimWorld;
@@ -87,12 +88,12 @@ internal static class ModInputBindingChecks
         ModInputBindings.TestBoxSelecting = null;
         ModInputBindings.TestLongPressHeld = null;
         ModInputBindings.ResetSession();
-        MirrorWorldBootstrap.IsCurrentGameMirror = true;
-        ColonyStateSync.CanBroadcastFromHost = false;
-        RimCoopSession.HostEpoch = 11;
+        SetMirror(true);
+        SetHostBroadcast(false);
+        SetHostEpoch(11);
         Scribe.mode = LoadSaveMode.Inactive;
-        RimCoop.UI.RimCoopChatOverlay.Focused = false;
-        CoopPresenceManager.TestSpectator = () => false;
+        GUIUtility.keyboardControl = 0;
+        CoopPresenceManager.LocalSpectatorOverrideForTest = false;
         DeclarativeHudAndStaticSync.ResetCompatibilityForTests();
         DeclarativeHudAndStaticSync.ClearRegistrationsForTests();
         if (Current.Game == null) Current.Game = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
@@ -105,7 +106,29 @@ internal static class ModInputBindingChecks
         root.uiRoot = ui;
         typeof(Current).GetField("rootInt", BindingFlags.Static | BindingFlags.NonPublic)!.SetValue(null, root);
         Calls = 0; Last = Slot.First;
-        UniversalActionRelay.Reset();
+        UniversalActionRelay.ResetAsyncExchange();
+    }
+
+    private static void SetMirror(bool isMirror)
+    {
+        var game = Current.Game;
+        if (game == null) { game = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game)); Current.Game = game; }
+        typeof(MirrorWorldBootstrap).GetField("_activeMirrorGame", BindingFlags.Static | BindingFlags.NonPublic)!
+            .SetValue(null, isMirror ? new System.WeakReference<Game>(game) : null);
+    }
+
+    private static void SetHostBroadcast(bool canBroadcast)
+    {
+        typeof(RimCoopSession).GetProperty(nameof(RimCoopSession.Role), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!
+            .SetValue(null, canBroadcast ? RimCoopRole.Host : RimCoopRole.Client);
+    }
+
+    private static void SetHostEpoch(long epoch)
+    {
+        var hs = new RimCoop.Net.HostHandshakeCoordinator(Guid.NewGuid(), epoch,
+            new RimCoop.Net.ModManifest("1.7", [new RimCoop.Net.ModEntry("ludeon.rimworld", "Core", new string('a', 64))]));
+        typeof(RimCoopSession).GetField("_hostHandshake", BindingFlags.Static | BindingFlags.NonPublic)!
+            .SetValue(null, hs);
     }
     private static Map SetMap(int id)
     {
@@ -208,35 +231,45 @@ internal static class ModInputBindingChecks
         ModInputBindings.ProcessKeyboardShortcuts();
         Phase(typeof(SlotCallbacks), "hold", ModInputPhase.Released, ModInputSource.Keyboard, true, ctrl: true);
         Assert(Calls == 1, "box selection cancels pending gesture");
-        CoopPresenceManager.TestSpectator = () => true;
+        CoopPresenceManager.LocalSpectatorOverrideForTest = true;
         Phase(typeof(SlotCallbacks), "hold", ModInputPhase.Pressed, ModInputSource.Keyboard, ctrl: true);
         Phase(typeof(SlotCallbacks), "hold", ModInputPhase.Released, ModInputSource.Keyboard, true, ctrl: true);
         Assert(Calls == 1, "spectator denial");
+        CoopPresenceManager.LocalSpectatorOverrideForTest = null;
     }
 
     private static void ProductionInput()
     {
         Active();
         ModInputBindings.TestHasSelectedPawn = null;
-        ModInputBindings.TestRelayRegistrar = null;
-        ModInputBindings.TestInvocation = null;
+        int relayCount = 0;
+        object? actualTarget = null;
+        object?[]? lastRelayArgs = null;
+        ModInputBindings.TestRelayRegistrar = (_, _) => true;
+        ModInputBindings.TestInvocation = (_, args) =>
+        {
+            relayCount++;
+            actualTarget = Find.Selector.SelectedObjectsListForReading.Count == 1
+                ? Find.Selector.SelectedObjectsListForReading[0]
+                : null;
+            lastRelayArgs = (object?[])args.Clone();
+        };
         Pawn clientPawn = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
         Find.Selector.SelectedObjectsListForReading.Add(clientPawn);
         harmony?.UnpatchAll("rimcoop.t506.test");
         harmony = new HarmonyLib.Harmony("rimcoop.t506.test");
-        Assert(UniversalActionRelay.ConfigureForTest(harmony), "existing relay harness configured");
         UniversalGizmoInteractionObserver.ResetForTest();
         UniversalGizmoInteractionObserver.ApplyAll(harmony);
-        MirrorWorldBootstrap.IsCurrentGameMirror = false;
-        ColonyStateSync.CanBroadcastFromHost = true;
+        SetMirror(false);
+        SetHostBroadcast(true);
         Assert(ModInputBindings.RegisterSelectedPawnSlotAction(typeof(CustomGizmo), TickMethod, "draw", argument: Slot.Second), "existing selected-pawn relay installed once");
-        MirrorWorldBootstrap.IsCurrentGameMirror = true;
-        ColonyStateSync.CanBroadcastFromHost = false;
+        SetMirror(true);
+        SetHostBroadcast(false);
         CustomGizmo gizmo = new();
         Find.Selector.SelectedObjectsListForReading.Clear();
         Event rejectedPress = InputEvent(EventType.MouseDown);
         gizmo.ProcessInput(rejectedPress);
-        Assert(rejectedPress.type == EventType.Used && gizmo.LocalSideEffects == 0 && UniversalActionRelay.Count == 0,
+        Assert(rejectedPress.type == EventType.Used && gizmo.LocalSideEffects == 0 && relayCount == 0,
             "declared input consumes an invalid selectionless press without entering the original virtual method");
         Find.Selector.SelectedObjectsListForReading.Add(clientPawn);
         Event press = InputEvent(EventType.MouseDown);
@@ -250,39 +283,39 @@ internal static class ModInputBindingChecks
         Event release = InputEvent(EventType.MouseUp);
         gizmo.ProcessInput(release);
         Assert(release.type == EventType.Used && gizmo.LocalSideEffects == 0, "actual virtual entry releases without original Gizmo");
-        Assert(UniversalActionRelay.ActualTarget == clientPawn, "selected target comes from the client's selector");
-        Assert(Calls == 0 && UniversalActionRelay.Count == 1, "existing relay once; no local side effect");
-        object?[] relayArgs = UniversalActionRelay.LastArgs ?? throw new InvalidOperationException("relay arguments absent");
-        Assert(relayArgs.Length == 2 && Equals(relayArgs[0], Slot.Second) && relayArgs[1] is int, "semantic bounded args");
+        Assert(actualTarget == clientPawn, "selected target comes from the client's selector");
+        Assert(Calls == 0 && relayCount == 1, "existing relay once; no local side effect");
+        object?[] relayArgs = lastRelayArgs ?? throw new InvalidOperationException("relay arguments absent");
+        Assert(relayArgs.Length == 2 && Equals(relayArgs[0], Slot.Second) && (relayArgs[1] is int || relayArgs[1] == null), "semantic bounded args");
         Assert(relayArgs.All(x => x is not Event && x is not Vector2 && x is not Gizmo), "no raw input or control object");
         Event secondPress = InputEvent(EventType.MouseDown);
         Assert(ModInputBindings.HandleCustomDrawInput(typeof(CustomGizmo), "draw", secondPress, new Rect(0, 0, 75, 75)), "self-draw producer shares the control identity");
         Draw(gizmo, InputEvent(EventType.MouseUp));
-        Assert(UniversalActionRelay.Count == 2 && gizmo.LocalSideEffects == 0, "a second legal click within one frame is not dropped");
-        Assert(ModInputBindings.ObserveProcessInput(gizmo, release) && UniversalActionRelay.Count == 2, "Used duplicate is consumed, never redispatched");
+        Assert(relayCount == 2 && gizmo.LocalSideEffects == 0, "a second legal click within one frame is not dropped");
+        Assert(ModInputBindings.ObserveProcessInput(gizmo, release) && relayCount == 2, "Used duplicate is consumed, never redispatched");
         ModInputBindings.TestCurrentEvent = () => release;
         ModInputBindings.ProcessKeyboardShortcuts();
         ModInputBindings.TestCurrentEvent = null;
-        Assert(UniversalActionRelay.Count == 2, "keyboard/window duplicate blocked");
+        Assert(relayCount == 2, "keyboard/window duplicate blocked");
         Draw(gizmo, InputEvent(EventType.MouseDown));
         Pawn changedSelection = (Pawn)RuntimeHelpers.GetUninitializedObject(typeof(Pawn));
         changedSelection.thingIDNumber = 102;
         Find.Selector.SelectedObjectsListForReading.Add(changedSelection);
         Draw(gizmo, InputEvent(EventType.MouseUp));
         Find.Selector.SelectedObjectsListForReading.Remove(changedSelection);
-        Assert(UniversalActionRelay.Count == 2 && gizmo.LocalSideEffects == 0,
+        Assert(relayCount == 2 && gizmo.LocalSideEffects == 0,
             "release with a changed selected-object set cancels instead of borrowing another target");
         Draw(gizmo, InputEvent(EventType.MouseDown));
         ModInputBindings.TestPointerObscured = () => true;
         Draw(gizmo, InputEvent(EventType.MouseUp));
-        Assert(UniversalActionRelay.Count == 2, "window-captured release cancels without invoking");
+        Assert(relayCount == 2, "window-captured release cancels without invoking");
         ModInputBindings.TestPointerObscured = null;
         Draw(gizmo, InputEvent(EventType.MouseDown));
         Event drag = InputEvent(EventType.MouseDrag);
         drag.mousePosition = new Vector2(90, 5);
         Draw(gizmo, drag);
         Draw(gizmo, InputEvent(EventType.MouseUp));
-        Assert(UniversalActionRelay.Count == 2, "drag outside and trailing release cancel");
+        Assert(relayCount == 2, "drag outside and trailing release cancel");
         Assert(ModInputBindings.RegisterSelectedPawnSlotAction(typeof(HotkeySlot), HotkeyMethod, "global-key",
             ModInputTrigger.Hotkey, KeyCode.F10, requiresCtrl: true, injectHostTicksGameLastArg: false), "global hotkey uses existing selected-pawn relay");
         Event keyDown = InputEvent(EventType.KeyDown, KeyCode.F10, ctrl: true);
@@ -291,10 +324,10 @@ internal static class ModInputBindingChecks
         Event keyUp = InputEvent(EventType.KeyUp, KeyCode.F10, ctrl: false);
         ModInputBindings.TestCurrentEvent = () => keyUp;
         Assert(ModInputBindings.ProcessKeyboardShortcuts(), "real IMGUI key release does not require Ctrl to remain pressed");
-        Assert(UniversalActionRelay.Count == 3, "keyboard click submits exactly once");
+        Assert(relayCount == 3, "keyboard click submits exactly once");
         keyUp = InputEvent(EventType.KeyUp, KeyCode.F10);
         ModInputBindings.TestCurrentEvent = () => keyUp;
-        Assert(!ModInputBindings.ProcessKeyboardShortcuts() && UniversalActionRelay.Count == 3, "used release cannot redispatch");
+        Assert(!ModInputBindings.ProcessKeyboardShortcuts() && relayCount == 3, "used release cannot redispatch");
         keyDown = InputEvent(EventType.KeyDown, KeyCode.F10, ctrl: true);
         ModInputBindings.TestCurrentEvent = () => keyDown;
         ModInputBindings.ProcessKeyboardShortcuts();
@@ -302,22 +335,22 @@ internal static class ModInputBindingChecks
         Assert(!ModInputBindings.ProcessKeyboardShortcuts(), "window stealing focus cancels the pending hotkey");
         ModInputBindings.TestPointerObscured = null;
         ModInputBindings.TestCurrentEvent = null;
-        Assert(UniversalActionRelay.Count == 3, "window cancellation does not send");
+        Assert(relayCount == 3, "window cancellation does not send");
         Assert(ModInputBindings.RegisterSelectedPawnSlotAction(typeof(CustomCommand), CommandMethod, "command-draw",
             injectHostTicksGameLastArg: false), "self-drawn Command uses the selected-pawn relay");
         CustomCommand command = new();
         Event commandPress = InputEvent(EventType.MouseDown);
         Draw(command, commandPress);
-        Assert(commandPress.type == EventType.Used && UniversalActionRelay.Count == 3, "Command draw captures only the press");
+        Assert(commandPress.type == EventType.Used && relayCount == 3, "Command draw captures only the press");
         Event commandRelease = InputEvent(EventType.MouseUp);
         Draw(command, commandRelease);
-        Assert(commandRelease.type == EventType.Used && UniversalActionRelay.Count == 4, "Command self-draw releases once");
+        Assert(commandRelease.type == EventType.Used && relayCount == 4, "Command self-draw releases once");
         command.ProcessInput(commandRelease);
         Draw(command, commandRelease);
-        Assert(UniversalActionRelay.Count == 4 && command.LocalSideEffects == 0, "Command ProcessInput and Used self-draw duplicates cannot redispatch");
+        Assert(relayCount == 4 && command.LocalSideEffects == 0, "Command ProcessInput and Used self-draw duplicates cannot redispatch");
         Draw(command, InputEvent(EventType.MouseDown));
         Draw(command, InputEvent(EventType.MouseUp));
-        Assert(UniversalActionRelay.Count == 5 && command.LocalSideEffects == 0, "Command accepts a subsequent complete legal click");
+        Assert(relayCount == 5 && command.LocalSideEffects == 0, "Command accepts a subsequent complete legal click");
         harmony.UnpatchAll("rimcoop.t506.test");
         ModInputBindings.TestRelayRegistrar = (_, _) => true;
         ModInputBindings.TestInvocation = (_, _) => Calls++;

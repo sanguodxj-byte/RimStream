@@ -354,10 +354,6 @@ public static class UniversalActionRelay
             Install(harmony, asyncEntry);
     }
 
-    /// <summary>
-    /// Scans all loaded types in an assembly for <see cref="RimCoopSyncAttribute"/> and registers them.
-    /// Useful for third-party mods integrating via Item 23 SDK.
-    /// </summary>
     public static int RegisterAssemblyAttributes(Assembly assembly)
     {
         ArgumentNullException.ThrowIfNull(assembly);
@@ -544,12 +540,6 @@ public static class UniversalActionRelay
         return AddEntry(entry);
     }
 
-    /// <summary>
-    /// ARCH-U23: Registers an instance action method declared on a <see cref="Window"/> hierarchy by
-    /// inspecting the fields read by the method (including base-class fields on derived windows) and
-    /// automatically encoding/reconstructing those fields on the authoritative peer. Fails closed if any
-    /// accessed window field is not wire-encodable.
-    /// </summary>
     public static bool RegisterWindowAction(
         MethodInfo? method,
         RelayMode mode = RelayMode.HostOnly,
@@ -822,7 +812,12 @@ public static class UniversalActionRelay
         object tcs=Activator.CreateInstance(entry.TcsType,TaskCreationOptions.RunContinuationsAsynchronously)!;
         __result=entry.TcsTaskProp.GetValue(tcs);
         EnsureClientAsyncBridge(); EnsureHostAsyncBridge();
-        if (CoopPresenceManager.IsLocalSpectator || !MirrorWorldBootstrap.IsMirrorWorldReady || !CurrentScopedClientSession().IsValid ||
+        if (CoopPresenceManager.IsLocalSpectator || !MirrorWorldBootstrap.IsMirrorWorldReady)
+        {
+            CompleteAsyncTcs(entry,tcs,entry.DefaultResult);
+            return false;
+        }
+        if (!CurrentScopedClientSession().IsValid ||
             !TryBuildEnvelopeCore(entry.Key,entry.Method,RelayMode.HostOnly,false,false,entry.CustomTargetEncoder,entry.CustomArgEncoder,
                 entry.CallGuard,__instance,__args,out var env,out int mapId))
         {
@@ -832,6 +827,7 @@ public static class UniversalActionRelay
         BeginScopedAsyncCall(entry,tcs,env,mapId);
         return false;
     }
+
     private static int NextScopedSlotLocked()
     {
         for (int attempts=0;attempts<=MaxPendingAsyncRpc;attempts++)

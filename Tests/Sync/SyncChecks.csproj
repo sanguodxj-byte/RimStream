@@ -13,6 +13,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\Source\RimCoop.csproj" Aliases="Runtime" />
     <Compile Include="Program.cs" />
+    <Compile Include="SyncChecksScribeBindingsBridge.cs" />
     <Compile Include="..\..\Source\Sync\ComponentIdentity.cs" />
     <Compile Include="..\..\Source\Sync\ComponentReferences.cs" />
     <Compile Include="..\..\Source\Sync\SnapshotPawnCollections.cs" />
@@ -25,6 +26,9 @@
     <Compile Include="..\..\Source\Sync\WorldEventProtocol.cs" />
     <Compile Include="..\..\Source\Sync\SyncPerfTuning.cs" />
     <Compile Include="..\..\Source\Sync\SyncFaultTracker.cs" />
+    <Compile Include="..\..\Source\Sync\ComponentScalarDeltaSync.cs" />
+    <Compile Include="..\..\Source\Sync\NetStateCatchupVerifier.cs" />
+    <Compile Include="..\..\Source\Core\EntityLookup.cs" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="Assembly-CSharp">

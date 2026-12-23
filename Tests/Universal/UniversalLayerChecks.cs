@@ -84,11 +84,35 @@ internal static class UniversalLayerChecks
         public override void ExposeData() { }
     }
 
+    private sealed class ProjectionAdapter(ushort channel, byte version)
+        : RuntimePresentation(channel, typeof(Projection), null, version)
+    {
+        internal override bool OwnsDraws => false;
+        protected override void Collect(MapComponent component, List<RuntimeSignal> output)
+        {
+            foreach (var s in ((Projection)component).Samples)
+            {
+                if (s.Kind != 1) throw new InvalidDataException("Invalid signal");
+                output.Add(s);
+                if (output.Count == MapVisualFrame.MaxInstances) break;
+            }
+        }
+        internal override MapVisualPlayback Create(Map map, MapComponent component) => new Player(map, Channel, (Projection)component);
+        private sealed class Player(Map owner, ushort wireChannel, Projection target) : Playback(owner, wireChannel)
+        {
+            protected override bool Valid(RuntimeSignal[] samples) => samples.All(s => s.Kind == 1);
+            protected override Action? Attach(RuntimeSignal signal, Thing? actor, Def? definition)
+            {
+                target.Active++;
+                return () => target.Active--;
+            }
+        }
+    }
+
     private static void Runtime()
     {
         const ushort channel = 51007;
-        RuntimeStateProviders.Register<Projection>("test.projection", channel, 2, c => c.Samples,
-            (_, s) => s.Kind == 1, (c, _, _) => { c.Active++; return () => c.Active--; });
+        MapVisualRegistry.Register(new ProjectionAdapter(channel, 2));
         var adapter = MapVisualRegistry.Find(channel, 2)!;
         Require(adapter != null && !MapVisualRegistry.Owns(typeof(Projection)) &&
             MapVisualRegistry.Find(channel, 3) == null, "passive provider swallowed rendering or version mismatch");
@@ -103,9 +127,9 @@ internal static class UniversalLayerChecks
             receiver.Apply(adapter, target, map, new MapVisualFrame(10, 7, 12, seq, channel, 2, bytes), seq);
         Require(Apply(1, body, mirror) && Apply(2, body, mirror) && mirror.Active == 1, "duplicate projection");
         var bad = body.ToArray();
-        bad[3] ^= 1;
+        bad[2] = 9;
         Require(!Apply(3, bad, mirror) && !Apply(3, body[..^1], mirror) && mirror.Active == 1,
-            "wrong provider or truncated frame changed live state");
+            "invalid kind or truncated frame changed live state");
         var replacement = new Projection(map);
         Require(!Apply(1, body, replacement) && mirror.Active == 1, "old packet evicted current component");
         Require(Apply(4, body, replacement) && mirror.Active == 0 && replacement.Active == 1, "component rebind failed");

@@ -54,14 +54,14 @@ internal sealed class ContainerOrderWindow : Window
                 {
                     if (Widgets.ButtonText(new Rect(view.width - 230, y, 110, 34),
                         (row.Inside ? "RimCoop_ReleaseMember" : "RimCoop_StoreMember").Translate()))
-                        HostInteractionBus.Submit(order(row.Id, row.Inside, false));
+                        ContainerOrder.Submit(order(row.Id, row.Inside, false), ContainerTransferInput.WindowRow);
                     if (row.Inside && Widgets.ButtonText(new Rect(view.width - 112, y, 110, 34),
                         "RimCoop_DismissMember".Translate()))
                     {
                         var request = order(row.Id, row.Inside, true);
                         Find.WindowStack.Add(Dialog_MessageBox.CreateConfirmation(
                             "RimCoop_ConfirmDismiss".Translate(row.Label),
-                            () => { if (IsOpen) HostInteractionBus.Submit(request); }, destructive: true));
+                            () => { if (IsOpen) ContainerOrder.Submit(request, ContainerTransferInput.WindowRow); }, destructive: true));
                     }
                 }
                 y += 42;
@@ -87,13 +87,33 @@ internal static class ContainerOrder
         return result;
     }
 
+    internal static bool Submit(InteractionOrder order, ContainerTransferInput input) =>
+        ContainerTransferSubmission.Submit(input, order, nativeManifestHandled: false);
+
+    internal static bool SubmitDirectTarget(InteractionOrder order) => Submit(order, ContainerTransferInput.DirectTarget);
+    internal static bool SubmitContextMenu(InteractionOrder order) => Submit(order, ContainerTransferInput.ContextMenu);
+    internal static bool SubmitDragDrop(InteractionOrder order) => Submit(order, ContainerTransferInput.DragDrop);
+
     internal static HostInteractionBus.Outcome Begin<T>(IEnumerable<T> members, int id,
         Func<T, int> identity, Func<T, bool> allowed, Func<T, bool> invoke,
         Func<T, bool> completed, Action refresh) where T : class
     {
         var target = Unique(members, id, identity);
-        if (target == null || HostInteractionBus.IsBusy(target) || !allowed(target) || !invoke(target))
+        if (target == null || HostInteractionBus.IsBusy(target) || !allowed(target)) return HostInteractionBus.Outcome.Denied;
+
+        // A live Thing gets a host-owned identity/quantity revision immediately before
+        // native invocation. Legacy non-Thing synthetic members retain the registered
+        // provider's own identity and permission gate; no synthetic Thing is fabricated.
+        ContainerMemberRegistration? quoted = null;
+        if (target is Thing thing && ContainerTransferPlan.TryDescribeSource(thing, out _))
+        {
+            if (!ContainerTransferPlan.TryRegister(thing, thing.stackCount, out var registration) ||
+                !ContainerTransferPlan.Matches(thing, registration)) return HostInteractionBus.Outcome.Denied;
+            quoted = registration;
+        }
+        if (quoted is { } expected && target is Thing current && !ContainerTransferPlan.Matches(current, expected))
             return HostInteractionBus.Outcome.Denied;
+        if (!invoke(target)) return HostInteractionBus.Outcome.Denied;
         return new(true, () => completed(target), refresh, target);
     }
 }

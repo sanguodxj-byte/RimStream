@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using RimCoop.Mirror;
 using RimCoop.Sync;
 using Verse;
@@ -27,36 +28,44 @@ internal sealed record MirrorUpdateDecision(
 /// <summary>Maps bounded analysis to a conservative entry-point decision. It never selects a method by text alone to invoke remotely.</summary>
 internal static class MirrorUpdatePolicy
 {
-    private static readonly object Gate = new();
-    private static readonly Dictionary<(Type, ComponentEntryKind), MirrorUpdateDecision> Decisions = new();
+    private static readonly ConcurrentDictionary<(Type, ComponentEntryKind), MirrorUpdateDecision> Decisions = new();
     private static long _cacheHits;
 
-    internal static int CachedDecisionCount { get { lock (Gate) return Decisions.Count; } }
+    internal static int CachedDecisionCount => Decisions.Count;
     internal static long CacheHitCount => Interlocked.Read(ref _cacheHits);
 
+    /// <summary>Installs or updates the live mirror policy decision for an entry point.</summary>
     internal static MirrorUpdateDecision AnalyzeAtBindingOrScan(Type type, ComponentEntryKind entry, bool hasSafeVisualProvider = false)
     {
-        lock (Gate) Decisions.Remove((type, entry));
-        return AnalyzeUncached(type, entry, hasSafeVisualProvider);
+        var result = Evaluate(type, entry, hasSafeVisualProvider);
+        Decisions[(type, entry)] = result;
+        return result;
+    }
+
+    /// <summary>
+    /// Returns the currently bound live decision for reporting, or computes a temporary
+    /// decision without mutating or removing the live policy cache.
+    /// </summary>
+    internal static MirrorUpdateDecision InspectForReport(Type type, ComponentEntryKind entry, bool hasSafeVisualProvider = false)
+    {
+        if (Decisions.TryGetValue((type, entry), out var bound))
+            return bound;
+        return Evaluate(type, entry, hasSafeVisualProvider);
     }
 
     internal static bool TryGetDecision(Type type, ComponentEntryKind entry, out MirrorUpdateDecision decision)
     {
-        lock (Gate)
+        if (Decisions.TryGetValue((type, entry), out decision!))
         {
-            if (Decisions.TryGetValue((type, entry), out decision!))
-            {
-                Interlocked.Increment(ref _cacheHits);
-                return true;
-            }
+            Interlocked.Increment(ref _cacheHits);
+            return true;
         }
         decision = null!;
         return false;
     }
 
-    private static MirrorUpdateDecision AnalyzeUncached(Type type, ComponentEntryKind entry, bool hasSafeVisualProvider)
+    internal static MirrorUpdateDecision Evaluate(Type type, ComponentEntryKind entry, bool hasSafeVisualProvider = false)
     {
-        var key = (type, entry);
         var report = ComponentEffectAnalysis.Analyze(type, entry);
         var kind = Classify(report);
         var execution = MirrorUpdateExecution.ExistingProtection;
@@ -76,9 +85,7 @@ internal static class MirrorUpdatePolicy
             execution = MirrorUpdateExecution.RegisteredVisualProvider;
             reason = "display owned by the registered visual provider; retain authoritative input and side-effect protection";
         }
-        var result = new MirrorUpdateDecision(type, entry, kind, execution, readOnly, reason, report);
-        lock (Gate) Decisions[key] = result;
-        return result;
+        return new MirrorUpdateDecision(type, entry, kind, execution, readOnly, reason, report);
     }
 
     internal static ComponentEffectKind Classify(ComponentEffectReport report)
@@ -97,7 +104,11 @@ internal static class MirrorUpdatePolicy
     internal static bool ShouldExecute(Type type, ComponentEntryKind entry)
     {
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote) return true;
-        return !TryGetDecision(type, entry, out var decision) || !decision.IsReadOnly;
+        if (!TryGetDecision(type, entry, out var decision) || !decision.IsReadOnly) return true;
+        if (decision.Execution == MirrorUpdateExecution.RegisteredVisualProvider &&
+            (!MapVisualRegistry.Enabled || !MapVisualRegistry.Owns(type, entry)))
+            return true;
+        return false;
     }
 
     internal static void BindLoadedMirrorGame(Game? game)
@@ -119,17 +130,14 @@ internal static class MirrorUpdatePolicy
             foreach (ComponentEntryKind kind in Enum.GetValues<ComponentEntryKind>())
             {
                 if (!ComponentEffectAnalysis.EntryMethods(type, kind).Any()) continue;
-                AnalyzeAtBindingOrScan(type, kind, safeVisual && MapVisualRegistry.Owns(type));
+                AnalyzeAtBindingOrScan(type, kind, safeVisual && MapVisualRegistry.Owns(type, kind));
             }
         }
     }
 
     internal static void ResetForTests()
     {
-        lock (Gate)
-        {
-            Decisions.Clear();
-        }
+        Decisions.Clear();
         Interlocked.Exchange(ref _cacheHits, 0);
         ComponentEffectAnalysis.ResetForTests();
     }

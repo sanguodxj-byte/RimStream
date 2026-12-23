@@ -109,6 +109,12 @@ public static class UniversalConfigDialogRelay
     private static readonly Dictionary<string, Func<Window, bool, bool>> CloseHandlersByKey = new(StringComparer.Ordinal);
     private static readonly List<Func<Window, bool, bool>> CloseHandlers = new();
     private static readonly Dictionary<(ColonyStateActionKind Kind, int MapId, string DefName), ulong> LastConfigHash = new();
+    private static readonly Dictionary<(ColonyStateActionKind Kind, int MapId, string DefName), long> ConfigRevisions = new();
+    private static readonly HashSet<string> AutoSlaughterAllowedTags = new(StringComparer.Ordinal) { "configs" };
+    private static readonly HashSet<string> PolicyApparelAllowedTags = new(StringComparer.Ordinal) { "outfits", "nextOutfitId", "apparelPolicies", "nextPolicyId", "policies" };
+    private static readonly HashSet<string> PolicyFoodAllowedTags = new(StringComparer.Ordinal) { "foodRestrictions", "nextFoodRestrictionId", "foodPolicies", "nextPolicyId", "policies" };
+    private static readonly HashSet<string> PolicyDrugAllowedTags = new(StringComparer.Ordinal) { "policies", "nextPolicyId", "drugPolicies" };
+    private static readonly HashSet<string> PolicyReadingAllowedTags = new(StringComparer.Ordinal) { "readingPolicies", "nextReadingPolicyId", "policies", "nextPolicyId" };
     private static readonly Dictionary<Type, FieldInfo[]> PawnFieldCache = new();
     private static readonly Dictionary<Type, FieldInfo[]> ThingFieldCache = new();
     private static readonly Dictionary<Type, FieldInfo[]> WorldObjectFieldCache = new();
@@ -132,7 +138,7 @@ public static class UniversalConfigDialogRelay
         _patched = true;
     }
 
-    public static void RegisterCloseHandler(string key, Func<Window, bool, bool> handler)
+    internal static void RegisterCloseHandler(string key, Func<Window, bool, bool> handler)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         ArgumentNullException.ThrowIfNull(handler);
@@ -381,7 +387,7 @@ public static class UniversalConfigDialogRelay
         }
     }
 
-    public static void RegisterExposable<TWindow>(
+    internal static void RegisterExposable<TWindow>(
         string key,
         Func<TWindow, (int MapId, IExposable? Target, ColonyStateActionKind Kind, string DefName)> resolver)
         where TWindow : Window
@@ -446,6 +452,128 @@ public static class UniversalConfigDialogRelay
     internal static void ResetSessionTracking()
     {
         LastConfigHash.Clear();
+        ConfigRevisions.Clear();
+    }
+
+    internal static long GetConfigRevision(ColonyStateActionKind kind, int mapId, string? defName) =>
+        ConfigRevisions.TryGetValue((kind, mapId, defName ?? string.Empty), out long rev) ? rev : 0L;
+
+    /// <summary>
+    /// T6-08b/08c shared restricted-config edit pipeline for migrated pure-config domains:
+    /// <see cref="ColonyStateActionKind.AutoSlaughterScribe"/> and <see cref="ColonyStateActionKind.PolicyDatabaseScribe"/>.
+    /// Enforces unambiguous target location, scope/permission checks, DTD-free schema validation
+    /// (rejecting unknown fields, root Class mismatch, and invisible entry loss), revision advancement,
+    /// unicast correction on Host reject, and confirmed baseline capture/restore on Client.
+    /// </summary>
+    internal static bool TryExecuteRestrictedConfig(
+        in ColonyStateActionPayload act,
+        bool isHost,
+        int sourcePeerId,
+        out bool handled,
+        out string rejectReason)
+    {
+        rejectReason = string.Empty;
+        if (!RestrictedConfigCatalog.IsMigratedToSharedPipeline(act.Kind))
+        {
+            handled = false;
+            return false;
+        }
+        handled = true;
+
+        if (act.TargetId != 0 || act.IntParam != 0)
+        {
+            rejectReason = "AmbiguousTargetOrScope";
+            if (isHost && sourcePeerId > 0)
+                MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
+            return false;
+        }
+
+        IExposable? target = null;
+        Map? mapCtx = null;
+        IReadOnlySet<string>? allowedTags = null;
+        SanitizeHolderKind holderKind = SanitizeHolderKind.Global;
+        int holderId = 0;
+        MirrorDataDomain domain = MirrorDataDomain.StorageFilter;
+
+        if (act.Kind == ColonyStateActionKind.AutoSlaughterScribe)
+        {
+            mapCtx = ColonyStateSync.FindMap(act.MapId);
+            target = mapCtx?.autoSlaughterManager;
+            allowedTags = AutoSlaughterAllowedTags;
+            holderKind = SanitizeHolderKind.Map;
+            holderId = act.MapId;
+        }
+        else if (act.Kind == ColonyStateActionKind.PolicyDatabaseScribe)
+        {
+            if (act.MapId != -1)
+            {
+                rejectReason = "AmbiguousMapId";
+                if (isHost && sourcePeerId > 0)
+                    MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
+                return false;
+            }
+            (target, allowedTags) = act.DefName switch
+            {
+                "apparel" => ((IExposable?)Current.Game?.outfitDatabase, PolicyApparelAllowedTags),
+                "food" => (Current.Game?.foodRestrictionDatabase, PolicyFoodAllowedTags),
+                "drug" => (Current.Game?.drugPolicyDatabase, PolicyDrugAllowedTags),
+                "reading" => (Current.Game?.readingPolicyDatabase, PolicyReadingAllowedTags),
+                _ => (null, null)
+            };
+        }
+
+        if (target == null || allowedTags == null)
+        {
+            rejectReason = "TargetNotFound";
+            return false;
+        }
+
+        string liveXml = string.Empty;
+        ThingScribeSerializer.TrySerializeExposable(target, out liveXml);
+
+        if (!MirrorPartialStateGuard.ValidateRestrictedConfigXml(
+                isHost ? sourcePeerId : 0, act, target, liveXml, allowedTags, out rejectReason))
+        {
+            if (isHost && sourcePeerId > 0)
+            {
+                MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
+                MirrorPartialStateGuard.SendUnicastConfigCorrection(sourcePeerId, act, liveXml);
+            }
+            else if (!isHost)
+            {
+                MirrorPartialStateGuard.TryRestoreConfirmedClientBaseline(act.MapId, holderKind, holderId, domain, target, mapCtx);
+            }
+            return false;
+        }
+
+        if (!ThingScribeSerializer.TryRefreshExposableInPlace(target, act.XmlPayload, mapCtx))
+        {
+            rejectReason = "RefreshFailed";
+            if (isHost && sourcePeerId > 0)
+                MirrorPartialStateGuard.SendUnicastConfigCorrection(sourcePeerId, act, liveXml);
+            else if (!isHost)
+                MirrorPartialStateGuard.TryRestoreConfirmedClientBaseline(act.MapId, holderKind, holderId, domain, target, mapCtx);
+            return false;
+        }
+
+        if (act.Kind == ColonyStateActionKind.AutoSlaughterScribe)
+        {
+            mapCtx!.autoSlaughterManager.Notify_ConfigChanged();
+        }
+        else if (act.Kind == ColonyStateActionKind.PolicyDatabaseScribe)
+        {
+            ClientSyncApplier.ReconcilePawnPolicyReferences(act.DefName);
+        }
+
+        string keyDef = act.DefName ?? string.Empty;
+        var revKey = (act.Kind, act.MapId, keyDef);
+        ConfigRevisions[revKey] = ConfigRevisions.TryGetValue(revKey, out long prevRev) ? prevRev + 1 : 1L;
+        RecordAppliedConfigHash(act.Kind, act.MapId, keyDef, act.XmlPayload);
+        if (!isHost)
+        {
+            MirrorPartialStateGuard.CaptureConfirmedClientBaselineXml(act.MapId, holderKind, holderId, domain, act.XmlPayload);
+        }
+        return true;
     }
 
     public static bool EmitStateAction(
@@ -792,15 +920,18 @@ public static class UniversalConfigDialogRelay
     {
         // Scope: 0=GameComponent, 1=WorldComponent, 2=MapComponent, 3=WorldObject,
         //        4=PlaySettings.useWorkPriorities, 5=FactionMeta, 6=WindowIncident, 7=WindowDropPod/Spawn, 8=WindowLaunchThingsOfType
+        if (RestrictedConfigCatalog.IsNonConfigModGlobalScope(act.IntParam))
+            return UniversalWindowSideEffectRelay.TryApplySideEffectScope(act, isHost);
+
         switch (act.IntParam)
         {
-            case 4:
+            case (int)ModGlobalComponentScope.PlaySettingsUseWorkPriorities:
             {
                 if (Current.Game?.playSettings == null) return false;
                 ColonyStateSync.ApplyUseWorkPriorities(Current.Game.playSettings, act.TargetId != 0);
                 return true;
             }
-            case 5:
+            case (int)ModGlobalComponentScope.FactionMeta:
             {
                 if (act.TargetId < 0) return false;
                 if (!TryDecodeFactionMetaPayload(act.XmlPayload, out FactionMetaPayload meta))
@@ -818,10 +949,6 @@ public static class UniversalConfigDialogRelay
                 }
                 return false;
             }
-            case 6:
-            case 7:
-            case 8:
-                return UniversalWindowSideEffectRelay.TryApplySideEffectScope(act, isHost);
         }
 
         if (!GenericITabCompSync.TryDecodeThingCompXmlPayload(act.XmlPayload, out string typeFullName, out string diffXml))
@@ -890,6 +1017,7 @@ public static class UniversalConfigDialogRelay
         ExposableResolvers.Clear();
         ExposableOpenHashes.Clear();
         LastConfigHash.Clear();
+        ConfigRevisions.Clear();
         TestEmitOverride = null;
         ActiveTrackedWindows.Clear();
         UniversalWindowSideEffectRelay.ResetForTest();
@@ -1600,9 +1728,8 @@ public static class UniversalConfigDialogRelay
     {
         if (OpenComponentSnapshots(scope, mapId, typeFullName, comp) is { } snapshots)
             return RebaseComponentWindows(snapshots, remoteXml, targetMap);
-        if (!DynamicDefinitionLifecycle.TryBefore(comp, out var finishDefinitions)) return false;
-        if (!ThingScribeSerializer.TryRefreshExposableInPlace(comp, remoteXml, targetMap)) return false;
-        return finishDefinitions?.Invoke() ?? true;
+        return DynamicDefinitionLifecycle.Rebase(comp, () =>
+            ClientSyncApplier.TryRefreshModComponentPreservingGizmos(comp, remoteXml, targetMap));
     }
 
     internal static bool RebaseComponentWindows(List<GlobalCompSnap> snapshots, string remoteXml, Map? targetMap)

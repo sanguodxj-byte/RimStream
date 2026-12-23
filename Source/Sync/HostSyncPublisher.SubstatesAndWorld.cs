@@ -55,84 +55,457 @@ public sealed partial class HostSyncPublisher
 		}
 	}
 
-	public void NotifyMapSubstateDirty(Map? map, MapSubstateKind kind)
+	private const long ReferenceSigPollIntervalMs = 250L;
+
+	private const long BattlesRelationsPublishIntervalMs = 3000L;
+
+	private const long HistoryStatsPollIntervalMs = 5000L;
+
+	private const int MaxIncrementalWorldPawnAdditions = 16;
+
+	private long _lastReferenceSigPollMs;
+
+	private long _lastBattlesRelationsPublishMs;
+
+	private long _lastHistoryStatsPollMs;
+
+	private bool _hasKnownHostWorldPawnIndex;
+
+	private bool _worldPawnsDirtyFlag;
+
+	private readonly Dictionary<int, bool> _knownHostWorldPawnDeadById = new Dictionary<int, bool>();
+
+	private readonly Dictionary<int, bool> _scratchHostWorldPawnDeadById = new Dictionary<int, bool>();
+
+	private readonly Dictionary<(int MapId, MapSubstateKind Kind), HashSet<int>> _pendingPeerSubstateRetries = new Dictionary<(int, MapSubstateKind), HashSet<int>>();
+
+	public string LastWorldPawnsFallbackReason { get; private set; } = string.Empty;
+
+	public int LastWorldPawnsFallbackBytes { get; private set; }
+
+	public void NotifyIdeoBaselineCommitted(string xml, ulong? contentSig = null)
 	{
-		if (ShouldPublish)
-		{
-			int item = map?.uniqueID ?? (-1);
-			if (kind == MapSubstateKind.WorldObjects)
+	(int, MapSubstateKind) ideoKey = (-1, MapSubstateKind.Ideos);
+	ulong sig = contentSig ?? ComputeIdeosSignature(Find.IdeoManager);
+	_lastPolledCoreSubstateSig[ideoKey] = sig;
+	if (!string.IsNullOrEmpty(xml))
+	{
+	_lastSubstateHash[ideoKey] = ComputeFnv1a64(xml);
+	}
+	 if (_referenceBaseline.HasValue)
 			{
-				_worldObjectsFullSyncPending = true;
-				_pendingMapSubstates.Add((-1, MapSubstateKind.WorldPawns));
+				var b = _referenceBaseline.Value;
+				_referenceBaseline = (b.Item1, b.Item2, b.Item3, b.Item4, sig, b.Item6);
 			}
-			_pendingMapSubstates.Add((item, kind));
+			_pendingMapSubstates.Remove(ideoKey);
+			_failedSubstates.Remove(ideoKey);
+		}
+
+		private void RecordPeerSubstateOutcomes(int mapId, MapSubstateKind kind, IReadOnlyList<AuthenticatedPeer> peers, List<int>? failedPeers)
+		{
+			(int, MapSubstateKind) key = (mapId, kind);
+			if (_pendingPeerSubstateRetries.TryGetValue(key, out HashSet<int>? set))
+			{
+				for (int i = 0; i < peers.Count; i++)
+				{
+					int pid = peers[i].PeerId;
+					if (failedPeers == null || !failedPeers.Contains(pid))
+					{
+						set.Remove(pid);
+					}
+				}
+				if (set.Count == 0)
+				{
+					_pendingPeerSubstateRetries.Remove(key);
+				}
+			}
+			if (failedPeers != null && failedPeers.Count > 0)
+			{
+				if (!_pendingPeerSubstateRetries.TryGetValue(key, out HashSet<int>? retrySet))
+				{
+					retrySet = new HashSet<int>();
+					_pendingPeerSubstateRetries[key] = retrySet;
+				}
+				for (int j = 0; j < failedPeers.Count; j++)
+				{
+					retrySet.Add(failedPeers[j]);
+				}
+				_pendingMapSubstates.Add(key);
+			}
+		}
+
+		internal bool HasPendingPeerSubstateRetry(int mapId, MapSubstateKind kind, int? specificPeerId = null)
+		{
+			(int, MapSubstateKind) key = (mapId, kind);
+			if (!_pendingPeerSubstateRetries.TryGetValue(key, out HashSet<int>? set) || set.Count == 0)
+			{
+				return false;
+			}
+			return !specificPeerId.HasValue || set.Contains(specificPeerId.Value);
+		}
+
+		private bool HasPendingPeerSubstateRetryForAny(int mapId, MapSubstateKind kind, IReadOnlyList<AuthenticatedPeer> peers)
+		{
+			(int, MapSubstateKind) key = (mapId, kind);
+			if (!_pendingPeerSubstateRetries.TryGetValue(key, out HashSet<int>? set) || set.Count == 0)
+			{
+				return false;
+			}
+			for (int i = 0; i < peers.Count; i++)
+			{
+				if (set.Contains(peers[i].PeerId))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		public void NotifyMapSubstateDirty(Map? map, MapSubstateKind kind)
+		{
+			if (ShouldPublish)
+			{
+				int item = map?.uniqueID ?? (-1);
+				if (kind == MapSubstateKind.WorldObjects)
+				{
+					_worldObjectsFullSyncPending = true;
+					_worldPawnsDirtyFlag = true;
+					_pendingMapSubstates.Add((-1, MapSubstateKind.WorldPawns));
+				}
+				else if (kind == MapSubstateKind.WorldPawns)
+				{
+					_worldPawnsDirtyFlag = true;
+				}
+				_pendingMapSubstates.Add((item, kind));
+			}
+		}
+
+	private bool HasUnstagedPendingPawnArrivals()
+	{
+		foreach (var (mapId, thing) in _pendingSpawns)
+		{
+			if (thing is Pawn pawn && thing.Spawned && pawn.Map != null && pawn.Map.uniqueID == mapId && !_stagedArrivals.Contains(pawn.thingIDNumber))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static ulong ComputeFactionsListSignature(List<Faction>? factions)
+	{
+		ulong hash = 14695981039346656037uL;
+		if (factions == null)
+		{
+			return hash;
+		}
+		for (int i = 0; i < factions.Count; i++)
+		{
+			Faction f = factions[i];
+			if (f != null)
+			{
+				hash = unchecked((hash ^ (uint)f.loadID) * 1099511628211uL);
+			}
+		}
+		return hash;
+	}
+
+	private static ulong ComputeBattlesListSignature(List<Battle>? battles)
+	{
+		ulong hash = 14695981039346656037uL;
+		if (battles == null)
+		{
+			return hash;
+		}
+		for (int i = 0; i < battles.Count; i++)
+		{
+			Battle b = battles[i];
+			if (b != null)
+			{
+				int combined = HashCode.Combine(b.GetUniqueLoadID(), b.Entries?.Count ?? 0, b.LastEntryTimestamp);
+				hash = unchecked((hash ^ (uint)combined) * 1099511628211uL);
+			}
+		}
+		return hash;
+	}
+
+	// T6-06: ComputeIdeosListSignature retired in favor of unified ComputeIdeosSignature(IdeoManager?)
+	// so ID-set membership and same-ID content revisions share one authoritative baseline.
+
+	private static void CaptureHostWorldPawnIndex(
+		WorldPawns? wp,
+		Dictionary<int, bool> dest,
+		List<Pawn>? outAddedOrTransitioned = null,
+		Dictionary<int, bool>? prevIndex = null)
+	{
+		dest.Clear();
+		if (wp == null)
+		{
+			return;
+		}
+		HashSet<Pawn> aliveSet = WorldReferenceBatch.WorldPawnsAliveField?.GetValue(wp) as HashSet<Pawn>;
+		HashSet<Pawn> mothballedSet = WorldReferenceBatch.WorldPawnsMothballedField?.GetValue(wp) as HashSet<Pawn>;
+		HashSet<Pawn> deadSet = WorldReferenceBatch.WorldPawnsDeadField?.GetValue(wp) as HashSet<Pawn>;
+		if (aliveSet != null && mothballedSet != null && deadSet != null)
+		{
+			ScanSet(aliveSet, isDead: false, dest, outAddedOrTransitioned, prevIndex);
+			ScanSet(mothballedSet, isDead: false, dest, outAddedOrTransitioned, prevIndex);
+			ScanSet(deadSet, isDead: true, dest, outAddedOrTransitioned, prevIndex);
+			return;
+		}
+		List<Pawn> all = wp.AllPawnsAliveOrDead;
+		if (all == null)
+		{
+			return;
+		}
+		for (int i = 0; i < all.Count; i++)
+		{
+			Pawn p = all[i];
+			if (p != null && p.thingIDNumber > 0)
+			{
+				bool isDead = p.Destroyed || (p.health != null && p.Dead);
+				dest[p.thingIDNumber] = isDead;
+				if (outAddedOrTransitioned != null && (prevIndex == null || !prevIndex.TryGetValue(p.thingIDNumber, out bool wasDead) || wasDead != isDead))
+				{
+					outAddedOrTransitioned.Add(p);
+				}
+			}
+		}
+		static void ScanSet(
+			HashSet<Pawn> set,
+			bool isDead,
+			Dictionary<int, bool> target,
+			List<Pawn>? addedList,
+			Dictionary<int, bool>? previous)
+		{
+			foreach (Pawn p in set)
+			{
+				if (p != null && p.thingIDNumber > 0)
+				{
+					target[p.thingIDNumber] = isDead;
+					if (addedList != null && (previous == null || !previous.TryGetValue(p.thingIDNumber, out bool wasDead) || wasDead != isDead))
+					{
+						addedList.Add(p);
+					}
+				}
+			}
 		}
 	}
 
-	private bool PublishReferences(IReadOnlyList<AuthenticatedPeer> peers, long epoch)
+	private bool PublishReferences(IReadOnlyList<AuthenticatedPeer> peers, long epoch, long nowMs = 0L, bool forceImmediate = false)
 	{
 		Game game = Current.Game;
 		if (game?.World?.factionManager == null || game.World.worldPawns == null)
 		{
 			return true;
 		}
+		if (nowMs <= 0L)
+		{
+			nowMs = Environment.TickCount64;
+		}
 		(ulong, ulong, ulong, ulong, ulong, ulong)? referenceBaseline = _referenceBaseline;
-		ulong num = WorldReferenceBatch.Signature(game.World.factionManager.AllFactionsListForReading.Select((Faction f) => f.loadID));
-		ulong num2 = WorldReferenceBatch.Signature(game.battleLog.Battles.Select((Battle b) => HashCode.Combine(b.GetUniqueLoadID(), b.Entries.Count, b.LastEntryTimestamp)));
-		ulong num3 = WorldReferenceBatch.Signature(game.relationshipRecords.Records.Keys);
+		if (!referenceBaseline.HasValue)
+		{
+			_knownHostWorldPawnDeadById.Clear();
+			_hasKnownHostWorldPawnIndex = false;
+			_lastReferenceSigPollMs = 0L;
+			_lastBattlesRelationsPublishMs = 0L;
+		}
+		bool immediate = forceImmediate || _isFlushingLifecycle;
+		bool hasUnstagedArrivals = HasUnstagedPendingPawnArrivals();
+		bool hasWpRetry = HasPendingPeerSubstateRetryForAny(-1, MapSubstateKind.WorldPawns, peers);
+		bool hasIdeoRetry = HasPendingPeerSubstateRetryForAny(-1, MapSubstateKind.Ideos, peers);
+		if (referenceBaseline.HasValue && !immediate && !hasUnstagedArrivals && !hasWpRetry && !hasIdeoRetry &&
+		!_worldPawnsDirtyFlag && _pendingSpawns.Count == 0 &&
+		!_pendingMapSubstates.Contains((-1, MapSubstateKind.WorldObjects)) &&
+		!_pendingMapSubstates.Contains((-1, MapSubstateKind.WorldPawns)) &&
+		    !_pendingMapSubstates.Contains((-1, MapSubstateKind.Quests)) &&
+		   _lastReferenceSigPollMs > 0L && nowMs >= _lastReferenceSigPollMs &&
+		    nowMs - _lastReferenceSigPollMs < ReferenceSigPollIntervalMs)
+		{
+		 return true;
+		}
+		_lastReferenceSigPollMs = nowMs;
+		ulong num = ComputeFactionsListSignature(game.World.factionManager.AllFactionsListForReading);
+		ulong num2 = ComputeBattlesListSignature(game.battleLog?.Battles);
+		ulong num3 = ((game.relationshipRecords?.Records != null) ? WorldReferenceBatch.Signature(game.relationshipRecords.Records.Keys) : 0uL);
 		ulong num4 = ComputeWorldPawnsSignature(game.World.worldPawns);
-		ulong num5 = ((game.World.ideoManager != null) ? WorldReferenceBatch.Signature(game.World.ideoManager.IdeosListForReading.Select((Ideo i) => i.id)) : 0);
+		ulong num5 = ComputeIdeosSignature(game.World.ideoManager);
 		ulong num6 = WorldReferenceBatch.ComputeFactionRelationsSignature(game.World.factionManager);
+		bool ideosDirty = !referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item5 != num5 || hasIdeoRetry;
+		bool factionsDirty = !referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item1 != num;
+		bool factionRelationsDirty = !referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item6 != num6;
+		bool battlesDirty = !referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item2 != num2;
+		bool relationsDirty = !referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item3 != num3;
+		bool worldSigChanged = (referenceBaseline.HasValue && referenceBaseline.Value.Item4 != num4) || _worldPawnsDirtyFlag || hasWpRetry;
 		WorldReferenceBatch worldReferenceBatch = new WorldReferenceBatch
 		{
-			Ideos = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item5 != num5),
-			Factions = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item1 != num),
-			FactionRelations = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item6 != num6),
-			Battles = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item2 != num2),
-			Relations = (!referenceBaseline.HasValue || referenceBaseline.GetValueOrDefault().Item3 != num3),
-			World = (referenceBaseline.HasValue && referenceBaseline.Value.Item4 != num4)
+		Ideos = ideosDirty,
+		Factions = factionsDirty,
+		FactionRelations = factionRelationsDirty,
+		 Battles = battlesDirty,
+		 Relations = relationsDirty,
+		 World = false
 		};
 		foreach (var (num7, thing) in _pendingSpawns)
 		{
-			if (thing is Pawn pawn && thing.Spawned && pawn.Map.uniqueID == num7 && !_stagedArrivals.Contains(pawn.thingIDNumber) && !worldReferenceBatch.Arrivals.Contains(pawn))
-			{
-				worldReferenceBatch.Arrivals.Add(pawn);
-			}
+		if (thing is Pawn pawn && thing.Spawned && pawn.Map != null && pawn.Map.uniqueID == num7 && !_stagedArrivals.Contains(pawn.thingIDNumber) && !worldReferenceBatch.Arrivals.Contains(pawn))
+		 {
+		  worldReferenceBatch.Arrivals.Add(pawn);
+		 }
 		}
+		bool usedIncrementalWorldPawns = false;
+		string fallbackReason = string.Empty;
 		if (!referenceBaseline.HasValue && worldReferenceBatch.Arrivals.Count > 0)
 		{
-			worldReferenceBatch.World = true;
+		worldReferenceBatch.World = true;
+		fallbackReason = "InitialBaseline";
 		}
-		if (!worldReferenceBatch.Ideos && !worldReferenceBatch.Factions && !worldReferenceBatch.FactionRelations && !worldReferenceBatch.Battles && !worldReferenceBatch.Relations && !worldReferenceBatch.World && worldReferenceBatch.Arrivals.Count == 0)
+		else if (worldSigChanged)
 		{
-			return true;
+		if (hasWpRetry)
+		{
+		worldReferenceBatch.World = true;
+		fallbackReason = "PeerRetryCatchup";
+		}
+		else if (_hasKnownHostWorldPawnIndex)
+		{
+		CaptureHostWorldPawnIndex(
+		 game.World.worldPawns,
+		 _scratchHostWorldPawnDeadById,
+		worldReferenceBatch.WorldPawnAdditions,
+		 _knownHostWorldPawnDeadById);
+		foreach (KeyValuePair<int, bool> kv in _knownHostWorldPawnDeadById)
+		{
+		 if (!_scratchHostWorldPawnDeadById.ContainsKey(kv.Key))
+		 {
+		 worldReferenceBatch.WorldPawnRemovedIds.Add(kv.Key);
+		}
+		}
+		if (worldReferenceBatch.WorldPawnAdditions.Count <= MaxIncrementalWorldPawnAdditions &&
+		     (worldReferenceBatch.WorldPawnAdditions.Count > 0 || worldReferenceBatch.WorldPawnRemovedIds.Count > 0))
+		 {
+		  usedIncrementalWorldPawns = true;
+		}
+		 else if (worldReferenceBatch.WorldPawnAdditions.Count > MaxIncrementalWorldPawnAdditions)
+		  {
+		   worldReferenceBatch.WorldPawnAdditions.Clear();
+		worldReferenceBatch.WorldPawnRemovedIds.Clear();
+		   worldReferenceBatch.World = true;
+		   fallbackReason = "DeltaExceededLimit";
+		 }
+		else if (referenceBaseline.HasValue && referenceBaseline.Value.Item4 != num4)
+		{
+		  worldReferenceBatch.WorldPawnAdditions.Clear();
+		 worldReferenceBatch.WorldPawnRemovedIds.Clear();
+		  worldReferenceBatch.World = true;
+		   fallbackReason = "InPlaceWorldPawnContentChange";
+		  }
+		 }
+		else
+		{
+		worldReferenceBatch.World = true;
+		fallbackReason = "IndexUnavailable";
+		}
+		}
+		bool hasStructuralWork = worldReferenceBatch.Ideos || worldReferenceBatch.Factions || worldReferenceBatch.FactionRelations ||
+		                         worldReferenceBatch.World || usedIncrementalWorldPawns || worldReferenceBatch.Arrivals.Count > 0;
+		if (!hasStructuralWork && (worldReferenceBatch.Battles || worldReferenceBatch.Relations))
+		{
+		 if (referenceBaseline.HasValue && !immediate && _lastBattlesRelationsPublishMs > 0L &&
+		     nowMs >= _lastBattlesRelationsPublishMs &&
+		     nowMs - _lastBattlesRelationsPublishMs < BattlesRelationsPublishIntervalMs)
+		{
+		  return true;
+		 }
+		}
+		if (!hasStructuralWork && !worldReferenceBatch.Battles && !worldReferenceBatch.Relations)
+		{
+		 if (!_hasKnownHostWorldPawnIndex)
+		 {
+		  CaptureHostWorldPawnIndex(game.World.worldPawns, _knownHostWorldPawnDeadById);
+		  _hasKnownHostWorldPawnIndex = true;
+		}
+		 _worldPawnsDirtyFlag = false;
+		 _lastPolledCoreSubstateSig[(-1, MapSubstateKind.WorldPawns)] = num4;
+		 _lastPolledCoreSubstateSig[(-1, MapSubstateKind.Ideos)] = num5;
+		 return true;
 		}
 		if (!ThingScribeSerializer.TrySerializeExposable(worldReferenceBatch, out string xml))
 		{
-			return false;
+		return false;
 		}
 		foreach (Pawn arrival in worldReferenceBatch.Arrivals)
 		{
-			SendIncrementalCatalogForThing(peers, arrival, epoch);
+		 SendIncrementalCatalogForThing(peers, arrival, epoch);
 		}
 		MapSubstateScribeMessage msg = new MapSubstateScribeMessage(epoch, -1, MapSubstateKind.WorldReferences, xml);
-		if (SendSubstate(peers, SyncWireCodec.EncodeMapSubstateScribe(msg)) == 0)
-		{
-			return false;
-		}
-		ReferenceBatchesSent++;
-		_referenceBaseline = (num, num2, num3, num4, num5, num6);
-		foreach (Pawn arrival2 in worldReferenceBatch.Arrivals)
-		{
-			_stagedArrivals.Add(arrival2.thingIDNumber);
-		}
+		byte[] encoded = SyncWireCodec.EncodeMapSubstateScribe(msg);
 		if (worldReferenceBatch.World)
 		{
-			(int, MapSubstateKind) tuple2 = (-1, MapSubstateKind.WorldPawns);
-			_lastPolledCoreSubstateSig[tuple2] = num4;
-			_pendingMapSubstates.Remove(tuple2);
+		 LastWorldPawnsFallbackReason = fallbackReason;
+		 LastWorldPawnsFallbackBytes = encoded.Length;
+		 Log.Message($"[RimCoop] WorldPawns full snapshot fallback: reason={fallbackReason}, bytes={encoded.Length}");
 		}
-		return true;
+		if (SendSubstateWithPeerOutcome(peers, encoded, out List<int>? failedPeers) == 0)
+		{
+		 if (worldReferenceBatch.World || usedIncrementalWorldPawns)
+		{
+		 RecordPeerSubstateOutcomes(-1, MapSubstateKind.WorldPawns, peers, failedPeers);
+		}
+		 if (worldReferenceBatch.Ideos)
+		 {
+					RecordPeerSubstateOutcomes(-1, MapSubstateKind.Ideos, peers, failedPeers);
+				}
+				return false;
+			}
+			ReferenceBatchesSent++;
+			if (referenceBaseline.HasValue && (worldReferenceBatch.Battles || worldReferenceBatch.Relations))
+			{
+				_lastBattlesRelationsPublishMs = nowMs;
+			}
+			_referenceBaseline = (num, num2, num3, num4, num5, num6);
+			if (usedIncrementalWorldPawns)
+			{
+				_knownHostWorldPawnDeadById.Clear();
+				foreach (KeyValuePair<int, bool> kv2 in _scratchHostWorldPawnDeadById)
+				{
+					_knownHostWorldPawnDeadById[kv2.Key] = kv2.Value;
+				}
+				_scratchHostWorldPawnDeadById.Clear();
+				_hasKnownHostWorldPawnIndex = true;
+			}
+			else if (!_hasKnownHostWorldPawnIndex || worldReferenceBatch.World || worldSigChanged)
+			{
+				CaptureHostWorldPawnIndex(game.World.worldPawns, _knownHostWorldPawnDeadById);
+				_hasKnownHostWorldPawnIndex = true;
+			}
+			foreach (Pawn arrival2 in worldReferenceBatch.Arrivals)
+			{
+				_stagedArrivals.Add(arrival2.thingIDNumber);
+			}
+			if (worldReferenceBatch.World || usedIncrementalWorldPawns)
+			{
+				(int, MapSubstateKind) tuple2 = (-1, MapSubstateKind.WorldPawns);
+				_lastPolledCoreSubstateSig[tuple2] = num4;
+				_worldPawnsDirtyFlag = false;
+				_pendingMapSubstates.Remove(tuple2);
+				RecordPeerSubstateOutcomes(-1, MapSubstateKind.WorldPawns, peers, failedPeers);
+				// Mid-cycle mutation guard: if WorldPawns mutated during serialization/send, immediately re-dirty!
+				if (ComputeWorldPawnsSignature(game.World.worldPawns) != num4)
+				{
+					_worldPawnsDirtyFlag = true;
+					_pendingMapSubstates.Add(tuple2);
+				}
+			}
+			if (worldReferenceBatch.Ideos)
+			{
+				(int, MapSubstateKind) ideoTuple = (-1, MapSubstateKind.Ideos);
+				_lastPolledCoreSubstateSig[ideoTuple] = num5;
+				_pendingMapSubstates.Remove(ideoTuple);
+				RecordPeerSubstateOutcomes(-1, MapSubstateKind.Ideos, peers, failedPeers);
+			}
+			return true;
 	}
 
 	private void CheckMovingWorldObjects(long nowMs)
@@ -452,14 +825,20 @@ public sealed partial class HostSyncPublisher
 				}
 			}
 		}
-		if (Find.World != null && Find.WorldPawns != null)
+		// T6-03 & T6-06: WorldPawns and Ideos are authoritatively published via PublishReferences;
+		// only seed _lastPolledCoreSubstateSig when no referenceBaseline exists yet so PollCoreSubstateVersions
+		// does not run duplicate per-cycle full signatures or emit duplicate full packets.
+		if (!_referenceBaseline.HasValue)
 		{
-			CheckKey(-1, MapSubstateKind.WorldPawns, ComputeWorldPawnsSignature(Find.WorldPawns));
-		}
-		if (Find.World != null && Find.IdeoManager != null)
+		 if (Find.World != null && Find.WorldPawns != null)
 		{
-			CheckKey(-1, MapSubstateKind.Ideos, ComputeIdeosSignature(Find.IdeoManager));
-		}
+		  CheckKey(-1, MapSubstateKind.WorldPawns, ComputeWorldPawnsSignature(Find.WorldPawns));
+				}
+				if (Find.World != null && Find.IdeoManager != null)
+				{
+					CheckKey(-1, MapSubstateKind.Ideos, ComputeIdeosSignature(Find.IdeoManager));
+				}
+			}
 		if (Find.EntityCodex != null)
 		{
 			CheckKey(-1, MapSubstateKind.EntityCodex, ComputeEntityCodexSignature(Find.EntityCodex));
@@ -474,8 +853,13 @@ public sealed partial class HostSyncPublisher
 		}
 		if (Find.History != null || Find.StoryWatcher?.statsRecord != null)
 		{
-			CheckKey(-1, MapSubstateKind.HistoryStats, ComputeHistoryStatsSignature(Find.History, Find.StoryWatcher?.statsRecord));
-		}
+		bool hasHistoryBaseline = _lastPolledCoreSubstateSig.ContainsKey((-1, MapSubstateKind.HistoryStats));
+		 if (force || !hasHistoryBaseline || nowMs < _lastHistoryStatsPollMs || nowMs - _lastHistoryStatsPollMs >= HistoryStatsPollIntervalMs)
+				{
+					_lastHistoryStatsPollMs = nowMs;
+					CheckKey(-1, MapSubstateKind.HistoryStats, ComputeHistoryStatsSignature(Find.History, Find.StoryWatcher?.statsRecord));
+				}
+			}
 		if (Find.World?.gameConditionManager != null)
 		{
 			CheckKey(-1, MapSubstateKind.WorldConditions, ComputeConditionsSignature(Find.World.gameConditionManager));
@@ -1487,26 +1871,54 @@ public sealed partial class HostSyncPublisher
 
 	internal static ulong ComputeWorldPawnsSignature(WorldPawns? wp)
 	{
-		List<Pawn> list = wp?.AllPawnsAliveOrDead;
-		if (list == null)
+		if (wp == null)
 		{
 			return 0uL;
 		}
 		ulong num = 0uL;
 		ulong num2 = 0uL;
 		ulong num3 = 0uL;
+		HashSet<Pawn> aliveSet = WorldReferenceBatch.WorldPawnsAliveField?.GetValue(wp) as HashSet<Pawn>;
+		HashSet<Pawn> mothballedSet = WorldReferenceBatch.WorldPawnsMothballedField?.GetValue(wp) as HashSet<Pawn>;
+		HashSet<Pawn> deadSet = WorldReferenceBatch.WorldPawnsDeadField?.GetValue(wp) as HashSet<Pawn>;
+		if (aliveSet != null && mothballedSet != null && deadSet != null)
+		{
+			AccumulateSet(aliveSet, deadSalt: 0uL, ref num, ref num2, ref num3);
+			AccumulateSet(mothballedSet, deadSalt: 0uL, ref num, ref num2, ref num3);
+			AccumulateSet(deadSet, deadSalt: 0x9E3779B97F4A7C15uL, ref num, ref num2, ref num3);
+			return (((((0xCBF29CE484222325uL ^ num) * 1099511628211L) ^ num2) * 1099511628211L) ^ num3) * 1099511628211L;
+		}
+		List<Pawn> list = wp.AllPawnsAliveOrDead;
+		if (list == null)
+		{
+			return 0uL;
+		}
 		for (int i = 0; i < list.Count; i++)
 		{
 			Pawn pawn = list[i];
 			if (pawn != null)
 			{
 				num++;
-				ulong num4 = (ulong)(uint)pawn.thingIDNumber * 2654435761uL;
+				bool isDead = pawn.Destroyed || (pawn.health != null && pawn.Dead);
+				ulong num4 = ((ulong)(uint)pawn.thingIDNumber * 2654435761uL) ^ (isDead ? 0x9E3779B97F4A7C15uL : 0uL);
 				num2 ^= num4;
 				num3 += num4;
 			}
 		}
 		return (((((0xCBF29CE484222325uL ^ num) * 1099511628211L) ^ num2) * 1099511628211L) ^ num3) * 1099511628211L;
+		static void AccumulateSet(HashSet<Pawn> set, ulong deadSalt, ref ulong count, ref ulong xorAcc, ref ulong sumAcc)
+		{
+			foreach (Pawn pawn in set)
+			{
+				if (pawn != null)
+				{
+					count++;
+					ulong mixed = ((ulong)(uint)pawn.thingIDNumber * 2654435761uL) ^ deadSalt;
+					xorAcc ^= mixed;
+					sumAcc += mixed;
+				}
+			}
+		}
 	}
 
 	internal static ulong ComputeWorldObjectsStructureSignature(WorldObjectsHolder? wo)
@@ -2391,31 +2803,55 @@ public sealed partial class HostSyncPublisher
 			return false;
 		}
 		FlushPendingLifecycleBeforeWorldEvent();
+		// T6-03: FlushPendingLifecycleBeforeWorldEvent -> PublishReferences already publishes any
+		// dirty WorldPawns delta/snapshot BEFORE QuestSnapshot is encoded; only embed full WorldPawns
+		// inside QuestSnapshot if WorldPawns is still pending (e.g. a peer had a send retry pending).
 		(int, MapSubstateKind) tuple = (-1, MapSubstateKind.WorldPawns);
-		ulong num = ComputeWorldPawnsSignature(Find.WorldPawns);
-		ulong value;
-		bool flag = _pendingMapSubstates.Contains(tuple) || !_lastPolledCoreSubstateSig.TryGetValue(tuple, out value) || value != num;
+		bool wpSigDrifted = _referenceBaseline.HasValue &&
+		                    ComputeWorldPawnsSignature(Find.WorldPawns) != _referenceBaseline.Value.World;
+		bool flag = _pendingMapSubstates.Contains(tuple) ||
+		            _worldPawnsDirtyFlag ||
+		            wpSigDrifted ||
+		            HasPendingPeerSubstateRetryForAny(-1, MapSubstateKind.WorldPawns, array);
 		if (!ThingScribeSerializer.TrySerializeExposable(new ThingScribeSerializer.QuestSnapshot(flag), out string xml))
 		{
-			return false;
+		 return false;
 		}
 		try
 		{
-			MapSubstateScribeMessage msg = new MapSubstateScribeMessage(RimCoopSession.HostEpoch, -1, MapSubstateKind.Quests, xml);
-			if (SendSubstate(array, SyncWireCodec.EncodeMapSubstateScribe(msg)) == 0)
-			{
-				return false;
-			}
-			SubstatesSent++;
-			if (flag)
-			{
-				_pendingMapSubstates.Remove(tuple);
-				_lastSubstateHash.Remove(tuple);
-				_lastPolledCoreSubstateSig[tuple] = num;
-				_lastSubstateSentMs[tuple] = nowMs;
-			}
-			return true;
+		MapSubstateScribeMessage msg = new MapSubstateScribeMessage(RimCoopSession.HostEpoch, -1, MapSubstateKind.Quests, xml);
+		byte[] questEncoded = SyncWireCodec.EncodeMapSubstateScribe(msg);
+		if (SendSubstateWithPeerOutcome(array, questEncoded, out List<int>? questFailedPeers) == 0)
+		{
+		 if (flag)
+		 {
+		  RecordPeerSubstateOutcomes(-1, MapSubstateKind.WorldPawns, array, questFailedPeers);
 		}
+		return false;
+		}
+		SubstatesSent++;
+		if (flag)
+		{
+		  ulong wpSig = ComputeWorldPawnsSignature(Find.WorldPawns);
+		  LastWorldPawnsFallbackReason = "EmbeddedInQuestSnapshot";
+		  LastWorldPawnsFallbackBytes = questEncoded.Length;
+		  Log.Message($"[RimCoop] WorldPawns full snapshot fallback: reason={LastWorldPawnsFallbackReason}, bytes={LastWorldPawnsFallbackBytes}");
+		  _pendingMapSubstates.Remove(tuple);
+		  _worldPawnsDirtyFlag = false;
+		  _lastSubstateHash.Remove(tuple);
+		  _lastPolledCoreSubstateSig[tuple] = wpSig;
+		  if (_referenceBaseline.HasValue)
+		  {
+		      var b = _referenceBaseline.Value;
+		      _referenceBaseline = (b.Factions, b.Battles, b.Relations, wpSig, b.Ideos, b.FactionRelations);
+		  }
+		  CaptureHostWorldPawnIndex(Find.WorldPawns, _knownHostWorldPawnDeadById);
+		  _hasKnownHostWorldPawnIndex = true;
+		  _lastSubstateSentMs[tuple] = nowMs;
+		  RecordPeerSubstateOutcomes(-1, MapSubstateKind.WorldPawns, array, questFailedPeers);
+		}
+				return true;
+			}
 		catch (InvalidDataException ex)
 		{
 			SubstatesEncodeFailed++;
@@ -2471,6 +2907,13 @@ public sealed partial class HostSyncPublisher
 			long num5 = ((item2 == MapSubstateKind.WorldPawns) ? 8000 : 150);
 			int next = 0;
 			if ((!force && item2 == MapSubstateKind.ModComponents && item != num3) || (!force && item2 != MapSubstateKind.ModComponents && _lastSubstateSentMs.TryGetValue(tuple, out var value2) && nowMs - value2 < num5))
+			{
+				continue;
+			}
+			// T6-03 & T6-06: PublishReferences is the authoritative publisher for WorldPawns and Ideos;
+			// skip them in FlushMapSubstates during steady state/peer retries so no duplicate full packet is emitted.
+			if (!force && _referenceBaseline.HasValue &&
+			    (item2 == MapSubstateKind.WorldPawns || item2 == MapSubstateKind.Ideos))
 			{
 				continue;
 			}
@@ -2630,65 +3073,67 @@ public sealed partial class HostSyncPublisher
 					continue;
 				}
 				byte[] encoded = SyncWireCodec.EncodeMapSubstateScribe(new MapSubstateScribeMessage(epoch, item, item2, xml));
-				if (SendSubstate(peers, encoded) > 0)
+				if (SendSubstateWithPeerOutcome(peers, encoded, out List<int>? subFailedPeers) > 0)
 				{
-					if (batch != null)
-					{
-						batch.Commit();
-						AdvanceComponents(item, next);
-						if (batch.Huds != null)
-						{
-							_lastPublishedPassiveModHuds = batch.Huds;
-						}
-					}
-					if (num6.HasValue)
-					{
-						_lastSubstateHash[tuple] = num6.Value;
-					}
-					if (item2 == MapSubstateKind.WorkReservations)
-					{
-						_pendingWorkReservations.Remove(item);
-					}
-					switch (item2)
-					{
-					case MapSubstateKind.WorldObjects:
-						if (flag)
-						{
-							_lastWorldObjectsMovePayloadHash = lastWorldObjectsMovePayloadHash;
-							_hasWorldObjectsMovePayloadHash = true;
-							_caravanPoseBaselinePending = false;
-							WorldObjectMoveDeltasSent++;
-						}
-						else
-						{
-							_worldObjectsFullSyncPending = false;
-							_hasWorldObjectsMovePayloadHash = false;
-							_caravanPoseBaselinePending = true;
-						}
-						break;
-					case MapSubstateKind.Research:
-						if (Find.ResearchManager != null)
-						{
-							if (flag2)
-							{
-								SnapshotResearchBaseline(Find.ResearchManager, structSig, _lastFullResearchSyncMs);
-								ResearchDeltasSent++;
-							}
-							else if (flag3)
-							{
-								SnapshotResearchBaseline(Find.ResearchManager, structSig, nowMs);
-							}
-						}
-						break;
-					}
-					_lastSubstateSentMs[tuple] = nowMs;
-					_failedSubstates.Remove(tuple);
-					SubstatesSent++;
+				if (batch != null)
+				{
+				batch.Commit();
+				AdvanceComponents(item, next);
+				if (batch.Huds != null)
+				{
+				_lastPublishedPassiveModHuds = batch.Huds;
+				}
+				}
+				if (num6.HasValue)
+				{
+				_lastSubstateHash[tuple] = num6.Value;
+				}
+				if (item2 == MapSubstateKind.WorkReservations)
+				{
+				_pendingWorkReservations.Remove(item);
+				}
+				switch (item2)
+				{
+				case MapSubstateKind.WorldObjects:
+				if (flag)
+				{
+				_lastWorldObjectsMovePayloadHash = lastWorldObjectsMovePayloadHash;
+				_hasWorldObjectsMovePayloadHash = true;
+				_caravanPoseBaselinePending = false;
+				WorldObjectMoveDeltasSent++;
+				}
+				else
+				{
+				_worldObjectsFullSyncPending = false;
+				_hasWorldObjectsMovePayloadHash = false;
+				_caravanPoseBaselinePending = true;
+				}
+				break;
+				case MapSubstateKind.Research:
+				if (Find.ResearchManager != null)
+				{
+				if (flag2)
+				{
+				SnapshotResearchBaseline(Find.ResearchManager, structSig, _lastFullResearchSyncMs);
+				ResearchDeltasSent++;
+				}
+				else if (flag3)
+				{
+				SnapshotResearchBaseline(Find.ResearchManager, structSig, nowMs);
+				}
+				}
+				break;
+				}
+				_lastSubstateSentMs[tuple] = nowMs;
+				_failedSubstates.Remove(tuple);
+				RecordPeerSubstateOutcomes(item, item2, peers, subFailedPeers);
+				 SubstatesSent++;
 				}
 				else if (peers.Count > 0)
 				{
-					_pendingMapSubstates.Add(tuple);
-				}
+				 RecordPeerSubstateOutcomes(item, item2, peers, subFailedPeers);
+						_pendingMapSubstates.Add(tuple);
+					}
 			}
 			catch (Exception ex)
 			{
@@ -2753,29 +3198,54 @@ public sealed partial class HostSyncPublisher
 		}
 	}
 
-	private static int SendSubstate(IReadOnlyList<AuthenticatedPeer> peers, byte[] encoded)
+	private static int SendSubstate(IReadOnlyList<AuthenticatedPeer> peers, byte[] encoded) =>
+	 SendSubstateWithPeerOutcome(peers, encoded, out _);
+
+	private static int SendSubstateWithPeerOutcome(
+	IReadOnlyList<AuthenticatedPeer> peers,
+	byte[] encoded,
+	out List<int>? failedPeerIds)
 	{
-		if (encoded.Length <= 16777216)
-		{
-			return BroadcastCount(peers, PacketType.MapSubstateScribe, encoded, dropIfFull: false);
-		}
-		List<AuthenticatedPeer> list = new List<AuthenticatedPeer>(peers);
-		foreach (byte[] item in SubstateTransfer.Split(encoded))
-		{
-			for (int num = list.Count - 1; num >= 0; num--)
+	failedPeerIds = null;
+	if (peers.Count == 0)
+	{
+	return 0;
+	}
+	if (encoded.Length <= 16777216)
+	{
+	int sent = 0;
+	for (int i = 0; i < peers.Count; i++)
+	{
+	 int peerId = peers[i].PeerId;
+	 if (RimCoopSession.TrySendToPeer(peerId, PacketType.MapSubstateScribe, encoded, dropIfFull: false))
+	{
+	  sent++;
+	  }
+	  else
+	   {
+						(failedPeerIds ??= new List<int>()).Add(peerId);
+					}
+				}
+				return sent;
+			}
+			List<AuthenticatedPeer> list = new List<AuthenticatedPeer>(peers);
+			foreach (byte[] item in SubstateTransfer.Split(encoded))
 			{
-				int peerId = list[num].PeerId;
-				if (!RimCoopSession.TrySendToPeer(peerId, PacketType.MapSubstateChunk, item))
+				for (int num = list.Count - 1; num >= 0; num--)
 				{
-					RimCoopSession.HostServer?.DisconnectPeer(peerId);
-					list.RemoveAt(num);
+					int peerId = list[num].PeerId;
+					if (!RimCoopSession.TrySendToPeer(peerId, PacketType.MapSubstateChunk, item))
+					{
+						(failedPeerIds ??= new List<int>()).Add(peerId);
+						RimCoopSession.HostServer?.DisconnectPeer(peerId);
+						list.RemoveAt(num);
+					}
+				}
+				if (list.Count == 0)
+				{
+					break;
 				}
 			}
-			if (list.Count == 0)
-			{
-				break;
-			}
+			return list.Count;
 		}
-		return list.Count;
-	}
 }

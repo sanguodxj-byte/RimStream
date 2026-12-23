@@ -247,6 +247,7 @@ internal sealed class MapVisualPublisher
 
     internal void RemoveMap(int mapId)
     {
+        Draws.RemoveMap(mapId);
         foreach (var key in states.Keys)
             if (key.Map == mapId) states.Remove(key);
     }
@@ -402,7 +403,7 @@ internal sealed class MapVisualReceiver
         if (entry != null && entry.Map == map && frame.Sequence <= entry.Sequence) return false;
         if (entry == null || entry.Map != map || !ReferenceEquals(entry.Component, component))
         {
-            entry?.Player.Clear();
+            if (entry != null) SafeClear(entry.Player, frame.Channel);
             entries[key] = entry = new(map, component, adapter.Create(map, component));
         }
         if (frame.Sequence <= entry.Sequence || !entry.Player.Apply(frame)) return false;
@@ -417,25 +418,39 @@ internal sealed class MapVisualReceiver
         foreach (var (key, entry) in entries)
         {
             if (now - entry.LastSeen < 3000 && !entry.Map.Disposed) continue;
-            entry.Player.Clear();
             entries.Remove(key);
+            SafeClear(entry.Player, key.Channel);
         }
     }
 
     internal void Reset()
     {
         Draws.Reset();
-        foreach (var entry in entries.Values) entry.Player.Clear();
+        var toClear = entries.ToArray();
         entries.Clear();
+        foreach (var (key, entry) in toClear) SafeClear(entry.Player, key.Channel);
     }
 
     internal void RemoveMap(int mapId)
     {
+        Draws.RemoveMap(mapId);
         foreach (var (key, entry) in entries)
         {
             if (key.Map != mapId) continue;
-            entry.Player.Clear();
             entries.Remove(key);
+            SafeClear(entry.Player, key.Channel);
+        }
+    }
+
+    private static void SafeClear(MapVisualPlayback player, ushort channel)
+    {
+        try { player.Clear(); }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(
+                SyncFaultCategory.VisualFallback,
+                $"MapVisualReceiver.Clear:{channel}",
+                ex);
         }
     }
 }

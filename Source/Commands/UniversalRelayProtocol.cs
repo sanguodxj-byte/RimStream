@@ -17,10 +17,10 @@ public enum RelayMode : byte
 }
 
 /// <summary>
-/// Declarative attribute for third-party mods or RimCoop modules to opt a method into <see cref="UniversalActionRelay"/>.
+/// Internal attribute marking RimCoop relay methods for <see cref="UniversalActionRelay"/>.
 /// </summary>
 [AttributeUsage(AttributeTargets.Method, Inherited = false, AllowMultiple = false)]
-public sealed class RimCoopSyncAttribute : Attribute
+internal sealed class RimCoopSyncAttribute : Attribute
 {
     public RelayMode Mode { get; }
     public RimCoopSyncAttribute(RelayMode mode = RelayMode.HostAndBroadcast) => Mode = mode;
