@@ -1318,6 +1318,22 @@ public static class UniversalActionRelay
 
     [ThreadStatic] internal static bool LastClientSubmitSucceeded;
 
+    internal static bool ShouldSuppressMirrorBackgroundRelayMutation(
+        bool isMirrorLoading,
+        bool isCurrentGameMirror,
+        bool isRunningMirrorModComponentUpdate,
+        bool isApplyingRemote,
+        LoadSaveMode scribeMode)
+    {
+        if (scribeMode != LoadSaveMode.Inactive || isApplyingRemote)
+            return false;
+        if (isMirrorLoading)
+            return true;
+        if (isCurrentGameMirror && isRunningMirrorModComponentUpdate)
+            return true;
+        return false;
+    }
+
     private static bool Intercept(MethodBase method, object? instance, object?[]? args, out bool broadcast, out bool submitted)
     {
         broadcast = submitted = false;
@@ -1325,6 +1341,19 @@ public static class UniversalActionRelay
         if (Scribe.mode != LoadSaveMode.Inactive || MirrorSyncRuntime.IsApplyingRemote ||
             !RegistryByMethod.TryGetValue(method, out var entry))
             return true;
+
+        // R624: Suppress post-Scribe client LoadedGame/FinalizeInit hooks (e.g. AllowTool setting local HugsLib
+        // default HaulingUrgent work priority while IsMirrorWorldLoading == true before IsCurrentGameMirror binds)
+        // and background Mirror ModComponentUpdate loops from either mutating client state locally or dispatching RPCs.
+        if (ShouldSuppressMirrorBackgroundRelayMutation(
+                MirrorWorldBootstrap.IsMirrorWorldLoading,
+                MirrorWorldBootstrap.IsCurrentGameMirror,
+                MirrorClientPatches.IsRunningMirrorModComponentUpdate,
+                MirrorSyncRuntime.IsApplyingRemote,
+                Scribe.mode))
+        {
+            return false;
+        }
 
         if (!MirrorWorldBootstrap.IsCurrentGameMirror)
         {

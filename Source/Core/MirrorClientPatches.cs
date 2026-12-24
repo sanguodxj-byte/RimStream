@@ -10,6 +10,7 @@ using RimWorld;
 using RimWorld.Planet;
 using Verse;
 using Verse.AI;
+using Verse.AI.Group;
 
 namespace RimCoop.Core;
 
@@ -88,6 +89,39 @@ public static class MirrorClientPatches
                 prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockOnMirrorUnlessRemote_Prefix)) { priority = Priority.First });
         }
 
+        // R621: Block unilateral Mirror Client QuestGen.Generate / QuestManager.Add / SendLetterQuestAvailable
+        // so non-authoritative client mod UI buttons (e.g. SimpleWarrants.Warrant_Pawn.DoAcceptAction) never
+        // move deep-saved pawns into Client WorldPawns or allocate client-only Quest_XX ghosts.
+        var questAdd = AccessTools.DeclaredMethod(typeof(QuestManager), nameof(QuestManager.Add), new[] { typeof(Quest) });
+        if (questAdd != null)
+        {
+            harmony.Patch(
+                questAdd,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockOnMirrorUnlessRemote_Prefix)) { priority = Priority.First });
+        }
+
+        var questSendLetter = AccessTools.DeclaredMethod(
+            typeof(QuestUtility),
+            nameof(QuestUtility.SendLetterQuestAvailable),
+            new[] { typeof(Quest), typeof(string) });
+        if (questSendLetter != null)
+        {
+            harmony.Patch(
+                questSendLetter,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockOnMirrorUnlessRemote_Prefix)) { priority = Priority.First });
+        }
+
+        var questGenGenerate = AccessTools.DeclaredMethod(
+            typeof(RimWorld.QuestGen.QuestGen),
+            nameof(RimWorld.QuestGen.QuestGen.Generate),
+            new[] { typeof(QuestScriptDef), typeof(RimWorld.QuestGen.Slate) });
+        if (questGenGenerate != null)
+        {
+            harmony.Patch(
+                questGenGenerate,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockQuestGenerationOnMirror_Prefix)) { priority = Priority.First });
+        }
+
         // Mirror Clients receive authoritative BattleLog entries via WorldReferenceBatch / snapshots;
         // block unilateral local BattleLog.Add calls (e.g. client melee animation mods) so Client's stale
         // UniqueIDsManager.nextBattleID never allocates a duplicate Battle_<id> that collides with Host.
@@ -97,6 +131,49 @@ public static class MirrorClientPatches
             harmony.Patch(
                 battleLogAdd,
                 prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockOnMirrorUnlessRemote_Prefix)) { priority = Priority.First });
+        }
+
+        // R623: Block unilateral WorldObjectsHolder.Add / Remove / WorldObject.Destroy (preserving local RoutePlannerWaypoint)
+        // and LordManager.AddLord / RemoveLord on active Mirror Clients outside remote apply & Scribe load, so local client
+        // ModSettings / UI actions (e.g. BetterInfestations "Uninstall") cannot destroy mirrored world sites or map Lords locally.
+        var worldObjectsAdd = AccessTools.DeclaredMethod(typeof(WorldObjectsHolder), nameof(WorldObjectsHolder.Add), new[] { typeof(WorldObject) });
+        if (worldObjectsAdd != null)
+        {
+            harmony.Patch(
+                worldObjectsAdd,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockMirrorWorldObjectMutation_Prefix)) { priority = Priority.First });
+        }
+
+        var worldObjectsRemove = AccessTools.DeclaredMethod(typeof(WorldObjectsHolder), nameof(WorldObjectsHolder.Remove), new[] { typeof(WorldObject) });
+        if (worldObjectsRemove != null)
+        {
+            harmony.Patch(
+                worldObjectsRemove,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockMirrorWorldObjectMutation_Prefix)) { priority = Priority.First });
+        }
+
+        var worldObjectDestroy = AccessTools.DeclaredMethod(typeof(WorldObject), nameof(WorldObject.Destroy), Type.EmptyTypes);
+        if (worldObjectDestroy != null)
+        {
+            harmony.Patch(
+                worldObjectDestroy,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockMirrorWorldObjectDestroy_Prefix)) { priority = Priority.First });
+        }
+
+        var lordManagerAdd = AccessTools.DeclaredMethod(typeof(LordManager), nameof(LordManager.AddLord), new[] { typeof(Lord) });
+        if (lordManagerAdd != null)
+        {
+            harmony.Patch(
+                lordManagerAdd,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockActiveMirrorManagerMutation_Prefix)) { priority = Priority.First });
+        }
+
+        var lordManagerRemove = AccessTools.DeclaredMethod(typeof(LordManager), nameof(LordManager.RemoveLord), new[] { typeof(Lord) });
+        if (lordManagerRemove != null)
+        {
+            harmony.Patch(
+                lordManagerRemove,
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockActiveMirrorManagerMutation_Prefix)) { priority = Priority.First });
         }
 
         // Suppress third-party mod terrain-change hooks (e.g. FishTraps.HarmonyPatches.TerrainChangePatch)
@@ -488,6 +565,76 @@ public static class MirrorClientPatches
             MirrorWorldBootstrap.IsMirrorWorldLoading,
             MirrorWorldBootstrap.IsCurrentGameMirror,
             MirrorSyncRuntime.IsApplyingRemote);
+    }
+
+    internal static bool ShouldBlockActiveMirrorWorldObjectMutation(
+        WorldObject? worldObject,
+        bool isMirrorLoading,
+        bool isCurrentGameMirror,
+        bool isApplyingRemote,
+        LoadSaveMode scribeMode)
+    {
+        if (worldObject is RoutePlannerWaypoint)
+            return false;
+        return isCurrentGameMirror && !isMirrorLoading && !isApplyingRemote && scribeMode == LoadSaveMode.Inactive;
+    }
+
+    internal static bool ShouldBlockActiveMirrorManagerMutation(
+        bool isMirrorLoading,
+        bool isCurrentGameMirror,
+        bool isApplyingRemote,
+        LoadSaveMode scribeMode)
+    {
+        return isCurrentGameMirror && !isMirrorLoading && !isApplyingRemote && scribeMode == LoadSaveMode.Inactive;
+    }
+
+    private static bool BlockMirrorWorldObjectMutation_Prefix(WorldObject? o)
+    {
+        return !ShouldBlockActiveMirrorWorldObjectMutation(
+            o,
+            MirrorWorldBootstrap.IsMirrorWorldLoading,
+            MirrorWorldBootstrap.IsCurrentGameMirror,
+            MirrorSyncRuntime.IsApplyingRemote,
+            Scribe.mode);
+    }
+
+    private static bool BlockMirrorWorldObjectDestroy_Prefix(WorldObject? __instance)
+    {
+        return !ShouldBlockActiveMirrorWorldObjectMutation(
+            __instance,
+            MirrorWorldBootstrap.IsMirrorWorldLoading,
+            MirrorWorldBootstrap.IsCurrentGameMirror,
+            MirrorSyncRuntime.IsApplyingRemote,
+            Scribe.mode);
+    }
+
+    private static bool BlockActiveMirrorManagerMutation_Prefix()
+    {
+        return !ShouldBlockActiveMirrorManagerMutation(
+            MirrorWorldBootstrap.IsMirrorWorldLoading,
+            MirrorWorldBootstrap.IsCurrentGameMirror,
+            MirrorSyncRuntime.IsApplyingRemote,
+            Scribe.mode);
+    }
+
+    internal static bool BlockQuestGenerationOnMirror_Prefix(QuestScriptDef? root, ref Quest __result)
+    {
+        if (!ShouldBlockMirrorMutationUnlessRemote(
+                MirrorWorldBootstrap.IsMirrorWorldLoading,
+                MirrorWorldBootstrap.IsCurrentGameMirror,
+                MirrorSyncRuntime.IsApplyingRemote))
+        {
+            return true;
+        }
+
+        UniversalWindowSideEffectRelay.NotifyBlockedMirrorAuthoritativeQuestGen();
+        __result = new Quest
+        {
+            id = -999999,
+            root = root!,
+            name = root?.label ?? root?.defName ?? "Quest"
+        };
+        return false;
     }
 
     internal static void ResetMirrorModUpdateFaults()

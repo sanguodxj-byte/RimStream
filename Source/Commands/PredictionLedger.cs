@@ -275,6 +275,7 @@ public sealed class PredictionLedger
     /// </summary>
     public PredictionBacklogStats GetBacklogStats(long nowMs, bool isPaused = false)
     {
+        Sweep(nowMs);
         int pending = 0;
         int awaitingDecision = 0;
         int awaitingAuthority = 0;
@@ -385,13 +386,34 @@ public sealed class PredictionLedger
         int count = 0;
         lock (_entries)
         {
-            foreach (var entry in _entries.Values)
+            List<PredictionKey>? toEvict = null;
+            foreach (var pair in _entries)
             {
-                if (nowMs < entry.ExpiresAtMs || entry.Phase == PredictionPhase.OutcomeUnknown) continue;
-                entry.Phase = PredictionPhase.OutcomeUnknown;
-                count++;
+                var entry = pair.Value;
+                if (nowMs >= entry.ExpiresAtMs && entry.Phase != PredictionPhase.OutcomeUnknown)
+                {
+                    entry.Phase = PredictionPhase.OutcomeUnknown;
+                    count++;
+                }
+
+                long tombstoneDeadline = entry.ExpiresAtMs > long.MaxValue - _timeoutMs
+                    ? long.MaxValue
+                    : entry.ExpiresAtMs + _timeoutMs;
+                if (entry.Phase == PredictionPhase.OutcomeUnknown && nowMs >= tombstoneDeadline)
+                {
+                    (toEvict ??= new()).Add(pair.Key);
+                }
             }
-            if (count > 0) _version++;
+            if (toEvict != null)
+            {
+                for (int i = 0; i < toEvict.Count; i++)
+                    _entries.Remove(toEvict[i]);
+                _version++;
+            }
+            else if (count > 0)
+            {
+                _version++;
+            }
         }
         return count;
     }

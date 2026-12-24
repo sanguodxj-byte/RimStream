@@ -178,6 +178,16 @@ public static class UniversalWindowSideEffectRelay
     private static readonly List<PendingWindowDirectSpawn> PendingWindowDirectSpawns = new();
     private static readonly List<PendingExistingEntitySpawn> PendingExistingEntitySpawns = new();
     private static readonly Dictionary<Thing, ExistingEntityOrigin> RemovedFromContainerThisFrame = new(ReferenceEqualityComparer.Instance);
+    private static readonly HashSet<Window> BlockedMirrorQuestGenWindows = new(ReferenceEqualityComparer.Instance);
+
+    internal static void NotifyBlockedMirrorAuthoritativeQuestGen()
+    {
+        if (_activeModWindow != null)
+            BlockedMirrorQuestGenWindows.Add(_activeModWindow);
+    }
+
+    internal static bool ConsumeBlockedMirrorAuthoritativeQuestGen(Window? window) =>
+        window != null && BlockedMirrorQuestGenWindows.Remove(window);
     private static readonly ConditionalWeakTable<Thing, object> ClientFreshlyAllocatedThings = new();
     private static readonly ConditionalWeakTable<Window, Window> ChildModWindowOwner = new();
     private static readonly Dictionary<Type, bool> UnsafeMirrorEditorWindowCache = new();
@@ -314,6 +324,7 @@ public static class UniversalWindowSideEffectRelay
         RemovedFromContainerThisFrame.Clear();
         PendingExistingEntitySpawns.Clear();
         ClientFreshlyAllocatedThings.Clear();
+        BlockedMirrorQuestGenWindows.Clear();
         _activeModWindow = null;
         _capturedActionThisGuiFrame = false;
         _inDropPodCaptureDepth = 0;
@@ -326,6 +337,7 @@ public static class UniversalWindowSideEffectRelay
         PendingExistingEntitySpawns.Clear();
         RemovedFromContainerThisFrame.Clear();
         ClientFreshlyAllocatedThings.Clear();
+        BlockedMirrorQuestGenWindows.Clear();
         _activeModWindow = null;
         _capturedActionThisGuiFrame = false;
         _inDropPodCaptureDepth = 0;

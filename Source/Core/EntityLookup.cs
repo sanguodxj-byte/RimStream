@@ -93,8 +93,12 @@ public static class EntityLookup
                 scope.Lookup(all, thingId) is { } cached) return cached;
             for (int i = 0; i < all.Count; i++)
             {
-                if (all[i]?.thingIDNumber == thingId)
-                    return all[i];
+                var candidate = all[i];
+                if (candidate == null) continue;
+                if (candidate.thingIDNumber == thingId)
+                    return candidate;
+                if (candidate is PawnFlyer flyer && flyer.FlyingPawn?.thingIDNumber == thingId)
+                    return flyer.FlyingPawn;
             }
         }
 
@@ -122,8 +126,11 @@ public static class EntityLookup
             for (int i = 0; i < all.Count; i++)
             {
                 var t = all[i];
-                if (t != null && t.thingIDNumber >= 0)
+                if (t == null) continue;
+                if (t.thingIDNumber >= 0)
                     index[t.thingIDNumber] = t;
+                if (t is PawnFlyer flyer && flyer.FlyingPawn is { thingIDNumber: >= 0 } flying && !index.ContainsKey(flying.thingIDNumber))
+                    index[flying.thingIDNumber] = flying;
             }
         }
 

@@ -238,7 +238,7 @@ internal sealed class ManaVisualAdapter : MapVisualAdapter
                     owned[p.Id] = item;
                 }
                 var target = api.anchor.GetValue(item) as Thing;
-                if (target == null || !target.Spawned || target.thingIDNumber != p.Anchor)
+                if (!IsAnchorValidOnMap(target, map, p.Anchor))
                     target = p.Anchor >= 0 ? EntityLookup.FindThingOnMap(map, p.Anchor) : null;
                 api.Restore(item!, p, target, currentTick, fresh);
             }
@@ -251,6 +251,15 @@ internal sealed class ManaVisualAdapter : MapVisualAdapter
             owned.Clear();
             created.Clear();
         }
+    }
+
+    internal static bool IsAnchorValidOnMap(Thing? target, Map? map, int expectedId)
+    {
+        if (target == null || map == null || expectedId < 0 || target.thingIDNumber != expectedId)
+            return false;
+        if (target.Spawned && ReferenceEquals(target.Map, map))
+            return true;
+        return target.ParentHolder is RimWorld.PawnFlyer { Spawned: true } flyer && ReferenceEquals(flyer.Map, map);
     }
 
     private void Restore(object item, Sample p, Thing? target, int tick, bool fresh)

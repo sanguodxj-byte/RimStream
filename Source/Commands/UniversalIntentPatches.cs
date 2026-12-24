@@ -713,14 +713,21 @@ public static class UniversalIntentPatches
             PatchDesignatorType(subType);
         }
 
-        // 6. M3: Intercept direct DesignationManager.AddDesignation calls made on Mirror Clients by
-        // non-standard mod designators/draggers that bypass DesignateSingleCell/DesignateMultiCell (e.g. StripMine).
+        // 6. M3: Intercept direct DesignationManager.AddDesignation / RemoveDesignation calls made on Mirror Clients by
+        // non-standard mod designators/draggers/gizmos that bypass DesignateSingleCell/DesignateMultiCell (e.g. StripMine).
         var addDes = AccessTools.DeclaredMethod(typeof(DesignationManager), nameof(DesignationManager.AddDesignation), new[] { typeof(Designation) });
         if (addDes != null)
         {
             harmony.Patch(
                 addDes,
                 prefix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(DesignationManager_AddDesignation_Prefix)) { priority = Priority.First });
+        }
+        var remDes = AccessTools.DeclaredMethod(typeof(DesignationManager), nameof(DesignationManager.RemoveDesignation), new[] { typeof(Designation) });
+        if (remDes != null)
+        {
+            harmony.Patch(
+                remDes,
+                prefix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(DesignationManager_RemoveDesignation_Prefix)) { priority = Priority.First });
         }
     }
 
@@ -2312,6 +2319,9 @@ public static class UniversalIntentPatches
     internal static bool InvokeAddDesignationPrefixForTest(DesignationManager manager, Designation des) =>
         DesignationManager_AddDesignation_Prefix(manager, des);
 
+    internal static bool InvokeRemoveDesignationPrefixForTest(DesignationManager manager, Designation des) =>
+        DesignationManager_RemoveDesignation_Prefix(manager, des);
+
     private static bool DesignationManager_AddDesignation_Prefix(DesignationManager __instance, Designation __0)
     {
         bool isMirrorOrTest = (MirrorWorldBootstrap.IsCurrentGameMirror && MirrorWorldBootstrap.IsMirrorWorldReady) ||
@@ -2326,18 +2336,52 @@ public static class UniversalIntentPatches
         if (!isMirrorOrTest || MirrorSyncRuntime.IsApplyingRemote || _blueprintExpandDepth > 0 || _colorRelayCaptureDepth > 0)
             return true;
         if (__instance?.map == null || __0 == null || !__0.target.IsValid)
-            return true;
+            return false;
         if (!TryMapDesignationToStandardDesignator(__0, out string desTypeName, out string colorDefName))
-            return true;
+            return false;
 
         int targetThingId = __0.target.HasThing && __0.target.Thing != null ? __0.target.Thing.thingIDNumber : -1;
         var cell = __0.target.Cell.IsValid ? new GridCell(__0.target.Cell.x, __0.target.Cell.z) : default;
         if (targetThingId < 0 && !__0.target.Cell.IsValid)
-            return true;
+            return false;
 
         if (PendingDirectDesignations.Count < UniversalIntentProtocol.MaxDesignatorCells)
         {
             PendingDirectDesignations.Add(new PendingDirectDesignation(__instance.map.uniqueID, desTypeName, colorDefName, targetThingId, cell));
+        }
+        return false;
+    }
+
+    private static bool DesignationManager_RemoveDesignation_Prefix(DesignationManager __instance, Designation __0)
+    {
+        bool isMirrorOrTest = (MirrorWorldBootstrap.IsCurrentGameMirror && MirrorWorldBootstrap.IsMirrorWorldReady) ||
+                              TestDesignatorSendOverride != null;
+        if (ShouldSuppressDirectDesignationWithoutRelay(
+                isMirrorOrTest,
+                MirrorSyncRuntime.IsApplyingRemote,
+                MirrorClientPatches.IsRunningMirrorModComponentUpdate))
+        {
+            return false;
+        }
+        if (!isMirrorOrTest || MirrorSyncRuntime.IsApplyingRemote || _blueprintExpandDepth > 0 || _colorRelayCaptureDepth > 0)
+            return true;
+        if (__instance?.map == null || __0 == null || !__0.target.IsValid)
+            return false;
+
+        if (__0.def?.designateCancelable ?? true)
+        {
+            int targetThingId = __0.target.HasThing && __0.target.Thing != null ? __0.target.Thing.thingIDNumber : -1;
+            var cell = __0.target.Cell.IsValid ? new GridCell(__0.target.Cell.x, __0.target.Cell.z) : default;
+            if ((targetThingId >= 0 || __0.target.Cell.IsValid) &&
+                PendingDirectDesignations.Count < UniversalIntentProtocol.MaxDesignatorCells)
+            {
+                PendingDirectDesignations.Add(new PendingDirectDesignation(
+                    __instance.map.uniqueID,
+                    typeof(Designator_Cancel).FullName ?? "RimWorld.Designator_Cancel",
+                    string.Empty,
+                    targetThingId,
+                    cell));
+            }
         }
         return false;
     }

@@ -726,8 +726,75 @@ public static class MirrorSyncPatches
                 postfix: new HarmonyMethod(typeof(MirrorSyncPatches), nameof(Building_Door_DoorTryClose_Postfix)));
         }
 
+        // R625: Force explicit scalar emission during network delta / targeted-repair / ITab / dialog Scribe packets
+        // so asymmetric Host vs Client local ModSettings defaults passed to Scribe_Values.Look(..., defaultValue)
+        // never omit elements that match the sender's local ModSettings default.
+        ApplyExplicitScribeValuePatches(harmony);
+
         // Item 10: LetterStack, QuestManager & Dialog_NodeTree sync
         WorldEventSync.ApplyAll(harmony);
+    }
+
+    private static readonly Type[] ExplicitNetworkScribeValueTypes =
+    [
+        typeof(bool),
+        typeof(int),
+        typeof(float),
+        typeof(double),
+        typeof(long),
+        typeof(short),
+        typeof(byte),
+        typeof(sbyte),
+        typeof(uint),
+        typeof(ulong),
+        typeof(ushort),
+        typeof(IntVec3),
+        typeof(Rot4),
+        typeof(Color),
+        typeof(ColorInt),
+        typeof(Vector2),
+        typeof(Vector3)
+    ];
+
+    internal static void ApplyExplicitScribeValuePatches(Harmony harmony)
+    {
+        var openLook = typeof(Scribe_Values)
+            .GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+            .FirstOrDefault(m => m.Name == nameof(Scribe_Values.Look) && m.IsGenericMethodDefinition && m.GetParameters().Length == 4);
+        if (openLook == null)
+            return;
+
+        var prefixMethod = typeof(MirrorSyncPatches).GetMethod(
+            nameof(ScribeValues_Look_ForceExplicitOnNetworkSync_Prefix),
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+        if (prefixMethod == null)
+            return;
+
+        var prefix = new HarmonyMethod(prefixMethod);
+        for (int i = 0; i < ExplicitNetworkScribeValueTypes.Length; i++)
+        {
+            try
+            {
+                var closed = openLook.MakeGenericMethod(ExplicitNetworkScribeValueTypes[i]);
+                var existing = Harmony.GetPatchInfo(closed);
+                if (existing?.Prefixes != null && existing.Prefixes.Any(p => p.PatchMethod == prefixMethod))
+                    continue;
+                harmony.Patch(closed, prefix: prefix);
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(
+                    SyncFaultCategory.Serialization,
+                    $"MirrorSyncPatches.ExplicitScribeValues.{ExplicitNetworkScribeValueTypes[i].Name}",
+                    ex);
+            }
+        }
+    }
+
+    internal static void ScribeValues_Look_ForceExplicitOnNetworkSync_Prefix(ref bool forceSave)
+    {
+        if (ThingScribeSerializer.ForceExplicitScribeValuesDepth > 0 && Scribe.mode == LoadSaveMode.Saving)
+            forceSave = true;
     }
 
     private static bool PawnTweener_PreDrawPosCalculation_Prefix(

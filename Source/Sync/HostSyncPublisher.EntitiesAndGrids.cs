@@ -55,9 +55,13 @@ public sealed partial class HostSyncPublisher
 		{
 			if (_pendingSpawns.Count < 8192)
 			{
-				_pendingSpawns.Enqueue((map.uniqueID, thing));
-				SpawnsEnqueued++;
-			}
+			_pendingSpawns.Enqueue((map.uniqueID, thing));
+			SpawnsEnqueued++;
+			 SectorIntegrityReconciler.Shared.RecordAuthoritativeEntityMutation(
+						map.uniqueID,
+						thing.thingIDNumber,
+						Math.Max(1L, ShortDisconnectReplayService.Shared.CurrentHostStateSeq + 1));
+				}
 			else
 			{
 				SpawnsSkipped++;
@@ -104,9 +108,13 @@ public sealed partial class HostSyncPublisher
 	{
 		if (!ShouldPublish || !IsSyncableThing(thing) || map == null)
 		{
-			return;
+		return;
 		}
-		_lastPawnPoses.Remove(thing.thingIDNumber);
+		SectorIntegrityReconciler.Shared.RecordAuthoritativeEntityMutation(
+				map.uniqueID,
+				thing.thingIDNumber,
+				Math.Max(1L, ShortDisconnectReplayService.Shared.CurrentHostStateSeq + 1));
+			_lastPawnPoses.Remove(thing.thingIDNumber);
 		_lastPawnMentalStates.Remove(thing.thingIDNumber);
 		_lastPawnPathDests.Remove(thing.thingIDNumber);
 		_lastPawnAimStances.Remove(thing.thingIDNumber);

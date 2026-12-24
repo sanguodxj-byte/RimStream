@@ -723,6 +723,14 @@ public sealed class TargetedIntegrityRepairer
             return false;
         }
 
+        // R622: If Host Scribe is currently active or a synchronous LongEvent (such as Autosaver.DoAutosave)
+        // is queued/running, TrySaveXml intentionally defers serialization. Defer repair planning cleanly
+        // without incrementing per-entity retry counts or triggering RepairSerializeFailed full-world snapshots.
+        if (ThingScribeSerializer.IsScribeOrLongEventBusy)
+        {
+            return true;
+        }
+
         // Filter suppressed non-structural value/health drift entities and check retry exhaustion BEFORE
         // enforcing MaxRootObjectsPerBatch, so a cluster of suppressed ticking/mod comps or continuously
         // ticking Hediff severities (e.g. hives/glowpods/larvae) does not falsely trip RootObjectCountExceeded
@@ -745,6 +753,25 @@ public sealed class TargetedIntegrityRepairer
                 // Stale sequence or waiting cross-batch dependency does not count toward structural retry exhaustion.
                 activeDiffs ??= new List<EntityIntegrityDiff>(diffs.Count);
                 activeDiffs.Add(d);
+                continue;
+            }
+
+            // R617: Do not count or re-dispatch repairs for entities whose normal authoritative spawn/mutation
+            // delta or already-dispatched targeted repair batch has not yet reached report.AppliedStateSeq.
+            if (SectorIntegrityReconciler.Shared.GetEntityMutationSeq(report.MapId, d.ThingId) > report.AppliedStateSeq)
+            {
+                RetryStaleSeqSkipped++;
+                continue;
+            }
+            if (!report.IsReverify &&
+                _pendingRepairs.TryGetValue(eKey, out var pendingInFlight) &&
+                pendingInFlight.Epoch == hostEpoch &&
+                pendingInFlight.Revision == worldRevision &&
+                report.AppliedStateSeq < pendingInFlight.Sequence &&
+                nowMs >= pendingInFlight.SentMs &&
+                nowMs - pendingInFlight.SentMs < MinRepairIntervalMs)
+            {
+                RetryStaleSeqSkipped++;
                 continue;
             }
 
@@ -1013,6 +1040,8 @@ public sealed class TargetedIntegrityRepairer
                     LastPlanCacheHits = planCacheHits;
                     LastPlanEstimatedBytes = 0;
                     LastPlanDurationMs = Stopwatch.GetElapsedTime(planStarted).TotalMilliseconds;
+                    if (ThingScribeSerializer.IsScribeOrLongEventBusy)
+                        return true;
                     TriggerRateLimitedSnapshotFallback(
                         peerId,
                         $"RepairSerializeFailed(thingId={failedThingId})",
@@ -1092,6 +1121,8 @@ public sealed class TargetedIntegrityRepairer
                 LastPlanCacheHits = planCacheHits;
                 LastPlanEstimatedBytes = 0;
                 LastPlanDurationMs = Stopwatch.GetElapsedTime(planStarted).TotalMilliseconds;
+                if (ThingScribeSerializer.IsScribeOrLongEventBusy)
+                    return true;
                 TriggerRateLimitedSnapshotFallback(
                     peerId,
                     $"RepairSerializeFailed(thingId={failedId})",

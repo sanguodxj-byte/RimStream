@@ -4378,8 +4378,13 @@ public static partial class ThingScribeSerializer
                     ? parsedHostility
                     : HostilityResponseMode.Flee;
             }
-            TryRefreshExposableElementInPlace(existingPawn.workSettings, thingEl["workSettings"], map);
+            bool refreshedWorkSettings = TryRefreshExposableElementInPlace(existingPawn.workSettings, thingEl["workSettings"], map);
             EnsurePlayerPawnWorkSettingsInitialized(existingPawn);
+            if (refreshedWorkSettings && existingPawn.workSettings is { EverWork: true })
+            {
+                try { existingPawn.workSettings.Notify_UseWorkPrioritiesChanged(); }
+                catch (Exception faultExWs) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.WorkGiversDirty", faultExWs); }
+            }
             TryRefreshExposableElementInPlace(existingPawn.relations, thingEl["relations"], map);
             TryRefreshExposableElementInPlace(existingPawn.mechanitor, thingEl["mechanitor"], map);
             TryRefreshExposableElementInPlace(existingPawn.training, thingEl["training"], map);

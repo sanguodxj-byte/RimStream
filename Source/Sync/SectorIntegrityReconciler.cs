@@ -1820,6 +1820,7 @@ public sealed class SectorIntegrityReconciler
             ulong hold = ComputePawnHoldingHash(pawn);
             ulong health = ComputePawnHealthHash(pawn);
             ComputeThingCompHashes(pawn, nonCoreOnly: true, out ulong compVal, out ulong compRef);
+            MixPlayerPawnScheduleAndPolicyState(pawn, DefDatabase<WorkTypeDef>.AllDefsListForReading, ref compVal);
             return new EntityIntegrityDigest(pawn.thingIDNumber, defName, true, hold, health, compVal, compRef);
         }
 
@@ -4550,42 +4551,7 @@ public sealed class SectorIntegrityReconciler
             {
                 var p = playerPawns[i];
                 Mix(ref schedH, (ulong)(uint)p.thingIDNumber);
-                if (p.workSettings is { EverWork: true, Initialized: true } ws && workDefs != null)
-                {
-                    Mix(ref schedH, 1UL);
-                    for (int wi = 0; wi < workDefs.Count; wi++)
-                    {
-                        var wd = workDefs[wi];
-                        if (wd == null) continue;
-                        MixString(ref schedH, wd.defName);
-                        Mix(ref schedH, (ulong)(uint)ws.GetPriority(wd));
-                    }
-                }
-                else
-                {
-                    Mix(ref schedH, 0UL);
-                }
-
-                if (p.timetable?.times is { } times)
-                {
-                    Mix(ref schedH, (ulong)times.Count);
-                    for (int ti = 0; ti < times.Count; ti++)
-                        MixString(ref schedH, times[ti]?.defName);
-                }
-
-                if (p.playerSettings is { } ps)
-                {
-                    Mix(ref schedH, (ulong)(uint)ps.medCare);
-                    Mix(ref schedH, ps.selfTend ? 1UL : 0UL);
-                    Mix(ref schedH, (ulong)(uint)ps.hostilityResponse);
-                    Mix(ref schedH, (ulong)(uint)(ps.AreaRestrictionInPawnCurrentMap?.ID ?? -1));
-                    Mix(ref schedH, (ulong)(uint)(ps.Master?.thingIDNumber ?? -1));
-                }
-
-                Mix(ref schedH, (ulong)(uint)(p.outfits?.CurrentApparelPolicy?.id ?? -1));
-                Mix(ref schedH, (ulong)(uint)(p.foodRestriction?.CurrentFoodPolicy?.id ?? -1));
-                Mix(ref schedH, (ulong)(uint)(p.drugs?.CurrentPolicy?.id ?? -1));
-                Mix(ref schedH, (ulong)(uint)(p.reading?.CurrentPolicy?.id ?? -1));
+                MixPlayerPawnScheduleAndPolicyState(p, workDefs, ref schedH);
             }
             digests["pawn_schedules"] = schedH.ToString("X16");
         }
@@ -4629,16 +4595,25 @@ public sealed class SectorIntegrityReconciler
                     var dp = sorted[i];
                     Mix(ref polH, (ulong)(uint)dp.id);
                     MixString(ref polH, dp.label);
-                    Mix(ref polH, (ulong)dp.Count);
+                    ulong xorDrugs = 0UL;
+                    ulong sumDrugs = 0UL;
+                    int drugCount = 0;
                     for (int di = 0; di < dp.Count; di++)
                     {
                         var entry = dp[di];
-                        if (entry == null) continue;
-                        MixString(ref polH, entry.drug?.defName);
-                        Mix(ref polH, entry.allowedForAddiction ? 1UL : 0UL);
-                        Mix(ref polH, entry.allowedForJoy ? 1UL : 0UL);
-                        Mix(ref polH, (ulong)(uint)entry.takeToInventory);
+                        if (entry?.drug?.defName == null) continue;
+                        ulong eh = FnvOffset;
+                        MixString(ref eh, entry.drug.defName);
+                        Mix(ref eh, entry.allowedForAddiction ? 1UL : 0UL);
+                        Mix(ref eh, entry.allowedForJoy ? 1UL : 0UL);
+                        Mix(ref eh, (ulong)(uint)entry.takeToInventory);
+                        xorDrugs ^= eh;
+                        unchecked { sumDrugs += eh; }
+                        drugCount++;
                     }
+                    Mix(ref polH, (ulong)drugCount);
+                    Mix(ref polH, xorDrugs);
+                    Mix(ref polH, sumDrugs);
                 }
             }
             if (game.readingPolicyDatabase?.AllReadingPolicies is { } readings)
@@ -4651,6 +4626,7 @@ public sealed class SectorIntegrityReconciler
                     Mix(ref polH, (ulong)(uint)sorted[i].id);
                     MixString(ref polH, sorted[i].label);
                     MixThingFilterDefs(ref polH, sorted[i].defFilter);
+                    MixThingFilterDefs(ref polH, sorted[i].effectFilter);
                 }
             }
             if (anyPol)
@@ -4753,5 +4729,71 @@ public sealed class SectorIntegrityReconciler
         var qr = filter.AllowedQualityLevels;
         Mix(ref h, (ulong)(uint)qr.min);
         Mix(ref h, (ulong)(uint)qr.max);
+    }
+
+    internal static void MixPlayerPawnScheduleAndPolicyState(Pawn? pawn, IReadOnlyList<WorkTypeDef>? workDefs, ref ulong schedH)
+    {
+        if (pawn == null || pawn.Destroyed)
+            return;
+
+        bool isPlayer = false;
+        try { isPlayer = pawn.Faction is { IsPlayer: true }; }
+        catch { return; }
+        if (!isPlayer)
+            return;
+
+        try
+        {
+            if (pawn.workSettings is { EverWork: true, Initialized: true } ws && workDefs != null)
+            {
+                Mix(ref schedH, 1UL);
+                for (int wi = 0; wi < workDefs.Count; wi++)
+                {
+                    var wd = workDefs[wi];
+                    if (wd == null) continue;
+                    MixString(ref schedH, wd.defName);
+                    Mix(ref schedH, (ulong)(uint)ws.GetPriority(wd));
+                }
+            }
+            else
+            {
+                Mix(ref schedH, 0UL);
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (pawn.timetable?.times is { } times)
+            {
+                Mix(ref schedH, (ulong)times.Count);
+                for (int ti = 0; ti < times.Count; ti++)
+                    MixString(ref schedH, times[ti]?.defName);
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (pawn.playerSettings is { } ps)
+            {
+                Mix(ref schedH, (ulong)(uint)ps.medCare);
+                Mix(ref schedH, ps.selfTend ? 1UL : 0UL);
+                Mix(ref schedH, (ulong)(uint)ps.hostilityResponse);
+                int areaId = -1;
+                try { areaId = ps.AreaRestrictionInPawnCurrentMap?.ID ?? -1; } catch { }
+                Mix(ref schedH, (ulong)(uint)areaId);
+                Mix(ref schedH, (ulong)(uint)(ps.Master?.thingIDNumber ?? -1));
+            }
+        }
+        catch { }
+
+        if (Current.Game != null)
+        {
+            try { Mix(ref schedH, (ulong)(uint)(pawn.outfits?.CurrentApparelPolicy?.id ?? -1)); } catch { }
+            try { Mix(ref schedH, (ulong)(uint)(pawn.foodRestriction?.CurrentFoodPolicy?.id ?? -1)); } catch { }
+            try { Mix(ref schedH, (ulong)(uint)(pawn.drugs?.CurrentPolicy?.id ?? -1)); } catch { }
+            try { Mix(ref schedH, (ulong)(uint)(pawn.reading?.CurrentPolicy?.id ?? -1)); } catch { }
+        }
     }
 }

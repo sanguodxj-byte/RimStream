@@ -986,6 +986,12 @@ public static class UniversalConfigDialogRelay
             return false;
         }
         if (!GenericITabCompSync.TryMergeEdit(act, isHost, sourcePeerId, typeFullName, liveXml, diffXml, out string mergedXml)) return false;
+        if (isHost && sourcePeerId > 0 &&
+            !MirrorPartialStateGuard.ValidateHostIncomingScribeReferences(sourcePeerId, liveXml, mergedXml, mapCtx))
+        {
+            GenericITabCompSync.SendUnicastCompOrHediffCorrection(act, sourcePeerId, typeFullName, liveXml);
+            return false;
+        }
         if (string.Equals(liveXml, mergedXml, StringComparison.Ordinal)) return true;
         bool applied = act.IntParam == 3
             ? ThingScribeSerializer.TryRefreshExposableInPlace(targetExposable, mergedXml, mapCtx)
@@ -1333,6 +1339,23 @@ public static class UniversalConfigDialogRelay
     {
         if (isClient && Sync.CoopPresenceManager.IsLocalSpectator)
             return;
+        if (isClient && UniversalWindowSideEffectRelay.ConsumeBlockedMirrorAuthoritativeQuestGen(window))
+        {
+            if (GlobalPanelWindowSnapshots.TryGetValue(window, out var rollbackSnap))
+            {
+                for (int i = 0; i < rollbackSnap.Components.Count; i++)
+                {
+                    var cSnap = rollbackSnap.Components[i];
+                    if (ThingScribeSerializer.TrySerializeExposable(cSnap.Instance, out string curXml) &&
+                        !string.Equals(curXml, cSnap.BeforeXml, StringComparison.Ordinal))
+                    {
+                        var targetMap = cSnap.Scope == 2 ? ColonyStateSync.FindMap(cSnap.MapId) : null;
+                        ClientSyncApplier.TryRefreshModComponentPreservingGizmos(cSnap.Instance, cSnap.BeforeXml, targetMap);
+                    }
+                }
+            }
+            return;
+        }
         EnsureTrackedBoundPawnCurrent(window, isClient);
         // Flush global/world/map components (e.g. dynamic Def registries such as GameComponent_Spellforge)
         // BEFORE Pawn/Thing/WorldObject snapshots so LookMode.Def references resolve on Host.

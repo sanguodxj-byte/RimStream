@@ -876,4 +876,195 @@ public static class MirrorPartialStateGuard
         HostDefCatalogBuilder.TryResolveModPackageForAssembly(type.Assembly, out string pkgId, out _);
         return MirrorCompatibilityRegistry.ClassifyHostTypeForPeer(peerId, type.FullName, pkgId);
     }
+
+    private static readonly string[] CoreCrossRefPrefixes =
+    [
+        "Quest_",
+        "Thing_",
+        "Faction_",
+        "WorldObject_",
+        "Settlement_",
+        "Caravan_",
+        "Site_",
+        "PocketMapParent_",
+        "Map_",
+        "Lord_",
+        "Ideo_",
+        "PassingShip_",
+        "TransportShip_",
+        "Battle_",
+        "Letter_"
+    ];
+
+    private static readonly HashSet<string> NonCrossRefLeafTagNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "id",
+        "loadID",
+        "uniqueID",
+        "def",
+        "defName",
+        "label",
+        "name",
+        "title",
+        "texPath",
+        "iconPath",
+        "graphicPath",
+        "reason",
+        "tag",
+        "questTag",
+        "signalTag",
+        "inSignal",
+        "outSignal"
+    };
+
+    /// <summary>
+    /// R621: Validates for ALL client peers (symmetric or asymmetric) that a merged Scribe XML payload
+    /// does not introduce dangling cross-reference loadIDs (e.g. client-only Quest_82 or replacing a
+    /// deep-saved unspawned Thing with an unresolvable Thing_Human... reference) absent from Host's live state.
+    /// </summary>
+    public static bool ValidateHostIncomingScribeReferences(
+        int sourcePeerId,
+        string? liveXml,
+        string? mergedXml,
+        Map? targetMap = null)
+    {
+        if (sourcePeerId <= 0 || string.IsNullOrWhiteSpace(mergedXml))
+            return true;
+
+        try
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
+
+            var mergedDoc = new XmlDocument { PreserveWhitespace = false, XmlResolver = null };
+            using (var sr = new StringReader(mergedXml.TrimStart('\uFEFF')))
+            using (var xr = XmlReader.Create(sr, settings))
+            {
+                mergedDoc.Load(xr);
+            }
+            if (mergedDoc.DocumentElement == null)
+                return false;
+
+            HashSet<string>? candidateRefs = null;
+            HashSet<string>? inPayloadDefinedIds = null;
+            CollectCoreCrossRefsAndDefinitions(mergedDoc.DocumentElement, ref candidateRefs, ref inPayloadDefinedIds);
+            if (candidateRefs == null || candidateRefs.Count == 0)
+                return true;
+
+            HashSet<string>? existingLiveRefs = null;
+            if (!string.IsNullOrWhiteSpace(liveXml))
+            {
+                var liveDoc = new XmlDocument { PreserveWhitespace = false, XmlResolver = null };
+                using var lsr = new StringReader(liveXml.TrimStart('\uFEFF'));
+                using var lxr = XmlReader.Create(lsr, settings);
+                liveDoc.Load(lxr);
+                if (liveDoc.DocumentElement != null)
+                {
+                    HashSet<string>? unusedDefs = null;
+                    CollectCoreCrossRefsAndDefinitions(liveDoc.DocumentElement, ref existingLiveRefs, ref unusedDefs);
+                }
+            }
+
+            foreach (string token in candidateRefs)
+            {
+                if (existingLiveRefs != null && existingLiveRefs.Contains(token))
+                    continue;
+                if (inPayloadDefinedIds != null && inPayloadDefinedIds.Contains(token))
+                    continue;
+                if (!Sync.ThingScribeSerializer.IsLiveCoreLoadIdResolvable(token, targetMap))
+                {
+                    MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
+            return false;
+        }
+    }
+
+    private static void CollectCoreCrossRefsAndDefinitions(
+        XmlElement el,
+        ref HashSet<string>? crossRefs,
+        ref HashSet<string>? definedIds)
+    {
+        if (el.ChildNodes.Count == 1 && el.FirstChild is XmlText textNode)
+        {
+            string val = (textNode.Value ?? string.Empty).Trim();
+            if (val.Length > 0 && !string.Equals(val, "null", StringComparison.Ordinal))
+            {
+                if (string.Equals(el.Name, "id", StringComparison.Ordinal))
+                {
+                    definedIds ??= new HashSet<string>(StringComparer.Ordinal);
+                    definedIds.Add(val.StartsWith("Thing_", StringComparison.Ordinal) ? val : "Thing_" + val);
+                    return;
+                }
+
+                if (string.Equals(el.Name, "loadID", StringComparison.Ordinal) ||
+                    string.Equals(el.Name, "uniqueID", StringComparison.Ordinal))
+                {
+                    if (LooksLikeCoreCrossRefLoadId(val))
+                    {
+                        definedIds ??= new HashSet<string>(StringComparer.Ordinal);
+                        definedIds.Add(val);
+                    }
+                    return;
+                }
+
+                if (!el.HasAttributes &&
+                    !NonCrossRefLeafTagNames.Contains(el.Name) &&
+                    LooksLikeCoreCrossRefLoadId(val))
+                {
+                    crossRefs ??= new HashSet<string>(StringComparer.Ordinal);
+                    crossRefs.Add(val);
+                }
+            }
+            return;
+        }
+
+        for (var c = el.FirstChild; c != null; c = c.NextSibling)
+        {
+            if (c is XmlElement childEl)
+                CollectCoreCrossRefsAndDefinitions(childEl, ref crossRefs, ref definedIds);
+        }
+    }
+
+    internal static bool LooksLikeCoreCrossRefLoadId(string value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length < 4)
+            return false;
+
+        char last = value[^1];
+        if (!char.IsAsciiDigit(last))
+            return false;
+
+        for (int i = 0; i < CoreCrossRefPrefixes.Length; i++)
+        {
+            string prefix = CoreCrossRefPrefixes[i];
+            if (!value.StartsWith(prefix, StringComparison.Ordinal) || value.Length <= prefix.Length)
+                continue;
+
+            bool validBody = true;
+            for (int k = prefix.Length; k < value.Length; k++)
+            {
+                char ch = value[k];
+                if (!(char.IsAsciiLetterOrDigit(ch) || ch == '_' || (k == prefix.Length && ch == '-')))
+                {
+                    validBody = false;
+                    break;
+                }
+            }
+            if (validBody)
+                return true;
+        }
+
+        return false;
+    }
 }

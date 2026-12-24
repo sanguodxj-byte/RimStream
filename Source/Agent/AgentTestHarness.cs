@@ -64,8 +64,9 @@ internal static class AgentTestHarness
             "suppress_inspect" => SuppressClientInspect(args),
             "notify_host_refresh" => NotifyHostRefresh(args),
             "gas_probe" => HandleGasProbe(args),
+            "map_vfx_probe" => HandleMapVfxProbe(args),
             _ => AgentHttpMcpServer.ErrorJson(
-                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe.")
+                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe | map_vfx_probe.")
         };
     }
 
@@ -989,6 +990,272 @@ internal static class AgentTestHarness
             ["nonZeroGasCells"] = nonZeroCells,
             ["blindSmokeDensitySum"] = densitySum,
             ["boundarySmokeDensities"] = boundary
+        };
+    }
+
+    private static JsonObject HandleMapVfxProbe(JsonObject args)
+    {
+        var map = AgentPerception.ResolveMap(args);
+        if (map == null || map.Disposed)
+            return AgentHttpMcpServer.ErrorJson("No active map.");
+
+        string mode = AgentPerception.ReadString(args, "mode", "status").Trim().ToLowerInvariant();
+        int pawnId = AgentPerception.ReadInt(args, "pawnId", -1);
+        string spellDefName = AgentPerception.ReadString(args, "spellDefName", string.Empty).Trim();
+
+        const BindingFlags BF = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        if (mode == "align_camera")
+        {
+            int cx = Math.Clamp(AgentPerception.ReadInt(args, "x", map.Size.x / 2), 1, map.Size.x - 2);
+            int cz = Math.Clamp(AgentPerception.ReadInt(args, "z", map.Size.z / 2), 1, map.Size.z - 2);
+            float rootSize = Math.Clamp(AgentPerception.ReadInt(args, "rootSize", 16), 8, 48);
+            bool clearSelection = AgentPerception.ReadBool(args, "clearSelection", true);
+
+            if (clearSelection)
+                Find.Selector?.ClearSelection();
+
+            if (Find.CameraDriver is { } cam)
+            {
+                cam.SetRootPosAndSize(new UnityEngine.Vector3(cx + 0.5f, 0f, cz + 0.5f), rootSize);
+                if (cam.shaker != null)
+                {
+                    typeof(CameraShaker).GetField("curShakeMag", BF)?.SetValue(cam.shaker, 0f);
+                }
+            }
+
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["mode"] = "align_camera",
+                ["x"] = cx,
+                ["z"] = cz,
+                ["rootSize"] = rootSize,
+                ["selectionCleared"] = clearSelection
+            };
+        }
+
+        if (mode == "teleport_pawn")
+        {
+            if (!RimCoopSession.IsHost)
+                return AgentHttpMcpServer.ErrorJson("map_vfx_probe mode='teleport_pawn' is only valid on Host.");
+            if (EntityLookup.FindThingOnMap(map, pawnId) is not Pawn tpPawn || !tpPawn.Spawned)
+                return AgentHttpMcpServer.ErrorJson($"Spawned Pawn {pawnId} not found on map {map.uniqueID}.");
+            int tx = Math.Clamp(AgentPerception.ReadInt(args, "x", tpPawn.Position.x), 2, map.Size.x - 3);
+            int tz = Math.Clamp(AgentPerception.ReadInt(args, "z", tpPawn.Position.z), 2, map.Size.z - 3);
+            var dest = new IntVec3(tx, 0, tz);
+            if (!dest.Walkable(map))
+                dest = CellFinder.StandableCellNear(dest, map, 5f);
+            if (dest.IsValid && dest.InBounds(map))
+            {
+                tpPawn.pather?.StopDead();
+                tpPawn.Position = dest;
+                tpPawn.Notify_Teleported(endCurrentJob: true, resetTweenedPos: true);
+                MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(tpPawn, map);
+            }
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["mode"] = "teleport_pawn",
+                ["pawnId"] = pawnId,
+                ["x"] = tpPawn.Position.x,
+                ["z"] = tpPawn.Position.z
+            };
+        }
+
+        if (mode is "refill_mana" or "grant_temp_spell" or "revoke_temp_spell")
+        {
+            if (!RimCoopSession.IsHost)
+                return AgentHttpMcpServer.ErrorJson($"map_vfx_probe mode='{mode}' is only valid on Host.");
+            if (EntityLookup.FindThingOnMap(map, pawnId) is not Pawn pawn)
+                return AgentHttpMcpServer.ErrorJson($"Pawn {pawnId} not found on map {map.uniqueID}.");
+
+            bool changed = false;
+            bool wasNewlyAdded = false;
+            float maxMana = 0f;
+
+            if (pawn.AllComps != null)
+            {
+                foreach (var comp in pawn.AllComps)
+                {
+                    if (comp == null) continue;
+                    var ct = comp.GetType();
+                    if (ct.FullName == "ManaOdyssey.CompManaCast")
+                    {
+                        var maxProp = ct.GetProperty("MaxMana", BF);
+                        var setMana = ct.GetMethod("SetMana", BF, null, [typeof(float)], null);
+                        if (maxProp?.GetValue(comp) is float mm && setMana != null)
+                        {
+                            maxMana = mm;
+                            setMana.Invoke(comp, [mm]);
+                            changed = true;
+                        }
+                        if (ct.GetField("ready", BF)?.GetValue(comp) is System.Collections.IDictionary readyDict && readyDict.Count > 0)
+                        {
+                            readyDict.Clear();
+                            changed = true;
+                        }
+                    }
+                    else if (ct.FullName == "ManaOdyssey.Core.CompManaCore" &&
+                             !string.IsNullOrEmpty(spellDefName) &&
+                             mode is "grant_temp_spell" or "revoke_temp_spell")
+                    {
+                        var spellType = ct.Assembly.GetType("ManaOdyssey.SpellDef", throwOnError: false);
+                        var spellDef = spellType != null ? GenDefDatabase.GetDefSilentFail(spellType, spellDefName) : null;
+                        if (spellDef != null && ct.GetField("spells", BF)?.GetValue(comp) is System.Collections.IDictionary spellsDict)
+                        {
+                            if (mode == "grant_temp_spell")
+                            {
+                                wasNewlyAdded = !spellsDict.Contains(spellDef);
+                                spellsDict[spellDef] = 5;
+                                changed = true;
+                            }
+                            else if (spellsDict.Contains(spellDef))
+                            {
+                                spellsDict.Remove(spellDef);
+                                changed = true;
+                            }
+                            ct.GetField("castable", BF)?.SetValue(comp, null);
+                            ct.GetField("bonuses", BF)?.SetValue(comp, null);
+                            ct.GetField("battle", BF)?.SetValue(comp, null);
+                        }
+                    }
+                }
+            }
+
+            if (changed)
+                MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(pawn, map);
+
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["mode"] = mode,
+                ["pawnId"] = pawnId,
+                ["spellDefName"] = spellDefName,
+                ["wasNewlyAdded"] = wasNewlyAdded,
+                ["maxMana"] = maxMana,
+                ["changed"] = changed
+            };
+        }
+
+        var channelsArr = new JsonArray();
+        int totalActiveCustomVfx = 0;
+
+        foreach (var adapter in MapVisualRegistry.All)
+        {
+            var comp = adapter.Resolve(map);
+            var chObj = new JsonObject
+            {
+                ["channel"] = adapter.Channel,
+                ["version"] = adapter.Version,
+                ["typeName"] = adapter.Type.FullName ?? adapter.Type.Name,
+                ["faulted"] = MapVisualRegistry.IsFaulted(adapter.Channel),
+                ["presentOnMap"] = comp != null
+            };
+
+            var instancesArr = new JsonArray();
+            if (comp != null)
+            {
+                var compType = comp.GetType();
+                // Inspect primary List<T> field(s) on registered MapVisualAdapter components via reflection
+                foreach (var lf in compType.GetFields(BF))
+                {
+                    if (!typeof(System.Collections.IList).IsAssignableFrom(lf.FieldType))
+                        continue;
+                    if (lf.Name is "delayed")
+                        continue;
+                    if (lf.GetValue(comp) is not System.Collections.IList list)
+                        continue;
+
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i];
+                        if (item == null) continue;
+                        var it = item.GetType();
+                        bool dead = it.GetField("dead", BF)?.GetValue(item) is true;
+                        bool over = it.GetField("over", BF)?.GetValue(item) is true;
+                        bool unpaused = it.GetField("unpaused", BF)?.GetValue(item) is true;
+                        if (dead || over || unpaused) continue;
+
+                        var instObj = new JsonObject { ["listField"] = lf.Name };
+                        if (it.GetField("id", BF)?.GetValue(item) is int idVal)
+                            instObj["id"] = idVal;
+                        if (it.GetField("def", BF)?.GetValue(item) is Def d)
+                        {
+                            instObj["defName"] = d.defName;
+                            instObj["hasGround"] = d.GetType().GetField("ground", BF)?.GetValue(d) != null;
+                            instObj["hasForm"] = d.GetType().GetField("form", BF)?.GetValue(d) != null;
+                        }
+                        if (it.GetField("pos", BF)?.GetValue(item) is UnityEngine.Vector3 pos)
+                        {
+                            instObj["x"] = Math.Round(pos.x, 2);
+                            instObj["z"] = Math.Round(pos.z, 2);
+                        }
+                        if (it.GetField("attachedTo", BF)?.GetValue(item) is Thing anchor)
+                            instObj["attachedToId"] = anchor.thingIDNumber;
+                        if (it.GetField("standing", BF)?.GetValue(item) is bool st)
+                            instObj["standing"] = st;
+                        if (it.GetField("tinted", BF)?.GetValue(item) is bool ti)
+                            instObj["tinted"] = ti;
+                        if (it.GetField("fade", BF)?.GetValue(item) is float fd)
+                            instObj["fade"] = Math.Round(fd, 3);
+                        if (it.GetField("cuts", BF)?.GetValue(item) is System.Collections.ICollection cutsCol)
+                            instObj["cutsCount"] = cutsCol.Count;
+                        if (it.GetField("state", BF)?.GetValue(item) is { } stateObj)
+                        {
+                            var stType = stateObj.GetType();
+                            if (stType.GetField("age", BF)?.GetValue(stateObj) is double age)
+                                instObj["age"] = Math.Round(age, 3);
+                            if (stType.GetField("scale", BF)?.GetValue(stateObj) is double sc)
+                                instObj["scale"] = Math.Round(sc, 3);
+                            if (stType.GetField("rot", BF)?.GetValue(stateObj) is double rot)
+                                instObj["rot"] = Math.Round(rot, 2);
+                            if (stType.GetField("level", BF)?.GetValue(stateObj) is int lvl)
+                                instObj["level"] = lvl;
+                        }
+                        // ManaPresentationAdapter speeches / senses
+                        if (it.GetField("run", BF)?.GetValue(item) is { } runObj)
+                        {
+                            var rt = runObj.GetType();
+                            if (rt.GetField("spell", BF)?.GetValue(runObj) is Def sp)
+                                instObj["spellDefName"] = sp.defName;
+                            if (rt.GetField("caster", BF)?.GetValue(runObj) is Pawn cp)
+                                instObj["casterId"] = cp.thingIDNumber;
+                        }
+                        instancesArr.Add(instObj);
+                        totalActiveCustomVfx++;
+                    }
+                }
+            }
+
+            chObj["activeCount"] = instancesArr.Count;
+            chObj["instances"] = instancesArr;
+            channelsArr.Add(chObj);
+        }
+
+        int spawnedMotes = 0;
+        int spawnedProjectiles = 0;
+        var allThings = map.listerThings?.AllThings;
+        if (allThings != null)
+        {
+            for (int i = 0; i < allThings.Count; i++)
+            {
+                var t = allThings[i];
+                if (t is Mote) spawnedMotes++;
+                else if (t is Projectile) spawnedProjectiles++;
+            }
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["mode"] = "status",
+            ["mapId"] = map.uniqueID,
+            ["tick"] = Current.Game?.tickManager?.TicksGame ?? 0,
+            ["totalActiveCustomVfx"] = totalActiveCustomVfx,
+            ["spawnedMotes"] = spawnedMotes,
+            ["spawnedProjectiles"] = spawnedProjectiles,
+            ["channels"] = channelsArr
         };
     }
 }

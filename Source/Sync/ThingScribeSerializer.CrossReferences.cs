@@ -35,6 +35,52 @@ public static partial class ThingScribeSerializer
 
     internal static string LastUnresolvedRefDiagnostic { get; private set; } = string.Empty;
 
+    internal static bool? TransientScribeBusyOverrideForTest { get; set; }
+    internal static Func<string, Map?, bool>? LiveLoadIdResolverOverride { get; set; }
+
+    public static bool IsScribeOrLongEventBusy =>
+        TransientScribeBusyOverrideForTest ?? (Scribe.mode != LoadSaveMode.Inactive || LongEventHandler.AnyEventNowOrWaiting);
+
+    public static bool IsLiveCoreLoadIdResolvable(string? loadId, Map? targetMap = null)
+    {
+        if (string.IsNullOrEmpty(loadId) || string.Equals(loadId, "null", StringComparison.Ordinal))
+            return true;
+
+        if (LiveLoadIdResolverOverride != null)
+            return LiveLoadIdResolverOverride(loadId, targetMap);
+
+        if (Current.Game == null)
+            return true;
+
+        long nowMs = Environment.TickCount64;
+        bool gameMatches = _cachedLiveValid &&
+                           _cachedLiveGameRef != null &&
+                           _cachedLiveGameRef.TryGetTarget(out var cachedGame) &&
+                           ReferenceEquals(cachedGame, Current.Game);
+
+        bool TryLookupInCache(string id)
+        {
+            if (CachedLiveByLoadId.ContainsKey(id))
+                return true;
+            if (id.StartsWith("Thing_", StringComparison.Ordinal) &&
+                TryExtractThingIdNumber(id, out int tid) &&
+                CachedLiveByThingId.TryGetValue(tid, out var obj) &&
+                obj is Thing liveThing &&
+                TryExtractThingDefName(id, out string wantedDef) &&
+                string.Equals(liveThing.def?.defName, wantedDef, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        if (gameMatches && TryLookupInCache(loadId))
+            return true;
+
+        RebuildLiveCrossReferenceCache(targetMap, nowMs);
+        return TryLookupInCache(loadId);
+    }
+
     internal const long LiveCrossRefCacheTtlMs = 250;
     internal const long NegativeCrossRefCacheTtlMs = 2000;
     private const int MaxNegativeCrossRefCacheEntries = 4096;

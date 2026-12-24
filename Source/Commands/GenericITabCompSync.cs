@@ -261,6 +261,12 @@ public static class GenericITabCompSync
         }
         if (!TryMergeEdit(act, isHost, sourcePeerId, compTypeFullName, liveXml, diffXml, out string mergedXml))
             return false;
+        if (isHost && sourcePeerId > 0 &&
+            !MirrorPartialStateGuard.ValidateHostIncomingScribeReferences(sourcePeerId, liveXml, mergedXml, map))
+        {
+            SendUnicastCompOrHediffCorrection(act, sourcePeerId, compTypeFullName, liveXml);
+            return false;
+        }
         if (string.Equals(liveXml, mergedXml, StringComparison.Ordinal)) return true;
 
         if (twc is Pawn pawnTarget)
@@ -326,7 +332,8 @@ public static class GenericITabCompSync
             var hediffType = ThingScribeSerializer.ResolveTypeInLoadedAssemblies(hediffTypeFullName);
             if (isHost && sourcePeerId > 0 &&
                 (MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(sourcePeerId, hediffType) != DefDegradationReason.None ||
-                 MirrorPartialStateGuard.ClassifyDefOnHost(sourcePeerId, DefDatabase<HediffDef>.GetNamedSilentFail(act.DefName)) != DefDegradationReason.None))
+                 MirrorPartialStateGuard.ClassifyDefOnHost(sourcePeerId, DefDatabase<HediffDef>.GetNamedSilentFail(act.DefName)) != DefDegradationReason.None ||
+                 !MirrorPartialStateGuard.ValidateHostIncomingScribeReferences(sourcePeerId, null, fullXml, map)))
             {
                 MirrorCompatibilityRegistry.RecordHostRejectedWrite(sourcePeerId);
                 return false;
@@ -367,6 +374,12 @@ public static class GenericITabCompSync
         }
         if (!TryMergeEdit(act, isHost, sourcePeerId, hediffTypeFullName, liveXml, diffXml, out string mergedXml))
             return false;
+        if (isHost && sourcePeerId > 0 &&
+            !MirrorPartialStateGuard.ValidateHostIncomingScribeReferences(sourcePeerId, liveXml, mergedXml, map))
+        {
+            SendUnicastCompOrHediffCorrection(act, sourcePeerId, hediffTypeFullName, liveXml);
+            return false;
+        }
         if (string.Equals(liveXml, mergedXml, StringComparison.Ordinal)) return true;
         if (!ThingScribeSerializer.TryRefreshExposableInPlace(target, mergedXml, map))
             return false;

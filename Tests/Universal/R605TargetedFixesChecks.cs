@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using RimCoop.Core;
 using RimCoop.Net;
 using RimCoop.Sync;
+using RimWorld.Planet;
 using Verse;
 using Verse.AI.Group;
 using Verse.Sound;
@@ -28,6 +29,15 @@ internal static class R605TargetedFixesChecks
         run("R614_MinimizedWindowSynchronousLongEvent_UnblocksWithoutOnGui", MinimizedWindowSynchronousLongEventUnblocksWithoutOnGui);
         run("R615_HollowedCorpseReplacement_RebindsAndSanitizesMirroredJobTargets", HollowedCorpseReplacementRebindsAndSanitizesMirroredJobTargets);
         run("R616_ColonySubstateDigests_OrderIndependentAndDetectsManagerMutations", ColonySubstateDigestsOrderIndependentAndDetectsManagerMutations);
+        run("R617_TargetedIntegrityRepairer_SkipsInFlightMutationAndPendingRepairSeq", TargetedIntegrityRepairerSkipsInFlightMutationAndPendingRepairSeq);
+        run("R618_PredictionLedger_GetBacklogStatsSweepsExpiredAndEvictsTombstones", PredictionLedgerGetBacklogStatsSweepsExpiredAndEvictsTombstones);
+        run("R619_MirrorDesignationGuards_BlockUnmappedAddAndRelayDirectRemove", MirrorDesignationGuardsBlockUnmappedAddAndRelayDirectRemove);
+        run("R621_HostIncomingScribeReferences_RejectsDanglingQuestAndDeepToRefCorruption", HostIncomingScribeReferencesRejectsDanglingQuestAndDeepToRefCorruption);
+        run("R622_TargetedIntegrityRepairer_DefersWithoutFallbackWhenScribeOrLongEventBusy", TargetedIntegrityRepairerDefersWithoutFallbackWhenScribeOrLongEventBusy);
+        run("R623_MirrorClient_BlocksUnilateralWorldObjectAndLordMutations", MirrorClientBlocksUnilateralWorldObjectAndLordMutations);
+        run("R624_MirrorLoadRelaySuppression_And_PawnScheduleEntityDigest", MirrorLoadRelaySuppressionAndPawnScheduleEntityDigest);
+        run("R625_NetworkScribe_ForcesExplicitScalarValuesAgainstAsymmetricModSettingsDefaults", NetworkScribeForcesExplicitScalarValuesAgainstAsymmetricModSettingsDefaults);
+        run("R626_EntityLookup_And_ManaVisualAdapter_PreserveFlyingPawnAnchorDuringDash", EntityLookupAndManaVisualAdapterPreserveFlyingPawnAnchorDuringDash);
     }
 
     private static void Require(bool condition, string message)
@@ -784,5 +794,552 @@ internal static class R605TargetedFixesChecks
         var digBMutated = SectorIntegrityReconciler.CaptureColonySubstateDigestsStatic(mapB);
         Require(digBMutated["designations"] != hA,
             "Adding an unsynced designation must change the designations substate digest.");
+    }
+
+    private static void TargetedIntegrityRepairerSkipsInFlightMutationAndPendingRepairSeq()
+    {
+        var repairer = new TargetedIntegrityRepairer();
+        var map = CreateMinimalMap(702);
+        var thing = Bare<Thing>();
+        thing.thingIDNumber = 739503;
+        thing.def = new ThingDef { defName = "Alpaca" };
+
+        SectorIntegrityReconciler.Shared.RecordAuthoritativeEntityMutation(702, 739503, stateSeq: 1200);
+        var preSpawnReport = new SectorDigestReport(
+            HostEpoch: 99,
+            WorldRevision: 0,
+            MapId: 702,
+            SectorIndex: 0,
+            AppliedStateSeq: 1180,
+            IsReverify: false,
+            Entities: []);
+        var diff = new EntityIntegrityDiff(
+            ThingId: 739503,
+            HostDefName: "Alpaca",
+            Flags: IntegrityMismatchFlags.MissingOnClient,
+            HostThing: thing);
+
+        int fallbackCount = 0;
+        int batchesSent = 0;
+        _ = repairer.HandleEvaluatedDiffsOnHost(
+            peerId: 1,
+            hostMap: map,
+            report: preSpawnReport,
+            diffs: [diff],
+            hostEpoch: 99,
+            worldRevision: 0,
+            currentStateSeq: 1205,
+            nowMs: 1000,
+            sendToPeer: (_, _, _) => { batchesSent++; return true; },
+            triggerFullSnapshotFallback: (_, _) => fallbackCount++);
+
+        Require(batchesSent == 0 && fallbackCount == 0 && repairer.GetEntityRetryCount(1, 702, 739503) == 0,
+            "Pre-spawn report (AppliedStateSeq < EntityMutationSeq) must not burn entity retries or send premature repair batches.");
+    }
+
+    private static void PredictionLedgerGetBacklogStatsSweepsExpiredAndEvictsTombstones()
+    {
+        var ledger = new RimCoop.Commands.PredictionLedger(capacity: 32, timeoutMs: 1000);
+        var scope = new RimCoop.Commands.PredictionScope(100, Guid.NewGuid(), 0, 1);
+        var key = new RimCoop.Commands.PredictionKey(scope, PacketType.DesignatorInvoke, 1);
+        Require(ledger.TryBegin(key, "Awaiting host", [new RimCoop.Commands.PredictionCell(5, 5)], "designator:Test", nowMs: 500),
+            "TryBegin must succeed.");
+
+        var activeStats = ledger.GetBacklogStats(nowMs: 900);
+        Require(activeStats.PendingCount == 1 && activeStats.OldestPendingAgeMs == 400,
+            "Unexpired prediction must appear in backlog stats.");
+
+        var expiredStats = ledger.GetBacklogStats(nowMs: 1600);
+        Require(expiredStats.PendingCount == 0 && expiredStats.OldestPendingAgeMs == 0,
+            "GetBacklogStats must sweep expired entries out of PendingCount/OldestPendingAgeMs so HUD never shows stale multi-minute backlog.");
+
+        _ = ledger.GetBacklogStats(nowMs: 2600);
+        Require(ledger.Count == 0,
+            $"Expired tombstone predictions must be evicted after 2x timeout, got Count={ledger.Count}.");
+    }
+
+    private static void MirrorDesignationGuardsBlockUnmappedAddAndRelayDirectRemove()
+    {
+        var customDef = DefDatabase<DesignationDef>.GetNamedSilentFail("R619_CustomUnmappedDes");
+        if (customDef == null)
+        {
+            customDef = new DesignationDef { defName = "R619_CustomUnmappedDes", targetType = TargetType.Cell, designateCancelable = true };
+            DefDatabase<DesignationDef>.Add(customDef);
+        }
+
+        var map = CreateMinimalMap(703);
+        var mgr = new DesignationManager(map);
+        map.designationManager = mgr;
+
+        var sentPayloads = new List<RimCoop.Commands.DesignatorInvokePayload>();
+        RimCoop.Commands.UniversalIntentPatches.TestDesignatorSendOverride = p => sentPayloads.Add(p);
+        try
+        {
+            var customDes = new Designation(new LocalTargetInfo(new IntVec3(8, 0, 9)), customDef);
+            bool allowLocalAdd = RimCoop.Commands.UniversalIntentPatches.InvokeAddDesignationPrefixForTest(mgr, customDes);
+            Require(!allowLocalAdd, "Mirror client must block unmapped direct AddDesignation so local ghost designations never enter DesignationManager.");
+
+            bool allowLocalRemove = RimCoop.Commands.UniversalIntentPatches.InvokeRemoveDesignationPrefixForTest(mgr, customDes);
+            Require(!allowLocalRemove, "Mirror client must block direct RemoveDesignation when not applying remote state.");
+            RimCoop.Commands.UniversalIntentPatches.FlushPendingDirectDesignations();
+            Require(sentPayloads.Count == 1 && sentPayloads[0].DesignatorTypeName.Contains("Designator_Cancel", StringComparison.Ordinal),
+                "Cancelable direct RemoveDesignation on mirror client must relay Designator_Cancel to Host.");
+        }
+        finally
+        {
+            RimCoop.Commands.UniversalIntentPatches.TestDesignatorSendOverride = null;
+        }
+    }
+
+    private static void HostIncomingScribeReferencesRejectsDanglingQuestAndDeepToRefCorruption()
+    {
+        var liveIds = new HashSet<string>(StringComparer.Ordinal) { "Faction_12", "Thing_Human500" };
+        ThingScribeSerializer.LiveLoadIdResolverOverride = (id, _) => liveIds.Contains(id);
+        try
+        {
+            const string hostLiveXml =
+                "<RimCoopExposable>" +
+                "<acceptedWarrants />" +
+                "<warrants><li Class=\"SimpleWarrants.Warrant_Pawn\">" +
+                "<savedSomewhere>False</savedSomewhere>" +
+                "<issuer>Faction_12</issuer>" +
+                "<loadID>Warrant4</loadID>" +
+                "<relatedQuest>null</relatedQuest>" +
+                "<thing Class=\"Pawn\"><def>Human</def><id>Human901234</id></thing>" +
+                "</li></warrants>" +
+                "</RimCoopExposable>";
+
+            // 1. Symmetric client peer introduces client-only Quest_82 and flips deep-saved <thing Class="Pawn"> to dangling <thing>Thing_Human901234</thing>
+            const string corruptedClientMergedXml =
+                "<RimCoopExposable>" +
+                "<acceptedWarrants><li Class=\"SimpleWarrants.Warrant_Pawn\">" +
+                "<savedSomewhere>True</savedSomewhere>" +
+                "<issuer>Faction_12</issuer>" +
+                "<loadID>Warrant4</loadID>" +
+                "<relatedQuest>Quest_82</relatedQuest>" +
+                "<thing>Thing_Human901234</thing>" +
+                "</li></acceptedWarrants>" +
+                "<warrants />" +
+                "</RimCoopExposable>";
+
+            Require(!RimCoop.Commands.MirrorPartialStateGuard.ValidateHostIncomingScribeReferences(
+                    sourcePeerId: 1,
+                    liveXml: hostLiveXml,
+                    mergedXml: corruptedClientMergedXml),
+                "Host must reject incoming client Scribe payload introducing dangling Quest_82 / unspawned Thing_Human901234 reference even for symmetric peers.");
+
+            // 2. Even if relatedQuest were null, replacing deep-saved <thing Class="Pawn"><id>Human901234</id> with unresolvable <thing>Thing_Human901234</thing> must be rejected
+            const string deepDroppedToDanglingRefXml =
+                "<RimCoopExposable>" +
+                "<acceptedWarrants><li Class=\"SimpleWarrants.Warrant_Pawn\">" +
+                "<savedSomewhere>True</savedSomewhere>" +
+                "<issuer>Faction_12</issuer>" +
+                "<loadID>Warrant4</loadID>" +
+                "<relatedQuest>null</relatedQuest>" +
+                "<thing>Thing_Human901234</thing>" +
+                "</li></acceptedWarrants>" +
+                "<warrants />" +
+                "</RimCoopExposable>";
+
+            Require(!RimCoop.Commands.MirrorPartialStateGuard.ValidateHostIncomingScribeReferences(
+                    sourcePeerId: 1,
+                    liveXml: hostLiveXml,
+                    mergedXml: deepDroppedToDanglingRefXml),
+                "Host must reject incoming client Scribe payload that converts a deep-saved Pawn into an unresolvable scalar Thing_ cross-ref.");
+
+            // 3. Valid client edit referencing spawned Thing_Human500 + Faction_12 and preserving deep-saved Human901234 must pass
+            const string validClientMergedXml =
+                "<RimCoopExposable>" +
+                "<acceptedWarrants />" +
+                "<warrants>" +
+                "<li Class=\"SimpleWarrants.Warrant_Pawn\">" +
+                "<savedSomewhere>False</savedSomewhere>" +
+                "<issuer>Faction_12</issuer>" +
+                "<loadID>Warrant4</loadID>" +
+                "<relatedQuest>null</relatedQuest>" +
+                "<thing Class=\"Pawn\"><def>Human</def><id>Human901234</id></thing>" +
+                "</li>" +
+                "<li Class=\"SimpleWarrants.Warrant_Pawn\">" +
+                "<savedSomewhere>True</savedSomewhere>" +
+                "<issuer>Faction_12</issuer>" +
+                "<loadID>Warrant5</loadID>" +
+                "<relatedQuest>null</relatedQuest>" +
+                "<thing>Thing_Human500</thing>" +
+                "</li>" +
+                "</warrants>" +
+                "</RimCoopExposable>";
+
+            Require(RimCoop.Commands.MirrorPartialStateGuard.ValidateHostIncomingScribeReferences(
+                    sourcePeerId: 1,
+                    liveXml: hostLiveXml,
+                    mergedXml: validClientMergedXml),
+                "Host must accept incoming client Scribe payload when all cross-references exist on Host or are deep-defined in-payload.");
+        }
+        finally
+        {
+            ThingScribeSerializer.LiveLoadIdResolverOverride = null;
+        }
+    }
+
+    private static void TargetedIntegrityRepairerDefersWithoutFallbackWhenScribeOrLongEventBusy()
+    {
+        var repairer = new TargetedIntegrityRepairer();
+        var map = CreateMinimalMap(704);
+        var wall = Bare<Thing>();
+        wall.thingIDNumber = 258480;
+        wall.def = new ThingDef { defName = "Wall" };
+
+        var report = new SectorDigestReport(
+            HostEpoch: 55,
+            WorldRevision: 0,
+            MapId: 704,
+            SectorIndex: 0,
+            AppliedStateSeq: 900,
+            IsReverify: false,
+            Entities: []);
+        var diff = new EntityIntegrityDiff(
+            ThingId: 258480,
+            HostDefName: "Wall",
+            Flags: IntegrityMismatchFlags.MissingOnClient,
+            HostThing: wall);
+
+        int fallbackCount = 0;
+        int batchesSent = 0;
+        ThingScribeSerializer.TransientScribeBusyOverrideForTest = true;
+        try
+        {
+            bool ok = repairer.HandleEvaluatedDiffsOnHost(
+                peerId: 1,
+                hostMap: map,
+                report: report,
+                diffs: [diff],
+                hostEpoch: 55,
+                worldRevision: 0,
+                currentStateSeq: 900,
+                nowMs: 5000,
+                sendToPeer: (_, _, _) => { batchesSent++; return true; },
+                triggerFullSnapshotFallback: (_, _) => fallbackCount++);
+
+            Require(ok && batchesSent == 0 && fallbackCount == 0 && repairer.GetEntityRetryCount(1, 704, 258480) == 0,
+                "When Host Scribe / LongEventHandler (e.g. Autosaver) is busy, TargetedIntegrityRepairer must defer cleanly without triggering RepairSerializeFailed full-world snapshot fallback.");
+        }
+        finally
+        {
+            ThingScribeSerializer.TransientScribeBusyOverrideForTest = null;
+        }
+    }
+
+    private static void MirrorClientBlocksUnilateralWorldObjectAndLordMutations()
+    {
+        var site = Bare<Site>();
+        var waypoint = Bare<RoutePlannerWaypoint>();
+
+        // 1. Active Mirror Client outside remote apply & Scribe must block unilateral WorldObject and LordManager mutations.
+        Require(MirrorClientPatches.ShouldBlockActiveMirrorWorldObjectMutation(
+                site,
+                isMirrorLoading: false,
+                isCurrentGameMirror: true,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Active Mirror Client must block unilateral WorldObject add/remove/destroy outside remote apply.");
+        Require(MirrorClientPatches.ShouldBlockActiveMirrorManagerMutation(
+                isMirrorLoading: false,
+                isCurrentGameMirror: true,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Active Mirror Client must block unilateral LordManager add/remove outside remote apply.");
+
+        // 2. Client-local RoutePlannerWaypoint UI convenience objects must remain allowed on active Mirror Client.
+        Require(!MirrorClientPatches.ShouldBlockActiveMirrorWorldObjectMutation(
+                waypoint,
+                isMirrorLoading: false,
+                isCurrentGameMirror: true,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "RoutePlannerWaypoint must remain allowed locally on Mirror Client.");
+
+        // 3. Remote apply, Scribe load, initial Mirror snapshot load, and Host/singleplayer must remain allowed.
+        Require(!MirrorClientPatches.ShouldBlockActiveMirrorWorldObjectMutation(
+                site,
+                isMirrorLoading: false,
+                isCurrentGameMirror: true,
+                isApplyingRemote: true,
+                scribeMode: LoadSaveMode.Inactive),
+            "Authoritative remote apply must be allowed on Mirror Client.");
+        Require(!MirrorClientPatches.ShouldBlockActiveMirrorWorldObjectMutation(
+                site,
+                isMirrorLoading: false,
+                isCurrentGameMirror: true,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.LoadingVars),
+            "Scribe deserialization must be allowed on Mirror Client.");
+        Require(!MirrorClientPatches.ShouldBlockActiveMirrorWorldObjectMutation(
+                site,
+                isMirrorLoading: true,
+                isCurrentGameMirror: false,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Initial mirror snapshot loading must not be blocked.");
+        Require(!MirrorClientPatches.ShouldBlockActiveMirrorWorldObjectMutation(
+                site,
+                isMirrorLoading: false,
+                isCurrentGameMirror: false,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Host and single-player games must never be blocked.");
+    }
+
+    private static void MirrorLoadRelaySuppressionAndPawnScheduleEntityDigest()
+    {
+        // 1. Post-Scribe Mirror loading hook (e.g. AllowTool setting HaulingUrgent while IsMirrorWorldLoading == true)
+        Require(RimCoop.Commands.UniversalActionRelay.ShouldSuppressMirrorBackgroundRelayMutation(
+                isMirrorLoading: true,
+                isCurrentGameMirror: false,
+                isRunningMirrorModComponentUpdate: false,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Post-Scribe MirrorWorldBootstrap.IsMirrorWorldLoading must suppress background relay mutations.");
+
+        // 2. Active Mirror Client background ModComponentUpdate loop
+        Require(RimCoop.Commands.UniversalActionRelay.ShouldSuppressMirrorBackgroundRelayMutation(
+                isMirrorLoading: false,
+                isCurrentGameMirror: true,
+                isRunningMirrorModComponentUpdate: true,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Active Mirror Client ModComponentUpdate must suppress background relay mutations.");
+
+        // 3. Must NOT suppress during Scribe load, authoritative remote apply, Host gameplay, or normal interactive Mirror UI
+        Require(!RimCoop.Commands.UniversalActionRelay.ShouldSuppressMirrorBackgroundRelayMutation(
+                isMirrorLoading: true,
+                isCurrentGameMirror: false,
+                isRunningMirrorModComponentUpdate: true,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.LoadingVars),
+            "Scribe deserialization must not be suppressed.");
+        Require(!RimCoop.Commands.UniversalActionRelay.ShouldSuppressMirrorBackgroundRelayMutation(
+                isMirrorLoading: true,
+                isCurrentGameMirror: true,
+                isRunningMirrorModComponentUpdate: true,
+                isApplyingRemote: true,
+                scribeMode: LoadSaveMode.Inactive),
+            "Authoritative remote apply must not be suppressed.");
+        Require(!RimCoop.Commands.UniversalActionRelay.ShouldSuppressMirrorBackgroundRelayMutation(
+                isMirrorLoading: false,
+                isCurrentGameMirror: false,
+                isRunningMirrorModComponentUpdate: false,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Host/single-player gameplay must not be suppressed.");
+        Require(!RimCoop.Commands.UniversalActionRelay.ShouldSuppressMirrorBackgroundRelayMutation(
+                isMirrorLoading: false,
+                isCurrentGameMirror: true,
+                isRunningMirrorModComponentUpdate: false,
+                isApplyingRemote: false,
+                scribeMode: LoadSaveMode.Inactive),
+            "Normal interactive Mirror Client UI calls must not be suppressed.");
+
+        // 4. Headless Bare<Pawn>() must not throw
+        var barePawn = Bare<Pawn>();
+        ulong bareHash = 14695981039346656037UL;
+        SectorIntegrityReconciler.MixPlayerPawnScheduleAndPolicyState(barePawn, Array.Empty<WorkTypeDef>(), ref bareHash);
+
+        // 5. Player-faction Pawn timetable & playerSettings mutations must alter digest hash
+        var prevGame = Current.Game;
+        try
+        {
+            var playerFaction = Bare<RimWorld.Faction>();
+            playerFaction.def = new RimWorld.FactionDef { isPlayer = true };
+
+            var fm = Bare<RimWorld.FactionManager>();
+            typeof(RimWorld.FactionManager)
+                .GetField("ofPlayer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?.SetValue(fm, playerFaction);
+            typeof(RimWorld.FactionManager)
+                .GetField("allFactions", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?.SetValue(fm, new List<RimWorld.Faction> { playerFaction });
+
+            var world = Bare<World>();
+            world.factionManager = fm;
+            var game = Bare<Game>();
+            typeof(Game)
+                .GetField("worldInt", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?.SetValue(game, world);
+            Current.Game = game;
+
+            var pawn = Bare<Pawn>();
+            pawn.thingIDNumber = 881;
+            typeof(Thing)
+                .GetField("factionInt", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?.SetValue(pawn, playerFaction);
+
+            var ps = Bare<RimWorld.Pawn_PlayerSettings>();
+            ps.medCare = RimWorld.MedicalCareCategory.NormalOrWorse;
+            ps.selfTend = false;
+            ps.hostilityResponse = RimWorld.HostilityResponseMode.Flee;
+            pawn.playerSettings = ps;
+
+            var tt = Bare<RimWorld.Pawn_TimetableTracker>();
+            tt.times = [new RimWorld.TimeAssignmentDef { defName = "Work" }];
+            pawn.timetable = tt;
+
+            ulong HashPawn()
+            {
+                ulong h = 14695981039346656037UL;
+                SectorIntegrityReconciler.MixPlayerPawnScheduleAndPolicyState(pawn, Array.Empty<WorkTypeDef>(), ref h);
+                return h;
+            }
+
+            ulong baseline = HashPawn();
+            Require(baseline != 14695981039346656037UL, "Player-faction pawn must mix schedule/settings into digest.");
+
+            ps.medCare = RimWorld.MedicalCareCategory.Best;
+            Require(HashPawn() != baseline, "medCare change must alter pawn schedule/policy hash.");
+            ps.medCare = RimWorld.MedicalCareCategory.NormalOrWorse;
+
+            ps.selfTend = true;
+            Require(HashPawn() != baseline, "selfTend change must alter pawn schedule/policy hash.");
+            ps.selfTend = false;
+
+            ps.hostilityResponse = RimWorld.HostilityResponseMode.Attack;
+            Require(HashPawn() != baseline, "hostilityResponse change must alter pawn schedule/policy hash.");
+            ps.hostilityResponse = RimWorld.HostilityResponseMode.Flee;
+
+            tt.times[0] = new RimWorld.TimeAssignmentDef { defName = "Sleep" };
+            Require(HashPawn() != baseline, "timetable change must alter pawn schedule/policy hash.");
+        }
+        finally
+        {
+            Current.Game = prevGame;
+        }
+    }
+
+    private sealed class AsymmetricSettingsExposable : IExposable
+    {
+        public bool LocalSettingsDefaultEnabled;
+        public int LocalSettingsDefaultCooldown;
+        public float LocalSettingsDefaultThreshold;
+
+        public bool IsEnabled;
+        public int CooldownTicks;
+        public float Threshold;
+
+        public void ExposeData()
+        {
+            Scribe_Values.Look(ref IsEnabled, "isEnabled", defaultValue: LocalSettingsDefaultEnabled, forceSave: false);
+            Scribe_Values.Look(ref CooldownTicks, "cooldownTicks", defaultValue: LocalSettingsDefaultCooldown, forceSave: false);
+            Scribe_Values.Look(ref Threshold, "threshold", defaultValue: LocalSettingsDefaultThreshold, forceSave: false);
+        }
+    }
+
+    private static void NetworkScribeForcesExplicitScalarValuesAgainstAsymmetricModSettingsDefaults()
+    {
+        MirrorSyncPatches.ApplyExplicitScribeValuePatches(new HarmonyLib.Harmony("rimcoop.tests.r625"));
+
+        // 1. Outside TrySaveXml (e.g. disk save / full-world snapshot), forceSave remains untouched.
+        Require(ThingScribeSerializer.ForceExplicitScribeValuesDepth == 0, "ForceExplicitScribeValuesDepth must be 0 when idle.");
+        bool flag = false;
+        MirrorSyncPatches.ScribeValues_Look_ForceExplicitOnNetworkSync_Prefix(ref flag);
+        Require(!flag, "Prefix must not set forceSave when ForceExplicitScribeValuesDepth == 0.");
+
+        // 2. Host has values equal to Host's local ModSettings defaults (true, 180, 0.75f).
+        //    Client has DIFFERENT local ModSettings defaults (false, 60, 0.25f).
+        //    Network Scribe packet MUST emit explicit elements so Client converges to Host's values.
+        var hostComp = new AsymmetricSettingsExposable
+        {
+            LocalSettingsDefaultEnabled = true,
+            LocalSettingsDefaultCooldown = 180,
+            LocalSettingsDefaultThreshold = 0.75f,
+            IsEnabled = true,
+            CooldownTicks = 180,
+            Threshold = 0.75f
+        };
+
+        Require(ThingScribeSerializer.TrySerializeExposable(hostComp, out string xml),
+            "TrySerializeExposable must succeed for AsymmetricSettingsExposable.");
+        Require(ThingScribeSerializer.ForceExplicitScribeValuesDepth == 0,
+            "ForceExplicitScribeValuesDepth must unwind back to 0 after TrySaveXml.");
+        Require(xml.Contains("<isEnabled>True</isEnabled>", StringComparison.Ordinal),
+            $"Network Scribe XML must explicitly emit <isEnabled>True</isEnabled>; got: {xml}");
+        Require(xml.Contains("<cooldownTicks>180</cooldownTicks>", StringComparison.Ordinal),
+            $"Network Scribe XML must explicitly emit <cooldownTicks>180</cooldownTicks>; got: {xml}");
+        Require(xml.Contains("<threshold>0.75</threshold>", StringComparison.Ordinal),
+            $"Network Scribe XML must explicitly emit <threshold>0.75</threshold>; got: {xml}");
+
+        var clientComp = new AsymmetricSettingsExposable
+        {
+            LocalSettingsDefaultEnabled = false,
+            LocalSettingsDefaultCooldown = 60,
+            LocalSettingsDefaultThreshold = 0.25f,
+            IsEnabled = false,
+            CooldownTicks = 60,
+            Threshold = 0.25f
+        };
+
+        Require(ThingScribeSerializer.TryRefreshExposableInPlace(clientComp, xml, targetMap: null),
+            "TryRefreshExposableInPlace must succeed on Client.");
+        Require(clientComp.IsEnabled, "Client IsEnabled must converge to Host true despite Client default false.");
+        Require(clientComp.CooldownTicks == 180, "Client CooldownTicks must converge to Host 180 despite Client default 60.");
+        Require(Math.Abs(clientComp.Threshold - 0.75f) < 1e-5f, "Client Threshold must converge to Host 0.75f despite Client default 0.25f.");
+    }
+
+    private static void EntityLookupAndManaVisualAdapterPreserveFlyingPawnAnchorDuringDash()
+    {
+        var map = Bare<Map>();
+        map.uniqueID = 77;
+        map.listerThings = new ListerThings(ListerThingsUse.Global);
+
+        var game = Bare<Game>();
+        typeof(Game)
+            .GetField("maps", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(game, new List<Map> { map });
+
+        var prevGame = Current.Game;
+        Current.Game = game;
+        try
+        {
+            var flyingMage = Bare<Pawn>();
+            flyingMage.thingIDNumber = 873;
+            typeof(Thing)
+                .GetField("mapIndexOrState", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .SetValue(flyingMage, (sbyte)-1); // Unspawned while held by PawnFlyer
+
+            var flyer = Bare<RimWorld.PawnFlyer>();
+            flyer.thingIDNumber = 99001;
+            typeof(Thing)
+                .GetField("mapIndexOrState", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .SetValue(flyer, (sbyte)0); // Spawned on map index 0
+
+            var innerContainer = Bare<ThingOwner<Thing>>();
+            typeof(ThingOwner)
+                .GetField("owner", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .SetValue(innerContainer, flyer);
+            typeof(RimWorld.PawnFlyer)
+                .GetField("innerContainer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .SetValue(flyer, innerContainer);
+            typeof(ThingOwner<Thing>)
+                .GetField("innerList", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .SetValue(innerContainer, new List<Thing> { flyingMage });
+            flyingMage.holdingOwner = innerContainer;
+
+            map.listerThings.AllThings.Add(flyer);
+
+            Require(ReferenceEquals(RimCoop.Core.EntityLookup.FindThingOnMap(map, 873), flyingMage),
+                "EntityLookup.FindThingOnMap must resolve unspawned FlyingPawn inside spawned PawnFlyer.");
+
+            var idx = new Dictionary<int, Thing>();
+            RimCoop.Core.EntityLookup.PopulateThingIndex(map, idx);
+            Require(idx.TryGetValue(873, out var indexed) && ReferenceEquals(indexed, flyingMage),
+                "EntityLookup.PopulateThingIndex must index FlyingPawn inside spawned PawnFlyer.");
+
+            Require(ManaVisualAdapter.IsAnchorValidOnMap(flyingMage, map, 873),
+                "ManaVisualAdapter.IsAnchorValidOnMap must keep attached VFX bound while mage rides PawnFlyer.");
+            Require(!ManaVisualAdapter.IsAnchorValidOnMap(flyingMage, map, 999),
+                "ManaVisualAdapter.IsAnchorValidOnMap must reject mismatched thingIDNumber.");
+        }
+        finally
+        {
+            Current.Game = prevGame;
+        }
     }
 }

@@ -276,6 +276,8 @@ public static partial class ThingScribeSerializer
     private static readonly Dictionary<Type, FieldInfo?> CachedThingOwnerLookModeFieldByType = new();
 
     [ThreadStatic] private static StringBuilder? saveBuffer;
+    [ThreadStatic] internal static int ForceExplicitScribeValuesDepth;
+
     private static bool TrySaveXml(
         Action<XmlWriter> writeBody,
         out string xml,
@@ -291,6 +293,7 @@ public static partial class ThingScribeSerializer
         saveBuffer = null;
         sb.Clear();
         XmlWriter? writer = null;
+        ForceExplicitScribeValuesDepth++;
         try
         {
             var settings = new XmlWriterSettings
@@ -326,6 +329,7 @@ public static partial class ThingScribeSerializer
         }
         finally
         {
+            ForceExplicitScribeValuesDepth = Math.Max(0, ForceExplicitScribeValuesDepth - 1);
             try { writer?.Dispose(); } catch { }
             if (sb.Capacity <= 32768) saveBuffer = sb;
             SaverWriterField.SetValue(Scribe.saver, null);
