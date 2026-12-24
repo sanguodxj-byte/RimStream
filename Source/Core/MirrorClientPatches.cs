@@ -22,7 +22,7 @@ namespace RimCoop.Core;
 public static class MirrorClientPatches
 {
     internal const int MaxConsecutiveMirrorUpdateFaults = 3;
-    private const double SlowMirrorComponentThresholdMs = 4.0;
+    internal const double SlowMirrorComponentThresholdMs = 50.0;
     private const long SlowMirrorComponentLogThrottleMs = 5000;
     private const long TooltipReconcileFallbackIntervalMs = 2000;
     private const long PassiveCurDriverIntervalMs = 300;
@@ -1165,7 +1165,11 @@ public static class MirrorClientPatches
         TryReleaseMinimizedSynchronousLongEventLatch(_updatesSinceLastOnGui);
         RimCoopMod.TryAutoStartFromCommandLine();
         RimCoopSession.TickNetwork();
+        long agentPumpStarted = Stopwatch.GetTimestamp();
         Agent.RimCoopAgentServer.PumpOnMainThread();
+        double agentPumpMs = Stopwatch.GetElapsedTime(agentPumpStarted).TotalMilliseconds;
+        if (agentPumpMs >= 0.25)
+            FrameHitchMonitor.RecordAgentRpc(agentPumpMs);
         RitualAndLaunchSync.ClampMirrorShipCountdown(MirrorWorldBootstrap.IsCurrentGameMirror, Screen_Credits.creditsShowing);
         ClientAnimationDriver.UpdateOnMainThread(UnityEngine.Time.unscaledDeltaTime);
         MirrorWorldBootstrap.Tick();

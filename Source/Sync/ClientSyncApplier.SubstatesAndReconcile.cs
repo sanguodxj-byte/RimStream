@@ -34,7 +34,7 @@ namespace RimCoop.Sync;
 
 public sealed partial class ClientSyncApplier
 {
-	private sealed record AppliedModComponentFingerprint(string RemoteHash, string LocalHash);
+	private sealed record AppliedModComponentFingerprint(string RemoteHash, string LocalHash, string RemoteXml);
 
 	private const double SlowSubstateThresholdMs = 4.0;
 
@@ -301,14 +301,34 @@ public sealed partial class ClientSyncApplier
 					}
 					break;
 				case MapSubstateKind.Quests:
-					applied = WorldEventSync.ApplyQuestManagerOnClient(msg.XmlPayload, bundled: true);
-					break;
-				case MapSubstateKind.WorldPawns:
-					if (Find.WorldPawns != null)
+				{
+					applied = true;
+					if (!ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out var questHash))
 					{
-						applied = ThingScribeSerializer.TryRefreshExposableInPlace(Find.WorldPawns, msg.XmlPayload, map);
+						applied = WorldEventSync.ApplyQuestManagerOnClient(msg.XmlPayload, bundled: true);
+						if (applied && msg.XmlPayload != null)
+						{
+							RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, questHash);
+						}
 					}
 					break;
+				}
+				case MapSubstateKind.WorldPawns:
+				{
+					if (Find.WorldPawns != null)
+					{
+						applied = true;
+						if (!ShouldSkipDuplicateHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, out var wpHash))
+						{
+							applied = ThingScribeSerializer.TryRefreshExposableInPlace(Find.WorldPawns, msg.XmlPayload, map);
+							if (applied && msg.XmlPayload != null)
+							{
+								RecordAppliedHeavySubstate(msg.Kind, msg.MapId, msg.XmlPayload, wpHash);
+							}
+						}
+					}
+					break;
+				}
 				case MapSubstateKind.WorldObjects:
 					if (Find.WorldObjects != null)
 					{
@@ -451,12 +471,12 @@ public sealed partial class ClientSyncApplier
 		 }
 				else if (msg.Kind == MapSubstateKind.Lords)
 				{
-					LastLordsApplyMs = num;
-					if (num > MaxLordsApplyMs) MaxLordsApplyMs = num;
+				LastLordsApplyMs = num;
+				if (num > MaxLordsApplyMs) MaxLordsApplyMs = num;
 				}
-				if (num > 4.0)
+				if (num >= 50.0)
 				{
-					long tickCount = Environment.TickCount64;
+				long tickCount = Environment.TickCount64;
 					if (!LastSlowSubstateLogTicks.TryGetValue(msg.Kind, out var value) || tickCount - value >= 5000)
 					{
 						LastSlowSubstateLogTicks[msg.Kind] = tickCount;
@@ -1701,33 +1721,96 @@ public sealed partial class ClientSyncApplier
 			}
 			return false;
 		}
+		if (!flag && !FinalizeInitMutatesDynamicDefs(component.GetType()))
+		{
+		 string rawFastDiff = entry.Xml.Substring("DIFF:".Length);
+		 if (LocalUiScribeFilter.StripLocalUiFieldsFromDiff(rawFastDiff, out string cleanFastDiff) &&
+		 SectorIntegrityReconciler.TryApplyScalarOnlyExposableDiff(component, cleanFastDiff))
+		 {
+		  if (AppliedModComponentFingerprints.TryGetValue(component, out AppliedModComponentFingerprint? prevFp) &&
+		     !string.IsNullOrEmpty(prevFp.RemoteXml) &&
+		     prevFp.RemoteXml.Length <= 65536 &&
+		      ThingScribeSerializer.TryMergeExposableTopLevelDiff(prevFp.RemoteXml, cleanFastDiff, out string mergedRemoteXml) &&
+		      ThingScribeSerializer.TrySerializeExposable(component, out string postFastDiffLocalXml))
+		  {
+		   string cleanRemote = LocalUiScribeFilter.StripLocalUiFields(mergedRemoteXml);
+		   string cleanLocal = LocalUiScribeFilter.StripLocalUiFields(postFastDiffLocalXml);
+		  AppliedModComponentFingerprints.Remove(component);
+		 AppliedModComponentFingerprints.Add(component, new AppliedModComponentFingerprint(
+		  ComputeModComponentXmlHash(cleanRemote),
+		 ComputeModComponentXmlHash(cleanLocal),
+		  cleanRemote));
+		}
+		else
+		{
+		 AppliedModComponentFingerprints.Remove(component);
+		}
+		NotifyAnomalyMonolithMeshIfChanged(component, prevLevel, prevLevelDef);
+		return true;
+		}
+		}
 		if (flag2 && ThingScribeSerializer.TrySerializeExposable(component, out string xml2))
 		{
-			string text = LocalUiScribeFilter.StripLocalUiFields(xml2);
-			string text2 = LocalUiScribeFilter.StripLocalUiFields(entry.Xml);
-			if (string.Equals(text, text2, StringComparison.Ordinal))
-			{
-				return true;
-			}
-			string b = ComputeModComponentXmlHash(text2);
-			string b2 = ComputeModComponentXmlHash(text);
-			if (AppliedModComponentFingerprints.TryGetValue(component, out AppliedModComponentFingerprint value) && string.Equals(value.RemoteHash, b, StringComparison.Ordinal) && string.Equals(value.LocalHash, b2, StringComparison.Ordinal))
-			{
-				return true;
-			}
-		}
-		if (!TryResolveComponentChange(component, entry.Xml, out string resolvedXml, out bool unchanged))
-			return unchanged;
-		if (TryRefreshModComponentPreservingGizmos(component, resolvedXml, map))
+		string text = LocalUiScribeFilter.StripLocalUiFields(xml2);
+		string text2 = LocalUiScribeFilter.StripLocalUiFields(entry.Xml);
+		if (string.Equals(text, text2, StringComparison.Ordinal))
 		{
-			NotifyAnomalyMonolithMeshIfChanged(component, prevLevel, prevLevelDef);
-			if (flag2 && ThingScribeSerializer.TrySerializeExposable(component, out string xml3))
-			{
-				AppliedModComponentFingerprints.Remove(component);
-				AppliedModComponentFingerprints.Add(component, new AppliedModComponentFingerprint(ComputeModComponentXmlHash(LocalUiScribeFilter.StripLocalUiFields(entry.Xml)), ComputeModComponentXmlHash(LocalUiScribeFilter.StripLocalUiFields(xml3))));
-			}
-			return true;
+		  return true;
 		}
+		 string b = ComputeModComponentXmlHash(text2);
+		 string b2 = ComputeModComponentXmlHash(text);
+		bool hasPrevFp = AppliedModComponentFingerprints.TryGetValue(component, out AppliedModComponentFingerprint? value);
+		if (hasPrevFp && value != null && string.Equals(value.RemoteHash, b, StringComparison.Ordinal) && string.Equals(value.LocalHash, b2, StringComparison.Ordinal))
+		{
+		return true;
+		}
+		if (!FinalizeInitMutatesDynamicDefs(component.GetType()))
+		{
+		  // Prefer diffing previous Host baseline XML -> new Host baseline XML when Client's local hash still matches
+					// the last applied state, so steady-state PostLoadInit normalizations (e.g. Host null cache vs Client initialized cache)
+					// cancel out and never force a 60s full Scribe reload + PostLoadInit warning when only scalar fields ticked.
+					string diffBaseXml = hasPrevFp && value != null &&
+					                     !string.IsNullOrEmpty(value.RemoteXml) &&
+					                     string.Equals(value.LocalHash, b2, StringComparison.Ordinal)
+						? value.RemoteXml
+						: text;
+					if (ThingScribeSerializer.TryBuildSnapshotDiff(diffBaseXml, text2, out string fullDeltaXml) &&
+					    SectorIntegrityReconciler.TryApplyScalarOnlyExposableDiff(component, fullDeltaXml))
+					{
+						if (ThingScribeSerializer.TrySerializeExposable(component, out string postScalarXml))
+						{
+							string cleanLocalAfter = LocalUiScribeFilter.StripLocalUiFields(postScalarXml);
+							AppliedModComponentFingerprints.Remove(component);
+							AppliedModComponentFingerprints.Add(component, new AppliedModComponentFingerprint(
+								b,
+								ComputeModComponentXmlHash(cleanLocalAfter),
+								text2));
+						}
+						else
+						{
+							AppliedModComponentFingerprints.Remove(component);
+						}
+						NotifyAnomalyMonolithMeshIfChanged(component, prevLevel, prevLevelDef);
+						return true;
+					}
+				}
+			}
+			if (!TryResolveComponentChange(component, entry.Xml, out string resolvedXml, out bool unchanged))
+				return unchanged;
+			if (TryRefreshModComponentPreservingGizmos(component, resolvedXml, map))
+			{
+				NotifyAnomalyMonolithMeshIfChanged(component, prevLevel, prevLevelDef);
+				if (flag2 && ThingScribeSerializer.TrySerializeExposable(component, out string xml3))
+				{
+					string cleanRemoteFull = LocalUiScribeFilter.StripLocalUiFields(entry.Xml);
+					AppliedModComponentFingerprints.Remove(component);
+					AppliedModComponentFingerprints.Add(component, new AppliedModComponentFingerprint(
+						ComputeModComponentXmlHash(cleanRemoteFull),
+						ComputeModComponentXmlHash(LocalUiScribeFilter.StripLocalUiFields(xml3)),
+						cleanRemoteFull));
+				}
+				return true;
+			}
 		return false;
 	}
 

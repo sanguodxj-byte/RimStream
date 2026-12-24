@@ -92,7 +92,11 @@ public readonly record struct StreamPeerQueueMetrics(
     long NormalDroppedExpired,
     long HighMaxWaitMs,
     long NormalMaxWaitMs,
-    int ConsecutiveHighServed);
+    int ConsecutiveHighServed,
+    int InteractiveCount = 0,
+    long InteractiveQueuedRawBytes = 0,
+    long InteractiveFramesSent = 0,
+    long InteractiveMaxWaitMs = 0);
 
 public sealed class StreamPeer : IDisposable
 {
@@ -101,8 +105,11 @@ public sealed class StreamPeer : IDisposable
         byte[] Payload,
         long EnqueuedMs,
         long Sequence,
-        bool IsNormal);
+        bool IsNormal,
+        bool IsInteractive = false);
 
+    public const int InteractiveQueueCapacity = 128;
+    public const int InteractiveBurstLimitBeforeHigh = 16;
     public const int HighQueueCapacity = 256;
     public const int NormalQueueSoftLimit = 32;
     public const int NormalQueueCapacity = 256;
@@ -116,32 +123,38 @@ public sealed class StreamPeer : IDisposable
     private readonly TcpClient? _client;
     private readonly Stream _stream;
     private readonly Func<bool>? _isConnectedCheck;
+    private readonly Queue<QueuedFrame> _interactiveQueue = new(InteractiveQueueCapacity);
     private readonly Queue<QueuedFrame> _highPriorityQueue = new(HighQueueCapacity);
     private readonly Queue<QueuedFrame> _normalQueue = new(NormalQueueSoftLimit);
     private readonly SemaphoreSlim? _sendSignal = new(0);
     private readonly object _sendGate = new();
     private bool _addingCompleted;
+    private long _interactiveQueuedRawBytes;
     private long _highQueuedRawBytes;
     private long _normalQueuedRawBytes;
     private long _inFlightRawBytes;
     private long _totalRawBytesEncoded;
     private long _totalWireBytesEncoded;
+    private long _interactiveFramesSent;
     private long _highFramesSent;
     private long _normalFramesSent;
     private long _highRejectedFull;
     private long _normalDroppedFull;
     private long _normalDroppedExpired;
+    private long _interactiveMaxWaitMs;
     private long _highMaxWaitMs;
     private long _normalMaxWaitMs;
     private long _nextSequence;
+    private int _consecutiveInteractiveServed;
     private int _consecutiveHighServed;
 
+    internal int InteractiveBurstLimit { get; set; } = InteractiveBurstLimitBeforeHigh;
     internal int HighBurstLimit { get; set; } = HighBurstLimitBeforeNormal;
     internal long NormalMaxAgeMs { get; set; } = DefaultNormalMaxAgeMs;
 
     public long QueuedRawBytes
     {
-        get { lock (_sendGate) return _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes; }
+        get { lock (_sendGate) return _interactiveQueuedRawBytes + _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes; }
     }
 
     internal bool CanStreamSnapshot => CanEnqueue(dropIfFull: true) &&
@@ -153,6 +166,13 @@ public sealed class StreamPeer : IDisposable
     private readonly NetStats _stats;
     private readonly StatefulFrameCodec _codec = new();
     private int _disposed;
+    private int _keepaliveAuthenticated;
+
+    internal bool IsKeepaliveAuthenticated
+    {
+        get => Volatile.Read(ref _keepaliveAuthenticated) != 0;
+        set => Volatile.Write(ref _keepaliveAuthenticated, value ? 1 : 0);
+    }
 
     public bool IsConnected => _disposed == 0 && (_isConnectedCheck != null ? _isConnectedCheck() : (_client?.Connected ?? true));
 
@@ -160,7 +180,7 @@ public sealed class StreamPeer : IDisposable
     {
         lock (_sendGate)
         {
-            long total = _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes;
+            long total = _interactiveQueuedRawBytes + _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes;
             return new StreamPeerQueueMetrics(
                 HighCount: _highPriorityQueue.Count,
                 NormalCount: _normalQueue.Count,
@@ -177,7 +197,11 @@ public sealed class StreamPeer : IDisposable
                 NormalDroppedExpired: _normalDroppedExpired,
                 HighMaxWaitMs: _highMaxWaitMs,
                 NormalMaxWaitMs: _normalMaxWaitMs,
-                ConsecutiveHighServed: _consecutiveHighServed);
+                ConsecutiveHighServed: _consecutiveHighServed,
+                InteractiveCount: _interactiveQueue.Count,
+                InteractiveQueuedRawBytes: _interactiveQueuedRawBytes,
+                InteractiveFramesSent: _interactiveFramesSent,
+                InteractiveMaxWaitMs: _interactiveMaxWaitMs);
         }
     }
 
@@ -243,7 +267,7 @@ public sealed class StreamPeer : IDisposable
     {
         lock (_sendGate)
         {
-            return CanEnqueueLocked(packetCount: 1, rawBytes: 0, dropIfFull);
+            return CanEnqueueLocked(packetCount: 1, rawBytes: 0, dropIfFull, isInteractive: false);
         }
     }
 
@@ -253,14 +277,14 @@ public sealed class StreamPeer : IDisposable
         if (rawBytes < 0) return false;
         lock (_sendGate)
         {
-            return CanEnqueueLocked(packetCount, rawBytes, dropIfFull);
+            return CanEnqueueLocked(packetCount, rawBytes, dropIfFull, isInteractive: false);
         }
     }
 
-    private bool CanEnqueueLocked(int packetCount, long rawBytes, bool dropIfFull)
+    private bool CanEnqueueLocked(int packetCount, long rawBytes, bool dropIfFull, bool isInteractive)
     {
         if (Volatile.Read(ref _disposed) != 0 || _addingCompleted) return false;
-        long totalQueued = _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes;
+        long totalQueued = _interactiveQueuedRawBytes + _highQueuedRawBytes + _normalQueuedRawBytes + _inFlightRawBytes;
         if (rawBytes > MaxTotalQueuedRawBytes - totalQueued) return false;
         if (dropIfFull)
         {
@@ -268,6 +292,8 @@ public sealed class StreamPeer : IDisposable
             if (rawBytes > MaxNormalQueuedRawBytes - _normalQueuedRawBytes) return false;
             return true;
         }
+        if (isInteractive)
+            return _interactiveQueue.Count + packetCount <= InteractiveQueueCapacity;
         return _highPriorityQueue.Count + packetCount <= HighQueueCapacity;
     }
 
@@ -289,7 +315,14 @@ public sealed class StreamPeer : IDisposable
         lock (_sendGate)
         {
             if (Volatile.Read(ref _disposed) != 0 || _addingCompleted) return false;
-            if (!CanEnqueueLocked(packetCount: 1, rawPayload.Length, dropIfFull))
+            bool isInteractive = !dropIfFull && PacketDescriptor.IsInteractiveOrControl(type);
+            if (isInteractive &&
+                type is PacketType.Ping or PacketType.Pong &&
+                _interactiveQueue.Count >= InteractiveQueueCapacity - 8)
+            {
+                return false;
+            }
+            if (!CanEnqueueLocked(packetCount: 1, rawPayload.Length, dropIfFull, isInteractive))
             {
                 if (dropIfFull) _normalDroppedFull++;
                 else _highRejectedFull++;
@@ -298,14 +331,19 @@ public sealed class StreamPeer : IDisposable
             try
             {
                 // Enqueue raw payloads into separate priority queues and perform stateful chained-LZ4
-                // encoding strictly inside SendLoopAsync right before WriteAsync, so high-priority
-                // packets preempt normal refreshes without breaking LZ4 dictionary order.
+                // encoding strictly inside SendLoopAsync right before WriteAsync, so interactive/control
+                // and high-priority packets preempt bulk substates & normal refreshes without breaking LZ4 dictionary order.
                 byte[] payload = rawPayload.ToArray();
-                var frame = new QueuedFrame(type, payload, nowMs, ++_nextSequence, IsNormal: dropIfFull);
+                var frame = new QueuedFrame(type, payload, nowMs, ++_nextSequence, IsNormal: dropIfFull, IsInteractive: isInteractive);
                 if (dropIfFull)
                 {
                     _normalQueue.Enqueue(frame);
                     _normalQueuedRawBytes += payload.Length;
+                }
+                else if (isInteractive)
+                {
+                    _interactiveQueue.Enqueue(frame);
+                    _interactiveQueuedRawBytes += payload.Length;
                 }
                 else
                 {
@@ -331,10 +369,27 @@ public sealed class StreamPeer : IDisposable
         lock (_sendGate)
         {
             long maxAge = NormalMaxAgeMs;
+            int interactiveBurstLimit = Math.Max(1, InteractiveBurstLimit);
             int burstLimit = Math.Max(1, HighBurstLimit);
 
+            bool hasInteractive = _interactiveQueue.Count > 0;
             bool hasHigh = _highPriorityQueue.Count > 0;
             bool hasNormal = _normalQueue.Count > 0;
+
+            // Interactive/control priority lane: preempt bulk state & normal queues up to InteractiveBurstLimit
+            // consecutive frames so player commands, receipts, prompts, and Ping/Pong never stall behind
+            // multi-hundred-KB/MB MapSubstateScribe / WorldSnapshotChunk bursts over Steam Relay.
+            if (hasInteractive && ((!hasHigh && !hasNormal) || _consecutiveInteractiveServed < interactiveBurstLimit))
+            {
+                frame = _interactiveQueue.Dequeue();
+                _interactiveQueuedRawBytes -= frame.Payload.Length;
+                if (_interactiveQueuedRawBytes < 0) _interactiveQueuedRawBytes = 0;
+                _consecutiveInteractiveServed = (hasHigh || hasNormal) ? _consecutiveInteractiveServed + 1 : 0;
+                RecordDequeueWaitLocked(frame, nowMs);
+                _inFlightRawBytes += frame.Payload.Length;
+                return true;
+            }
+            _consecutiveInteractiveServed = 0;
 
             // Fairness: after serving HighBurstLimit consecutive high-priority frames, give one
             // non-expired normal frame a turn so sustained reliable bursts cannot starve poses/visuals.
@@ -357,6 +412,16 @@ public sealed class StreamPeer : IDisposable
                 _highQueuedRawBytes -= frame.Payload.Length;
                 if (_highQueuedRawBytes < 0) _highQueuedRawBytes = 0;
                 _consecutiveHighServed = _normalQueue.Count > 0 ? _consecutiveHighServed + 1 : 0;
+                RecordDequeueWaitLocked(frame, nowMs);
+                _inFlightRawBytes += frame.Payload.Length;
+                return true;
+            }
+
+            if (hasInteractive)
+            {
+                frame = _interactiveQueue.Dequeue();
+                _interactiveQueuedRawBytes -= frame.Payload.Length;
+                if (_interactiveQueuedRawBytes < 0) _interactiveQueuedRawBytes = 0;
                 RecordDequeueWaitLocked(frame, nowMs);
                 _inFlightRawBytes += frame.Payload.Length;
                 return true;
@@ -398,6 +463,10 @@ public sealed class StreamPeer : IDisposable
         {
             if (waitMs > _normalMaxWaitMs) _normalMaxWaitMs = waitMs;
         }
+        else if (frame.IsInteractive)
+        {
+            if (waitMs > _interactiveMaxWaitMs) _interactiveMaxWaitMs = waitMs;
+        }
         else
         {
             if (waitMs > _highMaxWaitMs) _highMaxWaitMs = waitMs;
@@ -423,6 +492,11 @@ public sealed class StreamPeer : IDisposable
                             _totalRawBytesEncoded += rawLen;
                             _totalWireBytesEncoded += wireBytes;
                             if (item.IsNormal) _normalFramesSent++;
+                            else if (item.IsInteractive)
+                            {
+                                _interactiveFramesSent++;
+                                _highFramesSent++;
+                            }
                             else _highFramesSent++;
                         }
                         _stats.RecordSent(rawLen, wireBytes);
@@ -440,7 +514,7 @@ public sealed class StreamPeer : IDisposable
                 bool drained;
                 lock (_sendGate)
                 {
-                    drained = _addingCompleted && _highPriorityQueue.Count == 0 && _normalQueue.Count == 0;
+                    drained = _addingCompleted && _interactiveQueue.Count == 0 && _highPriorityQueue.Count == 0 && _normalQueue.Count == 0;
                 }
                 if (drained) break;
 
@@ -656,6 +730,7 @@ public sealed class StreamHostServer : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<int, StreamPeer> _peers = new();
     private readonly HostPacketInbox _inbox = new();
+    private readonly ConcurrentQueue<int> _keepaliveTouchPeers = new();
     public (int Count, int Bytes, long Waits) InboxStats => _inbox.Stats;
     private readonly object _lifecycle = new();
     private readonly record struct PeerNotice(int Id, bool Joined);
@@ -722,10 +797,11 @@ public sealed class StreamHostServer : IDisposable
                 return 0;
             }
             int id = ++_nextPeerId;
-            StreamPeer peer;
+            StreamPeer? peer = null;
             try
             {
-                peer = new StreamPeer(id, stream, isConnectedCheck, verifiedSteamId, _inbox.EnqueueAsync, OnPeerClosed, Stats);
+                peer = new StreamPeer(id, stream, isConnectedCheck, verifiedSteamId,
+                    (pkt, token) => HandlePeerPacketAsync(peer!, pkt, token), OnPeerClosed, Stats);
             }
             catch
             {
@@ -736,6 +812,28 @@ public sealed class StreamHostServer : IDisposable
             RecordNotice(new PeerNotice(id, true));
             return id;
         }
+    }
+
+    internal void SetPeerKeepaliveAuthenticated(int peerId, bool authenticated)
+    {
+        if (_peers.TryGetValue(peerId, out var peer))
+            peer.IsKeepaliveAuthenticated = authenticated;
+    }
+
+    internal bool TryDequeueKeepaliveTouch(out int peerId) =>
+        _keepaliveTouchPeers.TryDequeue(out peerId);
+
+    private ValueTask HandlePeerPacketAsync(StreamPeer peer, IncomingPacket packet, CancellationToken ct)
+    {
+        if (packet.Type == PacketType.Ping &&
+            peer.IsKeepaliveAuthenticated &&
+            HandshakeCodec.TryDecodePingPong(packet.Payload, out var ping))
+        {
+            peer.TryEnqueue(PacketType.Pong, HandshakeCodec.EncodePingPong(ping), dropIfFull: false);
+            _keepaliveTouchPeers.Enqueue(peer.PeerId);
+            return ValueTask.CompletedTask;
+        }
+        return _inbox.EnqueueAsync(packet, ct);
     }
 
     public bool TryGetPeerVerifiedSteamId(int peerId, out ulong steamId)
@@ -802,10 +900,11 @@ public sealed class StreamHostServer : IDisposable
                 {
                     if (_stopped) { client.Dispose(); break; }
                     int id = ++_nextPeerId;
-                    StreamPeer peer;
+                    StreamPeer? peer = null;
                     try
                     {
-                        peer = new StreamPeer(id, client, _inbox.EnqueueAsync, OnPeerClosed, Stats);
+                        peer = new StreamPeer(id, client,
+                            (pkt, token) => HandlePeerPacketAsync(peer!, pkt, token), OnPeerClosed, Stats);
                     }
                     catch (SocketException) { client.Dispose(); continue; }
                     catch (InvalidOperationException) { client.Dispose(); continue; }
@@ -912,7 +1011,18 @@ public sealed class StreamHostServer : IDisposable
 
 public sealed class StreamClientConnection : IDisposable
 {
-    private sealed record Link(int Generation, StreamPeer Peer, ConcurrentQueue<IncomingPacket> Inbox);
+    internal readonly record struct ReceivedControlPacket(IncomingPacket Packet, long ReceivedAtMs);
+    private sealed record Link(
+        int Generation,
+        StreamPeer Peer,
+        ConcurrentQueue<IncomingPacket> Inbox,
+        ConcurrentQueue<ReceivedControlPacket> ControlInbox)
+    {
+        public Link(int generation, StreamPeer peer, ConcurrentQueue<IncomingPacket> inbox)
+            : this(generation, peer, inbox, new ConcurrentQueue<ReceivedControlPacket>())
+        {
+        }
+    }
 
     private readonly string _host;
     private readonly int _port;
@@ -966,6 +1076,26 @@ public sealed class StreamClientConnection : IDisposable
         lock (_gate)
             return !InboxOverflowed && _active is { } link && link.Generation == generation &&
                 link.Peer.TryEnqueue(type, payload, dropIfFull);
+    }
+
+    internal void SetKeepaliveAuthenticated(int generation, bool authenticated)
+    {
+        lock (_gate)
+        {
+            if (_active is { } link && link.Generation == generation)
+                link.Peer.IsKeepaliveAuthenticated = authenticated;
+        }
+    }
+
+    internal bool TryDequeueControl(out ReceivedControlPacket control)
+    {
+        lock (_gate)
+        {
+            if (!InboxOverflowed && _active != null && _active.ControlInbox.TryDequeue(out control))
+                return true;
+            control = default;
+            return false;
+        }
     }
 
     public const int MaxClientInboxPackets = 16384;
@@ -1036,6 +1166,20 @@ public sealed class StreamClientConnection : IDisposable
                 (_active == null && _generation != 0)) return;
             if (packet.Type == PacketType.Reject)
                 _terminalReject = packet;
+
+            if (packet.Type is PacketType.Ping or PacketType.Pong && _active != null)
+            {
+                long receivedAtMs = Environment.TickCount64;
+                if (packet.Type == PacketType.Ping &&
+                    _active.Peer.IsKeepaliveAuthenticated &&
+                    HandshakeCodec.TryDecodePingPong(packet.Payload, out var ping))
+                {
+                    _active.Peer.TryEnqueue(PacketType.Pong, HandshakeCodec.EncodePingPong(ping), dropIfFull: false);
+                    return;
+                }
+                _active.ControlInbox.Enqueue(new ReceivedControlPacket(packet, receivedAtMs));
+                return;
+            }
 
             int size = packet.Payload.Length;
             // A single legal substate can exceed the entire inbox. Let TCP apply
@@ -1136,6 +1280,7 @@ public sealed class StreamClientConnection : IDisposable
                         if (_disposed) return;
                         int gen = checked(_generation + 1);
                         var inbox = new ConcurrentQueue<IncomingPacket>();
+                        var controlInbox = new ConcurrentQueue<ReceivedControlPacket>();
                         var peer = new StreamPeer(
                             gen,
                             stream,
@@ -1148,7 +1293,7 @@ public sealed class StreamClientConnection : IDisposable
                         Interlocked.Exchange(ref _inboxBytes, 0);
                         Interlocked.Exchange(ref _inboxOverflowed, 0);
                         Interlocked.Exchange(ref _inboxDroppedLowPriority, 0);
-                        _active = new Link(gen, peer, inbox);
+                        _active = new Link(gen, peer, inbox, controlInbox);
                         customStream = null;
                         _lastConnectError = SocketError.Success;
                         _lastConnectErrorDetail = string.Empty;
@@ -1166,12 +1311,13 @@ public sealed class StreamClientConnection : IDisposable
                     if (_disposed) return;
                     int gen = checked(_generation + 1);
                     var inbox = new ConcurrentQueue<IncomingPacket>();
+                    var controlInbox = new ConcurrentQueue<ReceivedControlPacket>();
                     var peer = new StreamPeer(gen, candidate, packet => Receive(inbox, packet), OnClosed, Stats);
                     _generation = gen;
                     Interlocked.Exchange(ref _inboxBytes, 0);
                     Interlocked.Exchange(ref _inboxOverflowed, 0);
                     Interlocked.Exchange(ref _inboxDroppedLowPriority, 0);
-                    _active = new Link(gen, peer, inbox);
+                    _active = new Link(gen, peer, inbox, controlInbox);
                     candidate = null;
                     _lastConnectError = SocketError.Success;
                     _lastConnectErrorDetail = string.Empty;

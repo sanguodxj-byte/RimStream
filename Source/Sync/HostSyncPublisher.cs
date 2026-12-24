@@ -645,6 +645,7 @@ public sealed partial class HostSyncPublisher
 		_scratchIdeoSigs.Clear();
 		_hasSentAutoRecorderGroupsBaseline = false;
 		_lastSentAutoRecorderGroupsSig = 0uL;
+			_lastSentAutoRecorderGroupsMs = 0L;
 		_stagedArrivals.Clear();
 		_mapVisuals.Reset(newWorld);
 		if (newWorld)

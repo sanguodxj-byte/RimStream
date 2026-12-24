@@ -1,11 +1,15 @@
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Text;
+using System.Xml;
 using RimCoop.Core;
 using RimCoop.Net;
 using RimWorld;
+using RimWorld.Planet;
 using UnityEngine;
 using Verse;
 
@@ -177,6 +181,8 @@ public sealed class SectorIntegrityReconciler
     public const int MaxDigestChunkPages = 256;
     public const long DigestChunkTimeoutMs = 10_000;
     public const long DefaultSectorProbeIntervalMs = 250;
+    public const long SteadyCleanSectorProbeIntervalMs = 750;
+    public const long MutationFastProbeWindowMs = 4_000;
     public const long MaxDeferredProbeWaitMs = 1_500;
     private const ulong FnvOffset = SyncHash.OffsetBasis;
     private const ulong FnvPrime = SyncHash.Prime;
@@ -307,7 +313,12 @@ public sealed class SectorIntegrityReconciler
         if (ThingScribeSerializer.IsNonCoreModType(twc.GetType()))
             return false;
         if (twc is IThingHolder)
-            return false;
+        {
+            if (twc.GetType() != typeof(Corpse) || twc is not Corpse corpse)
+                return false;
+            if (!TryMixCorpseDirtyScanState(corpse, ref digest))
+                return false;
+        }
 
         Mix(ref digest, (ulong)twc.stackCount);
         Mix(ref digest, (ulong)twc.HitPoints);
@@ -331,12 +342,52 @@ public sealed class SectorIntegrityReconciler
         return true;
     }
 
+    private static readonly FieldInfo? CorpseOperationsBillStackField =
+        typeof(Corpse).GetField("operationsBillStack", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static bool TryMixCorpseDirtyScanState(Corpse corpse, ref ulong digest)
+    {
+        if (CorpseOperationsBillStackField?.GetValue(corpse) is BillStack { Count: > 0 })
+            return false;
+
+        Mix(ref digest, (ulong)(uint)corpse.timeOfDeath);
+        Mix(ref digest, corpse.everBuriedInSarcophagus ? 2UL : 1UL);
+
+        ThingOwner? held;
+        try { held = corpse.GetDirectlyHeldThings(); }
+        catch { return false; }
+
+        Pawn? inner = held is { Count: > 0 } ? held[0] as Pawn : null;
+        if (inner == null)
+        {
+            Mix(ref digest, 0xDEADBEEF00000000UL);
+            return true;
+        }
+
+        Mix(ref digest, (ulong)(uint)inner.thingIDNumber);
+        Mix(ref digest, (ulong)(uint)(inner.apparel?.WornApparelCount ?? 0));
+        Mix(ref digest, (ulong)(uint)(inner.equipment?.AllEquipmentListForReading?.Count ?? 0));
+        Mix(ref digest, (ulong)(uint)(inner.inventory?.innerContainer?.Count ?? 0));
+        Mix(ref digest, (ulong)(uint)(inner.health?.hediffSet?.hediffs?.Count ?? 0));
+        return true;
+    }
+
     internal static bool TryComputeFastSingleCompDigest(ThingComp? comp, out ulong digest)
     {
         digest = FnvOffset;
         if (comp == null)
             return false;
         Type ct = comp.GetType();
+        if (ct == typeof(CompRottable) && comp is CompRottable rottable)
+        {
+            if (rottable.parent == null || rottable.props == null)
+                return false;
+            MixString(ref digest, ct.FullName ?? ct.Name);
+            Mix(ref digest, (ulong)rottable.Stage);
+            Mix(ref digest, rottable.disabled ? 2UL : 1UL);
+            Mix(ref digest, (uint)(int)(rottable.RotProgress / 15000f));
+            return true;
+        }
         var fields = GetDirtyScanDigestFields(ct, out bool covered);
         if (!covered)
             return false;
@@ -351,6 +402,506 @@ public sealed class SectorIntegrityReconciler
                 return false;
         }
         return true;
+    }
+
+    private readonly record struct FastScalarExposableBinding(
+        FieldInfo Field,
+        bool HasDefault,
+        object? DefaultValue);
+
+    private static readonly Dictionary<string, FastScalarExposableBinding> EmptyFastScalarBindings =
+        new(StringComparer.Ordinal);
+
+    private static readonly ConcurrentDictionary<Type, Dictionary<string, FastScalarExposableBinding>> FastScalarExposableBindingsCache = new();
+
+    /// <summary>
+    /// R629: Universally applies a top-level <see cref="ThingScribeSerializer.TryBuildSnapshotDiff"/> delta directly
+    /// to an <see cref="IExposable"/> component in place when every changed/removed XML element maps 1:1 to a provably
+    /// side-effect-free <see cref="Scribe_Values.Look{T}"/> scalar field on the component's <c>ExposeData()</c> IL.
+    /// Preserves all unchanged <see cref="Scribe_Deep"/> and <see cref="Scribe_Collections"/> sub-object graphs in O(1)
+    /// without invoking <c>SaveableFromNode</c> or re-running <c>PostLoadInit</c> on unchanged trees.
+    /// </summary>
+    internal static bool TryApplyScalarOnlyExposableDiff(IExposable? target, string diffXml)
+    {
+        if (target == null || string.IsNullOrWhiteSpace(diffXml))
+            return false;
+
+        Type rootType = target.GetType();
+        if (rootType.IsValueType)
+            return false;
+
+        var bindings = FastScalarExposableBindingsCache.GetOrAdd(rootType, BuildFastScalarExposableBindings);
+        if (bindings.Count == 0)
+            return false;
+
+        XmlElement? patch;
+        try
+        {
+            patch = ThingScribeSerializer.LoadXmlSafe(diffXml).DocumentElement;
+        }
+        catch
+        {
+            return false;
+        }
+        if (patch == null || patch.HasAttribute("rimcoop_before"))
+            return false;
+
+        var staged = new List<(FieldInfo Field, object? Value)>(4);
+        var seenTags = new HashSet<string>(StringComparer.Ordinal);
+
+        string removedAttr = patch.GetAttribute("rimcoop_removed");
+        if (!string.IsNullOrEmpty(removedAttr))
+        {
+            string[] removedNames = removedAttr.Split(',', StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < removedNames.Length; i++)
+            {
+                string rName = removedNames[i].Trim();
+                if (string.IsNullOrEmpty(rName) || !seenTags.Add(rName))
+                    return false;
+                if (!bindings.TryGetValue(rName, out var rb) || !rb.HasDefault)
+                    return false;
+                staged.Add((rb.Field, rb.DefaultValue));
+            }
+        }
+
+        for (XmlNode? node = patch.FirstChild; node != null; node = node.NextSibling)
+        {
+            if (node.NodeType is XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace or XmlNodeType.Comment)
+                continue;
+            if (node is not XmlElement el)
+                return false;
+            if (!seenTags.Add(el.Name))
+                return false;
+            if (!bindings.TryGetValue(el.Name, out var b))
+                return false;
+
+            bool isExplicitNull = false;
+            if (el.HasAttributes)
+            {
+                if (el.Attributes.Count != 1)
+                    return false;
+                string? nullAttr = el.GetAttribute("IsNull");
+                if (!string.Equals(nullAttr, "true", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                isExplicitNull = true;
+            }
+
+            for (XmlNode? sub = el.FirstChild; sub != null; sub = sub.NextSibling)
+            {
+                if (sub is XmlElement)
+                    return false;
+            }
+
+            object? parsed;
+            if (isExplicitNull)
+            {
+                if (b.Field.FieldType.IsValueType && Nullable.GetUnderlyingType(b.Field.FieldType) == null)
+                    return false;
+                parsed = null;
+            }
+            else if (!TryParseFastScribeScalarValue(b.Field.FieldType, el.InnerText, out parsed))
+            {
+                return false;
+            }
+
+            staged.Add((b.Field, parsed));
+        }
+
+        for (int i = 0; i < staged.Count; i++)
+        {
+            var (field, value) = staged[i];
+            field.SetValue(target, value);
+        }
+        return true;
+    }
+
+    private static Dictionary<string, FastScalarExposableBinding> BuildFastScalarExposableBindings(Type rootType)
+    {
+        var rawCandidates = new List<(FieldInfo Field, string Label, bool HasDefault, object? DefaultValue)>();
+        var fieldAccessCounts = new Dictionary<(Module Module, int Token), int>();
+        var fieldScribeBindCounts = new Dictionary<(Module Module, int Token), int>();
+        var labelCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var nonScalarLabels = new HashSet<string>(StringComparer.Ordinal);
+        bool foundExpose = false;
+
+        for (Type? cur = rootType;
+             cur != null &&
+             cur != typeof(GameComponent) &&
+             cur != typeof(WorldComponent) &&
+             cur != typeof(MapComponent) &&
+             cur != typeof(ThingComp) &&
+             cur != typeof(object);
+             cur = cur.BaseType)
+        {
+            var method = cur.GetMethod(
+                "ExposeData",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+            if (method == null)
+                continue;
+
+            foundExpose = true;
+            byte[]? il;
+            try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+            catch { return EmptyFastScalarBindings; }
+            if (il == null || il.Length == 0)
+                continue;
+            if (!TryDecodeIlWithOperands(il, out var ops))
+                return EmptyFastScalarBindings;
+
+            var stack = new List<ScribeEvalSlot>(16);
+            Dictionary<int, object?>? knownLocals = null;
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var ins = ops[i];
+                var op = ins.OpCode;
+                if (op == OpCodes.Nop)
+                    continue;
+
+                if ((op == OpCodes.Ldfld || op == OpCodes.Stfld || op == OpCodes.Ldflda) &&
+                    TryResolveIlMember(method, ins.IntOperand, out var fMem) &&
+                    fMem is FieldInfo { IsStatic: false, DeclaringType: { } fDecl } fi &&
+                    fDecl.IsAssignableFrom(rootType))
+                {
+                    var fKey = (fi.Module, fi.MetadataToken);
+                    fieldAccessCounts[fKey] = fieldAccessCounts.GetValueOrDefault(fKey) + 1;
+                    if (op == OpCodes.Ldflda)
+                    {
+                        if (stack.Count > 0) stack.RemoveAt(stack.Count - 1);
+                        stack.Add(new ScribeEvalSlot(false, null, true, fi));
+                        continue;
+                    }
+                    if (op == OpCodes.Ldfld)
+                    {
+                        if (stack.Count > 0) stack.RemoveAt(stack.Count - 1);
+                        stack.Add(new ScribeEvalSlot(false, null, false, null));
+                        continue;
+                    }
+                    stack.Clear();
+                    continue;
+                }
+
+                if (op == OpCodes.Ldstr)
+                {
+                    string? s = null;
+                    try { s = method.Module.ResolveString(ins.IntOperand); } catch { }
+                    stack.Add(new ScribeEvalSlot(s != null, s, false, null));
+                    continue;
+                }
+                if (op == OpCodes.Ldnull)
+                {
+                    stack.Add(new ScribeEvalSlot(true, null, false, null));
+                    continue;
+                }
+                if (op == OpCodes.Ldsfld && TryResolveIlMember(method, ins.IntOperand, out var sfMem) &&
+                    sfMem is FieldInfo { IsStatic: true } sf)
+                {
+                    if (sf.DeclaringType == typeof(string) && sf.Name == nameof(string.Empty))
+                        stack.Add(new ScribeEvalSlot(true, string.Empty, false, null));
+                    else if (sf.IsLiteral || (sf.IsInitOnly && (sf.FieldType == typeof(IntRange) || sf.FieldType == typeof(FloatRange))))
+                    {
+                        try { stack.Add(new ScribeEvalSlot(true, sf.GetValue(null), false, null)); }
+                        catch { stack.Add(new ScribeEvalSlot(false, null, false, null)); }
+                    }
+                    else
+                        stack.Add(new ScribeEvalSlot(false, null, false, null));
+                    continue;
+                }
+                if (TryReadIlConstantInt(ins, out int cInt))
+                {
+                    stack.Add(new ScribeEvalSlot(true, cInt, false, null));
+                    continue;
+                }
+                if (op == OpCodes.Ldc_I8)
+                {
+                    stack.Add(new ScribeEvalSlot(true, ins.LongOperand, false, null));
+                    continue;
+                }
+                if (op == OpCodes.Ldc_R4)
+                {
+                    stack.Add(new ScribeEvalSlot(true, BitConverter.Int32BitsToSingle(ins.IntOperand), false, null));
+                    continue;
+                }
+                if (op == OpCodes.Ldc_R8)
+                {
+                    stack.Add(new ScribeEvalSlot(true, BitConverter.Int64BitsToDouble(ins.LongOperand), false, null));
+                    continue;
+                }
+                if (op == OpCodes.Ldloca_S || op == OpCodes.Ldloca)
+                {
+                    stack.Add(new ScribeEvalSlot(false, null, false, null, LocalAddrIndex: ins.IntOperand & 0xFFFF));
+                    continue;
+                }
+                if (op == OpCodes.Initobj)
+                {
+                    if (stack.Count > 0)
+                    {
+                        var addr = stack[stack.Count - 1];
+                        stack.RemoveAt(stack.Count - 1);
+                        if (addr.LocalAddrIndex >= 0 && TryResolveIlType(method, ins.IntOperand, out var initType) && initType != null && initType.IsValueType)
+                        {
+                            try { (knownLocals ??= new())[addr.LocalAddrIndex] = Activator.CreateInstance(initType); }
+                            catch { knownLocals?.Remove(addr.LocalAddrIndex); }
+                        }
+                    }
+                    continue;
+                }
+                if (TryGetLdlocIndex(ins, out int ldIdx))
+                {
+                    if (knownLocals != null && knownLocals.TryGetValue(ldIdx, out var locVal))
+                        stack.Add(new ScribeEvalSlot(true, locVal, false, null));
+                    else
+                        stack.Add(new ScribeEvalSlot(false, null, false, null));
+                    continue;
+                }
+                if (TryGetStlocIndex(ins, out int stIdx))
+                {
+                    if (stack.Count > 0)
+                    {
+                        var top = stack[stack.Count - 1];
+                        stack.RemoveAt(stack.Count - 1);
+                        if (top.IsKnown) (knownLocals ??= new())[stIdx] = top.Value;
+                        else knownLocals?.Remove(stIdx);
+                    }
+                    continue;
+                }
+                if (op == OpCodes.Newobj)
+                {
+                    if (TryResolveIlMember(method, ins.IntOperand, out var ctorMem) && ctorMem is ConstructorInfo ctor)
+                    {
+                        int pLen = ctor.GetParameters().Length;
+                        if (ctor.DeclaringType == typeof(IntRange) && pLen == 2 && stack.Count >= 2 &&
+                            stack[stack.Count - 2] is { IsKnown: true, Value: int irMin } &&
+                            stack[stack.Count - 1] is { IsKnown: true, Value: int irMax })
+                        {
+                            stack.RemoveRange(stack.Count - 2, 2);
+                            stack.Add(new ScribeEvalSlot(true, new IntRange(irMin, irMax), false, null));
+                            continue;
+                        }
+                        if (ctor.DeclaringType == typeof(FloatRange) && pLen == 2 && stack.Count >= 2 &&
+                            stack[stack.Count - 2] is { IsKnown: true, Value: float frMin } &&
+                            stack[stack.Count - 1] is { IsKnown: true, Value: float frMax })
+                        {
+                            stack.RemoveRange(stack.Count - 2, 2);
+                            stack.Add(new ScribeEvalSlot(true, new FloatRange(frMin, frMax), false, null));
+                            continue;
+                        }
+                    }
+                    stack.Clear();
+                    continue;
+                }
+                if (op == OpCodes.Call || op == OpCodes.Callvirt)
+                {
+                    if (!TryResolveIlMember(method, ins.IntOperand, out var callMem) ||
+                        callMem is not MethodBase callee ||
+                        callee.DeclaringType is not { } cDecl)
+                    {
+                        return EmptyFastScalarBindings;
+                    }
+
+                    if (callee.Name is "EnterNode" or "ExitNode")
+                        return EmptyFastScalarBindings;
+
+                    if (cDecl.Name == "Scribe_Values" && callee.Name == "Look")
+                    {
+                        int take = callee.GetParameters().Length;
+                        int start = stack.Count - take;
+                        if (start < 0 || take < 2)
+                            return EmptyFastScalarBindings;
+                        var targetSlot = stack[start];
+                        var labelSlot = stack[start + 1];
+                        if (targetSlot.IsFieldRef && targetSlot.Field != null &&
+                            labelSlot.IsKnown && labelSlot.Value is string { Length: > 0 } label)
+                        {
+                            var fKey = (targetSlot.Field.Module, targetSlot.Field.MetadataToken);
+                            fieldScribeBindCounts[fKey] = fieldScribeBindCounts.GetValueOrDefault(fKey) + 1;
+                            labelCounts[label] = labelCounts.GetValueOrDefault(label) + 1;
+
+                            bool hasDef = false;
+                            object? defVal = null;
+                            if (take == 2)
+                            {
+                                hasDef = TryGetClrDefaultValue(targetSlot.Field.FieldType, out defVal);
+                            }
+                            else if (take >= 3)
+                            {
+                                var defSlot = stack[start + 2];
+                                if (defSlot.IsKnown && TryConvertScribeDefaultValue(targetSlot.Field.FieldType, defSlot.Value, out defVal))
+                                    hasDef = true;
+                            }
+                            rawCandidates.Add((targetSlot.Field, label, hasDef, defVal));
+                        }
+                        else
+                        {
+                            return EmptyFastScalarBindings;
+                        }
+                        stack.Clear();
+                        continue;
+                    }
+
+                    if (cDecl.Name is "Scribe_Deep" or "Scribe_Collections" or "Scribe_Defs" or "Scribe_References" or "DataExposeUtility")
+                    {
+                        int take = callee.GetParameters().Length;
+                        int start = stack.Count - take;
+                        if (start >= 0)
+                        {
+                            for (int p = 0; p < take; p++)
+                            {
+                                if (stack[start + p] is { IsKnown: true, Value: string { Length: > 0 } sLabel })
+                                    nonScalarLabels.Add(sLabel);
+                            }
+                        }
+                        stack.Clear();
+                        continue;
+                    }
+
+                    bool isSafeBaseExpose = callee.Name == "ExposeData" && callee.GetParameters().Length == 0 && cDecl.IsAssignableFrom(cur);
+                    bool isSafeEngineCall =
+                        cDecl == typeof(Scribe) ||
+                        cDecl == typeof(Log) ||
+                        cDecl == typeof(GenDate) ||
+                        cDecl == typeof(Find) ||
+                        cDecl.Namespace?.StartsWith("System", StringComparison.Ordinal) == true;
+                    if (!isSafeBaseExpose && !isSafeEngineCall)
+                        return EmptyFastScalarBindings;
+
+                    stack.Clear();
+                    continue;
+                }
+                if (op.FlowControl is FlowControl.Branch or FlowControl.Cond_Branch or FlowControl.Return or FlowControl.Throw)
+                {
+                    stack.Clear();
+                    knownLocals?.Clear();
+                    continue;
+                }
+                if (op == OpCodes.Ldarg_0 || op == OpCodes.Ldarg_1 || op == OpCodes.Ldarg_2 || op == OpCodes.Ldarg_3 ||
+                    op == OpCodes.Ldarg_S || op == OpCodes.Ldarg)
+                {
+                    stack.Add(new ScribeEvalSlot(false, null, false, null));
+                    continue;
+                }
+                if (op == OpCodes.Pop && stack.Count > 0)
+                {
+                    stack.RemoveAt(stack.Count - 1);
+                    continue;
+                }
+                if (op == OpCodes.Conv_I1 || op == OpCodes.Conv_I2 || op == OpCodes.Conv_I4 ||
+                    op == OpCodes.Conv_I8 || op == OpCodes.Conv_R4 || op == OpCodes.Conv_R8 ||
+                    op == OpCodes.Conv_U1 || op == OpCodes.Conv_U2 || op == OpCodes.Conv_U4 ||
+                    op == OpCodes.Conv_U8 || op == OpCodes.Box)
+                {
+                    continue;
+                }
+                stack.Clear();
+            }
+        }
+
+        if (!foundExpose || rawCandidates.Count == 0)
+            return EmptyFastScalarBindings;
+
+        var result = new Dictionary<string, FastScalarExposableBinding>(StringComparer.Ordinal);
+        for (int i = 0; i < rawCandidates.Count; i++)
+        {
+            var (field, label, hasDef, defVal) = rawCandidates[i];
+            if (field.IsInitOnly || !IsSupportedFastScalarFieldType(field.FieldType))
+                continue;
+            var fKey = (field.Module, field.MetadataToken);
+            if (fieldScribeBindCounts.GetValueOrDefault(fKey) != 1 ||
+                fieldAccessCounts.GetValueOrDefault(fKey) != 1)
+            {
+                continue;
+            }
+            if (labelCounts.GetValueOrDefault(label) != 1 || nonScalarLabels.Contains(label))
+                continue;
+            result[label] = new FastScalarExposableBinding(field, hasDef, defVal);
+        }
+        return result.Count == 0 ? EmptyFastScalarBindings : result;
+    }
+
+    private static bool TryGetClrDefaultValue(Type t, out object? value)
+    {
+        if (!t.IsValueType)
+        {
+            value = null;
+            return true;
+        }
+        try
+        {
+            value = Activator.CreateInstance(t);
+            return true;
+        }
+        catch
+        {
+            value = null;
+            return false;
+        }
+    }
+
+    private static bool IsSupportedFastScalarFieldType(Type t)
+    {
+        Type core = Nullable.GetUnderlyingType(t) ?? t;
+        return core == typeof(bool) ||
+               core == typeof(byte) ||
+               core == typeof(sbyte) ||
+               core == typeof(short) ||
+               core == typeof(ushort) ||
+               core == typeof(int) ||
+               core == typeof(uint) ||
+               core == typeof(long) ||
+               core == typeof(ulong) ||
+               core == typeof(float) ||
+               core == typeof(double) ||
+               core == typeof(string) ||
+               core.IsEnum ||
+               core == typeof(IntVec3) ||
+               core == typeof(IntRange) ||
+               core == typeof(FloatRange) ||
+               core == typeof(Color);
+    }
+
+    private static bool TryParseFastScribeScalarValue(Type fieldType, string rawText, out object? parsed)
+    {
+        parsed = null;
+        Type? nullableInner = Nullable.GetUnderlyingType(fieldType);
+        Type core = nullableInner ?? fieldType;
+        if (core == typeof(string))
+        {
+            parsed = rawText ?? string.Empty;
+            return true;
+        }
+
+        string trimmed = rawText?.Trim() ?? string.Empty;
+        if (nullableInner != null && string.IsNullOrEmpty(trimmed))
+        {
+            parsed = null;
+            return true;
+        }
+
+        var inv = CultureInfo.InvariantCulture;
+        if (core == typeof(bool) && bool.TryParse(trimmed, out bool b)) { parsed = b; return true; }
+        if (core == typeof(int) && int.TryParse(trimmed, NumberStyles.Integer, inv, out int i32)) { parsed = i32; return true; }
+        if (core == typeof(uint) && uint.TryParse(trimmed, NumberStyles.Integer, inv, out uint u32)) { parsed = u32; return true; }
+        if (core == typeof(long) && long.TryParse(trimmed, NumberStyles.Integer, inv, out long i64)) { parsed = i64; return true; }
+        if (core == typeof(ulong) && ulong.TryParse(trimmed, NumberStyles.Integer, inv, out ulong u64)) { parsed = u64; return true; }
+        if (core == typeof(short) && short.TryParse(trimmed, NumberStyles.Integer, inv, out short i16)) { parsed = i16; return true; }
+        if (core == typeof(ushort) && ushort.TryParse(trimmed, NumberStyles.Integer, inv, out ushort u16)) { parsed = u16; return true; }
+        if (core == typeof(byte) && byte.TryParse(trimmed, NumberStyles.Integer, inv, out byte u8)) { parsed = u8; return true; }
+        if (core == typeof(sbyte) && sbyte.TryParse(trimmed, NumberStyles.Integer, inv, out sbyte i8)) { parsed = i8; return true; }
+        if (core == typeof(float) && float.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, inv, out float f32)) { parsed = f32; return true; }
+        if (core == typeof(double) && double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, inv, out double f64)) { parsed = f64; return true; }
+        if (core.IsEnum && Enum.TryParse(core, trimmed, ignoreCase: true, out object? enumVal)) { parsed = enumVal; return true; }
+
+        try
+        {
+            parsed = ParseHelper.FromString(trimmed, core);
+            return parsed != null;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool TryMixExactFieldValueForDirtyScan(string fieldName, object? val, ref ulong hash)
@@ -1308,7 +1859,8 @@ public sealed class SectorIntegrityReconciler
         int mapId,
         long appliedStateSeq,
         bool nonCoreOnly,
-        int maxEntries = MaxForensicsEntriesPerReport)
+        int maxEntries = MaxForensicsEntriesPerReport,
+        int filterForPeerId = 0)
     {
         var entries = new List<CompFieldSnapshotEntry>();
         bool truncated = false;
@@ -1350,12 +1902,19 @@ public sealed class SectorIntegrityReconciler
             keyCounts[k] = (keyCounts.TryGetValue(k, out int c) ? c : 0) + 1;
         }
 
+        bool filterClientAsym = filterForPeerId == 0 &&
+                                Mirror.MirrorWorldBootstrap.IsCurrentGameMirror &&
+                                Mirror.MirrorCompatibilityRegistry.IsClientCompatibilityActive;
         for (int i = 0; i < comps.Count; i++)
         {
             var comp = comps[i];
             if (comp == null) continue;
             Type ct = comp.GetType();
             if (nonCoreOnly && !ThingScribeSerializer.IsNonCoreModType(ct)) continue;
+            if (filterForPeerId > 0 && Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(filterForPeerId, ct) != Mirror.DefDegradationReason.None)
+                continue;
+            if (filterClientAsym && Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnClient(ct) != Mirror.DefDegradationReason.None)
+                continue;
             if (IsDynamicallyInjectedNonDefComp(thing, comp, ct)) continue;
 
             string key = ComponentIdentity.Key(comp);
@@ -1641,13 +2200,21 @@ public sealed class SectorIntegrityReconciler
     public int ActiveSteadyChunkSessions => _steadyDigestReassembler.ActiveSessionCount;
     private bool _forceImmediateAllSectorsProbe;
     private long _lastForcedAllSectorsProbeMs;
+    private long _lastAuthoritativeMutationAtMs;
+    private int _consecutiveCleanEvaluations;
 
-    public void RequestImmediateAllSectorsProbe() => _forceImmediateAllSectorsProbe = true;
+    public void RequestImmediateAllSectorsProbe()
+    {
+        _forceImmediateAllSectorsProbe = true;
+        _consecutiveCleanEvaluations = 0;
+    }
 
     public void Reset()
     {
         _forceImmediateAllSectorsProbe = false;
         _lastForcedAllSectorsProbeMs = 0;
+        _lastAuthoritativeMutationAtMs = 0;
+        _consecutiveCleanEvaluations = 0;
         _hostEntityMutationSeq.Clear();
         _hostMapSubstateMutationSeq.Clear();
         _hostSectorCursorByMap.Clear();
@@ -1687,6 +2254,8 @@ public sealed class SectorIntegrityReconciler
     {
         if (mapId < 0 || stateSeq <= 0) return;
         _hostMapSubstateMutationSeq[mapId] = stateSeq;
+        _lastAuthoritativeMutationAtMs = Environment.TickCount64;
+        _consecutiveCleanEvaluations = 0;
     }
 
     public long GetMapSubstateMutationSeq(int mapId) =>
@@ -1720,6 +2289,8 @@ public sealed class SectorIntegrityReconciler
     {
         if (mapId < 0 || thingId < 0 || stateSeq <= 0) return;
         _hostEntityMutationSeq[(mapId, thingId)] = stateSeq;
+        _lastAuthoritativeMutationAtMs = Environment.TickCount64;
+        _consecutiveCleanEvaluations = 0;
     }
 
     public long GetEntityMutationSeq(int mapId, int thingId) =>
@@ -2012,6 +2583,15 @@ public sealed class SectorIntegrityReconciler
 
         diffs.Sort(static (a, b) => a.ThingId.CompareTo(b.ThingId));
         MismatchesDetected += diffs.Count;
+        if (diffs.Count == 0)
+        {
+            if (_consecutiveCleanEvaluations < 10_000)
+                _consecutiveCleanEvaluations++;
+        }
+        else
+        {
+            _consecutiveCleanEvaluations = 0;
+        }
         var status = diffs.Count == 0 ? DigestReportEvaluationStatus.ValidMatch : DigestReportEvaluationStatus.ValidWithDiffs;
         return new DigestReportEvaluationResult(status, diffs);
     }
@@ -2024,7 +2604,7 @@ public sealed class SectorIntegrityReconciler
         return Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(peerId, thing.GetType()) != Mirror.DefDegradationReason.None;
     }
 
-    private static EntityIntegrityDigest BuildEntityDigestForPeer(Thing thing, int peerId)
+    internal static EntityIntegrityDigest BuildEntityDigestForPeer(Thing thing, int peerId)
     {
         string defName = thing.def?.defName ?? thing.GetType().Name;
         if (thing is Pawn pawn)
@@ -2051,9 +2631,16 @@ public sealed class SectorIntegrityReconciler
     {
         bool forceAll = _forceImmediateAllSectorsProbe &&
                         (_lastForcedAllSectorsProbeMs == 0 || nowMs - _lastForcedAllSectorsProbeMs >= MinForcedAllSectorsProbeIntervalMs);
-        if (readyPeers.Count == 0 || (!forceAll && nowMs - _lastHostProbeMs < DefaultSectorProbeIntervalMs))
-            return;
         var maps = Current.Game?.Maps;
+        int liveMapCount = maps?.Count ?? 0;
+        bool inCleanSteadyState =
+            _consecutiveCleanEvaluations >= SectorCount * Math.Max(1, liveMapCount) &&
+            (_lastAuthoritativeMutationAtMs <= 0 || nowMs < _lastAuthoritativeMutationAtMs || nowMs - _lastAuthoritativeMutationAtMs >= MutationFastProbeWindowMs);
+        long effectiveProbeIntervalMs = inCleanSteadyState
+            ? SteadyCleanSectorProbeIntervalMs
+            : DefaultSectorProbeIntervalMs;
+        if (readyPeers.Count == 0 || (!forceAll && nowMs - _lastHostProbeMs < effectiveProbeIntervalMs))
+            return;
         if (maps == null || maps.Count == 0)
             return;
 
@@ -2359,6 +2946,9 @@ public sealed class SectorIntegrityReconciler
 
         var entries = _scratchHealthList ??= new List<(int LoadId, string Def, int PartIdx, int QuantizedSev)>();
         entries.Clear();
+        bool filterClientAsym = filterForPeerId == 0 &&
+                                Mirror.MirrorWorldBootstrap.IsCurrentGameMirror &&
+                                Mirror.MirrorCompatibilityRegistry.IsClientCompatibilityActive;
         try
         {
             for (int i = 0; i < hediffs.Count; i++)
@@ -2368,6 +2958,12 @@ public sealed class SectorIntegrityReconciler
                 if (filterForPeerId > 0 &&
                     ((hd.def != null && Commands.MirrorPartialStateGuard.ClassifyDefOnHost(filterForPeerId, hd.def) != Mirror.DefDegradationReason.None) ||
                      Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(filterForPeerId, hd.GetType()) != Mirror.DefDegradationReason.None))
+                {
+                    continue;
+                }
+                if (filterClientAsym &&
+                    ((hd.def != null && Commands.MirrorPartialStateGuard.ClassifyDefOnClient(hd.def) != Mirror.DefDegradationReason.None) ||
+                     Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnClient(hd.GetType()) != Mirror.DefDegradationReason.None))
                 {
                     continue;
                 }
@@ -2412,6 +3008,9 @@ public sealed class SectorIntegrityReconciler
         if (thing is not ThingWithComps { AllComps: { Count: > 0 } comps })
             return;
 
+        bool filterClientAsym = filterForPeerId == 0 &&
+                                Mirror.MirrorWorldBootstrap.IsCurrentGameMirror &&
+                                Mirror.MirrorCompatibilityRegistry.IsClientCompatibilityActive;
         for (int i = 0; i < comps.Count; i++)
         {
             var comp = comps[i];
@@ -2420,6 +3019,8 @@ public sealed class SectorIntegrityReconciler
             if (nonCoreOnly && !ThingScribeSerializer.IsNonCoreModType(ct))
                 continue;
             if (filterForPeerId > 0 && Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnHost(filterForPeerId, ct) != Mirror.DefDegradationReason.None)
+                continue;
+            if (filterClientAsym && Commands.MirrorPartialStateGuard.ClassifyRuntimeTypeOnClient(ct) != Mirror.DefDegradationReason.None)
                 continue;
             if (IsDynamicallyInjectedNonDefComp(thing, comp, ct))
                 continue;
@@ -2482,8 +3083,10 @@ public sealed class SectorIntegrityReconciler
         // Items and buildings instantiate their canonical ThingComps strictly from ThingDef.comps during InitializeComps().
         // Mods such as DubsPaintShop (CustCol) or MVCF lazily append extra ThingComps to AllComps on demand when rendered
         // or equipped on one side only; ThingWithComps.ExposeData() cannot create absent non-def comps on Client.
-        if (thing is Pawn || thing.def?.comps is not { Count: > 0 } defComps)
+        if (thing is Pawn || thing.def == null)
             return false;
+        if (thing.def.comps is not { Count: > 0 } defComps)
+            return PlayDataLoader.Loaded && thing.def.modContentPack != null;
 
         for (int i = 0; i < defComps.Count; i++)
         {

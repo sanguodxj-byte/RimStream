@@ -112,6 +112,8 @@ public static class WorldEventSync
     private static long _lastQuestPollMs;
     private static long _lastQuestPushMs;
     private const long QuestThrottleMs = 250;
+    private const long HeavyQuestBackgroundThrottleMs = 2_000;
+    private const int HeavyQuestPayloadThresholdChars = 256 * 1024;
     private const long QuestPollIntervalMs = 200;
     internal const int VictoryCreditsDialogId = -777;
 
@@ -250,7 +252,12 @@ public static class WorldEventSync
         }
 
         if (!_questDirty) return;
-        if (nowMs - _lastQuestPushMs < QuestThrottleMs) return;
+        bool urgentQuestPush = PendingQuestLetters.Count > 0 ||
+                               Find.WindowStack?.IsOpen<MainTabWindow_Quests>() == true;
+        long effectiveThrottleMs = (!urgentQuestPush && MirrorSyncRuntime.HostPublisher.LastPublishedQuestXmlChars >= HeavyQuestPayloadThresholdChars)
+            ? HeavyQuestBackgroundThrottleMs
+            : QuestThrottleMs;
+        if (nowMs - _lastQuestPushMs < effectiveThrottleMs) return;
         _lastQuestPushMs = nowMs;
 
         if (qm == null) return;

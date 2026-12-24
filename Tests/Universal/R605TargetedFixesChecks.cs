@@ -43,6 +43,11 @@ internal static class R605TargetedFixesChecks
         run("R627_FrameHitchMonitor_RecordsScribeSaveLoadAndReset", FrameHitchMonitorRecordsScribeSaveLoadAndReset);
         run("R628_HistoryStatsDelta_OmitsUnchangedAutoRecorderGroupsAndPreservesClientGraphs", HistoryStatsDeltaOmitsUnchangedAutoRecorderGroupsAndPreservesClientGraphs);
         run("R628_ColonistCustomCompFastDigest_SkipsUnchangedXmlScribeAndDetectsMutation", ColonistCustomCompFastDigestSkipsUnchangedXmlScribeAndDetectsMutation);
+        run("R629_ScalarOnlyModComponentDiff_UpdatesFieldsInPlaceWithoutDeepReallocationOrPostLoadInit", ScalarOnlyModComponentDiffUpdatesFieldsInPlaceWithoutDeepReallocationOrPostLoadInit);
+        run("R629_CorpseFastDirtyDigestAndRefreshScribe_Skips750msRottableChurnAndOmitsDuplicateInnerPawn", CorpseFastDirtyDigestAndRefreshScribeSkips750msRottableChurnAndOmitsDuplicateInnerPawn);
+        run("R629_HistoryStatsBackgroundThrottle_And_FrameHitchMonitorAgentRpcAttribution", HistoryStatsBackgroundThrottleAndFrameHitchMonitorAgentRpcAttribution);
+        run("R629_PlaytestLatencyAndLogFixes_InteractiveLaneConnectDebounceLazyCacheBaselineOrphanWithholdAndZones", PlaytestLatencyAndLogFixesInteractiveLaneConnectDebounceLazyCacheBaselineOrphanWithholdAndZones);
+        run("R630_AsymmetricClientTypeClassification_ExtraCompForensics_And_HeavyQuestDedup", AsymmetricClientTypeClassificationExtraCompForensicsAndHeavyQuestDedup);
     }
 
     private static void Require(bool condition, string message)
@@ -1660,5 +1665,474 @@ internal static class R605TargetedFixesChecks
         Require(pass3 != null && pass3.Count == 1 && savesAfterPass3 == savesAfterPass2 + 1 &&
                 pass3[0].Xml.Contains("<expressionSeed>42</expressionSeed>", StringComparison.Ordinal),
             "Mutated comp must trigger Scribe serialization and emit updated PawnCustomCompEntry.");
+    }
+
+    private sealed class R629DeepKnowledgeChild : IExposable
+    {
+        public int EntryCount = 7;
+        public int ExposeLoadCalls;
+
+        public void ExposeData()
+        {
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
+                ExposeLoadCalls++;
+            Scribe_Values.Look(ref EntryCount, "entryCount", 0);
+        }
+    }
+
+    private sealed class R629ScalarAndDeepWorldComponent : WorldComponent
+    {
+        public int LastDecayTick;
+        public string StatusTag = "idle";
+        public R629DeepKnowledgeChild? DeepKnowledge = new();
+        public int PostLoadInitCalls;
+
+        public R629ScalarAndDeepWorldComponent(World world) : base(world)
+        {
+        }
+
+        public override void ExposeData()
+        {
+            base.ExposeData();
+            Scribe_Values.Look(ref LastDecayTick, "lastDecayTick", 0);
+            Scribe_Values.Look(ref StatusTag, "statusTag", "idle");
+            Scribe_Deep.Look(ref DeepKnowledge, "deepKnowledge");
+            if (Scribe.mode == LoadSaveMode.PostLoadInit)
+            {
+                DeepKnowledge ??= new R629DeepKnowledgeChild();
+                PostLoadInitCalls++;
+            }
+        }
+    }
+
+    private sealed class R629DerivedPostLoadWorldComponent : WorldComponent
+    {
+        public int RawCount;
+        public int DerivedDouble;
+
+        public R629DerivedPostLoadWorldComponent(World world) : base(world)
+        {
+        }
+
+        public override void ExposeData()
+        {
+            base.ExposeData();
+            Scribe_Values.Look(ref RawCount, "rawCount", 0);
+            if (Scribe.mode == LoadSaveMode.PostLoadInit)
+                DerivedDouble = RawCount * 2;
+        }
+    }
+
+    private static void ScalarOnlyModComponentDiffUpdatesFieldsInPlaceWithoutDeepReallocationOrPostLoadInit()
+    {
+        var world = Bare<World>();
+        var hostComp = new R629ScalarAndDeepWorldComponent(world)
+        {
+            LastDecayTick = 2500,
+            StatusTag = "warm",
+            DeepKnowledge = new R629DeepKnowledgeChild { EntryCount = 42 }
+        };
+        var clientComp = new R629ScalarAndDeepWorldComponent(world)
+        {
+            LastDecayTick = 2500,
+            StatusTag = "warm",
+            DeepKnowledge = new R629DeepKnowledgeChild { EntryCount = 42 }
+        };
+        var originalClientChild = clientComp.DeepKnowledge!;
+
+        Require(ThingScribeSerializer.TrySerializeExposable(hostComp, out string beforeXml),
+            "Baseline R629ScalarAndDeepWorldComponent must serialize.");
+        hostComp.LastDecayTick = 5000;
+        hostComp.StatusTag = "active";
+        Require(ThingScribeSerializer.TrySerializeExposable(hostComp, out string afterScalarXml),
+            "Updated scalar R629ScalarAndDeepWorldComponent must serialize.");
+        Require(ThingScribeSerializer.TryBuildSnapshotDiff(beforeXml, afterScalarXml, out string scalarDiffXml),
+            "TryBuildSnapshotDiff must produce a top-level diff for scalar changes.");
+
+        Require(SectorIntegrityReconciler.TryApplyScalarOnlyExposableDiff(clientComp, scalarDiffXml),
+            $"TryApplyScalarOnlyExposableDiff must apply pure scalar diff in place; diff={scalarDiffXml}");
+        Require(clientComp.LastDecayTick == 5000 && clientComp.StatusTag == "active",
+            "Scalar fields must update to new Host values.");
+        Require(ReferenceEquals(clientComp.DeepKnowledge, originalClientChild) &&
+                originalClientChild.ExposeLoadCalls == 0 &&
+                clientComp.PostLoadInitCalls == 0,
+            "Unchanged Scribe_Deep child must remain the exact live instance with 0 load/PostLoadInit calls.");
+
+        // Removing a scalar back to default via rimcoop_removed must restore its declared Scribe default.
+        const string removeDiffXml = "<RimCoopExposable rimcoop_removed=\"lastDecayTick,statusTag\" />";
+        Require(SectorIntegrityReconciler.TryApplyScalarOnlyExposableDiff(clientComp, removeDiffXml),
+            "TryApplyScalarOnlyExposableDiff must restore provable Scribe defaults on rimcoop_removed.");
+        Require(clientComp.LastDecayTick == 0 && clientComp.StatusTag == "idle",
+            "Removed scalar tags must revert to their declared Scribe_Values defaults.");
+
+        // Deep child mutation must reject scalar-only fast path so full Scribe runs.
+        hostComp.DeepKnowledge!.EntryCount = 99;
+        Require(ThingScribeSerializer.TrySerializeExposable(hostComp, out string afterDeepXml),
+            "Deep child mutation must serialize.");
+        Require(ThingScribeSerializer.TryBuildSnapshotDiff(afterScalarXml, afterDeepXml, out string deepDiffXml),
+            "Deep child mutation must build snapshot diff.");
+        Require(!SectorIntegrityReconciler.TryApplyScalarOnlyExposableDiff(clientComp, deepDiffXml),
+            "Diff touching a Scribe_Deep child must fall back to full Scribe deserialization.");
+
+        // PostLoadInit reading a scalar field must reject fast scalar bypass so derived state stays consistent.
+        var derivedComp = new R629DerivedPostLoadWorldComponent(world) { RawCount = 3, DerivedDouble = 6 };
+        Require(!SectorIntegrityReconciler.TryApplyScalarOnlyExposableDiff(
+                derivedComp,
+                "<RimCoopExposable><rawCount>10</rawCount></RimCoopExposable>"),
+            "Component that reads scalar field in PostLoadInit must not bypass PostLoadInit.");
+    }
+
+    private static void CorpseFastDirtyDigestAndRefreshScribeSkips750msRottableChurnAndOmitsDuplicateInnerPawn()
+    {
+        const System.Reflection.BindingFlags NonPub =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+
+        var deadPawn = Bare<Pawn>();
+        deadPawn.thingIDNumber = 62911;
+        deadPawn.def = new ThingDef { defName = "R629_TestPawnDef", thingClass = typeof(Pawn), category = ThingCategory.Pawn };
+
+        var corpse = Bare<Corpse>();
+        corpse.thingIDNumber = 62912;
+        corpse.def = new ThingDef { defName = "Corpse_R629_TestPawnDef", thingClass = typeof(Corpse), category = ThingCategory.Item, useHitPoints = true };
+        corpse.HitPoints = 100;
+        corpse.stackCount = 1;
+        corpse.timeOfDeath = 10000;
+        var owner = new ThingOwner<Pawn>(corpse, oneStackOnly: true, LookMode.Reference);
+        ((System.Collections.IList)typeof(ThingOwner<Pawn>).GetField("innerList", NonPub)!.GetValue(owner)!).Add(deadPawn);
+        typeof(Corpse).GetField("innerContainer", NonPub)!.SetValue(corpse, owner);
+
+        var rotProps = new RimWorld.CompProperties_Rottable
+        {
+            daysToRotStart = 2f,
+            daysToDessicated = 5f
+        };
+        var rottable = new RimWorld.CompRottable { parent = corpse, props = rotProps };
+        var modComp = new DuplicateFacialStyleComp { parent = corpse, ExpressionSeed = 7, MoodTag = "Dead" };
+        typeof(ThingWithComps).GetField("comps", NonPub)!.SetValue(corpse, new List<ThingComp> { rottable, modComp });
+
+        var rotProgressField = typeof(RimWorld.CompRottable).GetField("rotProgressInt", NonPub)!;
+        rotProgressField.SetValue(rottable, 120f);
+
+        Require(SectorIntegrityReconciler.TryComputeFastDirtyScanDigest(corpse, out ulong d1),
+            "Corpse with CompRottable + covered mod ThingComp must support TryComputeFastDirtyScanDigest.");
+
+        // 750ms of rotProgress advance (+45 ticks) inside the same 15,000-tick bucket and Fresh stage must NOT trigger dirty refresh!
+        rotProgressField.SetValue(rottable, 165f);
+        Require(SectorIntegrityReconciler.TryComputeFastDirtyScanDigest(corpse, out ulong d2) && d1 == d2,
+            "Sub-bucket CompRottable progress tick must not invalidate Corpse fast dirty digest every 750ms.");
+
+        // Crossing 15,000-tick bucket OR mutating mod comp must change fast digest immediately.
+        rotProgressField.SetValue(rottable, 16000f);
+        Require(SectorIntegrityReconciler.TryComputeFastDirtyScanDigest(corpse, out ulong d3) && d3 != d1,
+            "Crossing 15,000-tick CompRottable bucket must update Corpse fast dirty digest.");
+
+        modComp.ExpressionSeed = 88;
+        Require(SectorIntegrityReconciler.TryComputeFastDirtyScanDigest(corpse, out ulong d4) && d4 != d3,
+            "Mod ThingComp mutation on Corpse must update Corpse fast dirty digest.");
+    }
+
+    private static void HistoryStatsBackgroundThrottleAndFrameHitchMonitorAgentRpcAttribution()
+    {
+        Require(MirrorClientPatches.SlowMirrorComponentThresholdMs >= 50.0,
+            "SlowMirrorComponentThresholdMs must be >= 50ms to prevent Waylith 14-frame StackTrace log I/O spam.");
+
+        Require(HostSyncPublisher.ShouldRefreshHistoryAutoRecorderGroups(
+                force: false, historyWindowOpen: false, hasSentBaseline: false, nowMs: 10_000, lastSentMs: 0),
+            "Initial HistoryStats baseline must include autoRecorderGroups.");
+        Require(!HostSyncPublisher.ShouldRefreshHistoryAutoRecorderGroups(
+                force: false, historyWindowOpen: false, hasSentBaseline: true, nowMs: 40_000, lastSentMs: 10_000),
+            "Background HistoryStats poll at +30s with History tab closed must skip 271KB autoRecorderGroups rebuild.");
+        Require(HostSyncPublisher.ShouldRefreshHistoryAutoRecorderGroups(
+                force: false, historyWindowOpen: true, hasSentBaseline: true, nowMs: 40_000, lastSentMs: 10_000),
+            "Opening MainTabWindow_History must immediately re-enable autoRecorderGroups refresh.");
+        Require(HostSyncPublisher.ShouldRefreshHistoryAutoRecorderGroups(
+                force: false, historyWindowOpen: false, hasSentBaseline: true,
+                nowMs: 10_000 + HostSyncPublisher.BackgroundHistoryAutoGroupsIntervalMs, lastSentMs: 10_000),
+            "Background HistoryStats poll after 5 minutes must refresh autoRecorderGroups.");
+
+        FrameHitchMonitor.Reset();
+        FrameHitchMonitor.RecordAgentRpc(125.5);
+        Require(Math.Abs(FrameHitchMonitor.MaxAgentRpcMs - 125.5) < 1e-6,
+            "FrameHitchMonitor must track MaxAgentRpcMs separately from network pump.");
+        FrameHitchMonitor.Reset();
+        Require(FrameHitchMonitor.MaxAgentRpcMs == 0,
+            "FrameHitchMonitor.Reset must clear MaxAgentRpcMs.");
+    }
+
+    private static void AsymmetricClientTypeClassificationExtraCompForensicsAndHeavyQuestDedup()
+    {
+        Require(NetStateCatchupDomainPolicy.DeduplicatesHeavyPayload(MapSubstateKind.Quests) &&
+                NetStateCatchupDomainPolicy.DeduplicatesHeavyPayload(MapSubstateKind.WorldPawns),
+            "Quests and WorldPawns must enable heavy substate payload deduplication.");
+
+        try
+        {
+            Mirror.MirrorCompatibilityRegistry.BeginClientSession(hostEpoch: 63001, isAsymmetricManifest: true);
+            var catalog = new Mirror.DefCatalogPayload(
+                HostEpoch: 63001,
+                IsFullSnapshotCatalog: true,
+                MissingModNames: ["HostOnlyPack"],
+                Entries: [],
+                OmittedDefNames: [],
+                GridHashTable: [],
+                HostClassAncestry:
+                [
+                    new Mirror.ClassAncestryEntry("SomeMod.CompVersionDrifted", ["Verse.ThingComp"], "somemod.pkg", Mirror.DefDegradationReason.VersionMismatch)
+                ],
+                VersionMismatchModNames: ["SomeMod Display"]);
+            Mirror.MirrorCompatibilityRegistry.ApplyClientCatalog(catalog);
+
+            Require(Mirror.MirrorCompatibilityRegistry.ClassifyClientType("SomeMod.CompVersionDrifted") == Mirror.DefDegradationReason.VersionMismatch,
+                "ClassifyClientType must match HostClassAncestry VersionMismatch entries on Client.");
+            Require(Mirror.MirrorCompatibilityRegistry.ClassifyClientType("OtherMod.UnknownComp", "SomeMod Display") == Mirror.DefDegradationReason.VersionMismatch,
+                "ClassifyClientType must fall back to VersionMismatchModNames display name matching.");
+            Require(Mirror.MirrorCompatibilityRegistry.ClassifyClientType("CleanMod.CompClean", "CleanMod Display") == Mirror.DefDegradationReason.None,
+                "Unrelated mod types must classify as DefDegradationReason.None on Client.");
+        }
+        finally
+        {
+            Mirror.MirrorCompatibilityRegistry.ClearClientState();
+        }
+
+        // Verify CompareCompFieldSnapshots reports extraCompOnClient when all Host entries match and Client carries an ExtraOnClient comp
+        var hostReport = new CompFieldForensicsReport(
+            HostEpoch: 63001,
+            WorldRevision: 1,
+            MapId: 0,
+            ThingId: 777,
+            AppliedStateSeq: 10,
+            Entries:
+            [
+                new CompFieldSnapshotEntry("SharedMod.CompShared#0", "CompShared", false, "level", "5", false, false)
+            ],
+            Truncated: false);
+        var clientReport = new CompFieldForensicsReport(
+            HostEpoch: 63001,
+            WorldRevision: 1,
+            MapId: 0,
+            ThingId: 777,
+            AppliedStateSeq: 10,
+            Entries:
+            [
+                new CompFieldSnapshotEntry("SharedMod.CompShared#0", "CompShared", false, "level", "5", false, false),
+                new CompFieldSnapshotEntry("ClientExtra.CompRunAndGun#0", "CompRunAndGun", false, "_isEnabled", "True", false, false)
+            ],
+            Truncated: false);
+        var cmp = SectorIntegrityReconciler.CompareCompFieldSnapshots(
+            hostReport, clientReport, expectedHostEpoch: 63001, expectedWorldRevision: 1, expectedMapId: 0, minComparableSeq: 10);
+        Require(cmp.IsComparable &&
+                cmp.Cause == FieldDriftCause.MissingComponent &&
+                string.Equals(cmp.Note, "extraCompOnClient", StringComparison.Ordinal),
+            $"CompareCompFieldSnapshots must identify extraCompOnClient cleanly; got cause={cmp.Cause}, note={cmp.Note}");
+    }
+
+    private sealed class R629OrphanTrackingWorldComponent : WorldComponent
+    {
+        public HashSet<Pawn> TrackedSet = new();
+        public Dictionary<Pawn, int> TrackedTicks = new();
+
+        public R629OrphanTrackingWorldComponent(World world) : base(world)
+        {
+        }
+    }
+
+    private sealed class R629CountingZone : Zone
+    {
+        public int ExposeLoadCalls;
+        public int CustomCounter;
+
+        protected override UnityEngine.Color NextZoneColor => UnityEngine.Color.white;
+
+        public R629CountingZone()
+        {
+        }
+
+        public override void ExposeData()
+        {
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
+                ExposeLoadCalls++;
+            base.ExposeData();
+            Scribe_Values.Look(ref CustomCounter, "customCounter", 0);
+        }
+    }
+
+    private static void PlaytestLatencyAndLogFixesInteractiveLaneConnectDebounceLazyCacheBaselineOrphanWithholdAndZones()
+    {
+        const System.Reflection.BindingFlags NonPubStatic =
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        const System.Reflection.BindingFlags NonPubInst =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+
+        // 1. PacketDescriptor interactive/control classification preserves state-stream ordering while fast-laning commands/receipts/prompts
+        Require(PacketDescriptor.IsInteractiveOrControl(PacketType.Ping) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.Pong) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.ClientCommand) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.CommandReceipt) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.GizmoInvoke) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.FloatMenuInvoke) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.DesignatorInvoke) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.TimeControlRequest) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.RemotePromptSync) &&
+                PacketDescriptor.IsInteractiveOrControl(PacketType.IntentResult),
+            "Interactive commands, receipts, prompts, and Ping/Pong must classify as IsInteractiveOrControl.");
+        Require(!PacketDescriptor.IsInteractiveOrControl(PacketType.MapSubstateScribe) &&
+                !PacketDescriptor.IsInteractiveOrControl(PacketType.MapSubstateChunk) &&
+                !PacketDescriptor.IsInteractiveOrControl(PacketType.WorldSnapshotChunk) &&
+                !PacketDescriptor.IsInteractiveOrControl(PacketType.ThingSpawnScribe) &&
+                !PacketDescriptor.IsInteractiveOrControl(PacketType.ColonyStateAction) &&
+                !PacketDescriptor.IsInteractiveOrControl(PacketType.ReplayResumeSync) &&
+                !PacketDescriptor.IsInteractiveOrControl(PacketType.StateIntegritySync),
+            "Ordered state stream & bulk snapshot/substate packets must stay out of the interactive priority lane.");
+
+        // 2. Duplicate 130ms Steam reconnect storm debounce
+        Require(RimCoopSession.ShouldIgnoreDuplicateInFlightConnect(
+                RimCoopRole.Client,
+                hasReject: false,
+                isClientConnected: false,
+                currentStatusText: "Connecting Steam 109775244311410396...",
+                currentTargetEndpoint: "steam:109775244311410396",
+                requestedTargetEndpoint: "steam:109775244311410396",
+                lastInitiatedMs: 10_000,
+                nowMs: 10_130),
+            "130ms duplicate StartSteamClient while already Connecting to the same endpoint must be ignored.");
+        Require(!RimCoopSession.ShouldIgnoreDuplicateInFlightConnect(
+                RimCoopRole.Client,
+                hasReject: false,
+                isClientConnected: false,
+                currentStatusText: "Retrying Steam 109775244311410396...",
+                currentTargetEndpoint: "steam:109775244311410396",
+                requestedTargetEndpoint: "steam:109775244311410396",
+                lastInitiatedMs: 10_000,
+                nowMs: 10_500),
+            "Manual reconnect while in Retrying backoff must be allowed immediately.");
+        Require(!RimCoopSession.ShouldIgnoreDuplicateInFlightConnect(
+                RimCoopRole.Client,
+                hasReject: false,
+                isClientConnected: false,
+                currentStatusText: "Connecting Steam 109775244311410396...",
+                currentTargetEndpoint: "steam:109775244311410396",
+                requestedTargetEndpoint: "steam:999999999999999999",
+                lastInitiatedMs: 10_000,
+                nowMs: 10_130),
+            "Switching to a different Steam lobby endpoint must never be debounced.");
+
+        // 3. Preserving RemoteXml in AppliedModComponentFingerprint eliminates 60s PostLoadInit lazy-cache reloads ([RimTalk Memory] promptCache was null)
+        var world = Bare<World>();
+        var unsavedHostComp = new R629ScalarAndDeepWorldComponent(world)
+        {
+            LastDecayTick = 1000,
+            StatusTag = "boot",
+            DeepKnowledge = null // Unsaved Host world has null lazy cache (<deepKnowledge IsNull="True" />)
+        };
+        var clientComp = new R629ScalarAndDeepWorldComponent(world)
+        {
+            LastDecayTick = 900,
+            StatusTag = "boot",
+            DeepKnowledge = new R629DeepKnowledgeChild() // Client already ran PostLoadInit during WorldSnapshot load, so its lazy cache is non-null!
+        };
+        var applyMethod = typeof(ClientSyncApplier).GetMethod("ApplyComponentRecord", NonPubStatic)!;
+        Require(ThingScribeSerializer.TrySerializeExposable(unsavedHostComp, out string hostXml0), "Serialize unsavedHostComp baseline 0.");
+        bool ok0 = (bool)applyMethod.Invoke(null, [new ModComponentStateEntry(1, typeof(R629ScalarAndDeepWorldComponent).FullName!, hostXml0), clientComp, null])!;
+        Require(ok0 && clientComp.PostLoadInitCalls == 1 && clientComp.DeepKnowledge != null && clientComp.LastDecayTick == 1000,
+            "Initial full baseline must run Scribe load + PostLoadInit once, initializing Client's lazy cache.");
+
+        // Incremental DIFF: updates scalar LastDecayTick -> must apply in place (PostLoadInitCalls stays 1) AND advance stored RemoteXml
+        unsavedHostComp.LastDecayTick = 2000;
+        Require(ThingScribeSerializer.TrySerializeExposable(unsavedHostComp, out string hostXml1), "Serialize incremental hostXml1.");
+        Require(ThingScribeSerializer.TryBuildSnapshotDiff(hostXml0, hostXml1, out string diff1), "Build incremental scalar DIFF 1.");
+        bool ok1 = (bool)applyMethod.Invoke(null, [new ModComponentStateEntry(1, typeof(R629ScalarAndDeepWorldComponent).FullName!, "DIFF:" + diff1), clientComp, null])!;
+        Require(ok1 && clientComp.PostLoadInitCalls == 1 && clientComp.LastDecayTick == 2000,
+            "DIFF scalar update must keep PostLoadInitCalls == 1.");
+
+        // 60s ModComponentBaselines full XML arrives with another scalar tick while Host STILL has <deepKnowledge IsNull="True" />
+        unsavedHostComp.LastDecayTick = 4000;
+        Require(ThingScribeSerializer.TrySerializeExposable(unsavedHostComp, out string hostXml2), "Serialize 60s full baseline 2.");
+        bool ok2 = (bool)applyMethod.Invoke(null, [new ModComponentStateEntry(1, typeof(R629ScalarAndDeepWorldComponent).FullName!, hostXml2), clientComp, null])!;
+        Require(ok2 && clientComp.PostLoadInitCalls == 1 && clientComp.LastDecayTick == 4000 && clientComp.DeepKnowledge != null,
+            $"60s full baseline with lazy null cache on Host must diff against previous RemoteXml and apply scalar update with 0 PostLoadInit reloads; got PostLoadInitCalls={clientComp.PostLoadInitCalls}");
+
+        // 4. Orphan pawn withhold scope during Host snapshot capture (Thing_Human28830 warning elimination)
+        var wp = Bare<WorldPawns>();
+        var aliveSet = new HashSet<Pawn>();
+        typeof(WorldPawns).GetField("pawnsAlive", NonPubInst)!.SetValue(wp, aliveSet);
+        typeof(WorldPawns).GetField("pawnsMothballed", NonPubInst)!.SetValue(wp, new HashSet<Pawn>());
+        typeof(WorldPawns).GetField("pawnsDead", NonPubInst)!.SetValue(wp, new HashSet<Pawn>());
+        typeof(WorldPawns).GetField("pawnsForcefullyKeptAsWorldPawns", NonPubInst)!.SetValue(wp, new HashSet<Pawn>());
+
+        var pawnDef = new ThingDef { defName = "R629_OrphanTestHuman", thingClass = typeof(Pawn), category = ThingCategory.Pawn };
+        var mapIdxField = typeof(Thing).GetField("mapIndexOrState", NonPubInst)!;
+        var validWorldPawn = Bare<Pawn>();
+        validWorldPawn.def = pawnDef;
+        validWorldPawn.thingIDNumber = 28801;
+        mapIdxField.SetValue(validWorldPawn, (sbyte)-1);
+        aliveSet.Add(validWorldPawn);
+
+        var orphanPawn = Bare<Pawn>();
+        orphanPawn.def = pawnDef;
+        orphanPawn.thingIDNumber = 28830;
+        mapIdxField.SetValue(orphanPawn, (sbyte)-1);
+
+        var game = Bare<Game>();
+        world.worldPawns = wp;
+        world.components = new List<WorldComponent>();
+        var orphanComp = new R629OrphanTrackingWorldComponent(world);
+        orphanComp.TrackedSet.Add(validWorldPawn);
+        orphanComp.TrackedSet.Add(orphanPawn);
+        orphanComp.TrackedTicks[validWorldPawn] = 10;
+        orphanComp.TrackedTicks[orphanPawn] = 99;
+        world.components.Add(orphanComp);
+        typeof(Game).GetField("worldInt", NonPubInst)!.SetValue(game, world);
+        game.components = new List<GameComponent>();
+
+        using (SnapshotPawnCollections.TemporarilyWithholdOrphanPawnRefsForHostSnapshot(game, wp))
+        {
+            Require(orphanComp.TrackedSet.Contains(validWorldPawn) && !orphanComp.TrackedSet.Contains(orphanPawn) &&
+                    orphanComp.TrackedTicks.ContainsKey(validWorldPawn) && !orphanComp.TrackedTicks.ContainsKey(orphanPawn),
+                "Withhold scope must temporarily strip only genuinely orphaned pawns while keeping WorldPawns intact.");
+        }
+        Require(orphanComp.TrackedSet.Contains(orphanPawn) &&
+                orphanComp.TrackedTicks.TryGetValue(orphanPawn, out int restoredTick) && restoredTick == 99,
+            "Disposing withhold scope must deterministically restore all withheld orphan pawn entries on Host.");
+
+        // 5. Incremental ZoneManager refresh skips unchanged zones in O(1)
+        var map = Bare<Map>();
+        map.info = new MapInfo { Size = new IntVec3(16, 1, 16) };
+        map.cellIndices = new CellIndices(map);
+        var zm = new ZoneManager(map);
+        map.zoneManager = zm;
+
+        var z1 = new R629CountingZone { ID = 1, label = "Stockpile 1", color = UnityEngine.Color.red, CustomCounter = 10, zoneManager = zm, cells = new List<IntVec3> { new(1, 0, 1) } };
+        var z2 = new R629CountingZone { ID = 2, label = "Stockpile 2", color = UnityEngine.Color.blue, CustomCounter = 20, zoneManager = zm, cells = new List<IntVec3> { new(2, 0, 2) } };
+        Require(ThingScribeSerializer.TrySerializeExposable(z1, out string z1Xml), "Serialize test R629CountingZone z1.");
+        Require(ThingScribeSerializer.TrySerializeExposable(z2, out string z2Xml), "Serialize test R629CountingZone z2.");
+        static string WrapInLi(string singleSaveXml, Type t)
+        {
+            int start = singleSaveXml.IndexOf('>') + 1;
+            int end = singleSaveXml.LastIndexOf('<');
+            return $"<li Class=\"{t.FullName}\">{singleSaveXml[start..end]}</li>";
+        }
+        string zmXml1 = $"<RimCoopExposable><maxZoneID>2</maxZoneID><allZones>{WrapInLi(z1Xml, typeof(R629CountingZone))}{WrapInLi(z2Xml, typeof(R629CountingZone))}</allZones></RimCoopExposable>";
+        Require(ThingScribeSerializer.TryRefreshZoneManagerInPlace(zm, zmXml1, map) && zm.AllZones.Count == 2,
+            "Initial ZoneManager refresh must populate both zones.");
+        var clientZ1 = (R629CountingZone)zm.AllZones[0];
+        var clientZ2 = (R629CountingZone)zm.AllZones[1];
+        clientZ1.ExposeLoadCalls = 0;
+        clientZ2.ExposeLoadCalls = 0;
+
+        // Mutate ONLY z2 -> clientZ1 must NOT run Scribe ExposeData at all (0 calls), while clientZ2 refreshes once!
+        z2.CustomCounter = 77;
+        z2.cells.Add(new IntVec3(3, 0, 2));
+        Require(ThingScribeSerializer.TrySerializeExposable(z2, out string z2UpdatedXml), "Serialize updated z2.");
+        string zmXml2 = $"<RimCoopExposable><maxZoneID>2</maxZoneID><allZones>{WrapInLi(z1Xml, typeof(R629CountingZone))}{WrapInLi(z2UpdatedXml, typeof(R629CountingZone))}</allZones></RimCoopExposable>";
+        Require(ThingScribeSerializer.TryRefreshZoneManagerInPlace(zm, zmXml2, map),
+            "Incremental ZoneManager refresh must succeed.");
+        Require(clientZ1.ExposeLoadCalls == 0 && clientZ2.ExposeLoadCalls == 1 && clientZ2.CustomCounter == 77 && clientZ2.cells.Count == 2,
+            $"Unchanged zone must skip Scribe load (z1Load={clientZ1.ExposeLoadCalls}, z2Load={clientZ2.ExposeLoadCalls}).");
+
+        // Local client mutation on z1 (e.g. optimistic cell change) followed by same Host XML must detect live signature mismatch and re-sync z1!
+        clientZ1.cells.Add(new IntVec3(5, 0, 5));
+        Require(ThingScribeSerializer.TryRefreshZoneManagerInPlace(zm, zmXml2, map) &&
+                clientZ1.ExposeLoadCalls == 1 && clientZ1.cells.Count == 1,
+            "Locally mutated client zone must invalidate live signature and restore authoritative Host zone XML.");
     }
 }

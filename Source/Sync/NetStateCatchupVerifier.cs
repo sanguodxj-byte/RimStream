@@ -126,7 +126,8 @@ public static class NetStateCatchupDomainPolicy
 
     /// <summary>Returns whether the mirror client deduplicates repeated identical heavy XML payloads for this domain.</summary>
     public static bool DeduplicatesHeavyPayload(MapSubstateKind kind) =>
-        kind is MapSubstateKind.WorldReferences or MapSubstateKind.Lords or MapSubstateKind.Ideos;
+        kind is MapSubstateKind.WorldReferences or MapSubstateKind.Lords or MapSubstateKind.Ideos
+            or MapSubstateKind.Quests or MapSubstateKind.WorldPawns;
 
     /// <summary>
     /// Evaluates History-Replay vs Net-State-Catchup equivalence for a domain with explicit

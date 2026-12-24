@@ -877,6 +877,22 @@ public static class MirrorPartialStateGuard
         return MirrorCompatibilityRegistry.ClassifyHostTypeForPeer(peerId, type.FullName, pkgId);
     }
 
+    public static DefDegradationReason ClassifyDefOnClient(Def? def)
+    {
+        if (def == null || !MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorCompatibilityRegistry.IsClientCompatibilityActive)
+            return DefDegradationReason.None;
+        string? modName = def.modContentPack?.Name;
+        return MirrorCompatibilityRegistry.ClassifyClientDef(def.GetType().Name, def.defName, modName);
+    }
+
+    public static DefDegradationReason ClassifyRuntimeTypeOnClient(Type? type)
+    {
+        if (type == null || !MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorCompatibilityRegistry.IsClientCompatibilityActive)
+            return DefDegradationReason.None;
+        HostDefCatalogBuilder.TryResolveModPackageForAssembly(type.Assembly, out _, out string modName);
+        return MirrorCompatibilityRegistry.ClassifyClientType(type.FullName, modName);
+    }
+
     private static readonly string[] CoreCrossRefPrefixes =
     [
         "Quest_",

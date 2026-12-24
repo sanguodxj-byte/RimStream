@@ -91,6 +91,7 @@ public sealed class TargetedIntegrityRepairer
     private readonly Dictionary<(int PeerId, int MapId, int ThingId), string> _lastEntityDriftEvidence = new();
     private readonly Dictionary<(int PeerId, int MapId, int ThingId), long> _lastForensicsRequestAtMs = new();
     private readonly Dictionary<(int PeerId, int MapId, int ThingId), CompFieldForensicsReport> _latestClientForensics = new();
+    private readonly Dictionary<(int PeerId, int MapId, int ThingId), ulong> _confirmedClientExtraCompHostHashes = new();
     private readonly record struct PendingRepair(long Epoch, long Revision, int Sector, long Sequence, long SentMs, bool ExpectAbsent, int RequiredMatches = 1, int ConsecutiveMatches = 0, bool SawReverify = false);
     private readonly Dictionary<(int PeerId, int MapId, int ThingId), PendingRepair> _pendingRepairs = new();
     private readonly HashSet<(int PeerId, int MapId, int ThingId)> _deferredDependencyEntities = new();
@@ -194,7 +195,8 @@ public sealed class TargetedIntegrityRepairer
                 worldRevision,
                 hostMap.uniqueID,
                 Math.Max(minComparableSeq, clientReport.AppliedStateSeq),
-                nonCoreOnly: hostThing is Pawn)
+                nonCoreOnly: hostThing is Pawn,
+                filterForPeerId: peerId)
             : null;
         var res = SectorIntegrityReconciler.CompareCompFieldSnapshots(
             hostReport,
@@ -208,6 +210,17 @@ public sealed class TargetedIntegrityRepairer
             string formatted = $"cause={res.Cause},comp={res.CompKey},field={res.FieldPath},host={res.HostValue},client={res.ClientValue}";
             _lastEntityDriftEvidence[eKey] = formatted;
             LastFieldDiffDiagnostic = formatted;
+            if (res.Cause == FieldDriftCause.MissingComponent &&
+                string.Equals(res.Note, "extraCompOnClient", StringComparison.Ordinal) &&
+                hostThing != null)
+            {
+                var hostDigest = SectorIntegrityReconciler.BuildEntityDigestForPeer(hostThing, peerId);
+                _confirmedClientExtraCompHostHashes[eKey] = hostDigest.CompValueHash;
+            }
+            else
+            {
+                _confirmedClientExtraCompHostHashes.Remove(eKey);
+            }
         }
         return res;
     }
@@ -219,6 +232,7 @@ public sealed class TargetedIntegrityRepairer
         _lastEntityDriftEvidence.Clear();
         _lastForensicsRequestAtMs.Clear();
         _latestClientForensics.Clear();
+        _confirmedClientExtraCompHostHashes.Clear();
         _pendingRepairs.Clear();
         _deferredDependencyEntities.Clear();
         _staleSeqHeldEntities.Clear();
@@ -743,6 +757,19 @@ public sealed class TargetedIntegrityRepairer
             var d = diffs[i];
             var eKey = (peerId, report.MapId, d.ThingId);
             bool isNonStructuralDriftOnly = IsThrottleableInPlaceDrift(d.HostThing, d.Flags);
+            if (d.Flags == IntegrityMismatchFlags.ComponentValueDrift &&
+                _confirmedClientExtraCompHostHashes.TryGetValue(eKey, out ulong confirmedHostHash))
+            {
+                if (confirmedHostHash == d.HostCompValueHash)
+                {
+                    _lastThrottledHostCompHash[eKey] = d.HostCompValueHash;
+                    _suppressedCompDriftUntilMs[eKey] = nowMs + NonStructuralDriftSuppressMs;
+                    _entityRetryCounts.Remove(eKey);
+                    _pendingRepairs.Remove(eKey);
+                    continue;
+                }
+                _confirmedClientExtraCompHostHashes.Remove(eKey);
+            }
             if (isNonStructuralDriftOnly &&
                 d.HostCompValueHash != 0UL &&
                 _lastThrottledHostCompHash.TryGetValue(eKey, out ulong prevThrottledHostHash) &&
@@ -883,14 +910,14 @@ public sealed class TargetedIntegrityRepairer
         long planStarted = Stopwatch.GetTimestamp();
         int planSerializations = 0;
         int planCacheHits = 0;
-        var xmlCache = new Dictionary<int, (bool Ok, string Xml)>(diffs.Count);
+        var xmlCache = new Dictionary<(int Id, bool IncludeInnerPawn), (bool Ok, string Xml)>(diffs.Count);
         var depCache = new Dictionary<int, List<Thing>>();
         const int BatchHeaderWireBytes = 1 + 8 + 8 + 4 + 4 + 8 + 4; // 37 bytes
 
-        bool TrySerializeCached(Thing thing, out string xml)
+        bool TrySerializeCached(Thing thing, bool includeEmbeddedInnerPawn, out string xml)
         {
-            int id = thing.thingIDNumber;
-            if (xmlCache.TryGetValue(id, out var cached))
+            var cacheKey = (thing.thingIDNumber, includeEmbeddedInnerPawn);
+            if (xmlCache.TryGetValue(cacheKey, out var cached))
             {
                 planCacheHits++;
                 xml = cached.Xml;
@@ -898,8 +925,8 @@ public sealed class TargetedIntegrityRepairer
             }
             planSerializations++;
             TotalEntitySerializations++;
-            bool ok = ThingScribeSerializer.TrySerializeThing(thing, out xml);
-            xmlCache[id] = (ok, ok ? xml : string.Empty);
+            bool ok = ThingScribeSerializer.TrySerializeThing(thing, out xml, includeEmbeddedInnerPawn);
+            xmlCache[cacheKey] = (ok, ok ? xml : string.Empty);
             return ok;
         }
 
@@ -951,11 +978,11 @@ public sealed class TargetedIntegrityRepairer
                         continue;
                     if (!localAdded.Add(dep.thingIDNumber))
                         continue;
-                    if (!TrySerializeCached(dep, out string depXml))
-                        continue;
                     bool depMissing = !depInSameReportedSector ||
                                       (depHasDiff &&
                                        (depDiff.Flags & (IntegrityMismatchFlags.MissingOnClient | IntegrityMismatchFlags.DefMismatch)) != 0);
+                    if (!TrySerializeCached(dep, includeEmbeddedInnerPawn: depMissing, out string depXml))
+                        continue;
                     var kind = depMissing ? RepairOpKind.SpawnOrReplace : RepairOpKind.RefreshInPlace;
                     var op = new TargetedRepairOp(
                         kind,
@@ -1015,7 +1042,7 @@ public sealed class TargetedIntegrityRepairer
                         return true;
                     }
 
-                    if (!TrySerializeCached(d.HostThing, out string xml))
+                    if (!TrySerializeCached(d.HostThing, includeEmbeddedInnerPawn: needSpawnOrReplace, out string xml))
                     {
                         failedId = d.ThingId;
                         return false;
@@ -1663,7 +1690,13 @@ public sealed class TargetedIntegrityRepairer
             return false;
 
         var hostSnap = SectorIntegrityReconciler.CaptureCompFieldForensics(
-            hostThing, hostEpoch, worldRevision, report.MapId, Math.Max(report.AppliedStateSeq, clientSnap.AppliedStateSeq), nonCoreOnly: hostThing is Pawn);
+            hostThing,
+            hostEpoch,
+            worldRevision,
+            report.MapId,
+            Math.Max(report.AppliedStateSeq, clientSnap.AppliedStateSeq),
+            nonCoreOnly: hostThing is Pawn,
+            filterForPeerId: peerId);
         var forensics = SectorIntegrityReconciler.CompareCompFieldSnapshots(
             hostSnap, clientSnap, hostEpoch, worldRevision, report.MapId, minComparableSeq: clientSnap.AppliedStateSeq);
         if (!forensics.IsComparable)
@@ -2002,6 +2035,7 @@ public sealed class TargetedIntegrityRepairer
         _preservedUnresolvedRetries.Remove(key);
         _lastEntityDriftEvidence.Remove(key);
         _latestClientForensics.Remove(key);
+        _confirmedClientExtraCompHostHashes.Remove(key);
         _deferredDependencyEntities.Remove(key);
         _staleSeqHeldEntities.Remove(key);
     }

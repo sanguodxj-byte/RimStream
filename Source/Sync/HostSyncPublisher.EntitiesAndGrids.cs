@@ -389,11 +389,11 @@ public sealed partial class HostSyncPublisher
 			}
 			else
 			{
-				if (!ThingScribeSerializer.TrySerializeThing(item2, out xml))
-				{
-					continue;
-				}
-				num3 = ComputeFnv1a64(xml);
+			if (!ThingScribeSerializer.TrySerializeThing(item2, out xml, includeEmbeddedInnerPawn: false))
+			{
+			continue;
+			}
+			num3 = ComputeFnv1a64(xml);
 			}
 			if (_lastRefreshHash.TryGetValue(tuple2, out var value2) && value2 == num3)
 			{
@@ -692,7 +692,7 @@ public sealed partial class HostSyncPublisher
 				}
 
 				DirtyScanXmlSerializations++;
-				if (!ThingScribeSerializer.TrySerializeThing(thing, out string xml))
+				if (!ThingScribeSerializer.TrySerializeThing(thing, out string xml, includeEmbeddedInnerPawn: false))
 				{
 				 continue;
 				}

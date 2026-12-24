@@ -415,10 +415,13 @@ internal static class InteractionSixChecks
                 var hint = api.Capture(action, pawn);
                 Require(hint?.Definition == spell.defName, "real ManaAim closure lost spell identity");
                 var draw = api.HostPreview(action, hint!, pawn, f.Map);
-                Require(draw != null, "remote prepare binding unavailable");
+                var drawStop = api.HostPreviewStop(action, hint!, pawn, f.Map);
+                Require(draw != null && drawStop != null, "remote prepare or stop binding unavailable");
                 var instance = New("Vfx.VfxInstance");
+                Set(instance.GetType(), "id", 77, instance);
                 var fx = New("Vfx.VfxHandle");
                 Set(fx.GetType(), "instance", instance, fx);
+                Set(fx.GetType(), "id", 77, fx);
                 Set(comp.GetType(), "prepared", fx, comp);
                 Set(comp.GetType(), "preparedJob", -1, comp);
                 Set(comp.GetType(), "preparedFrame", -10, comp);
@@ -426,6 +429,24 @@ internal static class InteractionSixChecks
                 LocalTargetInfo point = new IntVec3(3, 0, 4);
                 Require(pawn.Spawned && !pawn.Dead && !pawn.Downed && pawn.Map == f.Map && point.Cell.InBounds(f.Map),
                     "offline caster unavailable");
+                // Cancel cleanup: HostPreviewStop immediately dismisses live VfxHandle (fadeRate > 0) and calls Forget().
+                drawStop!();
+                Require(Read<float>(instance.GetType(), "fadeRate", instance) > 0f &&
+                        comp.GetType().GetField("preparedSpell", All)!.GetValue(comp) == null,
+                    "explicit preview stop did not dismiss aiming circle or clear preparedSpell");
+                // Steering a currently held spell (prepares: false) must NOT bind HostPreview to CompManaCast.Prepare.
+                T("ManaAim").GetMethod("Pick", All)!.Invoke(null, [ctx, chosen, false]);
+                var steerAction = Read<Action<LocalTargetInfo>>(typeof(Targeter), "action", targeter);
+                var steerHint = api.Capture(steerAction, pawn);
+                Require(steerHint?.Definition == spell.defName && api.HostPreview(steerAction, steerHint!, pawn, f.Map) == null,
+                    "held-spell steer should not re-run CompManaCast.Prepare on host");
+                T("ManaAim").GetMethod("Pick", All)!.Invoke(null, [ctx, chosen, true]);
+                action = Read<Action<LocalTargetInfo>>(typeof(Targeter), "action", targeter);
+                Set(instance.GetType(), "fadeRate", 0f, instance);
+                Set(comp.GetType(), "prepared", fx, comp);
+                Set(comp.GetType(), "preparedJob", -1, comp);
+                Set(comp.GetType(), "preparedFrame", -10, comp);
+                Set(comp.GetType(), "preparedSpell", spell, comp);
                 var watch = comp.GetType().GetMethod("WatchPrepared", All)!;
                 Require(!(bool)watch.Invoke(comp, null)! && Read<float>(instance.GetType(), "fadeRate", instance) > 0,
                     "stale native preparation should disappear without remote samples");
@@ -482,7 +503,31 @@ internal static class InteractionSixChecks
                 !HostInteractionBus.OwnsTargetCommand(command), "container target route missing or too broad");
             var adapter = new ManaPresentationAdapter(T("MapComponent_ManaCast"));
             adapter.BindControls();
-            _ = new ManaVisualAdapter(T("Vfx.MapComponent_Vfx"));
+            var vfxAdapter = new ManaVisualAdapter(T("Vfx.MapComponent_Vfx"));
+            Require(adapter.OwnsDraws && !adapter.OwnsUpdate && !adapter.OwnsOnGui &&
+                    vfxAdapter.OwnsDraws && !vfxAdapter.OwnsUpdate && !vfxAdapter.OwnsOnGui,
+                "AManaOdyssey visual/presentation adapters must not suppress MapComponentUpdate (WatchPrepared/Vfx) or OnGUI (CastingSpeech)");
+            var prevGame = Current.Game;
+            var mirrorField = typeof(RimCoop.Mirror.MirrorWorldBootstrap).GetField("_activeMirrorGame", All);
+            var prevMirror = mirrorField?.GetValue(null);
+            try
+            {
+                MirrorUpdatePolicy.ResetForTests();
+                var updateDec = MirrorUpdatePolicy.AnalyzeAtBindingOrScan(adapter.Type, ComponentEntryKind.Update, hasSafeVisualProvider: adapter.OwnsUpdate);
+                var onGuiDec = MirrorUpdatePolicy.AnalyzeAtBindingOrScan(adapter.Type, ComponentEntryKind.OnGui, hasSafeVisualProvider: adapter.OwnsOnGui);
+                var dummyGame = Bare<Game>();
+                Current.Game = dummyGame;
+                mirrorField?.SetValue(null, new System.WeakReference<Game>(dummyGame));
+                Require(!updateDec.IsReadOnly && MirrorUpdatePolicy.ShouldExecute(adapter.Type, ComponentEntryKind.Update) &&
+                        !onGuiDec.IsReadOnly && MirrorUpdatePolicy.ShouldExecute(adapter.Type, ComponentEntryKind.OnGui),
+                    "MirrorUpdatePolicy suppressed MapComponent_ManaCast.MapComponentUpdate (WatchPrepared aiming VFX cleanup) or MapComponentOnGUI");
+            }
+            finally
+            {
+                mirrorField?.SetValue(null, prevMirror);
+                Current.Game = prevGame;
+                MirrorUpdatePolicy.ResetForTests();
+            }
             Require(SyncFaultTracker.TotalFaultCount == errors, "optional binding failed");
             var map = Bare<Map>();
             map.uniqueID = 91;
@@ -556,6 +601,59 @@ internal static class InteractionSixChecks
                 things.Clear();
                 things.Add(actor);
                 Check(actor);
+            }
+            var spellType = assembly.GetType("ManaOdyssey.SpellDef", true)!;
+            var spell = (Def)RuntimeHelpers.GetUninitializedObject(spellType);
+            spell.defName = "ClientHoldAndStopProbe";
+            spell.label = "probe";
+            var cast = Activator.CreateInstance(assembly.GetType("ManaOdyssey.SpellCast", true)!)!;
+            Set(cast.GetType(), "aim", Enum.Parse(assembly.GetType("ManaOdyssey.SpellAim", true)!, "Direction"), cast);
+            Set(spellType, "cast", cast, spell);
+            var defDb = typeof(DefDatabase<>).MakeGenericType(spellType);
+            defDb.GetMethod("Add", All, null, [spellType], null)!.Invoke(null, [spell]);
+            try
+            {
+                var heldActor = (Pawn)things[0];
+                var comp = (ThingComp)Activator.CreateInstance(assembly.GetType("ManaOdyssey.CompManaCast", true)!)!;
+                comp.parent = heldActor;
+                Set(typeof(ThingWithComps), "comps", new List<ThingComp> { comp }, heldActor);
+
+                // 1. Holding signal attaches client held-spell tracking and cleans up on Clear().
+                using (var holdBody = new MemoryStream())
+                using (var holdWriter = new BinaryWriter(holdBody))
+                {
+                    holdWriter.Write((ushort)1);
+                    new RuntimeSignal(1, 119, spell.defName, 50, 77).WriteTo(holdWriter);
+                    var holdFrame = new MapVisualFrame(708, map.uniqueID, 102, 2, 7, 1, holdBody.ToArray());
+                    Require(player.Apply(holdFrame) && ManaPresentationAdapter.IsHolding(map, 119, spell.defName),
+                        "client active held-spell tracking missing");
+                }
+
+                // 2. Client Resolve(...).Stop immediately dismisses prepared aiming VFX (fadeRate > 0) and clears preparedSpell.
+                var previewApi = new ManaTargetPreview(assembly);
+                var resolved = previewApi.Resolve(new TargetVisualHint(1, spell.defName), heldActor, map);
+                Require(resolved?.Stop != null, "client ManaTargetPreview.Resolve must provide Stop cleanup callback");
+                var instance = Activator.CreateInstance(assembly.GetType("ManaOdyssey.Vfx.VfxInstance", true)!)!;
+                Set(instance.GetType(), "id", 88, instance);
+                var fx = Activator.CreateInstance(assembly.GetType("ManaOdyssey.Vfx.VfxHandle", true)!)!;
+                Set(fx.GetType(), "instance", instance, fx);
+                Set(fx.GetType(), "id", 88, fx);
+                Set(comp.GetType(), "prepared", fx, comp);
+                Set(comp.GetType(), "preparedJob", -1, comp);
+                Set(comp.GetType(), "preparedSpell", spell, comp);
+                resolved!.Stop!();
+                Require(Read<float>(instance.GetType(), "fadeRate", instance) > 0f &&
+                        comp.GetType().GetField("preparedSpell", All)!.GetValue(comp) == null,
+                    "client ManaTargetPreview.Resolve.Stop failed to dismiss aiming VFX or clear preparedSpell");
+
+                player.Clear();
+                Require(!ManaPresentationAdapter.IsHolding(map, 119, spell.defName),
+                    "clearing ManaPresentationAdapter player leaked held-spell tracking");
+                Require(player.Apply(frame with { Sequence = 3 }), "reapply sense frame failed");
+            }
+            finally
+            {
+                defDb.GetMethod("Remove", All)?.Invoke(null, [spell]);
             }
             things.Clear();
             Check(null);

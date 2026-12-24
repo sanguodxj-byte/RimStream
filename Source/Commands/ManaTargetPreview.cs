@@ -8,11 +8,12 @@ namespace RimCoop.Commands;
 internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.Provider(1, assembly)
 {
     internal override TargetVisualHint? Capture(Delegate action, Pawn caster) =>
-        ReadAim(action, caster, out _);
+        ReadAim(action, caster, out _, out _);
 
-    private TargetVisualHint? ReadAim(Delegate action, Pawn caster, out object? context)
+    private TargetVisualHint? ReadAim(Delegate action, Pawn caster, out object? context, out bool prepares)
     {
         context = null;
+        prepares = true;
         object? closure = action.Target;
         IntVec3 first = IntVec3.Invalid;
         // The second target of a line captures its first cell and the outer
@@ -24,6 +25,8 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
             var fields = t.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
             if (fields.FirstOrDefault(f => f.FieldType == typeof(IntVec3) && f.Name == "start")?.GetValue(closure) is IntVec3 cell)
                 first = cell;
+            if (fields.FirstOrDefault(f => f.FieldType == typeof(bool) && f.Name == "prepares")?.GetValue(closure) is bool p)
+                prepares = p;
             if (fields.FirstOrDefault(f => f.FieldType.FullName == "ManaOdyssey.SpellContext")?.GetValue(closure) is { } ctx)
             {
                 if (ctx.GetType().GetField("caster")?.GetValue(ctx) != caster ||
@@ -63,9 +66,56 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
         return match;
     }
 
+    private Action CreateDismissPrepared(Type compManaCastType, ThingComp comp, Def expectedSpell)
+    {
+        var handleField = FindField(compManaCastType, "prepared");
+        var spellField = FindField(compManaCastType, "preparedSpell");
+        var jobField = FindField(compManaCastType, "preparedJob");
+        var stepField = FindField(compManaCastType, "preparedStep");
+        var overField = FindField(compManaCastType, "preparedOver");
+        var spotField = FindField(compManaCastType, "preparedSpot");
+        var forgetMethod = compManaCastType.GetMethod("Forget",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        var dismissMethod = handleField?.FieldType.GetMethod("Dismiss",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, [typeof(float)], null);
+        var stopMethod = handleField?.FieldType.GetMethod("Stop",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+
+        return () =>
+        {
+            try
+            {
+                if (jobField?.GetValue(comp) is int activeJob && activeJob >= 0) return;
+                if (spellField?.GetValue(comp) is Def activeSpell && !ReferenceEquals(activeSpell, expectedSpell)) return;
+                if (handleField?.GetValue(comp) is { } fx)
+                {
+                    if (dismissMethod != null) dismissMethod.Invoke(fx, [0.22f]);
+                    else stopMethod?.Invoke(fx, null);
+                }
+                if (forgetMethod != null)
+                {
+                    forgetMethod.Invoke(comp, null);
+                }
+                else
+                {
+                    if (handleField != null && handleField.FieldType.IsValueType)
+                        handleField.SetValue(comp, Activator.CreateInstance(handleField.FieldType));
+                    else
+                        handleField?.SetValue(comp, null);
+                    spellField?.SetValue(comp, null);
+                    stepField?.SetValue(comp, null);
+                    overField?.SetValue(comp, null);
+                    spotField?.SetValue(comp, null);
+                    jobField?.SetValue(comp, -1);
+                }
+            }
+            catch (Exception ex) { TargetVisualBridge.Warn(Channel, ex); }
+        };
+    }
+
     internal override Action<LocalTargetInfo>? HostPreview(Delegate action, TargetVisualHint hint, Pawn caster, Map map)
     {
-        if (ReadAim(action, caster, out var ctx) != hint || ctx == null ||
+        if (ReadAim(action, caster, out var ctx, out bool prepares) != hint || !prepares || ctx == null ||
             Assembly.GetType("ManaOdyssey.CompManaCast") is not { } type ||
             Assembly.GetType("ManaOdyssey.ManaAim") is not { } aim ||
             FindUniqueComp(caster, type) is not { } comp ||
@@ -111,6 +161,15 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
         };
     }
 
+    internal override Action? HostPreviewStop(Delegate action, TargetVisualHint hint, Pawn caster, Map map)
+    {
+        if (ReadAim(action, caster, out var ctx, out bool prepares) != hint || !prepares || ctx == null ||
+            Assembly.GetType("ManaOdyssey.CompManaCast") is not { } type ||
+            FindUniqueComp(caster, type) is not { } comp ||
+            ctx.GetType().GetField("spell")?.GetValue(ctx) is not Def spell) return null;
+        return CreateDismissPrepared(type, comp, spell);
+    }
+
     internal override TargetVisualBridge.Preview? Resolve(TargetVisualHint hint, Pawn caster, Map map)
     {
         if (Assembly.GetType("ManaOdyssey.ManaAim", throwOnError: false) is not { } aim ||
@@ -141,6 +200,7 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
         var label = Bind("Label");
         if (reach == null || check == null || info == null || preview == null || lineEnd == null || middle == null || label == null)
             return null;
+        var dismissPrepared = CreateDismissPrepared(compManaCastType, comp, spell);
         bool enabled = true;
         void Draw(Action callback)
         {
@@ -148,8 +208,9 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
             try
             {
                 enabled = ClientAnimationDriver.RunVisualRenderNodeCompTickSafely(aim, callback);
+                if (!enabled) dismissPrepared();
             }
-            catch (Exception ex) { enabled = false; TargetVisualBridge.Warn(Channel, ex); }
+            catch (Exception ex) { enabled = false; dismissPrepared(); TargetVisualBridge.Warn(Channel, ex); }
         }
 
         void Highlight(LocalTargetInfo t) => Draw(() =>
@@ -167,7 +228,8 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
             var spot = second ? middle.Invoke(null, [ctx, first, t]) : null;
             Pawn? on = mode == "Thing" && t.Thing is Pawn target && check.Invoke(null, [ctx, t, null]) is true
                 ? target : null;
-            prepare?.Invoke(comp, [ctx, on, spot]);
+            if (!ManaPresentationAdapter.IsHolding(map, caster.thingIDNumber, hint.Definition))
+                prepare?.Invoke(comp, [ctx, on, spot]);
             reach.Invoke(null, [ctx, caster.Position]);
         });
         void Label(LocalTargetInfo t) => Draw(() =>
@@ -188,6 +250,6 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
             }
             catch (Exception ex) { TargetVisualBridge.Warn(Channel, ex); return true; }
         }
-        return new(Highlight, Update, Label, Validate);
+        return new(Highlight, Update, Label, Validate, dismissPrepared);
     }
 }

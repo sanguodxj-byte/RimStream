@@ -1024,7 +1024,8 @@ internal static class CompatBridgeAuditChecks
             };
             Check(NetStateCatchupDomainPolicy.GetFlushOrder(kind) == expectedOrder,
                 $"GetFlushOrder mismatch for {kind}");
-            bool expectedHeavy = kind is MapSubstateKind.WorldReferences or MapSubstateKind.Lords or MapSubstateKind.Ideos;
+            bool expectedHeavy = kind is MapSubstateKind.WorldReferences or MapSubstateKind.Lords or MapSubstateKind.Ideos
+                or MapSubstateKind.Quests or MapSubstateKind.WorldPawns;
             Check(NetStateCatchupDomainPolicy.DeduplicatesHeavyPayload(kind) == expectedHeavy,
                 $"DeduplicatesHeavyPayload mismatch for {kind}");
         }

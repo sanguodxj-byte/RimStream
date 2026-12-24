@@ -446,6 +446,7 @@ public static class MirrorWorldBootstrap
         var withheldLetters = TemporarilyWithholdUnarchivedLetters(
             stackLetters,
             Find.Archive?.ArchivablesListForReading);
+        using var withheldOrphanPawns = Sync.SnapshotPawnCollections.TemporarilyWithholdOrphanPawnRefsForHostSnapshot(Current.Game);
         try
         {
             hostTick = Find.TickManager?.TicksGame ?? 0;

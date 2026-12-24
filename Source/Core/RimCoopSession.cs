@@ -36,9 +36,13 @@ public static class RimCoopSession
     private static bool _clientNeedsDefsHash;
     private static Guid _preservedClientResumeKey;
     private static string _preservedClientEndpoint = string.Empty;
+    private static long _lastClientConnectInitiatedMs;
+    public const long InFlightConnectDebounceMs = 3_000L;
     private static int _testSimulatedClientOutboundDelayMs;
     private static Task _testDelayedSendChain = Task.CompletedTask;
     private static readonly object TestDelayGate = new();
+    private static bool _runInBackgroundOverridden;
+    private static bool _restoreRunInBackgroundToFalse;
 
     public static RimCoopRole Role { get; private set; } = RimCoopRole.Off;
     public static RimCoopTransportMode ActiveTransportMode { get; private set; } = RimCoopTransportMode.Steam;
@@ -72,6 +76,7 @@ public static class RimCoopSession
     public static ClientHandshakePhase ClientHandshakePhase => _clientHandshake?.Phase ?? ClientHandshakePhase.Disconnected;
     public static RejectPayload? LastReject => _clientHandshake?.LastReject;
     public static long ClientRttMs => _clientHandshake?.LastRttMs ?? 0;
+    public static long ClientMainThreadLagMs => _clientHandshake?.LastMainThreadLagMs ?? 0;
     internal static string CurrentWelcomeManifestHash => _clientHandshake?.CurrentWelcome?.ManifestHash ?? string.Empty;
     internal static Guid CurrentClientResumeKey => _clientHandshake?.ResumeKey ?? _preservedClientResumeKey;
     internal static int TestSimulatedClientRttMs => Volatile.Read(ref _testSimulatedClientOutboundDelayMs) * 2;
@@ -364,6 +369,10 @@ public static class RimCoopSession
             if (!SteamRoomService.IsSteamAvailable)
                 throw new InvalidOperationException("Steam is not running or not signed in.");
 
+            long nowMs = Environment.TickCount64;
+            if (ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
+                return;
+
             bool sameMirrorSessionEndpoint =
                 MirrorWorldBootstrap.IsCurrentGameMirror &&
                 _preservedClientResumeKey != Guid.Empty &&
@@ -405,6 +414,7 @@ public static class RimCoopSession
                 LastSteamRoomLabel = roomLabel;
                 ActiveTransportMode = RimCoopTransportMode.Steam;
                 Role = RimCoopRole.Client;
+                _lastClientConnectInitiatedMs = nowMs;
                 Log.Message($"[RimCoop] Connecting via Steam ({targetEndpoint}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
             }
             catch
@@ -421,6 +431,10 @@ public static class RimCoopSession
         {
             string trimmedHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim();
             string targetEndpoint = $"{trimmedHost}:{port}";
+            long nowMs = Environment.TickCount64;
+            if (ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
+                return;
+
             bool sameMirrorSessionEndpoint =
                 MirrorWorldBootstrap.IsCurrentGameMirror &&
                 _preservedClientResumeKey != Guid.Empty &&
@@ -463,6 +477,7 @@ public static class RimCoopSession
                 LastClientPort = port;
                 ActiveTransportMode = RimCoopTransportMode.DirectTcp;
                 Role = RimCoopRole.Client;
+                _lastClientConnectInitiatedMs = nowMs;
                 Log.Message($"[RimCoop] Connecting to {trimmedHost}:{port} (mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
             }
             catch
@@ -539,6 +554,7 @@ public static class RimCoopSession
 
         Sync.ThingScribeSerializer.ScribeSaveObservedHook ??= FrameHitchMonitor.RecordScribeSave;
         Sync.ThingScribeSerializer.ScribeLoadObservedHook ??= FrameHitchMonitor.RecordScribeLoad;
+        SyncRunInBackgroundPolicy();
         EnsureLoadedDefsHashes();
         SteamRoomService.Pump();
         Mirror.TolerantMirrorScribePatches.PumpGraphicRecovery();
@@ -566,6 +582,38 @@ public static class RimCoopSession
             NetworkPumped?.Invoke();
         LastNetworkPumpMs = System.Diagnostics.Stopwatch.GetElapsedTime(pumpStarted).TotalMilliseconds;
         FrameHitchMonitor.RecordNetworkPump(LastNetworkPumpMs);
+    }
+
+    private static void SyncRunInBackgroundPolicy()
+    {
+        if (!UnityData.IsInMainThread)
+            return;
+        try
+        {
+            bool sessionActive = Role != RimCoopRole.Off;
+            if (sessionActive)
+            {
+                if (!UnityEngine.Application.runInBackground)
+                {
+                    if (!_runInBackgroundOverridden)
+                    {
+                        _runInBackgroundOverridden = true;
+                        _restoreRunInBackgroundToFalse = true;
+                    }
+                    UnityEngine.Application.runInBackground = true;
+                }
+            }
+            else if (_runInBackgroundOverridden)
+            {
+                _runInBackgroundOverridden = false;
+                if (_restoreRunInBackgroundToFalse && !Prefs.RunInBackground)
+                    UnityEngine.Application.runInBackground = false;
+                _restoreRunInBackgroundToFalse = false;
+            }
+        }
+        catch
+        {
+        }
     }
 
     private static void EnsureLoadedDefsHashes()
@@ -684,8 +732,41 @@ public static class RimCoopSession
             ClientPacketReceived?.Invoke(welcome, packet);
     }
 
+    internal static bool ShouldIgnoreDuplicateInFlightConnect(
+        RimCoopRole currentRole,
+        bool hasReject,
+        bool isClientConnected,
+        string? currentStatusText,
+        string? currentTargetEndpoint,
+        string requestedTargetEndpoint,
+        long lastInitiatedMs,
+        long nowMs)
+    {
+        if (currentRole != RimCoopRole.Client || hasReject || isClientConnected)
+            return false;
+        if (string.IsNullOrEmpty(currentTargetEndpoint) ||
+            !string.Equals(currentTargetEndpoint, requestedTargetEndpoint, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (lastInitiatedMs <= 0 || nowMs < lastInitiatedMs || nowMs - lastInitiatedMs >= InFlightConnectDebounceMs)
+            return false;
+        return currentStatusText != null && currentStatusText.StartsWith("Connecting", StringComparison.Ordinal);
+    }
+
+    private static bool ShouldIgnoreDuplicateInFlightConnectLocked(string targetEndpoint, long nowMs) =>
+        ClientConnection is { } conn &&
+        ShouldIgnoreDuplicateInFlightConnect(
+            Role,
+            hasReject: LastReject != null,
+            isClientConnected: conn.IsConnected,
+            currentStatusText: conn.StatusText,
+            currentTargetEndpoint: ClientTargetEndpoint,
+            requestedTargetEndpoint: targetEndpoint,
+            lastInitiatedMs: _lastClientConnectInitiatedMs,
+            nowMs: nowMs);
+
     private static void StopAllLocked(bool preserveClientMirrorResume = true)
     {
+        _lastClientConnectInitiatedMs = 0;
         _hostNeedsDefsHash = false;
         _clientNeedsDefsHash = false;
 

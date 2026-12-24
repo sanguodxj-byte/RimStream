@@ -74,24 +74,36 @@ public static class MirrorSyncRuntime
 
     public static void TickOnMainThread()
     {
-        EnsureWired();
-        long nowMs = Environment.TickCount64;
-        if (RimCoopSession.IsHost)
+        long tickStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
         {
-            if (Current.ProgramState == ProgramState.Playing)
-                Commands.RemotePromptManager.Shared.PumpMapPreviews(nowMs);
-            HostPublisher.FlushFrame(nowMs);
-            Commands.Task3Session.FlushHostIntentResults();
-            WorldEventSync.FlushTick(nowMs);
-            CoopPresenceManager.TickOnMainThread(nowMs);
+            EnsureWired();
+            long nowMs = Environment.TickCount64;
+            if (RimCoopSession.IsHost)
+            {
+                if (Current.ProgramState == ProgramState.Playing)
+                    Commands.RemotePromptManager.Shared.PumpMapPreviews(nowMs);
+                HostPublisher.FlushFrame(nowMs);
+                Commands.Task3Session.FlushHostIntentResults();
+                WorldEventSync.FlushTick(nowMs);
+                CoopPresenceManager.TickOnMainThread(nowMs);
+            }
+            else if (RimCoopSession.IsMirrorClient)
+            {
+                ClientApplier.TickInspectRefresh(nowMs);
+                ClientApplier.TickUiMaintenance(nowMs);
+                if (MirrorWorldBootstrap.IsMirrorWorldReady) ClientApplier.MapVisuals.Expire(nowMs);
+                ClientVisualTicker.UpdateOnMainThread(Time.deltaTime);
+                CoopPresenceManager.TickOnMainThread(nowMs);
+            }
         }
-        else if (RimCoopSession.IsMirrorClient)
+        finally
         {
-            ClientApplier.TickInspectRefresh(nowMs);
-            ClientApplier.TickUiMaintenance(nowMs);
-            if (MirrorWorldBootstrap.IsMirrorWorldReady) ClientApplier.MapVisuals.Expire(nowMs);
-            ClientVisualTicker.UpdateOnMainThread(Time.deltaTime);
-            CoopPresenceManager.TickOnMainThread(nowMs);
+            if (RimCoopSession.Role != RimCoopRole.Off && !MirrorWorldBootstrap.IsMirrorWorldLoading)
+            {
+                Core.FrameHitchMonitor.RecordNetworkPump(
+                    System.Diagnostics.Stopwatch.GetElapsedTime(tickStarted).TotalMilliseconds);
+            }
         }
     }
 
@@ -859,21 +871,25 @@ public static class MirrorSyncPatches
 
     private static void Pawn_RelationsTracker_Mutated_Postfix(Pawn ___pawn, PawnRelationDef def, Pawn otherPawn)
     {
-        if (!RimCoopSession.IsHost || MirrorSyncRuntime.IsApplyingRemote) return;
+        if (!RimCoopSession.IsHost || MirrorSyncRuntime.IsApplyingRemote || Current.ProgramState != ProgramState.Playing) return;
+        bool pawnSpawned = ___pawn is { Spawned: true, Map: not null };
+        bool otherSpawned = otherPawn is { Spawned: true, Map: not null };
+        if (!pawnSpawned && !otherSpawned) return;
+
         bool isOverseerOrMech = (def != null && def == PawnRelationDefOf.Overseer) ||
             ___pawn?.RaceProps?.IsMechanoid == true ||
             otherPawn?.RaceProps?.IsMechanoid == true;
+        var playerFaction = Faction.OfPlayerSilentFail;
         bool isColonyRelevant =
-            ___pawn?.Faction == Faction.OfPlayer ||
-            otherPawn?.Faction == Faction.OfPlayer ||
+            (playerFaction != null && (___pawn?.Faction == playerFaction || otherPawn?.Faction == playerFaction)) ||
             ___pawn?.IsPrisonerOfColony == true ||
             otherPawn?.IsPrisonerOfColony == true;
         if (!isOverseerOrMech && !isColonyRelevant)
             return;
-        if (___pawn is { Spawned: true, Map: not null })
-            MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(___pawn, ___pawn.Map);
-        if (otherPawn is { Spawned: true, Map: not null })
-            MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(otherPawn, otherPawn.Map);
+        if (___pawn is { Spawned: true, Map: { } pawnMap })
+            MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(___pawn, pawnMap);
+        if (otherPawn is { Spawned: true, Map: { } otherMap })
+            MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(otherPawn, otherMap);
     }
 
     private static void TerrainGrid_SetTerrain_Postfix(Map ___map, IntVec3 c, TerrainDef newTerr)

@@ -28,6 +28,8 @@ internal sealed record StructVisualAdapterSpec(
 // never gameplay attacks, abilities, random choices, audio or damage.
 internal sealed class BurstVisualAdapter : MapVisualAdapter
 {
+    internal override bool OwnsUpdate => false;
+    internal override bool OwnsOnGui => false;
     private static readonly StructVisualAdapterSpec PressurePreset = new(
         ChannelId: 3,
         Version: 1,

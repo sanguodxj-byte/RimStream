@@ -207,10 +207,18 @@ public sealed class HostHandshakeCoordinator
     {
         SyncOnlinePeers(server, nowMs);
 
+        while (server.TryDequeueKeepaliveTouch(out int touchedPeerId))
+        {
+            if (_authenticated.TryGetValue(touchedPeerId, out var touchedPeer))
+                touchedPeer.LastSeenMs = nowMs;
+        }
+
+        int inboxCount = server.InboxStats.Count;
+        double budgetMs = inboxCount >= 32 ? 6.0 : (inboxCount >= 8 ? 4.0 : 3.0);
         int processed = 0;
         long started = Stopwatch.GetTimestamp();
         while (processed < maxPackets &&
-               (processed == 0 || Stopwatch.GetElapsedTime(started).TotalMilliseconds < 1.5) &&
+               (processed == 0 || Stopwatch.GetElapsedTime(started).TotalMilliseconds < budgetMs) &&
                server.TryDequeue(out var packet) && packet != null)
         {
             processed++;
@@ -254,6 +262,7 @@ public sealed class HostHandshakeCoordinator
         foreach (int id in _authenticated.Keys)
         {
             if (!_onlineScratch.Contains(id)) _staleScratch.Add(id);
+            else server.SetPeerKeepaliveAuthenticated(id, true);
         }
         foreach (int id in _staleScratch)
         {
@@ -370,6 +379,7 @@ public sealed class HostHandshakeCoordinator
             hello.Manifest,
             compatibility);
         _authenticated.Add(packet.PeerId, peer);
+        server.SetPeerKeepaliveAuthenticated(packet.PeerId, true);
         PeerAuthenticated?.Invoke(peer);
     }
 
@@ -393,6 +403,7 @@ public sealed class HostHandshakeCoordinator
 
     private void RejectAndDisconnect(StreamHostServer server, int peerId, RejectReason reason, string detail)
     {
+        server.SetPeerKeepaliveAuthenticated(peerId, false);
         _pendingSinceMs.Remove(peerId);
         _rejectedPeers.Add(peerId);
         var reject = new RejectPayload(reason, detail);
@@ -420,6 +431,7 @@ public sealed class ClientHandshakeCoordinator
     public WelcomePayload? CurrentWelcome { get; private set; }
     public RejectPayload? LastReject { get; private set; }
     public long LastRttMs { get; private set; }
+    public long LastMainThreadLagMs { get; private set; }
 
     public bool IsAuthenticated => Phase == ClientHandshakePhase.Authenticated && CurrentWelcome != null;
 
@@ -482,6 +494,7 @@ public sealed class ClientHandshakeCoordinator
             BoundGeneration = activeGen;
             CurrentWelcome = null;
             LastReject = null;
+            LastMainThreadLagMs = 0;
             Phase = ClientHandshakePhase.WaitingWelcome;
             _lastPingSentMs = nowMs;
 
@@ -492,6 +505,27 @@ public sealed class ClientHandshakeCoordinator
                 _localManifest,
                 _resumeKey);
             client.TrySendOn(BoundGeneration, PacketType.Hello, HandshakeCodec.EncodeHello(hello));
+        }
+
+        // Drain high-priority Ping/Pong control frames first so socket-arrival RTT is never inflated by
+        // multi-hundred-ms MapSubstateScribe / RepairBatch packets sitting in the main business inbox.
+        while (client.TryDequeueControl(out var ctrl))
+        {
+            if (ctrl.Packet.PeerId != BoundGeneration) continue;
+            if (ctrl.Packet.Type == PacketType.Pong)
+            {
+                if (HandshakeCodec.TryDecodePingPong(ctrl.Packet.Payload, out var pong))
+                {
+                    bool sameClock = ctrl.ReceivedAtMs >= pong.TimestampMs &&
+                                     nowMs >= ctrl.ReceivedAtMs &&
+                                     nowMs - ctrl.ReceivedAtMs < 10_000;
+                    long rtt = sameClock ? (ctrl.ReceivedAtMs - pong.TimestampMs) : (nowMs - pong.TimestampMs);
+                    if (rtt >= 0 && rtt < 60_000) LastRttMs = rtt;
+                    LastMainThreadLagMs = sameClock ? Math.Max(0, nowMs - ctrl.ReceivedAtMs) : 0;
+                }
+                continue;
+            }
+            HandlePacket(client, ctrl.Packet, nowMs);
         }
 
         int backlog = client.InboxCount;
@@ -526,7 +560,7 @@ public sealed class ClientHandshakeCoordinator
         {
             _lastPingSentMs = nowMs;
             uint seq = ++_pingSeq;
-            client.TrySendOn(BoundGeneration, PacketType.Ping, HandshakeCodec.EncodePingPong(new PingPongPayload(seq, nowMs)), dropIfFull: true);
+            client.TrySendOn(BoundGeneration, PacketType.Ping, HandshakeCodec.EncodePingPong(new PingPongPayload(seq, nowMs)), dropIfFull: false);
         }
 
         return processed;
@@ -555,10 +589,12 @@ public sealed class ClientHandshakeCoordinator
                 CurrentWelcome = welcome;
                 Phase = ClientHandshakePhase.Authenticated;
                 _lastPingSentMs = nowMs;
+                client.SetKeepaliveAuthenticated(BoundGeneration, true);
                 Authenticated?.Invoke(welcome);
                 return;
 
             case PacketType.Reject:
+                client.SetKeepaliveAuthenticated(BoundGeneration, false);
                 var reject = HandshakeCodec.TryDecodeReject(packet.Payload, out var decoded) && decoded != null
                     ? decoded
                     : new RejectPayload(RejectReason.MalformedHandshake, "Rejected by host.");
@@ -572,7 +608,7 @@ public sealed class ClientHandshakeCoordinator
             case PacketType.Ping:
                 if (HandshakeCodec.TryDecodePingPong(packet.Payload, out var ping))
                 {
-                    client.TrySendOn(BoundGeneration, PacketType.Pong, HandshakeCodec.EncodePingPong(ping), dropIfFull: true);
+                    client.TrySendOn(BoundGeneration, PacketType.Pong, HandshakeCodec.EncodePingPong(ping), dropIfFull: false);
                 }
                 return;
 

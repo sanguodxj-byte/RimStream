@@ -371,6 +371,72 @@ public static class MirrorCompatibilityRegistry
         }
     }
 
+    public static DefDegradationReason ClassifyClientDef(
+        string? defTypeName,
+        string? defName,
+        string? packageDisplayName = null)
+    {
+        lock (Gate)
+        {
+            if (!_clientAsymmetricSession && ClientDegradedDefs.Count == 0 && ClientVersionMismatchMods.Count == 0)
+                return DefDegradationReason.None;
+
+            if (!string.IsNullOrEmpty(defTypeName) && !string.IsNullOrEmpty(defName) &&
+                ClientDegradedDefs.TryGetValue((defTypeName, defName), out var info))
+            {
+                return info.Reason;
+            }
+            if (!string.IsNullOrEmpty(defName) && ClientDegradedDefsByAnyName.TryGetValue(defName, out var anyInfo))
+                return anyInfo.Reason;
+
+            if (!string.IsNullOrWhiteSpace(packageDisplayName))
+            {
+                string trimmed = packageDisplayName.Trim();
+                for (int i = 0; i < ClientVersionMismatchMods.Count; i++)
+                {
+                    if (string.Equals(ClientVersionMismatchMods[i], trimmed, StringComparison.OrdinalIgnoreCase))
+                        return DefDegradationReason.VersionMismatch;
+                }
+                for (int i = 0; i < ClientMissingMods.Count; i++)
+                {
+                    if (string.Equals(ClientMissingMods[i], trimmed, StringComparison.OrdinalIgnoreCase))
+                        return DefDegradationReason.MissingPackage;
+                }
+            }
+            return DefDegradationReason.None;
+        }
+    }
+
+    public static DefDegradationReason ClassifyClientType(
+        string? typeFullName,
+        string? packageDisplayName = null)
+    {
+        lock (Gate)
+        {
+            if (!_clientAsymmetricSession && ClientAffectedTypes.Count == 0 && ClientVersionMismatchMods.Count == 0)
+                return DefDegradationReason.None;
+
+            if (!string.IsNullOrEmpty(typeFullName) && ClientAffectedTypes.TryGetValue(typeFullName, out var hit))
+                return hit.Reason;
+
+            if (!string.IsNullOrWhiteSpace(packageDisplayName))
+            {
+                string trimmed = packageDisplayName.Trim();
+                for (int i = 0; i < ClientVersionMismatchMods.Count; i++)
+                {
+                    if (string.Equals(ClientVersionMismatchMods[i], trimmed, StringComparison.OrdinalIgnoreCase))
+                        return DefDegradationReason.VersionMismatch;
+                }
+                for (int i = 0; i < ClientMissingMods.Count; i++)
+                {
+                    if (string.Equals(ClientMissingMods[i], trimmed, StringComparison.OrdinalIgnoreCase))
+                        return DefDegradationReason.MissingPackage;
+                }
+            }
+            return DefDegradationReason.None;
+        }
+    }
+
     public static void BeginClientSession(long hostEpoch, bool isAsymmetricManifest)
     {
         lock (Gate)

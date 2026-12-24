@@ -63,6 +63,8 @@ public sealed partial class HostSyncPublisher
 
 	private const long BackgroundHistoryStatsPollIntervalMs = 30000L;
 
+		internal const long BackgroundHistoryAutoGroupsIntervalMs = 300000L;
+
 	private const int MaxIncrementalWorldPawnAdditions = 16;
 
 	private const int MaxIncrementalIdeoUpserts = 8;
@@ -85,6 +87,8 @@ public sealed partial class HostSyncPublisher
 		private bool _hasSentAutoRecorderGroupsBaseline;
 
 		private ulong _lastSentAutoRecorderGroupsSig;
+
+			private long _lastSentAutoRecorderGroupsMs;
 
 		private bool _hasKnownHostWorldPawnIndex;
 
@@ -1149,15 +1153,19 @@ public sealed partial class HostSyncPublisher
 		}
 		if (Find.History != null || Find.StoryWatcher?.statsRecord != null)
 		{
-			bool hasHistoryBaseline = _lastPolledCoreSubstateSig.ContainsKey((-1, MapSubstateKind.HistoryStats));
-			bool historyWindowOpen = Find.WindowStack?.IsOpen<MainTabWindow_History>() == true;
-			long effectiveHistoryIntervalMs = historyWindowOpen ? HistoryStatsPollIntervalMs : BackgroundHistoryStatsPollIntervalMs;
-			if (force || !hasHistoryBaseline || nowMs < _lastHistoryStatsPollMs || nowMs - _lastHistoryStatsPollMs >= effectiveHistoryIntervalMs)
-			{
-				_lastHistoryStatsPollMs = nowMs;
-				CheckKey(-1, MapSubstateKind.HistoryStats, ComputeHistoryStatsSignature(Find.History, Find.StoryWatcher?.statsRecord));
+		bool hasHistoryBaseline = _lastPolledCoreSubstateSig.ContainsKey((-1, MapSubstateKind.HistoryStats));
+		bool historyWindowOpen = Find.WindowStack?.IsOpen<MainTabWindow_History>() == true;
+		long effectiveHistoryIntervalMs = historyWindowOpen ? HistoryStatsPollIntervalMs : BackgroundHistoryStatsPollIntervalMs;
+		if (force || !hasHistoryBaseline || nowMs < _lastHistoryStatsPollMs || nowMs - _lastHistoryStatsPollMs >= effectiveHistoryIntervalMs)
+		{
+		_lastHistoryStatsPollMs = nowMs;
+		bool includeAutoGroupsInPoll = ShouldRefreshHistoryAutoRecorderGroups(force, historyWindowOpen, _hasSentAutoRecorderGroupsBaseline, nowMs, _lastSentAutoRecorderGroupsMs);
+		 ulong autoGroupsSigForPoll = includeAutoGroupsInPoll
+		   ? ComputeAutoRecorderGroupsSignature(Find.History)
+						: _lastSentAutoRecorderGroupsSig;
+					CheckKey(-1, MapSubstateKind.HistoryStats, ComputeHistoryStatsSignature(Find.History, Find.StoryWatcher?.statsRecord, autoGroupsSigForPoll));
+				}
 			}
-		}
 		if (Find.World?.gameConditionManager != null)
 		{
 			CheckKey(-1, MapSubstateKind.WorldConditions, ComputeConditionsSignature(Find.World.gameConditionManager));
@@ -1307,16 +1315,33 @@ public sealed partial class HostSyncPublisher
 		return sig;
 	}
 
-	internal static ulong ComputeHistoryStatsSignature(History? history, StatsRecord? stats)
+	internal static bool ShouldRefreshHistoryAutoRecorderGroups(
+	 bool force,
+	bool historyWindowOpen,
+	bool hasSentBaseline,
+	long nowMs,
+	long lastSentMs)
 	{
-		if (history == null && stats == null)
-		{
-			return 0uL;
+	if (force || !hasSentBaseline || historyWindowOpen)
+	{
+	return true;
+			}
+			return nowMs < lastSentMs || nowMs - lastSentMs >= BackgroundHistoryAutoGroupsIntervalMs;
 		}
-		ulong reference = SyncHash.OffsetBasis;
-		if (history != null)
+
+		internal static ulong ComputeHistoryStatsSignature(History? history, StatsRecord? stats) =>
+			ComputeHistoryStatsSignature(history, stats, ComputeAutoRecorderGroupsSignature(history));
+
+		internal static ulong ComputeHistoryStatsSignature(History? history, StatsRecord? stats, ulong autoGroupsSignature)
 		{
-			Mix(ref reference, ComputeAutoRecorderGroupsSignature(history));
+			if (history == null && stats == null)
+			{
+				return 0uL;
+			}
+			ulong reference = SyncHash.OffsetBasis;
+			if (history != null)
+			{
+				Mix(ref reference, autoGroupsSignature);
 			HistoryEventsManager historyEventsManager = history.historyEventsManager;
 			if (historyEventsManager != null)
 			{
@@ -3104,6 +3129,8 @@ public sealed partial class HostSyncPublisher
 		}
 	}
 
+	public int LastPublishedQuestXmlChars { get; private set; }
+
 	internal bool PublishQuests(long nowMs)
 	{
 		if (!ShouldPublish || (Find.World == null || Find.WorldPawns == null) || Find.TransportShipManager == null)
@@ -3122,6 +3149,7 @@ public sealed partial class HostSyncPublisher
 		// dirty WorldPawns delta/snapshot BEFORE QuestSnapshot is encoded; only embed full WorldPawns
 		// inside QuestSnapshot if WorldPawns is still pending (e.g. a peer had a send retry pending).
 		(int, MapSubstateKind) tuple = (-1, MapSubstateKind.WorldPawns);
+		(int, MapSubstateKind) questKey = (-1, MapSubstateKind.Quests);
 		bool wpSigDrifted = _referenceBaseline.HasValue &&
 		                    ComputeWorldPawnsSignature(Find.WorldPawns) != _referenceBaseline.Value.World;
 		bool flag = _pendingMapSubstates.Contains(tuple) ||
@@ -3132,12 +3160,23 @@ public sealed partial class HostSyncPublisher
 		{
 		 return false;
 		}
+		LastPublishedQuestXmlChars = xml.Length;
+		ulong questXmlHash = ComputeFnv1a64(xml);
+		if (!flag &&
+		    !HasPendingPeerSubstateRetryForAny(-1, MapSubstateKind.Quests, array) &&
+		    _lastSubstateHash.TryGetValue(questKey, out ulong prevQuestHash) &&
+		    prevQuestHash == questXmlHash)
+		{
+		 SubstatesDeduplicated++;
+		 return true;
+		}
 		try
 		{
 		MapSubstateScribeMessage msg = new MapSubstateScribeMessage(RimCoopSession.HostEpoch, -1, MapSubstateKind.Quests, xml);
 		byte[] questEncoded = SyncWireCodec.EncodeMapSubstateScribe(msg);
 		if (SendSubstateWithPeerOutcome(array, questEncoded, out List<int>? questFailedPeers) == 0)
 		{
+		 RecordPeerSubstateOutcomes(-1, MapSubstateKind.Quests, array, questFailedPeers);
 		 if (flag)
 		 {
 		  RecordPeerSubstateOutcomes(-1, MapSubstateKind.WorldPawns, array, questFailedPeers);
@@ -3145,6 +3184,9 @@ public sealed partial class HostSyncPublisher
 		return false;
 		}
 		SubstatesSent++;
+		_lastSubstateHash[questKey] = questXmlHash;
+		_lastSubstateSentMs[questKey] = nowMs;
+		RecordPeerSubstateOutcomes(-1, MapSubstateKind.Quests, array, questFailedPeers);
 		if (flag)
 		{
 		  ulong wpSig = ComputeWorldPawnsSignature(Find.WorldPawns);
@@ -3371,7 +3413,7 @@ public sealed partial class HostSyncPublisher
 					MapSubstateKind.EntityCodex => Find.EntityCodex, 
 					MapSubstateKind.Analysis => Find.AnalysisManager, 
 					MapSubstateKind.HiddenItems => Find.HiddenItemsManager, 
-					MapSubstateKind.HistoryStats => BuildHistoryStatsProxy(force, out sentFullHistoryAutoGroups, out pendingHistoryAutoGroupsSig), 
+					MapSubstateKind.HistoryStats => BuildHistoryStatsProxy(force, nowMs, out sentFullHistoryAutoGroups, out pendingHistoryAutoGroupsSig), 
 					_ => null, 
 					};
 				if (exposable == null || !ThingScribeSerializer.TrySerializeExposable(exposable, out xml))
@@ -3413,10 +3455,11 @@ public sealed partial class HostSyncPublisher
 				_lastSubstateHash[tuple] = num6.Value;
 				}
 				if (item2 == MapSubstateKind.HistoryStats && sentFullHistoryAutoGroups && (subFailedPeers == null || subFailedPeers.Count == 0))
-					{
-						_lastSentAutoRecorderGroupsSig = pendingHistoryAutoGroupsSig;
-						_hasSentAutoRecorderGroupsBaseline = true;
-					}
+				{
+				_lastSentAutoRecorderGroupsSig = pendingHistoryAutoGroupsSig;
+				_hasSentAutoRecorderGroupsBaseline = true;
+				 _lastSentAutoRecorderGroupsMs = nowMs;
+						}
 					if (item2 == MapSubstateKind.WorkReservations)
 				{
 				_pendingWorkReservations.Remove(item);
@@ -3515,18 +3558,28 @@ public sealed partial class HostSyncPublisher
 		}
 	}
 
-	private IExposable? BuildHistoryStatsProxy(bool force, out bool includeGroups, out ulong autoGroupsSig)
+	private IExposable? BuildHistoryStatsProxy(bool force, long nowMs, out bool includeGroups, out ulong autoGroupsSig)
 	{
-		includeGroups = false;
-		autoGroupsSig = 0uL;
-		if (Find.History == null && Find.StoryWatcher == null)
-		{
-			return null;
-		}
-		autoGroupsSig = ComputeAutoRecorderGroupsSignature(Find.History);
-		includeGroups = force || !_hasSentAutoRecorderGroupsBaseline || autoGroupsSig != _lastSentAutoRecorderGroupsSig;
-		return new ThingScribeSerializer.HistoryStatsSyncProxy(Find.History, Find.StoryWatcher, includeGroups);
+	includeGroups = false;
+	autoGroupsSig = 0uL;
+	if (Find.History == null && Find.StoryWatcher == null)
+	{
+	return null;
 	}
+	bool historyWindowOpen = Find.WindowStack?.IsOpen<MainTabWindow_History>() == true;
+	bool allowGroupsRefresh = ShouldRefreshHistoryAutoRecorderGroups(
+	 force,
+	  historyWindowOpen,
+				_hasSentAutoRecorderGroupsBaseline,
+				nowMs,
+				_lastSentAutoRecorderGroupsMs);
+			if (allowGroupsRefresh)
+			{
+				autoGroupsSig = ComputeAutoRecorderGroupsSignature(Find.History);
+				includeGroups = force || !_hasSentAutoRecorderGroupsBaseline || autoGroupsSig != _lastSentAutoRecorderGroupsSig;
+			}
+			return new ThingScribeSerializer.HistoryStatsSyncProxy(Find.History, Find.StoryWatcher, includeGroups);
+		}
 
 	private static int SendSubstate(IReadOnlyList<AuthenticatedPeer> peers, byte[] encoded) =>
 	 SendSubstateWithPeerOutcome(peers, encoded, out _);

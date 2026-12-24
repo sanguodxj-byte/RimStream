@@ -37,6 +37,7 @@ public sealed class RemotePromptManager
         public int SliderMax;
         public Action<int, int, int>? TargetConfirm;
         public Action<int, int, int>? TargetPreview;
+        public Action? TargetPreviewStop;
         public RemoteMapTargetConfirm PreviewPoint;
         public long PreviewUntil;
         public Action? MessageBoxButtonA;
@@ -66,11 +67,20 @@ public sealed class RemotePromptManager
     public long ActiveHostEpoch => _activeHostEpoch;
     public int ActiveSessionCount => _sessions.Count;
 
+    private static void StopEntryPreview(PromptEntry entry)
+    {
+        entry.TargetPreview = null;
+        var stop = Interlocked.Exchange(ref entry.TargetPreviewStop, null);
+        stop?.Invoke();
+    }
+
     public void BindHostEpoch(long hostEpoch)
     {
         if (hostEpoch <= 0) throw new ArgumentOutOfRangeException(nameof(hostEpoch));
         _activeHostEpoch = hostEpoch;
         _activePreviews.Clear();
+        foreach (var entry in _sessions.Values)
+            StopEntryPreview(entry);
         _sessions.Clear();
         _peerQueues.Clear();
     }
@@ -79,6 +89,8 @@ public sealed class RemotePromptManager
     {
         _activeHostEpoch = 0;
         _activePreviews.Clear();
+        foreach (var entry in _sessions.Values)
+            StopEntryPreview(entry);
         _sessions.Clear();
         _peerQueues.Clear();
     }
@@ -89,7 +101,8 @@ public sealed class RemotePromptManager
         if (!_peerQueues.TryGetValue(peerId, out var q)) return;
         while (q.Count > 0)
         {
-            _sessions.Remove(q.Dequeue());
+            if (_sessions.Remove(q.Dequeue(), out var entry))
+                StopEntryPreview(entry);
         }
         _peerQueues.Remove(peerId);
     }
@@ -109,6 +122,19 @@ public sealed class RemotePromptManager
         {
             RemoveSession(expired[i]);
         }
+    }
+
+    private void StopOlderMapPreviews(int peerId)
+    {
+        if (_peerQueues.TryGetValue(peerId, out var existingQueue))
+        {
+            foreach (long existingId in existingQueue)
+            {
+                if (_sessions.TryGetValue(existingId, out var previous) && previous.Kind == PromptSessionKind.MapTarget)
+                    StopEntryPreview(previous);
+            }
+        }
+        _activePreviews.Remove(peerId);
     }
 
     public long RegisterFloatMenu(
@@ -251,6 +277,7 @@ public sealed class RemotePromptManager
 
         PruneExpired(nowMs);
         EnsurePeerCapacity(peerId);
+        StopOlderMapPreviews(peerId);
 
         long sessionId = ++_nextSessionId;
         var entry = new PromptEntry
@@ -269,15 +296,16 @@ public sealed class RemotePromptManager
 
     // Only the host can attach a visual callback. A preview never consumes or
     // extends a prompt, and can never dispatch a confirmation.
-    internal void AttachMapPreview(long sessionId, Action<int, int, int> preview)
+    internal void AttachMapPreview(long sessionId, Action<int, int, int> preview, Action? onStop = null)
     {
         if (!_sessions.TryGetValue(sessionId, out var entry) || entry.Kind != PromptSessionKind.MapTarget) return;
         // A client can only have one map targeter. Late samples from an old
         // targeter must not steal the effect from a newer session.
         foreach (long id in _peerQueues[entry.PeerId])
             if (id < sessionId && _sessions.TryGetValue(id, out var previous))
-                previous.TargetPreview = null;
+                StopEntryPreview(previous);
         entry.TargetPreview = preview;
+        entry.TargetPreviewStop = onStop;
         _activePreviews.Remove(entry.PeerId);
     }
 
@@ -289,7 +317,7 @@ public sealed class RemotePromptManager
         if (point is { CellX: -1, CellZ: -1, TargetThingId: -1 })
         {
             _activePreviews.Remove(peerId);
-            entry.TargetPreview = null;
+            StopEntryPreview(entry);
             return true;
         }
         if (point.CellX < 0 || point.CellZ < 0 || point.TargetThingId < -1) return false;
@@ -331,11 +359,11 @@ public sealed class RemotePromptManager
 
         if (nowMs - entry.CreatedAtMs > _sessionTtlMs)
         {
-            RemoveSession(entry.SessionId);
+            RemoveSession(entry.SessionId, stopPreview: true);
             return false;
         }
 
-        RemoveSession(entry.SessionId);
+        RemoveSession(entry.SessionId, stopPreview: false);
         target = entry.Target;
         confirmAction = entry.TargetConfirm;
         return confirmAction != null;
@@ -355,6 +383,7 @@ public sealed class RemotePromptManager
 
         PruneExpired(nowMs);
         EnsurePeerCapacity(peerId);
+        StopOlderMapPreviews(peerId);
 
         long sessionId = ++_nextSessionId;
         var entry = new PromptEntry
@@ -387,11 +416,11 @@ public sealed class RemotePromptManager
 
         if (nowMs - entry.CreatedAtMs > _sessionTtlMs)
         {
-            RemoveSession(entry.SessionId);
+            RemoveSession(entry.SessionId, stopPreview: true);
             return false;
         }
 
-        RemoveSession(entry.SessionId);
+        RemoveSession(entry.SessionId, stopPreview: false);
         target = entry.Target;
         confirmAction = entry.TargetConfirm;
         return confirmAction != null;
@@ -484,18 +513,36 @@ public sealed class RemotePromptManager
         while (q.Count >= _maxPendingPerPeer)
         {
             long oldest = q.Dequeue();
-            _sessions.Remove(oldest);
+            if (_sessions.Remove(oldest, out var evicted))
+            {
+                if (_activePreviews.TryGetValue(peerId, out long activeId) && activeId == oldest)
+                    _activePreviews.Remove(peerId);
+                StopEntryPreview(evicted);
+            }
         }
     }
 
-    private void RemoveSession(long sessionId)
+    private void RemoveSession(long sessionId, bool stopPreview = true)
     {
-        if (_sessions.Remove(sessionId, out var entry) &&
-            _peerQueues.TryGetValue(entry.PeerId, out var q))
+        if (_sessions.Remove(sessionId, out var entry))
         {
-            while (q.Count > 0 && !_sessions.ContainsKey(q.Peek()))
-                q.Dequeue();
-            if (q.Count == 0) _peerQueues.Remove(entry.PeerId);
+            if (_activePreviews.TryGetValue(entry.PeerId, out long activeId) && activeId == sessionId)
+                _activePreviews.Remove(entry.PeerId);
+            if (stopPreview)
+            {
+                StopEntryPreview(entry);
+            }
+            else
+            {
+                entry.TargetPreview = null;
+                entry.TargetPreviewStop = null;
+            }
+            if (_peerQueues.TryGetValue(entry.PeerId, out var q))
+            {
+                while (q.Count > 0 && !_sessions.ContainsKey(q.Peek()))
+                    q.Dequeue();
+                if (q.Count == 0) _peerQueues.Remove(entry.PeerId);
+            }
         }
     }
 }

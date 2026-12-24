@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using RimCoop.Commands;
 using RimCoop.Core;
 using RimWorld;
@@ -11,6 +12,9 @@ namespace RimCoop.Sync;
 internal sealed class ManaPresentationAdapter : RuntimePresentation
 {
     private const byte Holding = 1, Speech = 2, Sense = 3;
+    private static readonly ConditionalWeakTable<Map, HashSet<(int Actor, string Spell)>> ActiveHolds = new();
+    internal override bool OwnsUpdate => false;
+    internal override bool OwnsOnGui => false;
     private readonly Type run, spell, castComp, sensing, castDriver;
     private readonly FieldInfo speechRun, senses, current, caster, definition, start, mapField, castTicks,
         cancelled, holding, senseCaster, spot, radius, endTick, cast, steer;
@@ -166,6 +170,9 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
             pawn.CurJob.loadID, Flag: CanSteer(def));
     }
 
+    internal static bool IsHolding(Map map, int actor, string spellName) =>
+        ActiveHolds.TryGetValue(map, out var active) && active.Contains((actor, spellName));
+
     internal override MapVisualPlayback Create(Map map, MapComponent component) => new Player(this, map, component);
 
     private sealed class Player(ManaPresentationAdapter api, Map ownerMap, MapComponent component) : Playback(ownerMap, api.Channel)
@@ -199,8 +206,15 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
             if (pawn == null || def == null) return null;
             if (s.Kind == Holding)
             {
+                var holds = ActiveHolds.GetOrCreateValue(map);
+                var holdKey = (s.Actor, s.Key);
+                holds.Add(holdKey);
                 SetControls(s.Actor, Buttons(s, pawn, def));
-                return () => RemoveControls(s.Actor);
+                return () =>
+                {
+                    holds.Remove(holdKey);
+                    RemoveControls(s.Actor);
+                };
             }
             // A presentation-only descriptor for the native text renderer. Never attach it to a pawn.
             object descriptor = Activator.CreateInstance(api.run)!;
@@ -222,16 +236,19 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
             bool StillCurrent() => IsBound(s, pawn, def) &&
                 pawn.Spawned && pawn.Map == map && Find.CurrentMap == map &&
                 !CoopPresenceManager.IsLocalSpectator && MirrorInteractionGuard.EvaluateClientEntity(pawn).CanMutate;
+            string fallbackLabel = def.label ?? def.defName;
             var buttons = new List<RuntimeCommand>
             {
-                new() { defaultLabel = "RimCoop_RuntimeStop".Translate(def.LabelCap), groupable = false,
+                new() { defaultLabel = LanguageDatabase.activeLanguage != null ? "RimCoop_RuntimeStop".Translate(def.LabelCap) : fallbackLabel,
+                    groupable = false,
                     icon = TexCommand.ClearPrioritizedWork,
                     action = () => { if (StillCurrent()) HostInteractionBus.Submit(order); } }
             };
             if (s.Flag)
                 buttons.Add(new RuntimeCommand
                 {
-                    defaultLabel = "RimCoop_RuntimeSteer".Translate(def.LabelCap), groupable = false,
+                    defaultLabel = LanguageDatabase.activeLanguage != null ? "RimCoop_RuntimeSteer".Translate(def.LabelCap) : fallbackLabel,
+                    groupable = false,
                     icon = TexCommand.Attack,
                     action = () =>
                     {
@@ -242,6 +259,8 @@ internal sealed class ManaPresentationAdapter : RuntimePresentation
                             HostInteractionBus.Submit(order with { Action = "runtime.steer",
                                 MemberId = t.Thing?.thingIDNumber ?? -1, X = t.Cell.x, Z = t.Cell.z });
                         };
+                        if (Find.Targeter?.IsTargeting == true)
+                            Find.Targeter.StopTargeting();
                         api.pick.Invoke(null, [ctx, picked, false]);
                     }
                 });

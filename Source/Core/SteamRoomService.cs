@@ -157,6 +157,7 @@ public static class SteamRoomService
             return;
 
         EnsureCallbacksNoInline();
+        PumpActiveStreams();
         CheckStartupJoinArgsOnce();
 
         ulong joinLobby = Interlocked.Exchange(ref _pendingAutoJoinLobbyId, 0);
@@ -894,6 +895,16 @@ public static class SteamRoomService
     }
 
     internal static void RemoveActiveStream(uint connKey) => ActiveStreams.TryRemove(connKey, out _);
+
+    private static void PumpActiveStreams()
+    {
+        if (ActiveStreams.IsEmpty)
+            return;
+        foreach (var kv in ActiveStreams)
+        {
+            kv.Value.PumpFromMainThread();
+        }
+    }
 }
 
 /// <summary>
@@ -909,6 +920,9 @@ public sealed class SteamRelayStream : Stream
     private readonly object _recvLock = new();
     private readonly Queue<byte[]> _rxQueue = new();
     private readonly nint[] _receivePtrs = new nint[16];
+    private readonly SemaphoreSlim _rxSignal = new(0, 1);
+    private int _rxSignalPending;
+    private long _lastRxTickMs;
     private byte[]? _currentChunk;
     private int _currentOffset;
     private int _closed;
@@ -951,7 +965,23 @@ public sealed class SteamRelayStream : Stream
             if (copied > 0) return copied;
             if (!IsOpen) return 0;
             if (!PumpReceiveOnce())
-                Thread.Sleep(4);
+            {
+                long sinceRx = Environment.TickCount64 - Volatile.Read(ref _lastRxTickMs);
+                if (sinceRx >= 0 && sinceRx <= 20)
+                {
+                    Thread.SpinWait(64);
+                    if (PumpReceiveOnce())
+                        continue;
+                }
+                try
+                {
+                    _rxSignal.Wait(1);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _rxSignalPending, 0);
+                }
+            }
         }
     }
 
@@ -965,7 +995,23 @@ public sealed class SteamRelayStream : Stream
             if (copied > 0) return copied;
             if (!IsOpen) return 0;
             if (!PumpReceiveOnce())
-                await Task.Delay(4, cancellationToken).ConfigureAwait(false);
+            {
+                long sinceRx = Environment.TickCount64 - Volatile.Read(ref _lastRxTickMs);
+                if (sinceRx >= 0 && sinceRx <= 25)
+                {
+                    await Task.Yield();
+                    if (PumpReceiveOnce())
+                        continue;
+                }
+                try
+                {
+                    await _rxSignal.WaitAsync(1, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _rxSignalPending, 0);
+                }
+            }
         }
     }
 
@@ -990,6 +1036,7 @@ public sealed class SteamRelayStream : Stream
                 SendChunkReliable(buffer.Slice(offset, chunk));
                 offset += chunk;
             }
+            try { SteamNetworkingSockets.FlushMessagesOnConnection(_conn); } catch { }
         }
     }
 
@@ -1022,7 +1069,8 @@ public sealed class SteamRelayStream : Stream
 
                 if (res == EResult.k_EResultLimitExceeded && Environment.TickCount64 < deadlineMs)
                 {
-                    Thread.Sleep(10);
+                    try { SteamNetworkingSockets.FlushMessagesOnConnection(_conn); } catch { }
+                    Thread.Sleep(2);
                     continue;
                 }
 
@@ -1050,14 +1098,28 @@ public sealed class SteamRelayStream : Stream
         }
     }
 
+    private void SignalRxAvailable()
+    {
+        if (Interlocked.Exchange(ref _rxSignalPending, 1) == 0)
+        {
+            try { _rxSignal.Release(); } catch { }
+        }
+    }
+
+    internal void PumpFromMainThread()
+    {
+        if (!IsOpen) return;
+        try { PumpReceiveOnce(); } catch { }
+    }
+
     private bool PumpReceiveOnce()
     {
         if (!IsOpen) return false;
-        int received;
+        bool enqueuedAny = false;
         lock (_recvLock)
         {
             if (!IsOpen) return false;
-            received = SteamNetworkingSockets.ReceiveMessagesOnConnection(_conn, _receivePtrs, _receivePtrs.Length);
+            int received = SteamNetworkingSockets.ReceiveMessagesOnConnection(_conn, _receivePtrs, _receivePtrs.Length);
             if (received < 0)
             {
                 MarkClosedFromCallback();
@@ -1078,6 +1140,7 @@ public sealed class SteamRelayStream : Stream
                         byte[] copy = new byte[msg.m_cbSize];
                         Marshal.Copy(msg.m_pData, copy, 0, msg.m_cbSize);
                         _rxQueue.Enqueue(copy);
+                        enqueuedAny = true;
                     }
                 }
                 finally
@@ -1086,7 +1149,12 @@ public sealed class SteamRelayStream : Stream
                 }
             }
         }
-        return true;
+        if (enqueuedAny)
+        {
+            Volatile.Write(ref _lastRxTickMs, Environment.TickCount64);
+            SignalRxAvailable();
+        }
+        return enqueuedAny;
     }
 
     internal void MarkClosedFromCallback()
@@ -1094,6 +1162,7 @@ public sealed class SteamRelayStream : Stream
         if (Interlocked.Exchange(ref _closed, 1) != 0)
             return;
         SteamRoomService.RemoveActiveStream(_conn.m_HSteamNetConnection);
+        SignalRxAvailable();
         try { SteamNetworkingSockets.CloseConnection(_conn, 1000, "RimCoop closed", bEnableLinger: false); } catch { }
     }
 

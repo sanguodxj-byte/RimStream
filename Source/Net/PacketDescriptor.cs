@@ -78,6 +78,26 @@ public static class PacketDescriptor
     public static bool IsControl(PacketType type) =>
         Table.TryGetValue(type, out var meta) ? meta.IsControl : (byte)type < (byte)PacketType.WorldSnapshotBegin;
 
+    /// <summary>
+    /// Control frames and low-latency interactive player input / receipt / prompt / time packets
+    /// that carry no state-stream ordering dependency on bulk background Scribe substates or snapshot chunks.
+    /// </summary>
+    public static bool IsInteractiveOrControl(PacketType type) =>
+        IsControl(type) ||
+        type is PacketType.InspectRefreshRequest
+            or PacketType.ClientCommand
+            or PacketType.CommandReceipt
+            or PacketType.CommandAck
+            or PacketType.FloatMenuInvoke
+            or PacketType.GizmoInvoke
+            or PacketType.DesignatorInvoke
+            or PacketType.TimeControlRequest
+            or PacketType.TradeExecuteRequest
+            or PacketType.TradeResult
+            or PacketType.CoopEvent
+            or PacketType.RemotePromptSync
+            or PacketType.IntentResult;
+
     public static bool ShouldDeferDuringSnapshotLoad(PacketType type) =>
         Table.TryGetValue(type, out var meta) && meta.DeferDuringSnapshotLoad;
 

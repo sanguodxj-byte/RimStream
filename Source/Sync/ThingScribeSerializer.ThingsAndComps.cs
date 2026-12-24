@@ -965,7 +965,10 @@ public static partial class ThingScribeSerializer
         }
     }
 
-    public static bool TrySerializeThing(Thing thing, out string xml)
+    public static bool TrySerializeThing(Thing thing, out string xml) =>
+        TrySerializeThing(thing, out xml, includeEmbeddedInnerPawn: true);
+
+    public static bool TrySerializeThing(Thing thing, out string xml, bool includeEmbeddedInnerPawn)
     {
         xml = string.Empty;
         if (thing == null) return false;
@@ -992,7 +995,7 @@ public static partial class ThingScribeSerializer
         }
 
         string embeddedInnerPawnXml = string.Empty;
-        if (FindFirstEmbeddedUnspawnedPawn(thing) is { } embeddedInnerPawn)
+        if (includeEmbeddedInnerPawn && FindFirstEmbeddedUnspawnedPawn(thing) is { } embeddedInnerPawn)
         {
             TrySerializeEmbeddedInnerPawn(embeddedInnerPawn, out embeddedInnerPawnXml);
         }
@@ -1233,9 +1236,10 @@ public static partial class ThingScribeSerializer
                         TryRebindUnresolvedCompThingReferences(
                             refBindMap,
                             existing,
-                            xml,
+                            thingNode,
                             out _,
-                            clearOmittedNullPersistedRefs: keepComps);
+                            clearOmittedNullPersistedRefs: keepComps,
+                            out _);
                     }
                     WarmUpDeserializedPawnLifeStages(existing);
                 }
@@ -1439,6 +1443,27 @@ public static partial class ThingScribeSerializer
 
         var document = LoadXmlSafe(xml);
         var thingNode = document.DocumentElement?["thing"] ?? document.DocumentElement;
+        return TryRebindUnresolvedCompThingReferences(
+            map,
+            existing,
+            thingNode,
+            out diagnostic,
+            clearOmittedNullPersistedRefs,
+            out unresolvedReferenceCount);
+    }
+
+    internal static bool TryRebindUnresolvedCompThingReferences(
+        Map? map,
+        Thing? existing,
+        XmlNode? thingNode,
+        out string diagnostic,
+        bool clearOmittedNullPersistedRefs,
+        out int unresolvedReferenceCount)
+    {
+        diagnostic = string.Empty;
+        unresolvedReferenceCount = 0;
+        if (map == null || existing is not ThingWithComps { AllComps: { Count: > 0 } components })
+            return true;
         if (thingNode == null)
         {
             unresolvedReferenceCount = 1;

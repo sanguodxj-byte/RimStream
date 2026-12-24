@@ -13,6 +13,8 @@ internal sealed class ManaVisualAdapter : MapVisualAdapter
 {
     private const int MaxCuts = 16;
     private const byte Standing = 1, Quiet = 2, Silent = 4, Tinted = 8;
+    internal override bool OwnsUpdate => false;
+    internal override bool OwnsOnGui => false;
     private readonly FieldInfo def, id, position, state, start, anchor, offset, dead, over, unpaused,
         standing, quiet, silent, tinted, tintA, tintB, fade, fadeRate, lead, rate, nextShake, nextSound, cuts;
     private readonly FieldInfo seed, level, angle, scale, dx, dz, duration, bendX, bendZ, age, release;

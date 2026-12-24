@@ -16,6 +16,7 @@ public static class FrameHitchMonitor
         double NetworkPumpMs,
         double ScribeSaveMs,
         double ScribeLoadMs,
+        double AgentRpcMs,
         int GcGen0Delta,
         int GcGen1Delta,
         int GcGen2Delta,
@@ -42,6 +43,7 @@ public static class FrameHitchMonitor
     private static double _framePumpMs;
     private static double _frameScribeSaveMs;
     private static double _frameScribeLoadMs;
+    private static double _frameAgentRpcMs;
     private static string _frameMaxLabel = string.Empty;
     private static double _frameMaxLabelMs;
 
@@ -56,6 +58,7 @@ public static class FrameHitchMonitor
     public static long HitchesOver1000Ms { get; private set; }
 
     public static double MaxNetworkPumpMs { get; private set; }
+    public static double MaxAgentRpcMs { get; private set; }
     public static double MaxScribeSaveMs { get; private set; }
     public static int MaxScribeSaveChars { get; private set; }
     public static string MaxScribeSaveLabel { get; private set; } = string.Empty;
@@ -99,6 +102,7 @@ public static class FrameHitchMonitor
         HitchesOver1000Ms = 0;
 
         MaxNetworkPumpMs = 0;
+        MaxAgentRpcMs = 0;
         MaxScribeSaveMs = 0;
         MaxScribeSaveChars = 0;
         MaxScribeSaveLabel = string.Empty;
@@ -197,6 +201,7 @@ public static class FrameHitchMonitor
                 Math.Round(_framePumpMs, 3),
                 Math.Round(_frameScribeSaveMs, 3),
                 Math.Round(_frameScribeLoadMs, 3),
+                Math.Round(_frameAgentRpcMs, 3),
                 dGc0,
                 dGc1,
                 dGc2,
@@ -212,15 +217,29 @@ public static class FrameHitchMonitor
     public static void RecordNetworkPump(double pumpMs)
     {
         _framePumpMs += pumpMs;
-        if (pumpMs > MaxNetworkPumpMs)
-            MaxNetworkPumpMs = pumpMs;
-        double nonScribePumpMs = Math.Max(0.0, pumpMs - (_frameScribeSaveMs + _frameScribeLoadMs));
+        if (_framePumpMs > MaxNetworkPumpMs)
+            MaxNetworkPumpMs = _framePumpMs;
+        double nonScribePumpMs = Math.Max(0.0, _framePumpMs - (_frameScribeSaveMs + _frameScribeLoadMs));
         if (nonScribePumpMs > _frameMaxLabelMs)
         {
             _frameMaxLabelMs = nonScribePumpMs;
-            _frameMaxLabel = string.IsNullOrEmpty(_frameMaxLabel)
+            _frameMaxLabel = string.IsNullOrEmpty(_frameMaxLabel) || _frameMaxLabel.StartsWith("TickNetwork", StringComparison.Ordinal)
                 ? "TickNetwork"
                 : $"TickNetwork+{_frameMaxLabel}";
+        }
+    }
+
+    public static void RecordAgentRpc(double rpcMs)
+    {
+        if (rpcMs <= 0.0)
+            return;
+        _frameAgentRpcMs += rpcMs;
+        if (_frameAgentRpcMs > MaxAgentRpcMs)
+            MaxAgentRpcMs = _frameAgentRpcMs;
+        if (_frameAgentRpcMs > _frameMaxLabelMs)
+        {
+            _frameMaxLabelMs = _frameAgentRpcMs;
+            _frameMaxLabel = "AgentRpc";
         }
     }
 
@@ -294,6 +313,7 @@ public static class FrameHitchMonitor
         _framePumpMs = 0;
         _frameScribeSaveMs = 0;
         _frameScribeLoadMs = 0;
+        _frameAgentRpcMs = 0;
         _frameMaxLabel = string.Empty;
         _frameMaxLabelMs = 0;
     }

@@ -717,6 +717,7 @@ public static class RemotePromptBridge
         var previewMap = Find.CurrentMap;
         int owner = scope.PeerId;
         var preview = TargetVisualBridge.BindHostPreview(action, visual, caster, previewMap);
+        var previewStop = TargetVisualBridge.BindHostPreviewStop(action, visual, caster, previewMap);
         void RefreshPreview(LocalTargetInfo point)
         {
             if (preview == null) return;
@@ -821,6 +822,18 @@ public static class RemotePromptBridge
                 {
                     preview = null;
                     TargetVisualBridge.Warn(visual!.Channel, ex);
+                }
+            }, () =>
+            {
+                try
+                {
+                    if (previewMap != null && !previewMap.Disposed)
+                        previewStop?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    if (visual != null)
+                        TargetVisualBridge.Warn(visual.Channel, ex);
                 }
             });
         }
@@ -1936,6 +1949,10 @@ public static class RemotePromptBridge
             Current.Game.CurrentMap = map;
         if (RimWorld.Planet.WorldRendererUtility.WorldSelected)
             CameraJumper.TryHideWorld();
+        // RimWorld's Targeter.BeginTargeting overwrites actionWhenFinished without invoking
+        // the prior finish callback; stop any active targeting first so its visual preview cleans up.
+        if (Find.Targeter?.IsTargeting == true)
+            Find.Targeter.StopTargeting();
 
         var tp = UnpackTargetingParameters(open.Params, map, out var caster);
         void Confirm(LocalTargetInfo target) => SendMapTargetConfirm(open.HostEpoch, open.PromptSessionId, target);
@@ -1955,12 +1972,21 @@ public static class RemotePromptBridge
                 RimCoopSession.TrySendToHost(PacketType.RemotePromptSync,
                     RemotePromptProtocol.EncodeMapTargetPreview(sample), dropIfFull: true);
             }
+            bool stopped = false;
             void Finished()
             {
+                if (stopped) return;
+                stopped = true;
+                try { preview.Stop?.Invoke(); }
+                catch (Exception ex)
+                {
+                    if (open.Visual != null)
+                        TargetVisualBridge.Warn(open.Visual.Channel, ex);
+                }
                 if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != open.HostEpoch) return;
                 var stop = new RemoteMapTargetConfirm(open.HostEpoch, open.PromptSessionId, -1, -1, -1);
                 RimCoopSession.TrySendToHost(PacketType.RemotePromptSync,
-                    RemotePromptProtocol.EncodeMapTargetPreview(stop), dropIfFull: true);
+                    RemotePromptProtocol.EncodeMapTargetPreview(stop), dropIfFull: false);
             }
             Find.Targeter?.BeginTargeting(tp, Confirm, preview.Highlight, preview.Validate, caster, Finished,
                 onGuiAction: preview.Label, onUpdateAction: Update);

@@ -849,4 +849,140 @@ passed += Task4PlaceholderMarkerChecks.RunAll();
     }
 }
 
+// 13. R630 Transport-direct Pong reply + ControlInbox bypasses stalled Host main thread & flooded Client inbox
+{
+    using var server = new StreamHostServer(0);
+    var hostCoord = new HostHandshakeCoordinator(Guid.NewGuid(), 9301, hostMods);
+    var clientCoord = new ClientHandshakeCoordinator(hostMods, "LatencyProbeGuest", pingIntervalMs: 250);
+
+    AuthenticatedPeer? authedOnHost = null;
+    hostCoord.PeerAuthenticated += p => authedOnHost = p;
+
+    using var client = new StreamClientConnection("127.0.0.1", server.Port);
+    Assert(SpinUntil(
+        () => authedOnHost != null && clientCoord.IsAuthenticated,
+        () =>
+        {
+            long now = Environment.TickCount64;
+            hostCoord.Pump(server, now);
+            clientCoord.Pump(client, now);
+        }), "R630a Handshake completes and enables transport-direct keepalive");
+
+    // Ensure host SyncOnlinePeers marks keepalive authentication
+    hostCoord.Pump(server, Environment.TickCount64);
+
+    // Flood Client inbox with 48 heavy business frames and saturate Client outbound normal queue
+    int peerId = authedOnHost!.PeerId;
+    byte[] heavy = new byte[4096];
+    Array.Fill(heavy, (byte)'Q');
+    for (int i = 0; i < 48; i++)
+        Assert(server.TrySendToPeer(peerId, PacketType.MapSubstateScribe, heavy, dropIfFull: false), $"R630a enqueue heavy #{i}");
+    Assert(SpinUntil(() => client.InboxCount >= 48, () => { }, timeoutMs: 3000), "R630a Client inbox holds 48 unread heavy packets");
+
+    for (int i = 0; i < StreamPeer.NormalQueueSoftLimit; i++)
+        client.TrySend(PacketType.PawnPoseBatch, [1, 2, 3, 4], dropIfFull: true);
+
+    // Advance past pingIntervalMs, trigger Client Ping send WITHOUT pumping Host main thread at all!
+    Thread.Sleep(270);
+    clientCoord.Pump(client, Environment.TickCount64, maxPackets: 1);
+
+    // Wait 120ms WITHOUT pumping Host or Client so Pong arrives on socket while Client main thread is "stalled"
+    Thread.Sleep(120);
+    long pumpAfterStallMs = Environment.TickCount64;
+    clientCoord.Pump(client, pumpAfterStallMs, maxPackets: 1);
+
+    Assert(clientCoord.LastRttMs >= 0 && clientCoord.LastRttMs < 90,
+        $"R630b Transport-direct Pong measures true wire RTT without Host Pump or Client inbox stall ({clientCoord.LastRttMs} ms)");
+    Assert(clientCoord.LastMainThreadLagMs >= 60,
+        $"R630c LastMainThreadLagMs captures Client main-thread stall separately from wire RTT ({clientCoord.LastMainThreadLagMs} ms)");
+
+    long touchCheckMs = Environment.TickCount64 + 500;
+    hostCoord.Pump(server, touchCheckMs);
+    Assert(authedOnHost.LastSeenMs == touchCheckMs,
+        "R630d Deferred keepalive touch updates AuthenticatedPeer.LastSeenMs when Host Pump runs");
+}
+
+// 15. R629 Interactive/control priority lane preempts queued bulk MapSubstateChunk/MapSubstateScribe frames while preserving chained LZ4 dictionary order
+{
+    using (var dummyStream = new MemoryStream())
+    using (var peer = new StreamPeer(1, dummyStream, null, 0, (_, _) => ValueTask.CompletedTask, _ => { }, new NetStats(), startLoops: false))
+    {
+        peer.InteractiveBurstLimit = 3;
+        for (int i = 0; i < 6; i++)
+            Assert(peer.TryEnqueueAt(PacketType.MapSubstateChunk, [(byte)(10 + i)], 1000, dropIfFull: false), $"R629 bulk #{i}");
+        for (int i = 0; i < 5; i++)
+            Assert(peer.TryEnqueueAt(PacketType.GizmoInvoke, [(byte)(100 + i)], 1005, dropIfFull: false), $"R629 interactive #{i}");
+
+        var mBefore = peer.GetQueueMetrics();
+        Assert(mBefore.HighCount == 6 && mBefore.InteractiveCount == 5,
+            $"R629 separate interactive & high queues tracked (high={mBefore.HighCount}, interactive={mBefore.InteractiveCount})");
+
+        var dequeued = new List<(PacketType Type, byte Id)>();
+        while (peer.TryDequeueNextFrame(1010, out var f))
+            dequeued.Add((f.Type, f.Payload[0]));
+
+        // First 3 frames must be interactive (100,101,102), 4th yields fairness to bulk (10), then remaining 2 interactive (103,104), then remaining bulk (11..15)
+        Assert(dequeued.Count == 11 &&
+               dequeued[0] == (PacketType.GizmoInvoke, 100) &&
+               dequeued[1] == (PacketType.GizmoInvoke, 101) &&
+               dequeued[2] == (PacketType.GizmoInvoke, 102) &&
+               dequeued[3] == (PacketType.MapSubstateChunk, 10) &&
+               dequeued[4] == (PacketType.GizmoInvoke, 103) &&
+               dequeued[5] == (PacketType.GizmoInvoke, 104) &&
+               dequeued[6] == (PacketType.MapSubstateChunk, 11),
+            "R629 interactive priority lane preempts queued bulk chunks and yields 1 bulk turn after InteractiveBurstLimit");
+    }
+
+    // Live TCP loopback with mixed 2KB compressible XML payloads across interactive & bulk lanes to verify StatefulFrameCodec chained LZ4 dictionary stays 100% synchronized
+    using var liveServer = new StreamHostServer(0);
+    var liveHost = new HostHandshakeCoordinator(Guid.NewGuid(), 9629, hostMods);
+    var liveClient = new ClientHandshakeCoordinator(hostMods, "InteractiveLz4Guest");
+    AuthenticatedPeer? livePeer = null;
+    liveHost.PeerAuthenticated += p => livePeer = p;
+
+    int receivedInteractive = 0;
+    int receivedSubstates = 0;
+    bool payloadVerified = true;
+    liveClient.PacketReceived += (_, pkt) =>
+    {
+        if (pkt.Type == PacketType.RemotePromptSync)
+        {
+            receivedInteractive++;
+            if (pkt.Payload.Length != 512 || pkt.Payload[0] != 0x5A) payloadVerified = false;
+        }
+        else if (pkt.Type == PacketType.MapSubstateScribe)
+        {
+            receivedSubstates++;
+            if (pkt.Payload.Length != 4096 || pkt.Payload[0] != (byte)'<') payloadVerified = false;
+        }
+    };
+
+    using var liveConn = new StreamClientConnection("127.0.0.1", liveServer.Port);
+    Assert(SpinUntil(() => livePeer != null && liveClient.IsAuthenticated, () =>
+    {
+        long now = Environment.TickCount64;
+        liveHost.Pump(liveServer, now);
+        liveClient.Pump(liveConn, now);
+    }), "R629 live TCP loopback authenticated");
+
+    byte[] subXml = System.Text.Encoding.UTF8.GetBytes("<RimCoopSave>" + new string('X', 4069) + "</RimCoopSave>");
+    byte[] promptWire = new byte[512];
+    Array.Fill(promptWire, (byte)0x5A);
+
+    for (int i = 0; i < 20; i++)
+    {
+        Assert(liveServer.TrySendToPeer(livePeer!.PeerId, PacketType.MapSubstateScribe, subXml, dropIfFull: false), $"R629 live sub #{i}");
+        if (i % 4 == 0)
+            Assert(liveServer.TrySendToPeer(livePeer.PeerId, PacketType.RemotePromptSync, promptWire, dropIfFull: false), $"R629 live prompt #{i}");
+    }
+
+    Assert(SpinUntil(() => receivedInteractive == 5 && receivedSubstates == 20, () =>
+    {
+        long now = Environment.TickCount64;
+        liveHost.Pump(liveServer, now);
+        liveClient.Pump(liveConn, now);
+    }, timeoutMs: 4000) && payloadVerified,
+        $"R629 live chained-LZ4 dictionary remained byte-accurate across interleaved interactive preemption (prompts={receivedInteractive}, substates={receivedSubstates})");
+}
+
 Console.WriteLine($"ALL {passed} M1 NET CHECKS PASSED.");

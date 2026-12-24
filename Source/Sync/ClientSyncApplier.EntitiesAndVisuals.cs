@@ -492,7 +492,8 @@ public sealed partial class ClientSyncApplier
 
             try
             {
-                if ((spawnedPawn.Faction == Faction.OfPlayer || spawnedPawn.IsPlayerControlled) &&
+                var playerFaction = Faction.OfPlayerSilentFail;
+                if (((playerFaction != null && spawnedPawn.Faction == playerFaction) || spawnedPawn.IsPlayerControlled) &&
                     spawnedPawn.Position.InBounds(map) &&
                     spawnedPawn.Position.Fogged(map))
                 {

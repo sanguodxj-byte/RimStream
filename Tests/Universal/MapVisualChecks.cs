@@ -1,5 +1,8 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using RimCoop.Commands;
+using RimCoop.Core;
+using RimCoop.Mirror;
 using RimCoop.Net;
 using RimCoop.Sync;
 using UnityEngine;
@@ -20,6 +23,8 @@ internal static class MapVisualChecks
         run("MapVfx_ParticleStyleAndText", Particles);
         run("MapVfx_TargetPreviewAndLine", Preview);
         run("MapVfx_TargetProviderRouting", ProviderRouting);
+        run("MapVfx_ListHydratingAdaptersPreserveNativeComponentUpdate", ListHydratingAdaptersPreserveNativeUpdate);
+        run("MapVfx_PreviewStopLifecycleOnCancelSwitchDisconnectAndConfirm", PreviewStopLifecycle);
     }
 
     private static Map BareMap() => (Map)RuntimeHelpers.GetUninitializedObject(typeof(Map));
@@ -243,5 +248,102 @@ internal static class MapVisualChecks
         Check(RemotePromptProtocol.TryDecodeMapTargetOpen(bytes, out var decoded) && decoded!.Visual == hint,
             "Line preview lost first cell");
         Check(!RemotePromptProtocol.TryDecodeMapTargetOpen(bytes[..^1], out _), "Truncated preview accepted");
+    }
+
+    private sealed class PureDrawBurstMapComp(Map map) : MapComponent(map)
+    {
+        internal readonly List<Puff> _puffs = new();
+        public override void MapComponentUpdate()
+        {
+            if (_puffs.Count > 0)
+                Widgets.DrawBox(new Rect(0, 0, 4, 4));
+        }
+    }
+
+    private static void ListHydratingAdaptersPreserveNativeUpdate()
+    {
+        var burstAdapter = new BurstVisualAdapter(typeof(PureDrawBurstMapComp), false, typeof(Registry));
+        var def = new ThingDef { defName = "SampleSpell" };
+        var manaAdapter = new ManaVisualAdapter(typeof(Visuals), s => s == def.defName ? def : null);
+
+        Check(burstAdapter.OwnsDraws && !burstAdapter.OwnsUpdate && !burstAdapter.OwnsOnGui,
+            "BurstVisualAdapter must own host draw capture without suppressing client MapComponentUpdate/OnGUI");
+        Check(manaAdapter.OwnsDraws && !manaAdapter.OwnsUpdate && !manaAdapter.OwnsOnGui,
+            "ManaVisualAdapter must own host draw capture without suppressing client MapComponentUpdate/OnGUI");
+
+        var prevGame = Current.Game;
+        var mirrorField = typeof(MirrorWorldBootstrap).GetField("_activeMirrorGame", BindingFlags.Static | BindingFlags.NonPublic);
+        var prevMirror = mirrorField?.GetValue(null);
+        try
+        {
+            MirrorUpdatePolicy.ResetForTests();
+            MapVisualRegistry.Register(burstAdapter);
+            Check(MapVisualRegistry.Owns(typeof(PureDrawBurstMapComp)) &&
+                  !MapVisualRegistry.Owns(typeof(PureDrawBurstMapComp), ComponentEntryKind.Update) &&
+                  !MapVisualRegistry.Owns(typeof(PureDrawBurstMapComp), ComponentEntryKind.OnGui),
+                "Registry must keep draw ownership separate from Update/OnGUI suppression");
+
+            var decision = MirrorUpdatePolicy.AnalyzeAtBindingOrScan(
+                typeof(PureDrawBurstMapComp),
+                ComponentEntryKind.Update,
+                hasSafeVisualProvider: MapVisualRegistry.Owns(typeof(PureDrawBurstMapComp), ComponentEntryKind.Update));
+            var dummyGame = (Game)RuntimeHelpers.GetUninitializedObject(typeof(Game));
+            Current.Game = dummyGame;
+            mirrorField?.SetValue(null, new System.WeakReference<Game>(dummyGame));
+
+            Check(!decision.IsReadOnly && MirrorUpdatePolicy.ShouldExecute(typeof(PureDrawBurstMapComp), ComponentEntryKind.Update),
+                "List-hydrating visual adapter must allow native MapComponentUpdate to render and expire local items on Mirror Client");
+        }
+        finally
+        {
+            mirrorField?.SetValue(null, prevMirror);
+            Current.Game = prevGame;
+            MapVisualRegistry.Unregister(burstAdapter.Channel);
+            MirrorUpdatePolicy.ResetForTests();
+        }
+    }
+
+    private static void PreviewStopLifecycle()
+    {
+        var manager = new RemotePromptManager(sessionTtlMs: 1_000);
+        manager.BindHostEpoch(42);
+
+        // 1. Explicit client cancel (-1, -1, -1) invokes onStop exactly once.
+        int stop1 = 0;
+        long s1 = manager.RegisterMapTarget(1, 42, 7, [10], (_, _, _) => { }, 100);
+        manager.AttachMapPreview(s1, (_, _, _) => { }, () => stop1++);
+        Check(manager.UpdateMapPreview(1, new RemoteMapTargetConfirm(42, s1, 5, 6, -1), 110), "sample 1 rejected");
+        Check(manager.UpdateMapPreview(1, new RemoteMapTargetConfirm(42, s1, -1, -1, -1), 120) && stop1 == 1,
+            "cancel (-1,-1,-1) must invoke preview onStop immediately");
+        Check(!manager.UpdateMapPreview(1, new RemoteMapTargetConfirm(42, s1, -1, -1, -1), 125) && stop1 == 1,
+            "duplicate cancel must not invoke preview onStop twice");
+
+        // 2. Switching to a new MapTarget WITHOUT AttachMapPreview (e.g. vanilla attack) stops the prior spell preview.
+        int stop2 = 0;
+        long s2 = manager.RegisterMapTarget(1, 42, 7, [10], (_, _, _) => { }, 200);
+        manager.AttachMapPreview(s2, (_, _, _) => { }, () => stop2++);
+        Check(manager.UpdateMapPreview(1, new RemoteMapTargetConfirm(42, s2, 5, 6, -1), 210), "sample 2 rejected");
+        _ = manager.RegisterMapTarget(1, 42, 7, [10], (_, _, _) => { }, 220);
+        Check(stop2 == 1, "registering a replacing MapTarget without preview must still dismiss the previous preview");
+
+        // 3. Peer disconnect invokes onStop on unconsumed preview.
+        int stop3 = 0;
+        long s3 = manager.RegisterMapTarget(2, 42, 7, [11], (_, _, _) => { }, 300);
+        manager.AttachMapPreview(s3, (_, _, _) => { }, () => stop3++);
+        manager.OnPeerDisconnected(2);
+        Check(stop3 == 1, "peer disconnect must invoke preview onStop");
+
+        // 4. Valid confirmation (TryConsumeMapTarget) preserves prepared VFX for cast handoff (no premature onStop),
+        //    and trailing (-1, -1, -1) from Targeter.StopTargeting() is a harmless no-op.
+        int stop4 = 0, confirmed = 0;
+        long s4 = manager.RegisterMapTarget(1, 42, 7, [10], (_, _, _) => confirmed++, 400);
+        manager.AttachMapPreview(s4, (_, _, _) => { }, () => stop4++);
+        var pt4 = new RemoteMapTargetConfirm(42, s4, 8, 9, -1);
+        Check(manager.UpdateMapPreview(1, pt4, 410), "sample 4 rejected");
+        Check(manager.TryConsumeMapTarget(1, pt4, 420, out _, out var runConfirm) && runConfirm != null, "confirm failed");
+        runConfirm!(8, 9, -1);
+        Check(confirmed == 1 && stop4 == 0, "valid target confirmation must not prematurely dismiss prepared cast VFX");
+        Check(!manager.UpdateMapPreview(1, new RemoteMapTargetConfirm(42, s4, -1, -1, -1), 421) && stop4 == 0,
+            "trailing stop packet after confirmation must be ignored");
     }
 }

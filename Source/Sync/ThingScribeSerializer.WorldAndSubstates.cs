@@ -55,8 +55,95 @@ public static partial class ThingScribeSerializer
 
     private static readonly MethodInfo? ZoneManagerRebuildZoneGridMethod =
         typeof(ZoneManager).GetMethod("RebuildZoneGrid", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? ZoneHiddenFieldRef =
+        typeof(Zone).GetField("hidden", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? ZoneBaseLabelFieldRef =
+        typeof(Zone).GetField("baseLabel", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? ZoneGrowingPlantDefFieldRef =
+        typeof(Zone_Growing).GetField("plantDefToGrow", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
     private static readonly FieldInfo? ZoneMaterialIntField =
         typeof(Zone).GetField("materialInt", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private readonly record struct CachedZoneFingerprint(Zone Zone, string SingleZoneXml, ulong LiveStateSig);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ZoneManager, Dictionary<(int Id, Type ZoneType), CachedZoneFingerprint>> _zoneXmlFingerprints = new();
+
+    private static void MixStringFnv1a(ref ulong h, string? s)
+    {
+        if (string.IsNullOrEmpty(s))
+        {
+            SyncHash.Mix(ref h, 0u);
+            return;
+        }
+        SyncHash.Mix(ref h, (uint)s.Length);
+        for (int i = 0; i < s.Length; i++)
+            SyncHash.Mix(ref h, s[i]);
+    }
+
+    internal static ulong ComputeSingleZoneLiveSignature(Zone zone)
+    {
+        if (zone == null) return 0uL;
+        ulong h = SyncHash.OffsetBasis;
+        SyncHash.Mix(ref h, (uint)zone.ID);
+        SyncHash.Mix(ref h, ZoneHiddenFieldRef?.GetValue(zone) is true);
+        SyncHash.MixFloatBits(ref h, zone.color.r);
+        SyncHash.MixFloatBits(ref h, zone.color.g);
+        SyncHash.MixFloatBits(ref h, zone.color.b);
+        SyncHash.MixFloatBits(ref h, zone.color.a);
+        MixStringFnv1a(ref h, zone.label);
+        MixStringFnv1a(ref h, ZoneBaseLabelFieldRef?.GetValue(zone) as string);
+        if (zone.cells is { } cells)
+        {
+            SyncHash.Mix(ref h, (uint)cells.Count);
+            for (int i = 0; i < cells.Count; i++)
+            {
+                var c = cells[i];
+                SyncHash.Mix(ref h, (uint)c.x);
+                SyncHash.Mix(ref h, (uint)c.y);
+                SyncHash.Mix(ref h, (uint)c.z);
+            }
+        }
+        if (zone is IStoreSettingsParent storeParent && storeParent.GetStoreSettings() is { } ss)
+        {
+            SyncHash.Mix(ref h, (uint)ss.Priority);
+            if (ss.filter is { } tf)
+            {
+                SyncHash.Mix(ref h, (uint)tf.AllowedDefCount);
+                var hp = tf.AllowedHitPointsPercents;
+                SyncHash.MixFloatBits(ref h, hp.min);
+                SyncHash.MixFloatBits(ref h, hp.max);
+                var qual = tf.AllowedQualityLevels;
+                SyncHash.Mix(ref h, (uint)qual.min);
+                SyncHash.Mix(ref h, (uint)qual.max);
+                foreach (var def in tf.AllowedThingDefs)
+                {
+                    if (def != null)
+                        SyncHash.Mix(ref h, def.shortHash);
+                }
+            }
+        }
+        if (zone is Zone_Growing zgPlant)
+        {
+            var rawPlant = ZoneGrowingPlantDefFieldRef?.GetValue(zgPlant) as ThingDef;
+            MixStringFnv1a(ref h, rawPlant?.defName);
+        }
+        else if (zone is IPlantToGrowSettable pg)
+        {
+            try { MixStringFnv1a(ref h, pg.GetPlantDefToGrow()?.defName); }
+            catch { SyncHash.Mix(ref h, 0u); }
+        }
+        if (zone is Zone_Growing zg)
+            SyncHash.Mix(ref h, (uint)((zg.allowSow ? 1 : 0) | (zg.allowCut ? 2 : 0)));
+        if (zone is Zone_Fishing zf)
+        {
+            SyncHash.Mix(ref h, (uint)zf.repeatMode);
+            SyncHash.Mix(ref h, (uint)zf.repeatCount);
+            SyncHash.Mix(ref h, (uint)zf.targetCount);
+            SyncHash.MixFloatBits(ref h, zf.targetPopulationPct);
+            SyncHash.Mix(ref h, (uint)((zf.pauseWhenSatisfied ? 1 : 0) | (zf.Allowed ? 2 : 0)));
+            SyncHash.Mix(ref h, (uint)zf.unpauseAtCount);
+        }
+        return h;
+    }
 
     private static bool TryParseZoneEntries(string xml, out List<(Type ZoneType, int Id, string SingleZoneXml)> entries)
     {
@@ -114,26 +201,29 @@ public static partial class ThingScribeSerializer
 
         if (TryParseZoneEntries(xml, out var parsedEntries))
         {
+            var zoneCache = _zoneXmlFingerprints.GetValue(zoneManager, static _ => new Dictionary<(int, Type), CachedZoneFingerprint>());
             var oldZones = zoneManager.AllZones;
-            var parsedKeys = new HashSet<(int Id, Type Type)>(parsedEntries.Count);
+            var parsedXmlByKey = new Dictionary<(int Id, Type Type), string>(parsedEntries.Count);
             for (int i = 0; i < parsedEntries.Count; i++)
-                parsedKeys.Add((parsedEntries[i].Id, parsedEntries[i].ZoneType));
+                parsedXmlByKey[(parsedEntries[i].Id, parsedEntries[i].ZoneType)] = parsedEntries[i].SingleZoneXml;
 
             var existingByIdAndType = new Dictionary<(int Id, Type Type), Zone>(oldZones.Count);
+            var unchangedKeys = new HashSet<(int Id, Type Type)>();
             var dirtyCells = new HashSet<IntVec3>();
             for (int i = 0; i < oldZones.Count; i++)
             {
                 var oz = oldZones[i];
                 if (oz == null) continue;
-                existingByIdAndType[(oz.ID, oz.GetType())] = oz;
-                if (oz.cells != null)
-                {
-                    for (int c = 0; c < oz.cells.Count; c++)
-                        dirtyCells.Add(oz.cells[c]);
-                }
+                var zKey = (oz.ID, oz.GetType());
+                existingByIdAndType[zKey] = oz;
 
-                if (!parsedKeys.Contains((oz.ID, oz.GetType())))
+                if (!parsedXmlByKey.TryGetValue(zKey, out string? incomingSingleXml))
                 {
+                    if (oz.cells != null)
+                    {
+                        for (int c = 0; c < oz.cells.Count; c++)
+                            dirtyCells.Add(oz.cells[c]);
+                    }
                     // Deregister deleted zones BEFORE removing retained haul destinations or running
                     // PostLoadInit on new zones: oz is still registered in HaulDestinationManager so
                     // Zone.PostDeregister() cleanly removes it (zero "isn't registered" Log.Error)
@@ -148,37 +238,67 @@ public static partial class ThingScribeSerializer
                         SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch3", ex);
                     }
                 }
-                else if (haulMgr != null &&
-                         oz is IHaulDestination hd &&
-                         haulMgr.AllHaulDestinationsListForReading.Contains(hd))
+                else if (zoneCache.TryGetValue(zKey, out var cachedFp) &&
+                         ReferenceEquals(cachedFp.Zone, oz) &&
+                         string.Equals(cachedFp.SingleZoneXml, incomingSingleXml, StringComparison.Ordinal) &&
+                         cachedFp.LiveStateSig == ComputeSingleZoneLiveSignature(oz))
                 {
-                    haulMgr.RemoveHaulDestination(hd);
-                    removed.Add(hd);
+                    // R629: Unchanged zone (including its 60-90 KB 589-mod ThingFilter) requires zero Scribe reload,
+                    // zero HaulDestinationManager churn, and zero MapMeshFlagDefOf.Zone dirtying.
+                    unchangedKeys.Add(zKey);
+                }
+                else
+                {
+                    if (oz.cells != null)
+                    {
+                        for (int c = 0; c < oz.cells.Count; c++)
+                            dirtyCells.Add(oz.cells[c]);
+                    }
+                    if (haulMgr != null &&
+                        oz is IHaulDestination hd &&
+                        haulMgr.AllHaulDestinationsListForReading.Contains(hd))
+                    {
+                        haulMgr.RemoveHaulDestination(hd);
+                        removed.Add(hd);
+                    }
                 }
             }
 
             var matchedOld = new HashSet<Zone>(ReferenceEqualityComparer.Instance);
             var nextZones = new List<Zone>(parsedEntries.Count);
+            var refreshedZones = new List<(Zone Zone, string SingleZoneXml)>(parsedEntries.Count);
             bool structureChanged = deregisteredOld.Count > 0;
+            bool anyCellsOrOrderChanged = deregisteredOld.Count > 0 || oldZones.Count != parsedEntries.Count;
             bool allOk = true;
 
             for (int i = 0; i < parsedEntries.Count; i++)
             {
                 var (zoneType, id, singleXml) = parsedEntries[i];
+                var zKey = (id, zoneType);
                 Zone? targetZone;
-                bool isExisting = existingByIdAndType.TryGetValue((id, zoneType), out targetZone) && targetZone != null;
+                bool isExisting = existingByIdAndType.TryGetValue(zKey, out targetZone) && targetZone != null;
                 if (!isExisting)
                 {
                     targetZone = Activator.CreateInstance(zoneType, nonPublic: true) as Zone;
                     if (targetZone == null) { allOk = false; break; }
                     targetZone.zoneManager = zoneManager;
                     structureChanged = true;
+                    anyCellsOrOrderChanged = true;
                 }
                 else
                 {
                     matchedOld.Add(targetZone!);
+                    if (i >= oldZones.Count || !ReferenceEquals(oldZones[i], targetZone))
+                        anyCellsOrOrderChanged = true;
                 }
 
+                if (isExisting && unchangedKeys.Contains(zKey))
+                {
+                    nextZones.Add(targetZone!);
+                    continue;
+                }
+
+                anyCellsOrOrderChanged = true;
                 UnityEngine.Color prevColor = targetZone!.color;
                 if (!TryRefreshExposableInPlace(targetZone, singleXml, targetMap))
                 {
@@ -194,6 +314,7 @@ public static partial class ThingScribeSerializer
                     for (int c = 0; c < targetZone.cells.Count; c++)
                         dirtyCells.Add(targetZone.cells[c]);
                 }
+                refreshedZones.Add((targetZone, singleXml));
                 nextZones.Add(targetZone);
             }
 
@@ -204,6 +325,7 @@ public static partial class ThingScribeSerializer
                     var oz = oldZones[i];
                     if (oz == null || matchedOld.Contains(oz)) continue;
                     structureChanged = true;
+                    anyCellsOrOrderChanged = true;
                     if (!deregisteredOld.Contains(oz))
                     {
                         try { oz.PostDeregister(); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch3", ex); }
@@ -212,9 +334,30 @@ public static partial class ThingScribeSerializer
                         selector.ClearSelection();
                 }
 
-                oldZones.Clear();
-                oldZones.AddRange(nextZones);
-                ZoneManagerRebuildZoneGridMethod?.Invoke(zoneManager, null);
+                if (anyCellsOrOrderChanged)
+                {
+                    oldZones.Clear();
+                    oldZones.AddRange(nextZones);
+                    ZoneManagerRebuildZoneGridMethod?.Invoke(zoneManager, null);
+                }
+
+                // Prune deleted keys from fingerprint cache and update only refreshed/added zones.
+                if (deregisteredOld.Count > 0 || structureChanged)
+                {
+                    var staleKeys = new List<(int Id, Type ZoneType)>();
+                    foreach (var kv in zoneCache)
+                    {
+                        if (!parsedXmlByKey.ContainsKey(kv.Key))
+                            staleKeys.Add(kv.Key);
+                    }
+                    for (int i = 0; i < staleKeys.Count; i++)
+                        zoneCache.Remove(staleKeys[i]);
+                }
+                for (int i = 0; i < refreshedZones.Count; i++)
+                {
+                    var (rz, rXml) = refreshedZones[i];
+                    zoneCache[(rz.ID, rz.GetType())] = new CachedZoneFingerprint(rz, rXml, ComputeSingleZoneLiveSignature(rz));
+                }
 
                 if (haulMgr != null)
                 {

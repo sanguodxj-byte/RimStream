@@ -138,11 +138,151 @@ internal static class SnapshotPawnCollections
         return gs.ContainsPawn(pawn);
     }
 
-    private static void CollectIfOrphan(Pawn? pawn, WorldPawns worldPawns, ref HashSet<string>? orphanIds)
+    internal readonly struct OrphanPawnSnapshotWithholdScope : IDisposable
+    {
+        private readonly List<(HashSet<Pawn> Set, Pawn Pawn)>? _withheldSetItems;
+        private readonly List<(IDictionary Dict, Pawn Key, object? Value)>? _withheldDictItems;
+
+        internal OrphanPawnSnapshotWithholdScope(
+            List<(HashSet<Pawn> Set, Pawn Pawn)>? withheldSetItems,
+            List<(IDictionary Dict, Pawn Key, object? Value)>? withheldDictItems)
+        {
+            _withheldSetItems = withheldSetItems;
+            _withheldDictItems = withheldDictItems;
+        }
+
+        public void Dispose()
+        {
+            if (_withheldSetItems != null)
+            {
+                for (int i = 0; i < _withheldSetItems.Count; i++)
+                {
+                    try { _withheldSetItems[i].Set.Add(_withheldSetItems[i].Pawn); } catch { }
+                }
+            }
+            if (_withheldDictItems != null)
+            {
+                for (int i = 0; i < _withheldDictItems.Count; i++)
+                {
+                    try { _withheldDictItems[i].Dict[_withheldDictItems[i].Key] = _withheldDictItems[i].Value; } catch { }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Temporarily withholds genuinely orphaned Host pawns (rejected during character/world generation:
+    /// not spawned, not held in any container/corpse/gravship, and absent from <see cref="WorldPawns"/>)
+    /// from non-core GameComponent/WorldComponent/MapComponent <see cref="HashSet{Pawn}"/> and
+    /// <see cref="Dictionary{Pawn, TPrimitive}"/> fields during <c>Scribe_Deep.Look(ref game, "game")</c>,
+    /// restoring them deterministically on <see cref="OrphanPawnSnapshotWithholdScope.Dispose"/> so
+    /// RimWorld's <c>DebugLoadIDsSavingErrorsChecker</c> never logs false "is referenced but is not deep-saved" warnings.
+    /// </summary>
+    internal static OrphanPawnSnapshotWithholdScope TemporarilyWithholdOrphanPawnRefsForHostSnapshot(Game? game, WorldPawns? worldPawns = null)
+    {
+        worldPawns ??= game?.World?.worldPawns;
+        if (game == null || worldPawns == null)
+            return default;
+
+        List<(HashSet<Pawn> Set, Pawn Pawn)>? withheldSet = null;
+        List<(IDictionary Dict, Pawn Key, object? Value)>? withheldDict = null;
+
+        void ScanComponent(object? comp)
+        {
+            if (comp == null)
+                return;
+            var asm = comp.GetType().Assembly;
+            if (asm == typeof(Thing).Assembly || asm == typeof(object).Assembly)
+                return;
+            var fields = GetPawnCollectionFields(comp.GetType());
+            for (int i = 0; i < fields.Length; i++)
+            {
+                object? val;
+                try { val = fields[i].GetValue(comp); }
+                catch { continue; }
+                if (val is HashSet<Pawn> set && set.Count > 0)
+                {
+                    List<Pawn>? toRemove = null;
+                    foreach (var p in set)
+                    {
+                        if (IsOrphanPawn(p, worldPawns))
+                        {
+                            toRemove ??= new List<Pawn>(2);
+                            toRemove.Add(p);
+                        }
+                    }
+                    if (toRemove != null)
+                    {
+                        for (int k = 0; k < toRemove.Count; k++)
+                        {
+                            if (set.Remove(toRemove[k]))
+                            {
+                                withheldSet ??= new List<(HashSet<Pawn>, Pawn)>(4);
+                                withheldSet.Add((set, toRemove[k]));
+                            }
+                        }
+                    }
+                }
+                else if (val is IDictionary dict && dict.Count > 0)
+                {
+                    List<Pawn>? toRemove = null;
+                    foreach (var key in dict.Keys)
+                    {
+                        if (key is Pawn p && IsOrphanPawn(p, worldPawns))
+                        {
+                            toRemove ??= new List<Pawn>(2);
+                            toRemove.Add(p);
+                        }
+                    }
+                    if (toRemove != null)
+                    {
+                        for (int k = 0; k < toRemove.Count; k++)
+                        {
+                            var p = toRemove[k];
+                            object? existingVal = dict[p];
+                            dict.Remove(p);
+                            withheldDict ??= new List<(IDictionary, Pawn, object?)>(4);
+                            withheldDict.Add((dict, p, existingVal));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (game.components != null)
+        {
+            for (int i = 0; i < game.components.Count; i++)
+                ScanComponent(game.components[i]);
+        }
+        if (game.World?.components != null)
+        {
+            for (int i = 0; i < game.World.components.Count; i++)
+                ScanComponent(game.World.components[i]);
+        }
+        if (game.Maps != null)
+        {
+            for (int m = 0; m < game.Maps.Count; m++)
+            {
+                var comps = game.Maps[m]?.components;
+                if (comps == null) continue;
+                for (int i = 0; i < comps.Count; i++)
+                    ScanComponent(comps[i]);
+            }
+        }
+
+        return new OrphanPawnSnapshotWithholdScope(withheldSet, withheldDict);
+    }
+
+    private static bool IsOrphanPawn(Pawn? pawn, WorldPawns worldPawns)
     {
         if (pawn == null || pawn.Spawned || pawn.ParentHolder != null || pawn.Corpse != null)
-            return;
-        if (worldPawns.Contains(pawn) || IsPawnAboardGravship(pawn))
+            return false;
+        return !worldPawns.Contains(pawn) && !IsPawnAboardGravship(pawn);
+    }
+
+    private static void CollectIfOrphan(Pawn? pawn, WorldPawns worldPawns, ref HashSet<string>? orphanIds)
+    {
+        if (pawn == null || !IsOrphanPawn(pawn, worldPawns))
             return;
         try
         {

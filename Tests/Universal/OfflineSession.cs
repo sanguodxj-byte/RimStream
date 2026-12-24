@@ -31,6 +31,7 @@ internal static class OfflineSession
     internal static StreamPeer FakePeer(Queue<StreamPeer.QueuedFrame> queue, StatefulFrameCodec codec)
     {
         var peer = Bare<StreamPeer>();
+        Set(typeof(StreamPeer), "_interactiveQueue", queue, peer);
         Set(typeof(StreamPeer), "_highPriorityQueue", queue, peer);
         Set(typeof(StreamPeer), "_normalQueue", queue, peer);
         Set(typeof(StreamPeer), "_sendGate", new object(), peer);
