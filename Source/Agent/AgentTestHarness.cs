@@ -126,6 +126,19 @@ internal static class AgentTestHarness
             RimCoopMod.Settings.EnableActionPrediction = true;
             RimCoopMod.Settings.EnableFeatureFaultIsolation = true;
         }
+        if (AgentPerception.ReadBool(args, "resetPerfPeaks", true))
+        {
+            FrameHitchMonitor.Reset();
+            ThingScribeSerializer.ResetScribeTimingDiagnostics();
+            ThingScribeSerializer.ResetScribeSaveTimingDiagnostics();
+            ClientSyncApplier.MaxGasGridScribeMs = 0;
+            ClientSyncApplier.MaxGasGridMeshMs = 0;
+            var applier = MirrorSyncRuntime.ClientApplier;
+            applier.PeakSubstateApplyMs = 0;
+            applier.PeakSubstateApplyKind = string.Empty;
+            applier.MaxWorldRefsApplyMs = 0;
+            applier.MaxLordsApplyMs = 0;
+        }
 
         var status = CaptureStatusJson();
         status["reset"] = true;

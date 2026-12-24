@@ -61,7 +61,13 @@ public sealed partial class HostSyncPublisher
 
 	private const long HistoryStatsPollIntervalMs = 5000L;
 
+	private const long BackgroundHistoryStatsPollIntervalMs = 30000L;
+
 	private const int MaxIncrementalWorldPawnAdditions = 16;
+
+	private const int MaxIncrementalIdeoUpserts = 8;
+
+	private const double SubstateFlushBudgetMs = 3.5;
 
 	private const int MaxIncrementalBattleUpserts = 16;
 
@@ -82,6 +88,8 @@ public sealed partial class HostSyncPublisher
 
 		private bool _hasKnownRelationIndex;
 
+		private bool _hasKnownIdeoIndex;
+
 		private bool _worldPawnsDirtyFlag;
 
 		private readonly Dictionary<int, bool> _knownHostWorldPawnDeadById = new Dictionary<int, bool>();
@@ -95,6 +103,10 @@ public sealed partial class HostSyncPublisher
 		private readonly Dictionary<int, ulong> _knownRelationSigs = new Dictionary<int, ulong>();
 
 		private readonly Dictionary<int, ulong> _scratchRelationSigs = new Dictionary<int, ulong>();
+
+		private readonly Dictionary<int, ulong> _knownIdeoSigs = new Dictionary<int, ulong>();
+
+		private readonly Dictionary<int, ulong> _scratchIdeoSigs = new Dictionary<int, ulong>();
 
 	private readonly Dictionary<(int MapId, MapSubstateKind Kind), HashSet<int>> _pendingPeerSubstateRetries = new Dictionary<(int, MapSubstateKind), HashSet<int>>();
 
@@ -357,6 +369,8 @@ public sealed partial class HostSyncPublisher
 		_hasKnownBattleIndex = true;
 		CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
 		_hasKnownRelationIndex = true;
+		CaptureHostIdeoIndex(game.World.ideoManager?.IdeosListForReading, _knownIdeoSigs);
+		_hasKnownIdeoIndex = true;
 		_worldPawnsDirtyFlag = false;
 		_lastPolledCoreSubstateSig[(-1, MapSubstateKind.WorldPawns)] = num4;
 		_lastPolledCoreSubstateSig[(-1, MapSubstateKind.Ideos)] = num5;
@@ -447,6 +461,9 @@ public sealed partial class HostSyncPublisher
 			_knownRelationSigs.Clear();
 			_scratchRelationSigs.Clear();
 			_hasKnownRelationIndex = false;
+			_knownIdeoSigs.Clear();
+			_scratchIdeoSigs.Clear();
+			_hasKnownIdeoIndex = false;
 			_lastReferenceSigPollMs = 0L;
 			_lastBattlesRelationsPublishMs = 0L;
 		}
@@ -486,6 +503,30 @@ public sealed partial class HostSyncPublisher
 			Relations = false,
 			World = false
 		};
+		bool usedIncrementalIdeos = false;
+		if (ideosDirty && !hasIdeoRetry && referenceBaseline.HasValue && _hasKnownIdeoIndex)
+		{
+			List<Ideo> ideoDiffs = new List<Ideo>(2);
+			CaptureHostIdeoIndex(game.World.ideoManager?.IdeosListForReading, _scratchIdeoSigs, ideoDiffs, _knownIdeoSigs);
+			bool anyIdeoRemoved = false;
+			foreach (KeyValuePair<int, ulong> kvi in _knownIdeoSigs)
+			{
+				if (!_scratchIdeoSigs.ContainsKey(kvi.Key))
+				{
+					anyIdeoRemoved = true;
+					break;
+				}
+			}
+			if (!anyIdeoRemoved && ideoDiffs.Count > 0 && ideoDiffs.Count <= MaxIncrementalIdeoUpserts)
+			{
+				worldReferenceBatch.IdeosSubset = ideoDiffs;
+				usedIncrementalIdeos = true;
+			}
+			else
+			{
+				_scratchIdeoSigs.Clear();
+			}
+		}
 		bool usedIncrementalBattles = false;
 		if (battlesDirty)
 		{
@@ -630,15 +671,20 @@ public sealed partial class HostSyncPublisher
 		 }
 		 if (!_hasKnownRelationIndex)
 		 {
-		  CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
-		  _hasKnownRelationIndex = true;
+		 CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
+		 _hasKnownRelationIndex = true;
 		 }
-		 _worldPawnsDirtyFlag = false;
+		 if (!_hasKnownIdeoIndex)
+			 {
+			  CaptureHostIdeoIndex(game.World.ideoManager?.IdeosListForReading, _knownIdeoSigs);
+			  _hasKnownIdeoIndex = true;
+			 }
+			 _worldPawnsDirtyFlag = false;
 		 _lastPolledCoreSubstateSig[(-1, MapSubstateKind.WorldPawns)] = num4;
 		 _lastPolledCoreSubstateSig[(-1, MapSubstateKind.Ideos)] = num5;
 		 return true;
 		}
-		if (!ThingScribeSerializer.TrySerializeExposable(worldReferenceBatch, out string xml))
+		if (!ThingScribeSerializer.TrySerializeCompactSubstate(worldReferenceBatch, out string xml))
 		{
 		return false;
 		}
@@ -695,9 +741,22 @@ public sealed partial class HostSyncPublisher
 			}
 			else if (!_hasKnownRelationIndex || worldReferenceBatch.Relations || relationsDirty)
 			{
-				CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
-				_hasKnownRelationIndex = true;
+			CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
+			_hasKnownRelationIndex = true;
 			}
+				if (usedIncrementalIdeos)
+				{
+					_knownIdeoSigs.Clear();
+					foreach (KeyValuePair<int, ulong> kvi2 in _scratchIdeoSigs)
+						_knownIdeoSigs[kvi2.Key] = kvi2.Value;
+					_scratchIdeoSigs.Clear();
+					_hasKnownIdeoIndex = true;
+				}
+				else if (!_hasKnownIdeoIndex || worldReferenceBatch.Ideos || ideosDirty)
+				{
+					CaptureHostIdeoIndex(game.World.ideoManager?.IdeosListForReading, _knownIdeoSigs);
+					_hasKnownIdeoIndex = true;
+				}
 			if (usedIncrementalWorldPawns)
 			{
 				_knownHostWorldPawnDeadById.Clear();
@@ -1086,13 +1145,15 @@ public sealed partial class HostSyncPublisher
 		}
 		if (Find.History != null || Find.StoryWatcher?.statsRecord != null)
 		{
-		bool hasHistoryBaseline = _lastPolledCoreSubstateSig.ContainsKey((-1, MapSubstateKind.HistoryStats));
-		 if (force || !hasHistoryBaseline || nowMs < _lastHistoryStatsPollMs || nowMs - _lastHistoryStatsPollMs >= HistoryStatsPollIntervalMs)
-				{
-					_lastHistoryStatsPollMs = nowMs;
-					CheckKey(-1, MapSubstateKind.HistoryStats, ComputeHistoryStatsSignature(Find.History, Find.StoryWatcher?.statsRecord));
-				}
+			bool hasHistoryBaseline = _lastPolledCoreSubstateSig.ContainsKey((-1, MapSubstateKind.HistoryStats));
+			bool historyWindowOpen = Find.WindowStack?.IsOpen<MainTabWindow_History>() == true;
+			long effectiveHistoryIntervalMs = historyWindowOpen ? HistoryStatsPollIntervalMs : BackgroundHistoryStatsPollIntervalMs;
+			if (force || !hasHistoryBaseline || nowMs < _lastHistoryStatsPollMs || nowMs - _lastHistoryStatsPollMs >= effectiveHistoryIntervalMs)
+			{
+				_lastHistoryStatsPollMs = nowMs;
+				CheckKey(-1, MapSubstateKind.HistoryStats, ComputeHistoryStatsSignature(Find.History, Find.StoryWatcher?.statsRecord));
 			}
+		}
 		if (Find.World?.gameConditionManager != null)
 		{
 			CheckKey(-1, MapSubstateKind.WorldConditions, ComputeConditionsSignature(Find.World.gameConditionManager));
@@ -1795,113 +1856,138 @@ public sealed partial class HostSyncPublisher
 		Mix(ref reference, (ulong)list.Count);
 		for (int j = 0; j < list.Count; j++)
 		{
-			Ideo ideo = list[j];
-			if (ideo == null)
-			{
-				continue;
-			}
-			Mix(ref reference, (uint)ideo.id);
-			Mix(ref reference, ComputeFnv1a64(ideo.name ?? string.Empty));
-			Mix(ref reference, ComputeFnv1a64(ideo.description ?? string.Empty));
-			Mix(ref reference, ComputeFnv1a64(ideo.iconDef?.defName ?? string.Empty));
-			Mix(ref reference, ComputeFnv1a64(ideo.colorDef?.defName ?? string.Empty));
-			Mix(ref reference, (ulong)(ideo.Fluid ? 1 : 0));
-			if (ideo.development != null)
-			{
-				Mix(ref reference, (uint)ideo.development.points);
-				Mix(ref reference, (uint)ideo.development.reformCount);
-				Mix(ref reference, (uint)ideo.development.lastTickRaidingApproved);
-			}
-			if (ideo.memes != null)
-			{
-				Mix(ref reference, (ulong)ideo.memes.Count);
-				for (int k = 0; k < ideo.memes.Count; k++)
-				{
-					Mix(ref reference, ComputeFnv1a64(ideo.memes[k]?.defName ?? string.Empty));
-				}
-			}
-			if (ideo.thingStyleCategories != null)
-			{
-				Mix(ref reference, (ulong)ideo.thingStyleCategories.Count);
-				for (int l = 0; l < ideo.thingStyleCategories.Count; l++)
-				{
-					ThingStyleCategoryWithPriority thingStyleCategoryWithPriority = ideo.thingStyleCategories[l];
-					if (thingStyleCategoryWithPriority != null)
-					{
-						Mix(ref reference, ComputeFnv1a64(thingStyleCategoryWithPriority.category?.defName ?? string.Empty));
-						Mix(ref reference, (uint)thingStyleCategoryWithPriority.priority);
-					}
-				}
-			}
-			if (ideo.style != null && IdeoStyleForThingDefField?.GetValue(ideo.style) is Dictionary<ThingDef, StyleCategoryPair> dictionary)
-			{
-				Mix(ref reference, (ulong)dictionary.Count);
-				ulong num = 0uL;
-				foreach (KeyValuePair<ThingDef, StyleCategoryPair> item in dictionary)
-				{
-					ulong num2 = ComputeFnv1a64(item.Key?.defName ?? string.Empty);
-					SyncHash.Mix(ref num2, ComputeFnv1a64(item.Value?.category?.defName ?? string.Empty));
-					SyncHash.Mix(ref num2, ComputeFnv1a64(item.Value?.styleDef?.defName ?? string.Empty));
-					num ^= num2;
-				}
-				Mix(ref reference, num);
-			}
-			List<Precept> preceptsListForReading = ideo.PreceptsListForReading;
-			if (preceptsListForReading == null)
-			{
-				continue;
-			}
-			Mix(ref reference, (ulong)preceptsListForReading.Count);
-			for (int m = 0; m < preceptsListForReading.Count; m++)
-			{
-				Precept precept = preceptsListForReading[m];
-				if (precept == null)
-				{
-					continue;
-				}
-				Mix(ref reference, (uint)precept.Id);
-				Mix(ref reference, ComputeFnv1a64(precept.def?.defName ?? string.Empty));
-				if (precept is Precept_Ritual precept_Ritual)
-				{
-					Mix(ref reference, (uint)precept_Ritual.lastFinishedTick);
-					List<RitualObligation> activeObligations = precept_Ritual.activeObligations;
-					Mix(ref reference, (ulong)(activeObligations?.Count ?? 0));
-					if (activeObligations != null)
-					{
-						for (int n = 0; n < activeObligations.Count; n++)
-						{
-							RitualObligation ritualObligation = activeObligations[n];
-							if (ritualObligation != null)
-							{
-								Mix(ref reference, (uint)ritualObligation.ID);
-								if (ritualObligation.targetA.HasThing && ritualObligation.targetA.Thing != null)
-								{
-									Mix(ref reference, (uint)ritualObligation.targetA.Thing.thingIDNumber);
-								}
-							}
-						}
-					}
-					Mix(ref reference, (ulong)(precept_Ritual.completedObligations?.Count ?? 0));
-				}
-				else
-				{
-					if (!(precept is Precept_Role precept_Role))
-					{
-						continue;
-					}
-					foreach (Pawn item2 in precept_Role.ChosenPawns())
-					{
-						if (item2 != null)
-						{
-							Mix(ref reference, (uint)item2.thingIDNumber);
-						}
-					}
-				}
-			}
+		Ideo ideo = list[j];
+		if (ideo == null)
+		{
+		continue;
+		}
+		Mix(ref reference, ComputeSingleIdeoSignature(ideo));
 		}
 		return reference;
 		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
-	}
+		}
+
+		private static void CaptureHostIdeoIndex(
+		List<Ideo>? ideos,
+		Dictionary<int, ulong> dest,
+		List<Ideo>? outUpserts = null,
+		Dictionary<int, ulong>? prevIndex = null)
+		{
+		dest.Clear();
+		if (ideos == null) return;
+		for (int i = 0; i < ideos.Count; i++)
+		{
+		Ideo ideo = ideos[i];
+		if (ideo == null) continue;
+		ulong sig = ComputeSingleIdeoSignature(ideo);
+		dest[ideo.id] = sig;
+		if (outUpserts != null && (prevIndex == null || !prevIndex.TryGetValue(ideo.id, out ulong prevSig) || prevSig != sig))
+		{
+		outUpserts.Add(ideo);
+		}
+		}
+		}
+
+		internal static ulong ComputeSingleIdeoSignature(Ideo? ideo)
+		{
+		if (ideo == null) return 0uL;
+		ulong reference = SyncHash.OffsetBasis;
+		Mix(ref reference, (uint)ideo.id);
+		Mix(ref reference, ComputeFnv1a64(ideo.name ?? string.Empty));
+		Mix(ref reference, ComputeFnv1a64(ideo.description ?? string.Empty));
+		Mix(ref reference, ComputeFnv1a64(ideo.iconDef?.defName ?? string.Empty));
+		Mix(ref reference, ComputeFnv1a64(ideo.colorDef?.defName ?? string.Empty));
+		Mix(ref reference, (ulong)(ideo.Fluid ? 1 : 0));
+		if (ideo.development != null)
+		{
+		Mix(ref reference, (uint)ideo.development.points);
+		Mix(ref reference, (uint)ideo.development.reformCount);
+		Mix(ref reference, (uint)ideo.development.lastTickRaidingApproved);
+		}
+		if (ideo.memes != null)
+		{
+		Mix(ref reference, (ulong)ideo.memes.Count);
+		for (int k = 0; k < ideo.memes.Count; k++)
+		{
+		 Mix(ref reference, ComputeFnv1a64(ideo.memes[k]?.defName ?? string.Empty));
+		}
+		}
+		if (ideo.thingStyleCategories != null)
+		{
+		Mix(ref reference, (ulong)ideo.thingStyleCategories.Count);
+		for (int l = 0; l < ideo.thingStyleCategories.Count; l++)
+		{
+		ThingStyleCategoryWithPriority thingStyleCategoryWithPriority = ideo.thingStyleCategories[l];
+		if (thingStyleCategoryWithPriority != null)
+		{
+		 Mix(ref reference, ComputeFnv1a64(thingStyleCategoryWithPriority.category?.defName ?? string.Empty));
+		 Mix(ref reference, (uint)thingStyleCategoryWithPriority.priority);
+		}
+		}
+		}
+		if (ideo.style != null && IdeoStyleForThingDefField?.GetValue(ideo.style) is Dictionary<ThingDef, StyleCategoryPair> dictionary)
+		{
+		Mix(ref reference, (ulong)dictionary.Count);
+		ulong num = 0uL;
+		foreach (KeyValuePair<ThingDef, StyleCategoryPair> item in dictionary)
+		{
+		ulong num2 = ComputeFnv1a64(item.Key?.defName ?? string.Empty);
+		SyncHash.Mix(ref num2, ComputeFnv1a64(item.Value?.category?.defName ?? string.Empty));
+		SyncHash.Mix(ref num2, ComputeFnv1a64(item.Value?.styleDef?.defName ?? string.Empty));
+		num ^= num2;
+		}
+		Mix(ref reference, num);
+		}
+		List<Precept> preceptsListForReading = ideo.PreceptsListForReading;
+		if (preceptsListForReading != null)
+		{
+		Mix(ref reference, (ulong)preceptsListForReading.Count);
+		for (int m = 0; m < preceptsListForReading.Count; m++)
+		{
+		Precept precept = preceptsListForReading[m];
+		if (precept == null)
+		{
+		continue;
+		}
+		Mix(ref reference, (uint)precept.Id);
+		Mix(ref reference, ComputeFnv1a64(precept.def?.defName ?? string.Empty));
+		if (precept is Precept_Ritual precept_Ritual)
+		{
+		Mix(ref reference, (uint)precept_Ritual.lastFinishedTick);
+		List<RitualObligation> activeObligations = precept_Ritual.activeObligations;
+		Mix(ref reference, (ulong)(activeObligations?.Count ?? 0));
+		if (activeObligations != null)
+		 {
+		   for (int n = 0; n < activeObligations.Count; n++)
+		    {
+		     RitualObligation ritualObligation = activeObligations[n];
+		     if (ritualObligation != null)
+		      {
+									Mix(ref reference, (uint)ritualObligation.ID);
+									if (ritualObligation.targetA.HasThing && ritualObligation.targetA.Thing != null)
+									{
+										Mix(ref reference, (uint)ritualObligation.targetA.Thing.thingIDNumber);
+									}
+								}
+							}
+						}
+						Mix(ref reference, (ulong)(precept_Ritual.completedObligations?.Count ?? 0));
+					}
+					else if (precept is Precept_Role precept_Role)
+					{
+						foreach (Pawn item2 in precept_Role.ChosenPawns())
+						{
+							if (item2 != null)
+							{
+								Mix(ref reference, (uint)item2.thingIDNumber);
+							}
+						}
+					}
+				}
+			}
+			return reference;
+			static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
+		}
 
 	internal static ulong ComputeResearchSignature(ResearchManager? rm)
 	{
@@ -3113,25 +3199,32 @@ public sealed partial class HostSyncPublisher
 		(int MapId, MapSubstateKind Kind)[] array = _pendingMapSubstates.ToArray();
 		Array.Sort(array, ((int MapId, MapSubstateKind Kind) a, (int MapId, MapSubstateKind Kind) b) => Order(a.Kind).CompareTo(Order(b.Kind)));
 		(int, MapSubstateKind)[] array2 = array;
+		long substateSliceStarted = Stopwatch.GetTimestamp();
+		int substateWorkCount = 0;
 		foreach ((int, MapSubstateKind) tuple in array2)
 		{
-			(int, MapSubstateKind) tuple2 = tuple;
-			int item = tuple2.Item1;
-			MapSubstateKind item2 = tuple2.Item2;
-			long num5 = ((item2 == MapSubstateKind.WorldPawns) ? 8000 : 150);
-			int next = 0;
-			if ((!force && item2 == MapSubstateKind.ModComponents && item != num3) || (!force && item2 != MapSubstateKind.ModComponents && _lastSubstateSentMs.TryGetValue(tuple, out var value2) && nowMs - value2 < num5))
-			{
-				continue;
-			}
-			// T6-03 & T6-06: PublishReferences is the authoritative publisher for WorldPawns and Ideos;
-			// skip them in FlushMapSubstates during steady state/peer retries so no duplicate full packet is emitted.
-			if (!force && _referenceBaseline.HasValue &&
-			    (item2 == MapSubstateKind.WorldPawns || item2 == MapSubstateKind.Ideos))
-			{
-				continue;
-			}
-			_pendingMapSubstates.Remove(tuple);
+		if (!force && substateWorkCount > 0 && Stopwatch.GetElapsedTime(substateSliceStarted).TotalMilliseconds >= SubstateFlushBudgetMs)
+		{
+		 break;
+		}
+		(int, MapSubstateKind) tuple2 = tuple;
+		int item = tuple2.Item1;
+		MapSubstateKind item2 = tuple2.Item2;
+		long num5 = (item2 == MapSubstateKind.WorldPawns) ? 8000 : ((item2 == MapSubstateKind.GasGrid) ? 500 : 150);
+		int next = 0;
+		if ((!force && item2 == MapSubstateKind.ModComponents && item != num3) || (!force && item2 != MapSubstateKind.ModComponents && _lastSubstateSentMs.TryGetValue(tuple, out var value2) && nowMs - value2 < num5))
+		{
+		 continue;
+		}
+		// T6-03 & T6-06: PublishReferences is the authoritative publisher for WorldPawns and Ideos;
+		// skip them in FlushMapSubstates during steady state/peer retries so no duplicate full packet is emitted.
+				if (!force && _referenceBaseline.HasValue &&
+				    (item2 == MapSubstateKind.WorldPawns || item2 == MapSubstateKind.Ideos))
+				{
+					continue;
+				}
+				_pendingMapSubstates.Remove(tuple);
+				substateWorkCount++;
 			ModComponentBaselines.Batch batch = null;
 			ulong? num6 = null;
 			bool flag = false;

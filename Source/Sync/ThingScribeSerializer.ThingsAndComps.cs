@@ -658,7 +658,7 @@ public static partial class ThingScribeSerializer
         {
             Pawn targetPawn = innerPawn;
             Scribe_Deep.Look(ref targetPawn, saveDestroyedThings: true, "rimCoopInnerPawn");
-        }, out xmlFragment, initialCapacity: 1024, fragment: true);
+        }, out xmlFragment, initialCapacity: 1024, fragment: true, forceExplicitValues: true);
     }
 
     private static Pawn? FindFirstEmbeddedUnspawnedPawn(Thing? root)
@@ -1002,12 +1002,13 @@ public static partial class ThingScribeSerializer
             Scribe.saver.EnterNode("RimCoopThing");
             Thing target = thing;
             Scribe_Deep.Look(ref target, "thing");
+            WriteDuplicateTypeCompsSidecar(thing);
             if (!string.IsNullOrEmpty(embeddedInnerPawnXml))
             {
                 writer.WriteRaw(embeddedInnerPawnXml);
             }
             Scribe.saver.ExitNode();
-        }, out xml, initialCapacity: 1024 + embeddedInnerPawnXml.Length, fragment: false, warnLabel: $"Thing {thing.ThingID}");
+        }, out xml, initialCapacity: 1024 + embeddedInnerPawnXml.Length, fragment: false, warnLabel: $"Thing {thing.ThingID}", forceExplicitValues: true);
     }
 
     public static bool TryDeserializeThing(string xml, Map? targetMap, out Thing? thing)
@@ -1034,6 +1035,7 @@ public static partial class ThingScribeSerializer
                 Scribe_Deep.Look(ref loadedThing, "thing");
                 if (loadedThing == null)
                     return false;
+                ApplyDuplicateTypeCompsSidecar(loadedThing, root, targetMap, insideActiveLoadingVars: true);
 
                 if (loadedThing is Corpse || loadedThing is IThingHolder)
                 {
@@ -1200,6 +1202,7 @@ public static partial class ThingScribeSerializer
 
                     long tLoad = System.Diagnostics.Stopwatch.GetTimestamp();
                     existing.ExposeData();
+                    ApplyDuplicateTypeCompsSidecar(existing, doc.DocumentElement, targetMap, insideActiveLoadingVars: true);
                     loadVarsMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - tLoad) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     if (strippedForReuse.Count > 0)
                         RebindReusedHeldPawnsBeforeFinalize(existing, strippedForReuse);
@@ -3611,6 +3614,8 @@ public static partial class ThingScribeSerializer
             }
         }
 
+        ApplyDuplicateTypeCompsSidecar(existingPawn, thingEl.ParentNode as XmlElement, map, insideActiveLoadingVars: false);
+
         if (map != null)
         {
             TryRebindUnresolvedCompThingReferences(
@@ -4933,5 +4938,132 @@ public static partial class ThingScribeSerializer
             xmlCount++;
         }
         return xmlCount == curCount;
+    }
+
+    /// <summary>
+    /// R627: Vanilla <see cref="ThingWithComps.ExposeData"/> flattens all <c>comps[i].PostExposeData()</c>
+    /// elements into a single <c>&lt;thing&gt;</c> node, so when a race or entity mounts multiple
+    /// <see cref="ThingComp"/> instances of the same concrete class (e.g. duplicate FacialAnimation
+    /// <c>*ControllerComp</c> entries on <c>Ratkin</c>), <c>curXmlParent[tag]</c> during Scribe loading
+    /// otherwise binds the first comp's XML values into every duplicate comp slot.
+    /// Emitting an ordinal-isolated sidecar ONLY when duplicate comp types exist preserves 100% vanilla
+    /// <c>&lt;thing&gt;</c> compatibility while converging every duplicate slot on first spawn.
+    /// </summary>
+    private static void WriteDuplicateTypeCompsSidecar(Thing? thing)
+    {
+        if (thing is not ThingWithComps { AllComps: { Count: > 1 } comps })
+            return;
+
+        bool isPawn = thing is Pawn;
+        Dictionary<Type, int>? typeCounts = null;
+        bool hasAnyDup = false;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var c = comps[i];
+            if (c == null || (isPawn && !IsSyncablePawnInspectComp(c)))
+                continue;
+            Type ct = c.GetType();
+            typeCounts ??= new Dictionary<Type, int>(comps.Count);
+            if (typeCounts.TryGetValue(ct, out int prev))
+            {
+                typeCounts[ct] = prev + 1;
+                hasAnyDup = true;
+            }
+            else
+            {
+                typeCounts[ct] = 1;
+            }
+        }
+        if (!hasAnyDup || typeCounts == null)
+            return;
+
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        Scribe.saver.EnterNode("rimCoopDupComps");
+        int totalComps = comps.Count;
+        Scribe_Values.Look(ref totalComps, "totalComps", 0, forceSave: true);
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var comp = comps[i];
+            if (comp == null || (isPawn && !IsSyncablePawnInspectComp(comp)))
+                continue;
+            Type ct = comp.GetType();
+            if (!typeCounts.TryGetValue(ct, out int cnt) || cnt <= 1)
+                continue;
+            if (ResolvePersistedCompDigestFields(ct).Length == 0)
+                continue;
+
+            Scribe.saver.EnterNode("rcDup_" + i.ToString(inv));
+            string typeName = ct.FullName ?? ct.Name;
+            Scribe_Values.Look(ref typeName, "rcCompType", string.Empty, forceSave: true);
+            comp.PostExposeData();
+            Scribe.saver.ExitNode();
+        }
+        Scribe.saver.ExitNode();
+    }
+
+    private static void ApplyDuplicateTypeCompsSidecar(
+        Thing? target,
+        XmlElement? rootEl,
+        Map? map,
+        bool insideActiveLoadingVars)
+    {
+        if (target is not ThingWithComps { AllComps: { Count: > 1 } comps } ||
+            rootEl?["rimCoopDupComps"] is not XmlElement dupRoot)
+        {
+            return;
+        }
+
+        int expectedTotal = ParseXmlIntChild(dupRoot, "totalComps", -1);
+        if (expectedTotal > 0 && expectedTotal != comps.Count)
+            return;
+
+        bool isPawn = target is Pawn;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var comp = comps[i];
+            if (comp == null || (isPawn && !IsSyncablePawnInspectComp(comp)))
+                continue;
+            if (dupRoot["rcDup_" + i.ToString(inv)] is not XmlElement slotEl)
+                continue;
+
+            Type ct = comp.GetType();
+            string expectedType = ct.FullName ?? ct.Name;
+            string? actualType = slotEl["rcCompType"]?.InnerText?.Trim();
+            if (!string.IsNullOrEmpty(actualType) && !string.Equals(actualType, expectedType, StringComparison.Ordinal))
+                continue;
+
+            if (insideActiveLoadingVars)
+            {
+                var proxy = new ThingCompExposableProxy(comp);
+                XmlNode? savedXmlParent = Scribe.loader.curXmlParent;
+                IExposable? savedCurParent = Scribe.loader.curParent;
+                string? savedRelPath = Scribe.loader.curPathRelToParent;
+                try
+                {
+                    Scribe.loader.curXmlParent = slotEl;
+                    Scribe.loader.curParent = proxy;
+                    Scribe.loader.curPathRelToParent = null;
+                    proxy.ExposeData();
+                    Scribe.loader.crossRefs.RegisterForCrossRefResolve(proxy);
+                    Scribe.loader.initer.RegisterForPostLoadInit(proxy);
+                }
+                finally
+                {
+                    Scribe.loader.curXmlParent = savedXmlParent;
+                    Scribe.loader.curParent = savedCurParent;
+                    Scribe.loader.curPathRelToParent = savedRelPath;
+                }
+            }
+            else
+            {
+                TryRefreshExposableElementInPlace(new ThingCompExposableProxy(comp), slotEl, map);
+            }
+
+            if (HasNullableColorCompFields(ct))
+            {
+                EnsureCompNullableColorsInitializedFromXml(comp, slotEl);
+            }
+        }
     }
 }

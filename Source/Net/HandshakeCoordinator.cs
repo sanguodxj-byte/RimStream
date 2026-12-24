@@ -498,13 +498,21 @@ public sealed class ClientHandshakeCoordinator
         int minPackets = backlog >= 1024 ? 64 : (backlog >= 256 ? 24 : (backlog >= 64 ? 12 : 4));
         int effectiveMaxPackets = Math.Max(maxPackets, minPackets * 4);
         double budgetMs = backlog >= 1024 ? 14.0 : (backlog >= 256 ? 6.0 : 2.5);
+        // R627: Always guarantee >= 1 packet of forward progress per frame, while preventing minPackets
+        // from piling multiple heavy MapSubstateScribe / RepairBatch packets onto an already-stalled frame.
+        double hardFrameCapMs = backlog >= 1024 ? 16.0 : (backlog >= 256 ? 10.0 : 5.0);
 
         int processed = 0;
         long started = Stopwatch.GetTimestamp();
-        while (processed < effectiveMaxPackets &&
-               (processed < minPackets || Stopwatch.GetElapsedTime(started).TotalMilliseconds < budgetMs) &&
-               client.TryDequeue(out var packet) && packet != null)
+        while (processed < effectiveMaxPackets)
         {
+            double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (processed > 0 && elapsedMs >= hardFrameCapMs)
+                break;
+            if (processed >= minPackets && elapsedMs >= budgetMs)
+                break;
+            if (!client.TryDequeue(out var packet) || packet == null)
+                break;
             processed++;
             // Strict generation isolation: discard stale frames from any previous TCP generation.
             if (packet.PeerId != BoundGeneration) continue;

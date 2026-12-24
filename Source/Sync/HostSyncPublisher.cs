@@ -638,6 +638,9 @@ public sealed partial class HostSyncPublisher
 		_hasKnownRelationIndex = false;
 		_knownRelationSigs.Clear();
 		_scratchRelationSigs.Clear();
+		_hasKnownIdeoIndex = false;
+		_knownIdeoSigs.Clear();
+		_scratchIdeoSigs.Clear();
 		_stagedArrivals.Clear();
 		_mapVisuals.Reset(newWorld);
 		if (newWorld)

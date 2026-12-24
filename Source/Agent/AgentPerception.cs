@@ -1609,6 +1609,62 @@ internal static class AgentPerception
             tracerObj["recent"] = traceArr;
         }
 
+        var (frameP50Ms, frameP95Ms, frameP99Ms) = FrameHitchMonitor.ComputePercentiles();
+        var saveSnap = ThingScribeSerializer.GetScribeSaveTimingSnapshot();
+        var hitchArr = new JsonArray();
+        foreach (var h in FrameHitchMonitor.GetRecentHitchesSnapshot())
+        {
+            hitchArr.Add(new JsonObject
+            {
+                ["tick"] = h.ObservedAtTick,
+                ["frameMs"] = h.FrameMs,
+                ["pumpMs"] = h.NetworkPumpMs,
+                ["scribeSaveMs"] = h.ScribeSaveMs,
+                ["scribeLoadMs"] = h.ScribeLoadMs,
+                ["gc0"] = h.GcGen0Delta,
+                ["gc1"] = h.GcGen1Delta,
+                ["gc2"] = h.GcGen2Delta,
+                ["label"] = h.Label
+            });
+        }
+        var perfPeaksObj = new JsonObject
+        {
+            ["framesObserved"] = FrameHitchMonitor.FramesObserved,
+            ["lastFrameMs"] = Math.Round(FrameHitchMonitor.LastFrameMs, 3),
+            ["p50FrameMs"] = Math.Round(frameP50Ms, 3),
+            ["p95FrameMs"] = Math.Round(frameP95Ms, 3),
+            ["p99FrameMs"] = Math.Round(frameP99Ms, 3),
+            ["maxFrameMs"] = Math.Round(FrameHitchMonitor.MaxFrameMs, 3),
+            ["hitchesOver33Ms"] = FrameHitchMonitor.HitchesOver33Ms,
+            ["hitchesOver50Ms"] = FrameHitchMonitor.HitchesOver50Ms,
+            ["hitchesOver100Ms"] = FrameHitchMonitor.HitchesOver100Ms,
+            ["hitchesOver250Ms"] = FrameHitchMonitor.HitchesOver250Ms,
+            ["hitchesOver500Ms"] = FrameHitchMonitor.HitchesOver500Ms,
+            ["hitchesOver1000Ms"] = FrameHitchMonitor.HitchesOver1000Ms,
+            ["maxNetworkPumpMs"] = Math.Round(FrameHitchMonitor.MaxNetworkPumpMs, 3),
+            ["maxScribeSaveMs"] = Math.Round(FrameHitchMonitor.MaxScribeSaveMs, 3),
+            ["maxScribeSaveChars"] = FrameHitchMonitor.MaxScribeSaveChars,
+            ["maxScribeSaveLabel"] = FrameHitchMonitor.MaxScribeSaveLabel,
+            ["totalScribeSaveCalls"] = FrameHitchMonitor.TotalScribeSaveCalls,
+            ["maxScribeLoadMs"] = Math.Round(FrameHitchMonitor.MaxScribeLoadMs, 3),
+            ["maxScribeLoadLabel"] = FrameHitchMonitor.MaxScribeLoadLabel,
+            ["totalScribeLoadCalls"] = FrameHitchMonitor.TotalScribeLoadCalls,
+            ["totalGcGen0"] = FrameHitchMonitor.TotalGcGen0,
+            ["totalGcGen1"] = FrameHitchMonitor.TotalGcGen1,
+            ["totalGcGen2"] = FrameHitchMonitor.TotalGcGen2,
+            ["managedHeapMb"] = Math.Round(GC.GetTotalMemory(forceFullCollection: false) / (1024.0 * 1024.0), 2),
+            ["scribeSaveTiming"] = new JsonObject
+            {
+                ["saveCalls"] = saveSnap.SaveCalls,
+                ["lastSaveMs"] = Math.Round(saveSnap.LastSaveMs, 3),
+                ["maxSaveMs"] = Math.Round(saveSnap.MaxSaveMs, 3),
+                ["maxSaveChars"] = saveSnap.MaxSaveChars,
+                ["maxSaveLabel"] = saveSnap.MaxSaveLabel,
+                ["peakSaveAllocBytes"] = saveSnap.PeakSaveAllocBytes
+            },
+            ["recentHitches"] = hitchArr
+        };
+
         return new JsonObject
         {
             ["ok"] = true,
@@ -1617,6 +1673,7 @@ internal static class AgentPerception
             ["clientRttMs"] = RimCoopSession.ClientRttMs,
             ["simulatedRttMs"] = RimCoopSession.TestSimulatedClientRttMs,
             ["lastNetworkPumpMs"] = Math.Round(RimCoopSession.LastNetworkPumpMs, 3),
+            ["perfPeaks"] = perfPeaksObj,
             ["activeModCount"] = manifest.ActiveMods.Count,
             ["fingerprintHex"] = manifest.FingerprintHex,
             ["isMirrorWorld"] = MirrorWorldBootstrap.IsCurrentGameMirror,

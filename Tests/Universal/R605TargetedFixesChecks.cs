@@ -38,6 +38,9 @@ internal static class R605TargetedFixesChecks
         run("R624_MirrorLoadRelaySuppression_And_PawnScheduleEntityDigest", MirrorLoadRelaySuppressionAndPawnScheduleEntityDigest);
         run("R625_NetworkScribe_ForcesExplicitScalarValuesAgainstAsymmetricModSettingsDefaults", NetworkScribeForcesExplicitScalarValuesAgainstAsymmetricModSettingsDefaults);
         run("R626_EntityLookup_And_ManaVisualAdapter_PreserveFlyingPawnAnchorDuringDash", EntityLookupAndManaVisualAdapterPreserveFlyingPawnAnchorDuringDash);
+        run("R627_BulkSubstateScribeCompact_And_1MbReusableSaveBuffer", BulkSubstateScribeCompactAnd1MbReusableSaveBuffer);
+        run("R627_DuplicateThingCompSidecar_ConvergesDistinctDuplicateSlots", DuplicateThingCompSidecarConvergesDistinctDuplicateSlots);
+        run("R627_FrameHitchMonitor_RecordsScribeSaveLoadAndReset", FrameHitchMonitorRecordsScribeSaveLoadAndReset);
     }
 
     private static void Require(bool condition, string message)
@@ -1340,6 +1343,219 @@ internal static class R605TargetedFixesChecks
         finally
         {
             Current.Game = prevGame;
+        }
+    }
+
+    private sealed class DuplicateFacialStyleComp : ThingComp
+    {
+        public int ExpressionSeed;
+        public string MoodTag = string.Empty;
+
+        public override void PostExposeData()
+        {
+            base.PostExposeData();
+            Scribe_Values.Look(ref ExpressionSeed, "expressionSeed", 0);
+            Scribe_Values.Look(ref MoodTag, "moodTag", string.Empty);
+        }
+    }
+
+    private static void BulkSubstateScribeCompactAnd1MbReusableSaveBuffer()
+    {
+        MirrorSyncPatches.ApplyExplicitScribeValuePatches(new HarmonyLib.Harmony("rimcoop.tests.r627.scribe"));
+
+        Require(ThingScribeSerializer.MaxReusableSaveBufferCapacity == 1024 * 1024,
+            $"MaxReusableSaveBufferCapacity must be 1 MiB to avoid LOH churn; got {ThingScribeSerializer.MaxReusableSaveBufferCapacity}.");
+
+        // Bulk substate containers must NOT force explicit default scalar emission.
+        var exposable = new AsymmetricSettingsExposable
+        {
+            LocalSettingsDefaultEnabled = true,
+            LocalSettingsDefaultCooldown = 180,
+            LocalSettingsDefaultThreshold = 0.75f,
+            IsEnabled = true,
+            CooldownTicks = 180,
+            Threshold = 0.75f
+        };
+        Require(ThingScribeSerializer.TrySerializeCompactSubstate(exposable, out string compactXml),
+            "TrySerializeCompactSubstate must succeed.");
+        Require(!compactXml.Contains("<isEnabled>", StringComparison.Ordinal) &&
+                !compactXml.Contains("<cooldownTicks>", StringComparison.Ordinal),
+            $"Bulk substate Scribe mode must omit default-equal scalar tags; got: {compactXml}");
+
+        var gasGrid = Bare<GasGrid>();
+        Require(ThingScribeSerializer.IsBulkSubstateContainer(gasGrid),
+            "GasGrid must be classified as a bulk substate container.");
+        var history = Bare<RimWorld.History>();
+        Require(ThingScribeSerializer.IsBulkSubstateContainer(history),
+            "History must be classified as a bulk substate container.");
+        Require(!ThingScribeSerializer.IsBulkSubstateContainer(exposable),
+            "Individual mod exposables must retain explicit scalar sync.");
+    }
+
+    private static void DuplicateThingCompSidecarConvergesDistinctDuplicateSlots()
+    {
+        const System.Reflection.BindingFlags All =
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.Static |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic;
+
+        ThingDef EnsureBuildingDef(string defName, int dupCount)
+        {
+            var existing = DefDatabase<ThingDef>.GetNamedSilentFail(defName);
+            if (existing != null) return existing;
+            var comps = new List<CompProperties>();
+            for (int i = 0; i < dupCount; i++)
+                comps.Add(new CompProperties { compClass = typeof(DuplicateFacialStyleComp) });
+            var def = new ThingDef
+            {
+                defName = defName,
+                label = defName,
+                thingClass = typeof(Building),
+                category = ThingCategory.Building,
+                selectable = true,
+                useHitPoints = false,
+                size = IntVec2.One,
+                comps = comps
+            };
+            typeof(ThingDef).GetField("hasThingIDNumber", All)?.SetValue(def, true);
+            DefDatabase<ThingDef>.Add(def);
+            return def;
+        }
+
+        Map NewMap(int id)
+        {
+            var m = Bare<Map>();
+            m.uniqueID = id;
+            m.info = new MapInfo { Size = new IntVec3(32, 1, 32) };
+            m.cellIndices = new CellIndices(m);
+            m.listerThings = new ListerThings(ListerThingsUse.Global);
+            m.listerBuildings = new ListerBuildings();
+            m.thingGrid = new ThingGrid(m);
+            m.mapPawns = Bare<MapPawns>();
+            typeof(MapPawns).GetField("map", All)?.SetValue(m.mapPawns, m);
+            typeof(MapPawns).GetField("pawnsSpawned", All)?.SetValue(m.mapPawns, new List<Pawn>());
+            return m;
+        }
+
+        var prevGame = Current.Game;
+        try
+        {
+            var singleDef = EnsureBuildingDef("R627_SingleCompBuilding", 1);
+            var dupDef = EnsureBuildingDef("R627_DupCompBuilding", 2);
+
+            var hostMap = NewMap(62701);
+            var hostGame = Bare<Game>();
+            hostGame.uniqueIDsManager = new RimWorld.UniqueIDsManager();
+            typeof(Game).GetField("maps", All)!.SetValue(hostGame, new List<Map> { hostMap });
+            hostGame.currentMapIndex = 0;
+            typeof(Map).GetField("mapIndexOrState", All)?.SetValue(hostMap, (sbyte)0);
+            Current.Game = hostGame;
+
+            var singleThing = (ThingWithComps)ThingMaker.MakeThing(singleDef);
+            singleThing.thingIDNumber = 62710;
+            typeof(Thing).GetField("mapIndexOrState", All)!.SetValue(singleThing, (sbyte)0);
+            typeof(Thing).GetField("positionInt", All)!.SetValue(singleThing, new IntVec3(5, 0, 5));
+            singleThing.InitializeComps();
+            ((DuplicateFacialStyleComp)singleThing.AllComps[0]).ExpressionSeed = 42;
+            Require(ThingScribeSerializer.TrySerializeThing(singleThing, out string singleXml),
+                "Single-comp Thing must serialize.");
+            Require(!singleXml.Contains("rimCoopDupComps", StringComparison.Ordinal),
+                "Entities without duplicate ThingComp types must NOT emit <rimCoopDupComps> overhead.");
+
+            var hostDup = (ThingWithComps)ThingMaker.MakeThing(dupDef);
+            hostDup.thingIDNumber = 62711;
+            typeof(Thing).GetField("mapIndexOrState", All)!.SetValue(hostDup, (sbyte)0);
+            typeof(Thing).GetField("positionInt", All)!.SetValue(hostDup, new IntVec3(6, 0, 6));
+            hostDup.InitializeComps();
+            var h0 = (DuplicateFacialStyleComp)hostDup.AllComps[0];
+            var h1 = (DuplicateFacialStyleComp)hostDup.AllComps[1];
+            h0.ExpressionSeed = 111;
+            h0.MoodTag = "Smile";
+            h1.ExpressionSeed = 777;
+            h1.MoodTag = "Blink";
+
+            Require(ThingScribeSerializer.TrySerializeThing(hostDup, out string dupXml),
+                "Duplicate-comp Thing must serialize.");
+            Require(dupXml.Contains("<rimCoopDupComps>", StringComparison.Ordinal),
+                "Duplicate-comp Thing must emit <rimCoopDupComps> sidecar.");
+
+            // 1. Fresh deserialization on Client preserves distinct #0 and #1 values.
+            var clientMap = NewMap(62701);
+            var clientGame = Bare<Game>();
+            clientGame.uniqueIDsManager = new RimWorld.UniqueIDsManager();
+            typeof(Game).GetField("maps", All)!.SetValue(clientGame, new List<Map> { clientMap });
+            clientGame.currentMapIndex = 0;
+            typeof(Map).GetField("mapIndexOrState", All)?.SetValue(clientMap, (sbyte)0);
+            Current.Game = clientGame;
+
+            Require(ThingScribeSerializer.TryDeserializeThing(dupXml, clientMap, out Thing? deserialized) &&
+                    deserialized is ThingWithComps,
+                "TryDeserializeThing must succeed for duplicate-comp Thing.");
+            var clientDeserialized = (ThingWithComps)deserialized!;
+            var d0 = (DuplicateFacialStyleComp)clientDeserialized.AllComps[0];
+            var d1 = (DuplicateFacialStyleComp)clientDeserialized.AllComps[1];
+            Require(d0.ExpressionSeed == 111 && d0.MoodTag == "Smile",
+                $"Deserialized comp #0 must equal (111, Smile); got ({d0.ExpressionSeed}, {d0.MoodTag}).");
+            Require(d1.ExpressionSeed == 777 && d1.MoodTag == "Blink",
+                $"Deserialized comp #1 must equal (777, Blink) rather than comp #0's values; got ({d1.ExpressionSeed}, {d1.MoodTag}).");
+
+            // 2. In-place refresh also converges drifted #0 and #1 independently.
+            ((DuplicateFacialStyleComp)clientDeserialized.AllComps[0]).ExpressionSeed = -1;
+            ((DuplicateFacialStyleComp)clientDeserialized.AllComps[1]).ExpressionSeed = -2;
+            ((DuplicateFacialStyleComp)clientDeserialized.AllComps[1]).MoodTag = "Drifted";
+            Require(ThingScribeSerializer.TryRefreshThingInPlace(clientDeserialized, dupXml, clientMap),
+                "TryRefreshThingInPlace must succeed for duplicate-comp Thing.");
+            var r0 = (DuplicateFacialStyleComp)clientDeserialized.AllComps[0];
+            var r1 = (DuplicateFacialStyleComp)clientDeserialized.AllComps[1];
+            Require(r0.ExpressionSeed == 111 && r1.ExpressionSeed == 777 && r1.MoodTag == "Blink",
+                $"In-place refresh must restore (#0=111, #1=777/Blink); got (#0={r0.ExpressionSeed}, #1={r1.ExpressionSeed}/{r1.MoodTag}).");
+        }
+        finally
+        {
+            Current.Game = prevGame;
+        }
+    }
+
+    private static void FrameHitchMonitorRecordsScribeSaveLoadAndReset()
+    {
+        FrameHitchMonitor.Reset();
+        ThingScribeSerializer.ResetScribeSaveTimingDiagnostics();
+        var prevSaveHook = ThingScribeSerializer.ScribeSaveObservedHook;
+        var prevLoadHook = ThingScribeSerializer.ScribeLoadObservedHook;
+        try
+        {
+            ThingScribeSerializer.ScribeSaveObservedHook = FrameHitchMonitor.RecordScribeSave;
+            ThingScribeSerializer.ScribeLoadObservedHook = FrameHitchMonitor.RecordScribeLoad;
+
+            FrameHitchMonitor.RecordNetworkPump(4.25);
+            Require(Math.Abs(FrameHitchMonitor.MaxNetworkPumpMs - 4.25) < 1e-6,
+                "FrameHitchMonitor must record peak network pump duration.");
+
+            var sample = new AsymmetricSettingsExposable { IsEnabled = true, CooldownTicks = 12, Threshold = 0.5f };
+            Require(ThingScribeSerializer.TrySerializeExposable(sample, out string xml),
+                "TrySerializeExposable must succeed.");
+            Require(FrameHitchMonitor.TotalScribeSaveCalls >= 1,
+                "ScribeSaveObservedHook must notify FrameHitchMonitor.");
+            Require(ThingScribeSerializer.GetScribeSaveTimingSnapshot().SaveCalls >= 1,
+                "GetScribeSaveTimingSnapshot must count save calls.");
+
+            var target = new AsymmetricSettingsExposable();
+            Require(ThingScribeSerializer.TryRefreshExposableInPlace(target, xml, targetMap: null),
+                "TryRefreshExposableInPlace must succeed.");
+            Require(FrameHitchMonitor.TotalScribeLoadCalls >= 1,
+                "ScribeLoadObservedHook must notify FrameHitchMonitor.");
+
+            FrameHitchMonitor.Reset();
+            Require(FrameHitchMonitor.MaxNetworkPumpMs == 0 &&
+                    FrameHitchMonitor.TotalScribeSaveCalls == 0 &&
+                    FrameHitchMonitor.TotalScribeLoadCalls == 0,
+                "FrameHitchMonitor.Reset must zero peak counters.");
+        }
+        finally
+        {
+            ThingScribeSerializer.ScribeSaveObservedHook = prevSaveHook;
+            ThingScribeSerializer.ScribeLoadObservedHook = prevLoadHook;
         }
     }
 }

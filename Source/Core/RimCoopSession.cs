@@ -537,6 +537,8 @@ public static class RimCoopSession
         if (!PlayDataLoader.Loaded)
             return;
 
+        Sync.ThingScribeSerializer.ScribeSaveObservedHook ??= FrameHitchMonitor.RecordScribeSave;
+        Sync.ThingScribeSerializer.ScribeLoadObservedHook ??= FrameHitchMonitor.RecordScribeLoad;
         EnsureLoadedDefsHashes();
         SteamRoomService.Pump();
         Mirror.TolerantMirrorScribePatches.PumpGraphicRecovery();
@@ -563,6 +565,7 @@ public static class RimCoopSession
         if (Role != RimCoopRole.Off && !MirrorWorldBootstrap.IsMirrorWorldLoading)
             NetworkPumped?.Invoke();
         LastNetworkPumpMs = System.Diagnostics.Stopwatch.GetElapsedTime(pumpStarted).TotalMilliseconds;
+        FrameHitchMonitor.RecordNetworkPump(LastNetworkPumpMs);
     }
 
     private static void EnsureLoadedDefsHashes()

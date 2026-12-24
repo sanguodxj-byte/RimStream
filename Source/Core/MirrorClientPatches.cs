@@ -1159,6 +1159,7 @@ public static class MirrorClientPatches
 
     private static void Root_Update_Prefix()
     {
+        FrameHitchMonitor.OnFrameBegin();
         if (_updatesSinceLastOnGui < int.MaxValue)
             _updatesSinceLastOnGui++;
         TryReleaseMinimizedSynchronousLongEventLatch(_updatesSinceLastOnGui);

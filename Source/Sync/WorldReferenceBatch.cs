@@ -13,6 +13,7 @@ namespace RimCoop.Sync;
 internal sealed class WorldReferenceBatch : IExposable
 {
     internal bool Ideos, Factions, FactionRelations, Battles, Relations, World;
+    internal List<Ideo>? IdeosSubset;
     internal List<Pawn> Arrivals = new();
     internal List<Pawn> WorldPawnAdditions = new();
     internal List<int> WorldPawnRemovedIds = new();
@@ -142,7 +143,10 @@ internal sealed class WorldReferenceBatch : IExposable
             if (Ideos && game.World.ideoManager != null)
             {
                 Scribe_Values.Look(ref game.World.ideoManager.classicMode, "ideoClassicMode", defaultValue: false);
-                Group("ideos", game.World.ideoManager.IdeosListForReading, ideoAdditions, additionsOnly: false);
+                IEnumerable<Ideo> ideoSource = (Scribe.mode == LoadSaveMode.Saving && IdeosSubset is { Count: > 0 })
+                    ? IdeosSubset
+                    : game.World.ideoManager.IdeosListForReading;
+                Group("ideos", ideoSource, ideoAdditions, additionsOnly: false, liveLookupSource: game.World.ideoManager.IdeosListForReading);
             }
             if (Factions) Group("factions", game.World.factionManager.AllFactionsListForReading, additions, true);
             if (FactionRelations) ExposeFactionRelations(game.World?.factionManager);

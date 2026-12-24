@@ -96,6 +96,7 @@ public sealed class TargetedIntegrityRepairer
     private readonly HashSet<(int PeerId, int MapId, int ThingId)> _deferredDependencyEntities = new();
     private readonly HashSet<(int PeerId, int MapId, int ThingId)> _staleSeqHeldEntities = new();
     private readonly Dictionary<(int PeerId, int MapId, int ThingId), long> _suppressedCompDriftUntilMs = new();
+    private readonly Dictionary<(int PeerId, int MapId, int ThingId), ulong> _lastThrottledHostCompHash = new();
     private readonly HashSet<(int PeerId, int MapId, int ThingId)> _loggedNonStructuralThrottle = new();
     private readonly Dictionary<(int PeerId, int MapId, int SectorIndex), long> _lastSectorRepairAtMs = new();
     private readonly Dictionary<int, long> _lastPeerSnapshotFallbackMs = new();
@@ -222,6 +223,7 @@ public sealed class TargetedIntegrityRepairer
         _deferredDependencyEntities.Clear();
         _staleSeqHeldEntities.Clear();
         _suppressedCompDriftUntilMs.Clear();
+        _lastThrottledHostCompHash.Clear();
         _loggedNonStructuralThrottle.Clear();
         _lastSectorRepairAtMs.Clear();
         _lastPeerSnapshotFallbackMs.Clear();
@@ -742,6 +744,17 @@ public sealed class TargetedIntegrityRepairer
             var eKey = (peerId, report.MapId, d.ThingId);
             bool isNonStructuralDriftOnly = IsThrottleableInPlaceDrift(d.HostThing, d.Flags);
             if (isNonStructuralDriftOnly &&
+                d.HostCompValueHash != 0UL &&
+                _lastThrottledHostCompHash.TryGetValue(eKey, out ulong prevThrottledHostHash) &&
+                prevThrottledHostHash != 0UL &&
+                prevThrottledHostHash != d.HostCompValueHash)
+            {
+                // R627: Real authoritative Host state changed since last throttle -> wake immediately.
+                _suppressedCompDriftUntilMs.Remove(eKey);
+                _preservedUnresolvedRetries.Remove(eKey);
+                _lastThrottledHostCompHash.Remove(eKey);
+            }
+            if (isNonStructuralDriftOnly &&
                 _suppressedCompDriftUntilMs.TryGetValue(eKey, out long suppressUntilMs) &&
                 nowMs < suppressUntilMs)
             {
@@ -808,8 +821,17 @@ public sealed class TargetedIntegrityRepairer
                 // that tears down the Client's live Game every 30s.
                 if (isNonStructuralDriftOnly)
                 {
-                    _suppressedCompDriftUntilMs[eKey] = nowMs + NonStructuralRepairCooldownMs;
-                    _preservedUnresolvedRetries[eKey] = (_preservedUnresolvedRetries.TryGetValue(eKey, out int prevPres) ? prevPres : 0) + priorAttempts;
+                    int totalUnresolved = (_preservedUnresolvedRetries.TryGetValue(eKey, out int prevPres) ? prevPres : 0) + priorAttempts;
+                    _preservedUnresolvedRetries[eKey] = totalUnresolved;
+                    _lastThrottledHostCompHash[eKey] = d.HostCompValueHash;
+                    // R627: Cycle #1 resumes promptly after NonStructuralRepairCooldownMs (1,500 ms) for transient
+                    // tick races; repeated identical non-converging cycles back off exponentially up to 10 minutes
+                    // so un-scribable mod runtime fields never churn full-Pawn XML Scribe every 1.5s forever.
+                    int cycle = Math.Max(1, totalUnresolved / MaxRetriesPerEntity);
+                    long cooldownMs = cycle <= 1
+                        ? NonStructuralRepairCooldownMs
+                        : Math.Min(NonStructuralDriftSuppressMs, NonStructuralRepairCooldownMs * (1L << Math.Min(9, cycle - 1)));
+                    _suppressedCompDriftUntilMs[eKey] = nowMs + cooldownMs;
                     _entityRetryCounts.Remove(eKey);
                     _pendingRepairs.Remove(eKey);
                     _deferredDependencyEntities.Remove(eKey);

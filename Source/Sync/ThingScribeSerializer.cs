@@ -159,6 +159,7 @@ public static partial class ThingScribeSerializer
         ClearCrossRefSanitizationStamp();
         ResetCrossRefSanitizationDiagnostics();
         ResetScribeTimingDiagnostics();
+        ResetScribeSaveTimingDiagnostics();
         ResetLordRefreshState();
         ResetAuthoritativePawnSyncNormalizationCache();
         _keepCompsTarget = null;
@@ -277,23 +278,59 @@ public static partial class ThingScribeSerializer
 
     [ThreadStatic] private static StringBuilder? saveBuffer;
     [ThreadStatic] internal static int ForceExplicitScribeValuesDepth;
+    internal const int MaxReusableSaveBufferCapacity = 1024 * 1024;
+
+    internal static Action<double, int, string>? ScribeSaveObservedHook { get; set; }
+    internal static Action<double, string>? ScribeLoadObservedHook { get; set; }
+
+    internal readonly record struct ScribeSaveTimingSnapshot(
+        long SaveCalls,
+        double LastSaveMs,
+        double MaxSaveMs,
+        int MaxSaveChars,
+        string MaxSaveLabel,
+        long PeakSaveAllocBytes);
+
+    private static long _scribeSaveCalls;
+    private static double _lastScribeSaveMs;
+    private static double _maxScribeSaveMs;
+    private static int _maxScribeSaveChars;
+    private static string _maxScribeSaveLabel = string.Empty;
+    private static long _peakScribeSaveAllocBytes;
+
+    internal static ScribeSaveTimingSnapshot GetScribeSaveTimingSnapshot() =>
+        new(_scribeSaveCalls, _lastScribeSaveMs, _maxScribeSaveMs, _maxScribeSaveChars, _maxScribeSaveLabel, _peakScribeSaveAllocBytes);
+
+    internal static void ResetScribeSaveTimingDiagnostics()
+    {
+        _scribeSaveCalls = 0;
+        _lastScribeSaveMs = 0;
+        _maxScribeSaveMs = 0;
+        _maxScribeSaveChars = 0;
+        _maxScribeSaveLabel = string.Empty;
+        _peakScribeSaveAllocBytes = 0;
+    }
 
     private static bool TrySaveXml(
         Action<XmlWriter> writeBody,
         out string xml,
         int initialCapacity = 512,
         bool fragment = false,
-        string warnLabel = "")
+        string warnLabel = "",
+        bool forceExplicitValues = false)
     {
         xml = string.Empty;
         if (Scribe.mode != LoadSaveMode.Inactive || SaverWriterField == null || LongEventHandler.AnyEventNowOrWaiting)
             return false;
 
-        var sb = saveBuffer ?? new StringBuilder(initialCapacity);
+        long saveStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+        var sb = saveBuffer ?? new StringBuilder(Math.Max(512, initialCapacity));
         saveBuffer = null;
         sb.Clear();
         XmlWriter? writer = null;
-        ForceExplicitScribeValuesDepth++;
+        if (forceExplicitValues)
+            ForceExplicitScribeValuesDepth++;
         try
         {
             var settings = new XmlWriterSettings
@@ -329,13 +366,29 @@ public static partial class ThingScribeSerializer
         }
         finally
         {
-            ForceExplicitScribeValuesDepth = Math.Max(0, ForceExplicitScribeValuesDepth - 1);
+            if (forceExplicitValues)
+                ForceExplicitScribeValuesDepth = Math.Max(0, ForceExplicitScribeValuesDepth - 1);
             try { writer?.Dispose(); } catch { }
-            if (sb.Capacity <= 32768) saveBuffer = sb;
+            if (sb.Capacity <= MaxReusableSaveBufferCapacity) saveBuffer = sb;
             SaverWriterField.SetValue(Scribe.saver, null);
             Scribe.saver.savingForDebug = false;
             Scribe.saver.ForceStop();
             Scribe.mode = LoadSaveMode.Inactive;
+
+            double saveMs = System.Diagnostics.Stopwatch.GetElapsedTime(saveStart).TotalMilliseconds;
+            long allocDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocStart);
+            int xmlChars = xml.Length;
+            _scribeSaveCalls++;
+            _lastScribeSaveMs = saveMs;
+            if (saveMs > _maxScribeSaveMs)
+            {
+                _maxScribeSaveMs = saveMs;
+                _maxScribeSaveChars = xmlChars;
+                _maxScribeSaveLabel = warnLabel ?? string.Empty;
+            }
+            if (allocDelta > _peakScribeSaveAllocBytes)
+                _peakScribeSaveAllocBytes = allocDelta;
+            ScribeSaveObservedHook?.Invoke(saveMs, xmlChars, warnLabel ?? string.Empty);
         }
     }
 
@@ -439,6 +492,7 @@ public static partial class ThingScribeSerializer
                 totalMs,
                 allocDelta,
                 LiveCrossRefFullRebuildCount - buildsBefore);
+            ScribeLoadObservedHook?.Invoke(totalMs, warnLabel ?? string.Empty);
             if (Current.ProgramState != prevState)
                 Current.ProgramState = prevState;
         }
@@ -693,19 +747,50 @@ public static partial class ThingScribeSerializer
         return map;
     }
 
-    public static bool TrySerializeExposable(IExposable target, out string xml)
+    internal static bool IsBulkSubstateContainer(IExposable target) =>
+        target is QuestSnapshot
+            or HistoryStatsSyncProxy
+            or ZoneManager
+            or AreaManager
+            or StorageGroupManager
+            or PlanManager
+            or ResearchManager
+            or WeatherManager
+            or GameConditionManager
+            or RimWorld.Planet.WorldPawns
+            or RimWorld.Planet.WorldObjectsHolder
+            or Verse.AI.Group.LordManager
+            or PassingShipManager
+            or GasGrid
+            or IdeoManager
+            or EntityCodex
+            or AnalysisManager
+            or HiddenItemsManager
+            or History
+            or StoryWatcher;
+
+    public static bool TrySerializeExposable(IExposable target, out string xml) =>
+        TrySerializeExposableCore(target, out xml, forceExplicitValues: !IsBulkSubstateContainer(target));
+
+    public static bool TrySerializeCompactSubstate(IExposable target, out string xml) =>
+        TrySerializeExposableCore(target, out xml, forceExplicitValues: false);
+
+    private static bool TrySerializeExposableCore(IExposable target, out string xml, bool forceExplicitValues)
     {
         if (target == null)
         {
             xml = string.Empty;
             return false;
         }
+        // R625 + R627: Force explicit scalar Scribe values across individual Things, ThingComps, Hediffs,
+        // Game/World/MapComponents, and settings exposables (converging asymmetric ModSettings defaults),
+        // while keeping bulk planet/map substate containers compact.
         return TrySaveXml(_ =>
         {
             Scribe.saver.EnterNode("RimCoopExposable");
             target.ExposeData();
             Scribe.saver.ExitNode();
-        }, out xml, initialCapacity: 1024, fragment: false, warnLabel: target.GetType().Name);
+        }, out xml, initialCapacity: 1024, fragment: false, warnLabel: target.GetType().Name, forceExplicitValues: forceExplicitValues);
     }
 
     internal static bool TryResolveLiveSingletonExposable(Type? type, object[]? ctorArgs, out IExposable? existing)
@@ -862,7 +947,7 @@ public static partial class ThingScribeSerializer
             IExposable copy = target;
             Scribe_Deep.Look(ref copy, "item");
             Scribe.saver.ExitNode();
-        }, out xml, initialCapacity: 512, fragment: false, warnLabel: $"deep {target.GetType().Name}");
+        }, out xml, initialCapacity: 512, fragment: false, warnLabel: $"deep {target.GetType().Name}", forceExplicitValues: true);
     }
 
     public static bool TryDeserializeDeepExposable<T>(string xml, Map? targetMap, out T? result) where T : class, IExposable
