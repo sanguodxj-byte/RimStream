@@ -504,11 +504,39 @@ public sealed partial class ClientSyncApplier
 			grid.RecalculateEverHadGas();
 			Span<int> changes = stackalloc int[256];
 			int count = partial ? ChangedGasCells(grid, before.AsSpan(0, cells), changes) : -1;
-			if (count < 0)
-			map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.Gas);
+			if (count >= 0)
+			{
+				for (int i = 0; i < count; i++)
+					map.mapDrawer.MapMeshDirty(map.cellIndices.IndexToCell(changes[i]), MapMeshFlagDefOf.Gas);
+			}
+			else if (partial)
+			{
+				// R628: For >256 changed gas cells (e.g. a 19x19 = 361-cell smoke cloud), dirty only the changed cells
+				// unless >=25% of the entire map changed, avoiding WholeMapChanged rebuilding all ~289 SectionLayer_Gas meshes.
+				int denseChanged = 0;
+				for (int i = 0; i < cells; i++)
+				{
+					if (before[i] != grid.GetDirect(i))
+						denseChanged++;
+				}
+				if (denseChanged * 4 >= cells)
+				{
+					map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.Gas);
+				}
+				else
+				{
+					for (int i = 0; i < cells; i++)
+					{
+						if (before[i] != grid.GetDirect(i))
+							map.mapDrawer.MapMeshDirty(map.cellIndices.IndexToCell(i), MapMeshFlagDefOf.Gas);
+					}
+				}
+				count = denseChanged;
+			}
 			else
-			for (int i = 0; i < count; i++)
-			map.mapDrawer.MapMeshDirty(map.cellIndices.IndexToCell(changes[i]), MapMeshFlagDefOf.Gas);
+			{
+				map.mapDrawer?.WholeMapChanged(MapMeshFlagDefOf.Gas);
+			}
 			double scribeMs = Stopwatch.GetElapsedTime(start, refreshed).TotalMilliseconds;
 			double meshMs = Stopwatch.GetElapsedTime(refreshed).TotalMilliseconds;
 			GasGridApplies++;

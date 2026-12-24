@@ -1360,6 +1360,7 @@ public static partial class ThingScribeSerializer
                 totalMs,
                 allocDelta,
                 LiveCrossRefFullRebuildCount - buildsBefore);
+            ScribeLoadObservedHook?.Invoke(totalMs, $"Thing {existing.def?.defName ?? existing.GetType().Name} in place");
             _activeRefreshHookState = prevHookState;
         }
     }
@@ -4127,8 +4128,8 @@ public static partial class ThingScribeSerializer
         {
             incoming.innerContainer.Remove(item);
             if (!tracker.innerContainer.TryAdd(item, false)) return false;
+            RegisterLiveCrossRefObject(item);
         }
-        InvalidateLiveCrossReferenceCache();
         return true;
     }
 

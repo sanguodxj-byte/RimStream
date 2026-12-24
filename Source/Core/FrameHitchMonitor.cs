@@ -214,10 +214,13 @@ public static class FrameHitchMonitor
         _framePumpMs += pumpMs;
         if (pumpMs > MaxNetworkPumpMs)
             MaxNetworkPumpMs = pumpMs;
-        if (pumpMs > _frameMaxLabelMs && string.IsNullOrEmpty(_frameMaxLabel))
+        double nonScribePumpMs = Math.Max(0.0, pumpMs - (_frameScribeSaveMs + _frameScribeLoadMs));
+        if (nonScribePumpMs > _frameMaxLabelMs)
         {
-            _frameMaxLabelMs = pumpMs;
-            _frameMaxLabel = "TickNetwork";
+            _frameMaxLabelMs = nonScribePumpMs;
+            _frameMaxLabel = string.IsNullOrEmpty(_frameMaxLabel)
+                ? "TickNetwork"
+                : $"TickNetwork+{_frameMaxLabel}";
         }
     }
 

@@ -324,20 +324,31 @@ public sealed class SectorIntegrityReconciler
         {
             var comp = comps[c];
             if (comp == null) continue;
-            Type ct = comp.GetType();
-            var fields = GetDirtyScanDigestFields(ct, out bool covered);
-            if (!covered)
+            if (!TryComputeFastSingleCompDigest(comp, out ulong compDigest))
                 return false;
-            MixString(ref digest, ct.FullName ?? ct.Name);
-            for (int f = 0; f < fields.Length; f++)
-            {
-                var fi = fields[f];
-                object? val;
-                try { val = fi.GetValue(comp); }
-                catch { return false; }
-                if (!TryMixExactFieldValueForDirtyScan(fi.Name, val, ref digest))
-                    return false;
-            }
+            Mix(ref digest, compDigest);
+        }
+        return true;
+    }
+
+    internal static bool TryComputeFastSingleCompDigest(ThingComp? comp, out ulong digest)
+    {
+        digest = FnvOffset;
+        if (comp == null)
+            return false;
+        Type ct = comp.GetType();
+        var fields = GetDirtyScanDigestFields(ct, out bool covered);
+        if (!covered)
+            return false;
+        MixString(ref digest, ct.FullName ?? ct.Name);
+        for (int f = 0; f < fields.Length; f++)
+        {
+            var fi = fields[f];
+            object? val;
+            try { val = fi.GetValue(comp); }
+            catch { return false; }
+            if (!TryMixExactFieldValueForDirtyScan(fi.Name, val, ref digest))
+                return false;
         }
         return true;
     }

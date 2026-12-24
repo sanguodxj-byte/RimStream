@@ -282,6 +282,8 @@ public sealed partial class HostSyncPublisher
 
 	private readonly Dictionary<(int MapId, int ThingId, int CompIndex), ulong> _lastColonistCompHash = new Dictionary<(int, int, int), ulong>();
 
+	private readonly Dictionary<(int MapId, int ThingId, int CompIndex), ulong> _lastColonistCompFastDigest = new Dictionary<(int, int, int), ulong>();
+
 	private readonly Dictionary<(int MapId, int ThingId), (ulong NeedsSig, ulong HediffSig, ulong SkillsSig, ulong MemoriesSig, ulong AbilitiesSig, ulong EntropySig, string JobReport)> _lastColonistVitalsSig = new Dictionary<(int, int), (ulong, ulong, ulong, ulong, ulong, ulong, string)>();
 
 	private readonly Dictionary<(int MapId, int ThingId), long> _lastColonistCompPushMs = new Dictionary<(int, int), long>();
@@ -641,6 +643,8 @@ public sealed partial class HostSyncPublisher
 		_hasKnownIdeoIndex = false;
 		_knownIdeoSigs.Clear();
 		_scratchIdeoSigs.Clear();
+		_hasSentAutoRecorderGroupsBaseline = false;
+		_lastSentAutoRecorderGroupsSig = 0uL;
 		_stagedArrivals.Clear();
 		_mapVisuals.Reset(newWorld);
 		if (newWorld)
@@ -685,6 +689,7 @@ public sealed partial class HostSyncPublisher
 		_lastPawnTradeInvSig.Clear();
 		_colonistCompCursor.Clear();
 		_lastColonistCompHash.Clear();
+		_lastColonistCompFastDigest.Clear();
 		_lastColonistVitalsSig.Clear();
 		_lastColonistCompPushMs.Clear();
 		if (newWorld)

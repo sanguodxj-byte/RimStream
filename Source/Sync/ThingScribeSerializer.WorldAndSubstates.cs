@@ -1569,21 +1569,46 @@ public static partial class ThingScribeSerializer
         return null;
     }
 
-    internal sealed class HistoryStatsSyncProxy(History? history, StoryWatcher? storyWatcher) : IExposable
+    internal sealed class HistoryStatsSyncProxy(History? history, StoryWatcher? storyWatcher, bool includeAutoRecorderGroups) : IExposable
     {
+        public HistoryStatsSyncProxy(History? history, StoryWatcher? storyWatcher)
+            : this(history, storyWatcher, includeAutoRecorderGroups: true)
+        {
+        }
+
         private static readonly FieldInfo? HistoryAutoRecorderGroupsField =
             typeof(History).GetField("autoRecorderGroups", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly MethodInfo? HistoryAddOrRemoveGroupsMethod =
             typeof(History).GetMethod("AddOrRemoveHistoryRecorderGroups", BindingFlags.Instance | BindingFlags.NonPublic);
 
+        private bool _loadedGroupsInCurrentPass;
+
         public void ExposeData()
         {
             if (history != null)
             {
-                List<HistoryAutoRecorderGroup>? groups = HistoryAutoRecorderGroupsField?.GetValue(history) as List<HistoryAutoRecorderGroup>;
-                Scribe_Collections.Look(ref groups, "autoRecorderGroups", LookMode.Deep);
-                if (Scribe.mode == LoadSaveMode.LoadingVars && groups != null)
-                    HistoryAutoRecorderGroupsField?.SetValue(history, groups);
+                bool shouldLookGroups;
+                if (Scribe.mode == LoadSaveMode.Saving)
+                {
+                    shouldLookGroups = includeAutoRecorderGroups;
+                }
+                else if (Scribe.mode == LoadSaveMode.LoadingVars)
+                {
+                    _loadedGroupsInCurrentPass = Scribe.loader.curXmlParent?["autoRecorderGroups"] != null;
+                    shouldLookGroups = _loadedGroupsInCurrentPass;
+                }
+                else
+                {
+                    shouldLookGroups = _loadedGroupsInCurrentPass;
+                }
+
+                if (shouldLookGroups)
+                {
+                    List<HistoryAutoRecorderGroup>? groups = HistoryAutoRecorderGroupsField?.GetValue(history) as List<HistoryAutoRecorderGroup>;
+                    Scribe_Collections.Look(ref groups, "autoRecorderGroups", LookMode.Deep);
+                    if (Scribe.mode == LoadSaveMode.LoadingVars && groups != null)
+                        HistoryAutoRecorderGroupsField?.SetValue(history, groups);
+                }
 
                 Scribe_Deep.Look(ref history.historyEventsManager, "historyEventsManager");
                 Scribe_Values.Look(ref history.lastPsylinkAvailable, "lastPsylinkAvailable", -999999);
@@ -1599,7 +1624,10 @@ public static partial class ThingScribeSerializer
                 if (Scribe.mode == LoadSaveMode.PostLoadInit)
                 {
                     history.historyEventsManager ??= new HistoryEventsManager();
-                    try { HistoryAddOrRemoveGroupsMethod?.Invoke(history, null); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch9", ex); }
+                    if (_loadedGroupsInCurrentPass)
+                    {
+                        try { HistoryAddOrRemoveGroupsMethod?.Invoke(history, null); } catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch9", ex); }
+                    }
                 }
             }
             if (storyWatcher != null)

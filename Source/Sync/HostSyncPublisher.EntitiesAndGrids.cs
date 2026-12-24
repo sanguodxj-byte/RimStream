@@ -152,6 +152,7 @@ public sealed partial class HostSyncPublisher
 				for (int i = 0; i < list.Count; i++)
 				{
 					_lastColonistCompHash.Remove(list[i]);
+					_lastColonistCompFastDigest.Remove(list[i]);
 				}
 			}
 		}

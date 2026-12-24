@@ -82,7 +82,7 @@ public static partial class ThingScribeSerializer
     }
 
     internal const long LiveCrossRefCacheTtlMs = 250;
-    internal const long NegativeCrossRefCacheTtlMs = 2000;
+    internal const long NegativeCrossRefCacheTtlMs = 15000;
     private const int MaxNegativeCrossRefCacheEntries = 4096;
     private static readonly Dictionary<string, ILoadReferenceable> CachedLiveByLoadId = new(StringComparer.Ordinal);
     private static readonly Dictionary<int, ILoadReferenceable> CachedLiveByThingId = new();
@@ -2273,6 +2273,25 @@ public static partial class ThingScribeSerializer
     internal static void RefreshReferenceCache() =>
         RebuildLiveCrossReferenceCache(null, Environment.TickCount64);
 
+    private static Thing? TryFindLiveMapThingForCrossRef(Map? targetMap, int tid, string wantedId)
+    {
+        var allThings = targetMap?.listerThings?.AllThings;
+        if (allThings == null)
+            return null;
+        Thing? exactCompressible = null;
+        for (int i = 0; i < allThings.Count; i++)
+        {
+            var t = allThings[i];
+            if (t == null || t.thingIDNumber != tid)
+                continue;
+            if (t.def?.saveCompressible != true)
+                return t;
+            if (exactCompressible == null && string.Equals(t.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                exactCompressible = t;
+        }
+        return exactCompressible;
+    }
+
     internal static void SeedLiveCrossReferenceDirectory(Map? targetMap)
     {
         var crossRefs = Scribe.loader.crossRefs;
@@ -2342,10 +2361,6 @@ public static partial class ThingScribeSerializer
 
         if (hasWantedInfo)
         {
-            int currentMapThingCount = ComputeLiveMapThingCount(Current.Game, targetMap);
-            if (currentMapThingCount != _cachedLiveMapThingCount)
-                CachedUnresolvableLoadIds.Clear();
-
             bool IsNegativelyCached(string id) =>
                 CachedUnresolvableLoadIds.TryGetValue(id, out long negAtMs) &&
                 nowMs >= negAtMs &&
@@ -2399,11 +2414,19 @@ public static partial class ThingScribeSerializer
                     // (or a Quest_1) is never satisfied by a Thing with ID 1.
                     if (wantedId.StartsWith("Thing_", StringComparison.Ordinal) &&
                         TryExtractThingIdNumber(wantedId, out int tid) &&
-                        (reservedThingIds == null || !reservedThingIds.Contains(tid)) &&
-                        CachedLiveByThingId.TryGetValue(tid, out ILoadReferenceable? byTidObj))
+                        (reservedThingIds == null || !reservedThingIds.Contains(tid)))
                     {
-                        TrySeed(byTidObj);
-                        continue;
+                        if (CachedLiveByThingId.TryGetValue(tid, out ILoadReferenceable? byTidObj))
+                        {
+                            TrySeed(byTidObj);
+                            continue;
+                        }
+                        if (TryFindLiveMapThingForCrossRef(targetMap, tid, wantedId) is { } liveMapThing)
+                        {
+                            TrySeed(liveMapThing);
+                            TryCacheLiveObject(liveMapThing, domainKeys: null, overwriteExisting: true);
+                            continue;
+                        }
                     }
 
                     if (!IsNegativelyCached(wantedId))
@@ -2490,7 +2513,7 @@ public static partial class ThingScribeSerializer
             }
 
             if (anyMissing && !rebuiltThisCall &&
-                (nowMs - _cachedLiveBuiltAtMs >= LiveCrossRefCacheTtlMs || currentMapThingCount != _cachedLiveMapThingCount))
+                nowMs - _cachedLiveBuiltAtMs >= LiveCrossRefCacheTtlMs)
             {
                 RebuildLiveCrossReferenceCache(targetMap, nowMs);
                 rebuiltThisCall = true;

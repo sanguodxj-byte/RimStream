@@ -41,6 +41,8 @@ internal static class R605TargetedFixesChecks
         run("R627_BulkSubstateScribeCompact_And_1MbReusableSaveBuffer", BulkSubstateScribeCompactAnd1MbReusableSaveBuffer);
         run("R627_DuplicateThingCompSidecar_ConvergesDistinctDuplicateSlots", DuplicateThingCompSidecarConvergesDistinctDuplicateSlots);
         run("R627_FrameHitchMonitor_RecordsScribeSaveLoadAndReset", FrameHitchMonitorRecordsScribeSaveLoadAndReset);
+        run("R628_HistoryStatsDelta_OmitsUnchangedAutoRecorderGroupsAndPreservesClientGraphs", HistoryStatsDeltaOmitsUnchangedAutoRecorderGroupsAndPreservesClientGraphs);
+        run("R628_ColonistCustomCompFastDigest_SkipsUnchangedXmlScribeAndDetectsMutation", ColonistCustomCompFastDigestSkipsUnchangedXmlScribeAndDetectsMutation);
     }
 
     private static void Require(bool condition, string message)
@@ -1557,5 +1559,106 @@ internal static class R605TargetedFixesChecks
             ThingScribeSerializer.ScribeSaveObservedHook = prevSaveHook;
             ThingScribeSerializer.ScribeLoadObservedHook = prevLoadHook;
         }
+    }
+
+    private static void HistoryStatsDeltaOmitsUnchangedAutoRecorderGroupsAndPreservesClientGraphs()
+    {
+        const System.Reflection.BindingFlags NonPub =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+
+        bool addedDummyDef = false;
+        var dummyEvDef = DefDatabase<RimWorld.HistoryEventDef>.GetNamedSilentFail("R628_TestHistEv");
+        if (dummyEvDef == null)
+        {
+            dummyEvDef = new RimWorld.HistoryEventDef { defName = "R628_TestHistEv", shortHash = 6281 };
+            DefDatabase<RimWorld.HistoryEventDef>.Add(dummyEvDef);
+            addedDummyDef = true;
+        }
+
+        try
+        {
+            var hostHist = Bare<RimWorld.History>();
+            hostHist.historyEventsManager = new RimWorld.HistoryEventsManager();
+            hostHist.mechanitorEverDied = true;
+            typeof(RimWorld.History).GetField("autoRecorderGroups", NonPub)!
+                .SetValue(hostHist, new List<RimWorld.HistoryAutoRecorderGroup>());
+            var hostSw = Bare<RimWorld.StoryWatcher>();
+            hostSw.statsRecord = new RimWorld.StatsRecord { numRaidsEnemy = 12, colonistsKilled = 2 };
+
+            Require(
+                ThingScribeSerializer.TrySerializeExposable(
+                    new ThingScribeSerializer.HistoryStatsSyncProxy(hostHist, hostSw, includeAutoRecorderGroups: false),
+                    out string deltaXml),
+                "HistoryStatsSyncProxy(includeAutoRecorderGroups: false) must serialize.");
+            Require(!deltaXml.Contains("autoRecorderGroups", StringComparison.Ordinal),
+                $"Lightweight HistoryStats delta must omit <autoRecorderGroups>; got: {deltaXml}");
+
+            var clientExistingGroups = new List<RimWorld.HistoryAutoRecorderGroup>
+            {
+                Bare<RimWorld.HistoryAutoRecorderGroup>()
+            };
+            var clientHist = Bare<RimWorld.History>();
+            clientHist.historyEventsManager = new RimWorld.HistoryEventsManager();
+            typeof(RimWorld.History).GetField("autoRecorderGroups", NonPub)!
+                .SetValue(clientHist, clientExistingGroups);
+            var clientSw = Bare<RimWorld.StoryWatcher>();
+            clientSw.statsRecord = new RimWorld.StatsRecord { numRaidsEnemy = 1, colonistsKilled = 0 };
+
+            Require(
+                ThingScribeSerializer.TryRefreshExposableInPlace(
+                    new ThingScribeSerializer.HistoryStatsSyncProxy(clientHist, clientSw),
+                    deltaXml,
+                    targetMap: null),
+                "Client HistoryStatsSyncProxy must apply lightweight delta cleanly.");
+            var afterGroups = (List<RimWorld.HistoryAutoRecorderGroup>?)typeof(RimWorld.History)
+                .GetField("autoRecorderGroups", NonPub)!.GetValue(clientHist);
+            Require(ReferenceEquals(afterGroups, clientExistingGroups) && afterGroups!.Count == 1,
+                "Lightweight HistoryStats delta must preserve existing Client autoRecorderGroups in place.");
+            Require(clientHist.mechanitorEverDied && clientSw.statsRecord.numRaidsEnemy == 12 && clientSw.statsRecord.colonistsKilled == 2,
+                "Lightweight HistoryStats delta must update scalar flags and StatsRecord.");
+        }
+        finally
+        {
+            if (addedDummyDef && dummyEvDef != null)
+            {
+                typeof(DefDatabase<RimWorld.HistoryEventDef>)
+                    .GetMethod("Remove", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                    ?.Invoke(null, new object[] { dummyEvDef });
+            }
+        }
+    }
+
+    private static void ColonistCustomCompFastDigestSkipsUnchangedXmlScribeAndDetectsMutation()
+    {
+        var pawn = Bare<Pawn>();
+        pawn.thingIDNumber = 62899;
+        var comp = new DuplicateFacialStyleComp { parent = pawn, ExpressionSeed = 10, MoodTag = "Calm" };
+        typeof(ThingWithComps)
+            .GetField("comps", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(pawn, new List<ThingComp> { comp });
+
+        var hashCache = new Dictionary<(int MapId, int ThingId, int CompIndex), ulong>();
+        var fastCache = new Dictionary<(int MapId, int ThingId, int CompIndex), ulong>();
+
+        ThingScribeSerializer.ResetScribeSaveTimingDiagnostics();
+        var pass1 = HostSyncPublisher.CollectChangedColonistCustomComps(1, pawn, hashCache, fastCache);
+        long savesAfterPass1 = ThingScribeSerializer.GetScribeSaveTimingSnapshot().SaveCalls;
+        Require(pass1 == null && savesAfterPass1 == 1,
+            $"Baseline pass must seed cache with 1 Scribe save and 0 diffs; got saves={savesAfterPass1}.");
+
+        // Unchanged pass must take zero-allocation fast-digest skip without calling TrySaveXml.
+        var pass2 = HostSyncPublisher.CollectChangedColonistCustomComps(1, pawn, hashCache, fastCache);
+        long savesAfterPass2 = ThingScribeSerializer.GetScribeSaveTimingSnapshot().SaveCalls;
+        Require(pass2 == null && savesAfterPass2 == savesAfterPass1,
+            $"Unchanged comp must skip TrySaveXml completely (expected {savesAfterPass1}, got {savesAfterPass2}).");
+
+        // Field mutation must wake fast-digest precheck immediately and emit updated XML.
+        comp.ExpressionSeed = 42;
+        comp.MoodTag = "Focused";
+        var pass3 = HostSyncPublisher.CollectChangedColonistCustomComps(1, pawn, hashCache, fastCache);
+        long savesAfterPass3 = ThingScribeSerializer.GetScribeSaveTimingSnapshot().SaveCalls;
+        Require(pass3 != null && pass3.Count == 1 && savesAfterPass3 == savesAfterPass2 + 1 &&
+                pass3[0].Xml.Contains("<expressionSeed>42</expressionSeed>", StringComparison.Ordinal),
+            "Mutated comp must trigger Scribe serialization and emit updated PawnCustomCompEntry.");
     }
 }

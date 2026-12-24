@@ -449,7 +449,7 @@ public static class MirrorWorldBootstrap
         try
         {
             hostTick = Find.TickManager?.TicksGame ?? 0;
-            using var memoryStream = new MemoryStream(capacity: 4 * 1024 * 1024);
+            using var memoryStream = new MemoryStream(capacity: 32 * 1024 * 1024);
             bool inMemory = TryInitInMemorySnapshotSaving(Scribe.saver, memoryStream, "savegame");
             if (!inMemory)
             {
@@ -706,6 +706,7 @@ public static class MirrorWorldBootstrap
             PumpTransfers();
             RequeuePeersMissingSnapshotBegin(queuedPeers);
         }
+        ReclaimPostSnapshotGarbageBeforeGameplay();
     }
 
     internal static int RequeuePeersMissingSnapshotBegin(IReadOnlyList<int> queuedPeers)
@@ -739,7 +740,10 @@ public static class MirrorWorldBootstrap
 
         byte[] sha256 = SnapshotProtocol.ComputeSha256(bytes);
         var authPeers = RimCoopSession.GetAuthenticatedPeersSnapshot();
-        if (!TryQueueCapturedSnapshotForPeer(peerId, authPeers, bytes, sha256, hostTick, revision))
+        bool queued = TryQueueCapturedSnapshotForPeer(peerId, authPeers, bytes, sha256, hostTick, revision);
+        bytes = Array.Empty<byte>();
+        ReclaimPostSnapshotGarbageBeforeGameplay();
+        if (!queued)
             return false;
 
         PumpTransfers();
@@ -1446,6 +1450,16 @@ public static class MirrorWorldBootstrap
 
         _isLoadingMirror = false;
         CleanupPendingTempFile();
+        ReclaimPostSnapshotGarbageBeforeGameplay();
+    }
+
+    private static void ReclaimPostSnapshotGarbageBeforeGameplay()
+    {
+        if (!PlayDataLoader.Loaded)
+            return;
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        FrameHitchMonitor.NotifyDiscontinuity();
     }
 
     internal static void SupersedePendingClientCatchup()

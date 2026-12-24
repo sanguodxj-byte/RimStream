@@ -1067,6 +1067,7 @@ public static partial class ThingScribeSerializer
                 totalMs,
                 allocDelta,
                 LiveCrossRefFullRebuildCount - buildsBefore);
+            ScribeLoadObservedHook?.Invoke(totalMs, $"{target.GetType().Name} element");
             Current.ProgramState = prevState;
         }
     }

@@ -748,7 +748,7 @@ public sealed partial class HostSyncPublisher
 			{
 				continue;
 			}
-			List<PawnCustomCompEntry> list2 = CollectChangedColonistCustomComps(uniqueID, pawn2, _lastColonistCompHash);
+			List<PawnCustomCompEntry> list2 = CollectChangedColonistCustomComps(uniqueID, pawn2, _lastColonistCompHash, _lastColonistCompFastDigest);
 			ulong num4 = ComputeColonistNeedsSignature(pawn2);
 			ulong num5 = ComputeColonistHediffSignature(pawn2);
 			ulong num6 = ComputeColonistSkillsSignature(pawn2);
@@ -1114,7 +1114,11 @@ public sealed partial class HostSyncPublisher
 		return num;
 	}
 
-	internal static List<PawnCustomCompEntry>? CollectChangedColonistCustomComps(int mapId, Pawn? pawn, Dictionary<(int MapId, int ThingId, int CompIndex), ulong> hashCache)
+	internal static List<PawnCustomCompEntry>? CollectChangedColonistCustomComps(
+		int mapId,
+		Pawn? pawn,
+		Dictionary<(int MapId, int ThingId, int CompIndex), ulong> hashCache,
+		Dictionary<(int MapId, int ThingId, int CompIndex), ulong>? fastDigestCache = null)
 	{
 		List<ThingComp> list = pawn?.AllComps;
 		if (pawn == null || list == null || list.Count == 0)
@@ -1136,12 +1140,34 @@ public sealed partial class HostSyncPublisher
 			}
 			num++;
 			string text = ComponentIdentity.Key(comp);
-			if (string.IsNullOrEmpty(text) || !ThingScribeSerializer.TrySerializeThingComp(comp, out string xml) || string.IsNullOrEmpty(xml) || Encoding.UTF8.GetByteCount(xml) > 16777216)
+			if (string.IsNullOrEmpty(text))
 			{
 				continue;
 			}
-			ulong num2 = ComputeFnv1a64(xml);
 			(int, int, int) key = (mapId, pawn.thingIDNumber, i);
+			ulong fastDigest = 0uL;
+			bool hasFastDigest = fastDigestCache != null &&
+			                     SectorIntegrityReconciler.TryComputeFastSingleCompDigest(comp, out fastDigest);
+			if (hasFastDigest &&
+			    hashCache.ContainsKey(key) &&
+			    fastDigestCache!.TryGetValue(key, out ulong prevFast) &&
+			    prevFast == fastDigest)
+			{
+				continue;
+			}
+			if (!ThingScribeSerializer.TrySerializeThingComp(comp, out string xml) || string.IsNullOrEmpty(xml) || Encoding.UTF8.GetByteCount(xml) > 16777216)
+			{
+				continue;
+			}
+			if (hasFastDigest)
+			{
+				fastDigestCache![key] = fastDigest;
+			}
+			else
+			{
+				fastDigestCache?.Remove(key);
+			}
+			ulong num2 = ComputeFnv1a64(xml);
 			ulong value;
 			bool num3 = hashCache.TryGetValue(key, out value);
 			hashCache[key] = num2;

@@ -82,6 +82,10 @@ public sealed partial class HostSyncPublisher
 
 		private long _lastHistoryStatsPollMs;
 
+		private bool _hasSentAutoRecorderGroupsBaseline;
+
+		private ulong _lastSentAutoRecorderGroupsSig;
+
 		private bool _hasKnownHostWorldPawnIndex;
 
 		private bool _hasKnownBattleIndex;
@@ -1266,6 +1270,43 @@ public sealed partial class HostSyncPublisher
 		}
 	}
 
+	internal static ulong ComputeAutoRecorderGroupsSignature(History? history)
+	{
+		if (history == null)
+		{
+			return 0uL;
+		}
+		ulong sig = SyncHash.OffsetBasis;
+		List<HistoryAutoRecorderGroup> list = history.Groups();
+		if (list != null)
+		{
+			SyncHash.Mix(ref sig, (ulong)list.Count);
+			for (int i = 0; i < list.Count; i++)
+			{
+				HistoryAutoRecorderGroup historyAutoRecorderGroup = list[i];
+				if (historyAutoRecorderGroup?.recorders == null)
+				{
+					continue;
+				}
+				SyncHash.Mix(ref sig, (ulong)historyAutoRecorderGroup.recorders.Count);
+				for (int j = 0; j < historyAutoRecorderGroup.recorders.Count; j++)
+				{
+					HistoryAutoRecorder historyAutoRecorder = historyAutoRecorderGroup.recorders[j];
+					if (historyAutoRecorder?.records != null)
+					{
+						int count = historyAutoRecorder.records.Count;
+						SyncHash.Mix(ref sig, (uint)count);
+						if (count > 0)
+						{
+							SyncHash.Mix(ref sig, (uint)(int)Mathf.Round(historyAutoRecorder.records[count - 1] * 10f));
+						}
+					}
+				}
+			}
+		}
+		return sig;
+	}
+
 	internal static ulong ComputeHistoryStatsSignature(History? history, StatsRecord? stats)
 	{
 		if (history == null && stats == null)
@@ -1275,33 +1316,7 @@ public sealed partial class HostSyncPublisher
 		ulong reference = SyncHash.OffsetBasis;
 		if (history != null)
 		{
-			List<HistoryAutoRecorderGroup> list = history.Groups();
-			if (list != null)
-			{
-				Mix(ref reference, (ulong)list.Count);
-				for (int i = 0; i < list.Count; i++)
-				{
-					HistoryAutoRecorderGroup historyAutoRecorderGroup = list[i];
-					if (historyAutoRecorderGroup?.recorders == null)
-					{
-						continue;
-					}
-					Mix(ref reference, (ulong)historyAutoRecorderGroup.recorders.Count);
-					for (int j = 0; j < historyAutoRecorderGroup.recorders.Count; j++)
-					{
-						HistoryAutoRecorder historyAutoRecorder = historyAutoRecorderGroup.recorders[j];
-						if (historyAutoRecorder?.records != null)
-						{
-							int count = historyAutoRecorder.records.Count;
-							Mix(ref reference, (uint)count);
-							if (count > 0)
-							{
-								Mix(ref reference, (uint)(int)Mathf.Round(historyAutoRecorder.records[count - 1] * 10f));
-							}
-						}
-					}
-				}
-			}
+			Mix(ref reference, ComputeAutoRecorderGroupsSignature(history));
 			HistoryEventsManager historyEventsManager = history.historyEventsManager;
 			if (historyEventsManager != null)
 			{
@@ -3232,7 +3247,9 @@ public sealed partial class HostSyncPublisher
 			bool flag2 = false;
 			bool flag3 = false;
 			ulong structSig = 0uL;
-			string xml;
+			bool sentFullHistoryAutoGroups = false;
+				ulong pendingHistoryAutoGroupsSig = 0uL;
+				string xml;
 			string payload;
 			if (item2 == MapSubstateKind.WorkReservations)
 			{
@@ -3354,9 +3371,9 @@ public sealed partial class HostSyncPublisher
 					MapSubstateKind.EntityCodex => Find.EntityCodex, 
 					MapSubstateKind.Analysis => Find.AnalysisManager, 
 					MapSubstateKind.HiddenItems => Find.HiddenItemsManager, 
-					MapSubstateKind.HistoryStats => (Find.History != null || Find.StoryWatcher != null) ? new ThingScribeSerializer.HistoryStatsSyncProxy(Find.History, Find.StoryWatcher) : null, 
+					MapSubstateKind.HistoryStats => BuildHistoryStatsProxy(force, out sentFullHistoryAutoGroups, out pendingHistoryAutoGroupsSig), 
 					_ => null, 
-				};
+					};
 				if (exposable == null || !ThingScribeSerializer.TrySerializeExposable(exposable, out xml))
 				{
 					continue;
@@ -3395,7 +3412,12 @@ public sealed partial class HostSyncPublisher
 				{
 				_lastSubstateHash[tuple] = num6.Value;
 				}
-				if (item2 == MapSubstateKind.WorkReservations)
+				if (item2 == MapSubstateKind.HistoryStats && sentFullHistoryAutoGroups && (subFailedPeers == null || subFailedPeers.Count == 0))
+					{
+						_lastSentAutoRecorderGroupsSig = pendingHistoryAutoGroupsSig;
+						_hasSentAutoRecorderGroupsBaseline = true;
+					}
+					if (item2 == MapSubstateKind.WorkReservations)
 				{
 				_pendingWorkReservations.Remove(item);
 				}
@@ -3491,6 +3513,19 @@ public sealed partial class HostSyncPublisher
 			NotifyMapSubstateDirty(null, MapSubstateKind.WorldPawns);
 			NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
 		}
+	}
+
+	private IExposable? BuildHistoryStatsProxy(bool force, out bool includeGroups, out ulong autoGroupsSig)
+	{
+		includeGroups = false;
+		autoGroupsSig = 0uL;
+		if (Find.History == null && Find.StoryWatcher == null)
+		{
+			return null;
+		}
+		autoGroupsSig = ComputeAutoRecorderGroupsSignature(Find.History);
+		includeGroups = force || !_hasSentAutoRecorderGroupsBaseline || autoGroupsSig != _lastSentAutoRecorderGroupsSig;
+		return new ThingScribeSerializer.HistoryStatsSyncProxy(Find.History, Find.StoryWatcher, includeGroups);
 	}
 
 	private static int SendSubstate(IReadOnlyList<AuthenticatedPeer> peers, byte[] encoded) =>
