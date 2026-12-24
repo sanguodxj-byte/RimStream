@@ -877,6 +877,92 @@ public static partial class ThingScribeSerializer
         {
             try { oldCorpse.DeSpawn(DestroyMode.Vanish); } catch (Exception faultEx31) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.Things.Catch31", faultEx31); }
         }
+        if (replacementCorpse is { Bugged: false })
+        {
+            RebindReplacedThingInPawnJobs(replacementCorpse, replacementCorpse.MapHeld ?? oldCorpse.MapHeld);
+        }
+    }
+
+    private static readonly FieldInfo? JobQueueRawListField =
+        typeof(Verse.AI.JobQueue).GetField("jobs", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static int RebindReplacedThingInPawnJobs(Thing? replacement, Map? preferredMap = null)
+    {
+        if (replacement == null || replacement.Destroyed || replacement is Corpse { Bugged: true })
+            return 0;
+        int targetId = replacement.thingIDNumber;
+        if (targetId <= 0)
+            return 0;
+
+        int rebound = 0;
+        if (preferredMap != null)
+        {
+            rebound += RebindOnMap(preferredMap);
+        }
+        else if (Current.Game?.Maps is { } maps)
+        {
+            for (int m = 0; m < maps.Count; m++)
+            {
+                if (maps[m] != null)
+                    rebound += RebindOnMap(maps[m]);
+            }
+        }
+        return rebound;
+
+        int RebindOnMap(Map map)
+        {
+            int local = 0;
+            var pawns = map.mapPawns?.AllPawnsSpawned;
+            if (pawns == null) return 0;
+            for (int i = 0; i < pawns.Count; i++)
+            {
+                var p = pawns[i];
+                if (p?.jobs == null) continue;
+                local += RebindJob(p.jobs.curJob);
+                if (p.jobs.jobQueue != null && JobQueueRawListField?.GetValue(p.jobs.jobQueue) is List<Verse.AI.QueuedJob> qList)
+                {
+                    for (int qi = 0; qi < qList.Count; qi++)
+                        local += RebindJob(qList[qi]?.job);
+                }
+            }
+            return local;
+        }
+
+        int RebindJob(Verse.AI.Job? job)
+        {
+            if (job == null) return 0;
+            int c = 0;
+            if (RebindSlot(ref job.targetA)) c++;
+            if (RebindSlot(ref job.targetB)) c++;
+            if (RebindSlot(ref job.targetC)) c++;
+            c += RebindList(job.targetQueueA);
+            c += RebindList(job.targetQueueB);
+            return c;
+        }
+
+        bool RebindSlot(ref LocalTargetInfo slot)
+        {
+            if (!slot.HasThing || slot.Thing is not { } cur || cur.thingIDNumber != targetId || ReferenceEquals(cur, replacement))
+                return false;
+            slot = new LocalTargetInfo(replacement);
+            return true;
+        }
+
+        int RebindList(List<LocalTargetInfo>? list)
+        {
+            if (list == null) return 0;
+            int c = 0;
+            for (int li = 0; li < list.Count; li++)
+            {
+                var item = list[li];
+                if (RebindSlot(ref item))
+                {
+                    list[li] = item;
+                    c++;
+                }
+            }
+            return c;
+        }
     }
 
     public static bool TrySerializeThing(Thing thing, out string xml)
@@ -887,6 +973,7 @@ public static partial class ThingScribeSerializer
         if (thing is Pawn hostPawnToSerialize)
         {
             EnsurePlayerPawnWorkSettingsInitialized(hostPawnToSerialize);
+            NormalizeAuthoritativePawnForSyncOnHost(hostPawnToSerialize, hostPawnToSerialize.MapHeld);
         }
         else if (thing is ThingWithComps { compForbiddable: { } canonicalForbid } twcForbid)
         {
@@ -1363,7 +1450,7 @@ public static partial class ThingScribeSerializer
             var comp = components[cIdx];
             if (comp == null) continue;
             Type compType = comp.GetType();
-            bool isAlienComp = string.Equals(compType.FullName, "AlienRace.AlienPartGenerator+AlienComp", StringComparison.Ordinal);
+            bool isCustomAppearanceColorComp = IsCustomAppearanceColorCompType(compType);
             HashSet<FieldInfo>? persistedRefFields = null;
             FieldInfo[]? persistedFields = null;
             if (clearOmittedNullPersistedRefs)
@@ -1387,7 +1474,7 @@ public static partial class ThingScribeSerializer
                 // symmetrically resets Client's stale non-default value during KeepComps in-place refresh.
                 // T6-05a: Match by Scribe XML label alias when provable, reset to the provable Scribe default
                 // (e.g. -1 rather than CLR 0), and fail safe (preserve known value) if unprovable/ambiguous.
-                if (!isAlienComp)
+                if (!isCustomAppearanceColorComp)
                 {
                     var scribeBindings = SectorIntegrityReconciler.GetCachedCompScribeFieldBindings(compType);
                     for (int pIdx = 0; pIdx < persistedFields.Length; pIdx++)
@@ -1729,50 +1816,16 @@ public static partial class ThingScribeSerializer
     }
 
     private static bool IsThingReferenceListFieldType(Type fieldType) =>
-        fieldType.IsGenericType &&
-        fieldType.GetGenericTypeDefinition() == typeof(List<>) &&
-        typeof(Thing).IsAssignableFrom(fieldType.GetGenericArguments()[0]);
+        CompSchemaRegistry.IsThingReferenceListFieldType(fieldType);
 
-    private static bool IsOmittedDefaultResetEligibleFieldType(Type fieldType)
-    {
-        if (fieldType == typeof(string) || typeof(Def).IsAssignableFrom(fieldType))
-            return true;
-        if (!fieldType.IsValueType)
-            return false;
-        // Skip Nullable<T> so omitted optional structs like Color? are not unexpectedly nulled out
-        // when a comp expects a non-null fallback (e.g., color channels).
-        if (Nullable.GetUnderlyingType(fieldType) != null)
-            return false;
-        if (fieldType.IsPrimitive || fieldType.IsEnum)
-            return true;
-        return fieldType == typeof(IntRange) || fieldType == typeof(FloatRange);
-    }
+    private static bool IsOmittedDefaultResetEligibleFieldType(Type fieldType) =>
+        CompSchemaRegistry.IsOmittedDefaultResetEligibleFieldType(fieldType);
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, object?> DefaultCompInstanceCache = new();
+    private static object? GetPersistedFieldDefaultValue(Type compType, FieldInfo field) =>
+        CompSchemaRegistry.GetPersistedFieldDefaultValue(compType, field);
 
-    private static object? GetPersistedFieldDefaultValue(Type compType, FieldInfo field)
-    {
-        var defaultInstance = DefaultCompInstanceCache.GetOrAdd(compType, static t =>
-        {
-            try { return Activator.CreateInstance(t); }
-            catch { return null; }
-        });
-        if (defaultInstance != null)
-        {
-            try { return field.GetValue(defaultInstance); }
-            catch { }
-        }
-        return GetPersistedFieldDefaultValue(field.FieldType);
-    }
-
-    private static object? GetPersistedFieldDefaultValue(Type fieldType)
-    {
-        if (!fieldType.IsValueType)
-            return null;
-        if (fieldType.IsEnum)
-            return Enum.ToObject(fieldType, 0);
-        return Activator.CreateInstance(fieldType);
-    }
+    private static object? GetPersistedFieldDefaultValue(Type fieldType) =>
+        CompSchemaRegistry.GetPersistedFieldDefaultValue(fieldType);
 
     private static HashSet<XmlNode> BuildMatchedThingAndCompFieldNodes(
         XmlNode thingNode,
@@ -3006,6 +3059,178 @@ public static partial class ThingScribeSerializer
         public void ExposeData() => comp.PostExposeData();
     }
 
+    private const int MaxNormalizedAuthoritativeEntityCacheEntries = 65_536;
+    private static readonly HashSet<int> NormalizedAuthoritativePawnRenderIds = new();
+    private static readonly HashSet<int> NormalizedAuthoritativeHeldThingIds = new();
+
+    internal static void ResetAuthoritativePawnSyncNormalizationCache()
+    {
+        NormalizedAuthoritativePawnRenderIds.Clear();
+        NormalizedAuthoritativeHeldThingIds.Clear();
+    }
+
+    /// <summary>
+    /// R611: Ensures authoritative Host Pawns execute lazy one-time render-tree initialization
+    /// (<see cref="PawnRenderer.EnsureGraphicsInitialized"/> -&gt; <see cref="ThingComp.CompRenderNodes"/>)
+    /// and unspawned held mod item <see cref="ThingComp.PostLoadInit"/> idempotence before replication,
+    /// preventing off-screen vs on-screen lazy initialization asymmetry and procedurally generated
+    /// held-gear <c>PostLoadInit</c> drift across all mods.
+    /// </summary>
+    public static void NormalizeAuthoritativePawnForSyncOnHost(
+        Pawn? pawn,
+        Map? map = null,
+        bool allowHeadlessForTest = false)
+    {
+        if (pawn == null || pawn.Destroyed || Scribe.mode != LoadSaveMode.Inactive)
+            return;
+
+        bool isLiveHost = AuthoritativeHostActiveHook?.Invoke() == true;
+        if (!isLiveHost && !allowHeadlessForTest)
+            return;
+
+        if (!allowHeadlessForTest &&
+            (!UnityData.IsInMainThread ||
+             Current.ProgramState != ProgramState.Playing ||
+             LongEventHandler.AnyEventNowOrWaiting))
+        {
+            return;
+        }
+
+        if (!allowHeadlessForTest && PlayDataLoader.Loaded && pawn.thingIDNumber >= 0)
+        {
+            if (NormalizedAuthoritativePawnRenderIds.Count >= MaxNormalizedAuthoritativeEntityCacheEntries)
+                NormalizedAuthoritativePawnRenderIds.Clear();
+
+            if (NormalizedAuthoritativePawnRenderIds.Add(pawn.thingIDNumber))
+            {
+                try
+                {
+                    pawn.Drawer?.renderer?.EnsureGraphicsInitialized();
+                }
+                catch (Exception ex)
+                {
+                    SyncFaultTracker.RecordRecoverable(
+                        SyncFaultCategory.Serialization,
+                        "ThingScribeSerializer.NormalizePawnRenderTree",
+                        ex,
+                        $"pawn={pawn.ThingID}");
+                }
+            }
+        }
+
+        Map? contextMap = map ?? pawn.MapHeld;
+        NormalizeUnspawnedHeldThingListOnHost<ThingWithComps>(pawn.equipment?.AllEquipmentListForReading, contextMap);
+        NormalizeUnspawnedHeldThingListOnHost<Apparel>(pawn.apparel?.WornApparel, contextMap);
+        NormalizeUnspawnedHeldThingListOnHost<Thing>(pawn.inventory?.innerContainer, contextMap);
+        if (pawn.carryTracker?.CarriedThing is ThingWithComps carriedTwc)
+            NormalizeSingleUnspawnedHeldItemOnHost(carriedTwc, contextMap);
+    }
+
+    public static void NormalizeAllAuthoritativePawnsForSyncOnHost()
+    {
+        if (AuthoritativeHostActiveHook?.Invoke() != true ||
+            !UnityData.IsInMainThread ||
+            Current.ProgramState != ProgramState.Playing ||
+            Scribe.mode != LoadSaveMode.Inactive ||
+            LongEventHandler.AnyEventNowOrWaiting)
+        {
+            return;
+        }
+
+        var game = Current.Game;
+        if (game == null)
+            return;
+
+        var maps = game.Maps;
+        if (maps != null)
+        {
+            for (int m = 0; m < maps.Count; m++)
+            {
+                var map = maps[m];
+                if (map == null || map.Disposed) continue;
+                var pawns = map.mapPawns?.AllPawns;
+                if (pawns == null) continue;
+                for (int i = 0; i < pawns.Count; i++)
+                    NormalizeAuthoritativePawnForSyncOnHost(pawns[i], map);
+            }
+        }
+
+        var worldObjects = game.World?.worldObjects?.AllWorldObjects;
+        if (worldObjects != null)
+        {
+            for (int w = 0; w < worldObjects.Count; w++)
+            {
+                if (worldObjects[w] is Caravan caravan && caravan.PawnsListForReading is { } caravanPawns)
+                {
+                    for (int p = 0; p < caravanPawns.Count; p++)
+                        NormalizeAuthoritativePawnForSyncOnHost(caravanPawns[p], null);
+                }
+            }
+        }
+    }
+
+    private static void NormalizeUnspawnedHeldThingListOnHost<T>(IList<T>? items, Map? map) where T : Thing
+    {
+        if (items == null || items.Count == 0)
+            return;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i] is ThingWithComps twc)
+                NormalizeSingleUnspawnedHeldItemOnHost(twc, map);
+        }
+    }
+
+    private static void NormalizeSingleUnspawnedHeldItemOnHost(ThingWithComps item, Map? map)
+    {
+        if (item == null || item.Destroyed || item.Spawned || Scribe.mode != LoadSaveMode.Inactive)
+            return;
+
+        var comps = item.AllComps;
+        if (comps == null || comps.Count == 0)
+            return;
+
+        bool hasNonCoreComp = false;
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var c = comps[i];
+            if (c != null && IsNonCoreModType(c.GetType()))
+            {
+                hasNonCoreComp = true;
+                break;
+            }
+        }
+        if (!hasNonCoreComp)
+            return;
+
+        if (item.thingIDNumber >= 0)
+        {
+            if (NormalizedAuthoritativeHeldThingIds.Count >= MaxNormalizedAuthoritativeEntityCacheEntries)
+                NormalizedAuthoritativeHeldThingIds.Clear();
+            if (!NormalizedAuthoritativeHeldThingIds.Add(item.thingIDNumber))
+                return;
+        }
+
+        for (int i = 0; i < comps.Count; i++)
+        {
+            var comp = comps[i];
+            if (comp == null || !IsNonCoreModType(comp.GetType()))
+                continue;
+            try
+            {
+                if (TrySerializeThingComp(comp, out string compXml) && !string.IsNullOrWhiteSpace(compXml))
+                    TryRefreshExposableInPlace(new ThingCompExposableProxy(comp), compXml, map);
+            }
+            catch (Exception ex)
+            {
+                SyncFaultTracker.RecordRecoverable(
+                    SyncFaultCategory.Serialization,
+                    "ThingScribeSerializer.NormalizeHeldModComp",
+                    ex,
+                    $"item={item.ThingID},comp={comp.GetType().FullName}");
+            }
+        }
+    }
+
     public static bool TrySerializeThingComp(ThingComp comp, out string xml)
     {
         xml = string.Empty;
@@ -3326,6 +3551,18 @@ public static partial class ThingScribeSerializer
                     }
                 }
             }
+            if (comp is CompGlower glower && glower.parent != null && glower.props != null)
+            {
+                try { glower.UpdateLit(targetMap); } catch { }
+            }
+            if (comp is CompColorable && owner.def != null)
+            {
+                try { owner.Notify_ColorChanged(); } catch { }
+            }
+            if (owner.Spawned && ReferenceEquals(owner.Map, targetMap) && !targetMap.Disposed)
+            {
+                try { owner.DirtyMapMesh(targetMap); } catch { }
+            }
         }
         return true;
     }
@@ -3361,16 +3598,16 @@ public static partial class ThingScribeSerializer
             if (ResolvePersistedCompDigestFields(compType).Length == 0)
                 continue;
 
-            if (!hasLiveRenderer && IsAlienCompType(compType))
+            if (!hasLiveRenderer && IsCustomAppearanceColorCompType(compType))
             {
-                EnsureAlienCompCoreStateFromXml(comp, thingEl);
+                EnsureCustomAppearanceCompCoreStateFromXml(comp, thingEl);
                 continue;
             }
 
             TryRefreshExposableElementInPlace(new ThingCompExposableProxy(comp), thingEl, map);
-            if (IsAlienCompType(compType))
+            if (HasNullableColorCompFields(compType))
             {
-                EnsureAlienCompNullableColorsInitialized(comp, thingEl);
+                EnsureCompNullableColorsInitializedFromXml(comp, thingEl);
             }
         }
 
@@ -3385,7 +3622,7 @@ public static partial class ThingScribeSerializer
         }
     }
 
-    private static void EnsureAlienCompCoreStateFromXml(ThingComp comp, XmlElement thingEl)
+    private static void EnsureCustomAppearanceCompCoreStateFromXml(ThingComp comp, XmlElement thingEl)
     {
         try
         {
@@ -3446,48 +3683,51 @@ public static partial class ThingScribeSerializer
                 }
             }
 
-            EnsureAlienCompNullableColorsInitialized(comp, thingEl);
+            EnsureCompNullableColorsInitializedFromXml(comp, thingEl);
         }
         catch (Exception ex)
         {
             SyncFaultTracker.RecordRecoverable(
                 SyncFaultCategory.OptionalReflection,
-                "ThingScribeSerializer.EnsureAlienCompCoreStateFromXml",
+                "ThingScribeSerializer.EnsureCustomAppearanceCompCoreStateFromXml",
                 ex);
         }
     }
 
-    private const string AlienCompTypeFullName = "AlienRace.AlienPartGenerator+AlienComp";
+    internal static bool IsCustomAppearanceColorCompType(Type? type) =>
+        type != null && CompSchemaRegistry.Get(type).IsCustomAppearanceColorComp;
 
-    private static bool IsAlienCompType(Type? type) =>
-        type != null && string.Equals(type.FullName, AlienCompTypeFullName, StringComparison.Ordinal);
+    internal static bool HasNullableColorCompFields(Type? type) =>
+        type != null && CompSchemaRegistry.Get(type).HasNullableColorFields;
 
-    private static bool HasAlienComp(Pawn pawn)
+    private static bool HasCustomAppearanceColorComp(Pawn pawn)
     {
         if (pawn.AllComps is not { Count: > 0 } comps)
             return false;
         for (int i = 0; i < comps.Count; i++)
         {
-            if (IsAlienCompType(comps[i]?.GetType()))
+            if (IsCustomAppearanceColorCompType(comps[i]?.GetType()))
                 return true;
         }
         return false;
     }
 
-    private static void EnsureAlienCompNullableColorsInitialized(ThingComp comp, XmlElement? thingEl)
+    internal static void EnsureCompNullableColorsInitializedFromXml(ThingComp comp, XmlElement? thingEl)
     {
         try
         {
-            Type compType = comp.GetType();
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            if (thingEl == null)
+                return;
 
-            // T7-03b: Hydrate top-level Nullable<Color> fields strictly from authoritative XML when currently null.
-            // Legal null values are preserved when XML omits the field or marks IsNull="true" instead of forcing white.
-            foreach (var field in compType.GetFields(flags))
+            var schema = CompSchemaRegistry.Get(comp.GetType());
+
+            // T7-03b (generalized): Hydrate top-level Nullable<Color> fields on any ThingComp strictly
+            // from authoritative XML when currently null. Legal null values are preserved when XML omits
+            // the field or marks IsNull="true" instead of forcing white.
+            for (int fi = 0; fi < schema.NullableColorFields.Length; fi++)
             {
-                if (field.IsInitOnly || field.IsLiteral || field.FieldType != typeof(UnityEngine.Color?))
-                    continue;
-                if (field.GetValue(comp) != null || thingEl == null)
+                var field = schema.NullableColorFields[fi];
+                if (field.GetValue(comp) != null)
                     continue;
 
                 var node = FindCompFieldXmlNodeForRebind(thingEl, field.Name);
@@ -3504,33 +3744,35 @@ public static partial class ThingScribeSerializer
                 catch { }
             }
 
-            // Audit AlienComp.addonColors (List<Color?>): distinct from colorChannels
-            // (Dictionary<string, ExposableValueTuple<Color, Color>>, non-nullable Color).
-            // Hydrate null slots only from matching XML entries when present; preserve legal nulls otherwise.
-            var addonColorsField = compType.GetField("addonColors", flags);
-            if (addonColorsField?.GetValue(comp) is System.Collections.IList addonColors && thingEl != null)
+            // Hydrate null slots in any List<Color?> / Color?[] field from matching XML entries when present;
+            // preserve legal nulls otherwise (covers HAR addonColors and any other custom cosmetic comp).
+            for (int li = 0; li < schema.NullableColorListFields.Length; li++)
             {
-                var addonNode = FindCompFieldXmlNodeForRebind(thingEl, "addonColors");
-                if (addonNode != null)
+                var listField = schema.NullableColorListFields[li];
+                if (listField.GetValue(comp) is not System.Collections.IList colorList)
+                    continue;
+
+                var listNode = FindCompFieldXmlNodeForRebind(thingEl, listField.Name);
+                if (listNode == null)
+                    continue;
+
+                int idx = 0;
+                foreach (XmlNode child in listNode.ChildNodes)
                 {
-                    int idx = 0;
-                    foreach (XmlNode child in addonNode.ChildNodes)
+                    if (child is not XmlElement liEl || idx >= colorList.Count)
+                        continue;
+                    if (colorList[idx] == null &&
+                        !string.Equals(liEl.GetAttribute("IsNull"), "true", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(liEl.InnerText))
                     {
-                        if (child is not XmlElement liEl || idx >= addonColors.Count)
-                            continue;
-                        if (addonColors[idx] == null &&
-                            !string.Equals(liEl.GetAttribute("IsNull"), "true", StringComparison.OrdinalIgnoreCase) &&
-                            !string.IsNullOrWhiteSpace(liEl.InnerText))
+                        try
                         {
-                            try
-                            {
-                                var parsed = ParseHelper.FromString<UnityEngine.Color>(liEl.InnerText.Trim());
-                                addonColors[idx] = (UnityEngine.Color?)parsed;
-                            }
-                            catch { }
+                            var parsed = ParseHelper.FromString<UnityEngine.Color>(liEl.InnerText.Trim());
+                            colorList[idx] = (UnityEngine.Color?)parsed;
                         }
-                        idx++;
+                        catch { }
                     }
+                    idx++;
                 }
             }
         }
@@ -3538,36 +3780,13 @@ public static partial class ThingScribeSerializer
         {
             SyncFaultTracker.RecordRecoverable(
                 SyncFaultCategory.OptionalReflection,
-                "ThingScribeSerializer.EnsureAlienCompNullableColorsInitialized",
+                "ThingScribeSerializer.EnsureCompNullableColorsInitializedFromXml",
                 ex);
         }
     }
 
-    private static readonly Func<Type, FieldInfo[]>? SameAssemblyGetPersistedDigestFields =
-        typeof(ThingScribeSerializer).Assembly
-            .GetType("RimCoop.Sync.SectorIntegrityReconciler")
-            ?.GetMethod("GetPersistedDigestFields", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-            ?.CreateDelegate<Func<Type, FieldInfo[]>>();
-
-    private static FieldInfo[] ResolvePersistedCompDigestFields(Type compType)
-    {
-        if (SameAssemblyGetPersistedDigestFields != null)
-            return SameAssemblyGetPersistedDigestFields(compType);
-
-        var fallback = new List<FieldInfo>();
-        for (Type? t = compType; t != null && t != typeof(ThingComp) && t != typeof(object); t = t.BaseType)
-        {
-            var fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            for (int i = 0; i < fields.Length; i++)
-            {
-                var f = fields[i];
-                if (f.IsInitOnly || f.IsLiteral || f.IsDefined(typeof(UnsavedAttribute), inherit: true))
-                    continue;
-                fallback.Add(f);
-            }
-        }
-        return fallback.ToArray();
-    }
+    private static FieldInfo[] ResolvePersistedCompDigestFields(Type compType) =>
+        CompSchemaRegistry.Get(compType).PersistedFields;
 
     public static bool TrySerializeJob(Job job, out string xml)
     {
@@ -4103,6 +4322,10 @@ public static partial class ThingScribeSerializer
                     Current.ProgramState = prevState;
                 }
             }
+            else if (existingPawn.Name != null)
+            {
+                existingPawn.Name = null;
+            }
 
             // PLAY-47: Refresh guest tracker BEFORE AddAndRemoveDynamicComponents & EnsurePlayerPawnWorkSettingsInitialized
             // so a visitor/prisoner joining Faction.OfPlayer clears GuestStatus first and IsColonist evaluates true immediately.
@@ -4317,7 +4540,7 @@ public static partial class ThingScribeSerializer
                 }
             }
 
-            bool hasAlienComp = HasAlienComp(existingPawn);
+            bool hasCustomAppearanceComp = HasCustomAppearanceColorComp(existingPawn);
             object? previousSkinColorBase = existingPawn.story != null
                 ? PawnStoryTrackerSkinColorBaseField?.GetValue(existingPawn.story)
                 : null;
@@ -4333,7 +4556,7 @@ public static partial class ThingScribeSerializer
                 {
                     genesRefreshed = true;
                     ResetPawnGeneTrackerCaches(existingPawn.genes);
-                    if (existingPawn.story != null && !hasAlienComp)
+                    if (existingPawn.story != null && !hasCustomAppearanceComp)
                         PawnStoryTrackerSkinColorBaseField?.SetValue(existingPawn.story, null);
                     if (existingPawn.RaceProps?.body != null)
                     {
@@ -4358,12 +4581,12 @@ public static partial class ThingScribeSerializer
                     storyRefreshed = true;
                     PawnStoryTrackerBackstoriesCacheField?.SetValue(existingPawn.story, null);
                     if (PawnStoryTrackerSkinColorBaseField?.GetValue(existingPawn.story) == null &&
-                        hasAlienComp)
+                        hasCustomAppearanceComp)
                     {
-                        // T7-03a: For HAR pawns whose skinColorBase is missing, IsNull, or unparseable after story refresh,
-                        // preserve prior valid appearance first, then authoritative melanin gene skin color.
-                        // Never fabricate genes or force Color.white.
-                        // Vanilla/Biotech non-HAR pawns intentionally stay null for lazy recompute (#436-R1).
+                        // T7-03a (generalized): For pawns with custom color-channel/nullable-color appearance comps
+                        // whose skinColorBase is missing, IsNull, or unparseable after story refresh, preserve prior
+                        // valid appearance first, then authoritative melanin gene skin color. Never fabricate genes
+                        // or force Color.white. Vanilla/Biotech pawns intentionally stay null for lazy recompute (#436-R1).
                         object? recoveredSkin = previousSkinColorBase
                             ?? existingPawn.genes?.GetMelaninGene()?.skinColorBase;
                         if (recoveredSkin != null)
@@ -4379,7 +4602,7 @@ public static partial class ThingScribeSerializer
                     appearanceNeedsTargetedRefresh = true;
                 }
             }
-            else if (hasAlienComp && genesRefreshed && existingPawn.story != null && !storyNodePresent)
+            else if (hasCustomAppearanceComp && genesRefreshed && existingPawn.story != null && !storyNodePresent)
             {
                 object? recoveredSkin = previousSkinColorBase
                     ?? existingPawn.genes?.GetMelaninGene()?.skinColorBase;
@@ -4389,7 +4612,7 @@ public static partial class ThingScribeSerializer
                     appearanceNeedsTargetedRefresh = true;
             }
 
-            if (hasAlienComp && (genesRefreshed || storyRefreshed))
+            if (hasCustomAppearanceComp && (genesRefreshed || storyRefreshed))
             {
                 try { existingPawn.Drawer?.renderer?.SetAllGraphicsDirty(); }
                 catch (Exception faultExStoryDirty) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback, "ThingScribeSerializer.Things.StoryGraphicsDirty", faultExStoryDirty); }
@@ -4400,7 +4623,7 @@ public static partial class ThingScribeSerializer
                     SyncFaultCategory.VisualFallback,
                     "ThingScribeSerializer.Things.AppearancePartialRefresh",
                     new InvalidOperationException(
-                        $"Partial pawn appearance refresh for {existingPawn.ThingID} (alien={hasAlienComp}, genes={genesRefreshed}, story={storyRefreshed}, hasPriorSkin={previousSkinColorBase != null})."));
+                        $"Partial pawn appearance refresh for {existingPawn.ThingID} (customAppearance={hasCustomAppearanceComp}, genes={genesRefreshed}, story={storyRefreshed}, hasPriorSkin={previousSkinColorBase != null})."));
             }
 
             if (existingPawn.style != null && thingEl["style"] is XmlElement styleEl)
@@ -4659,8 +4882,12 @@ public static partial class ThingScribeSerializer
         for (int i = 0; i < comps.Count; i++)
         {
             var c = comps[i];
-            if (c is CompShield or RimWorld.Utility.ICompWithCharges or CompBiocodable)
+            if (c != null &&
+                (c is CompShield or RimWorld.Utility.ICompWithCharges or CompBiocodable ||
+                 IsNonCoreModType(c.GetType())))
+            {
                 return true;
+            }
         }
         return false;
     }

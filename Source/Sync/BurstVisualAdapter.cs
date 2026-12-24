@@ -6,30 +6,77 @@ using static RimCoop.Sync.MapVisualFrame;
 
 namespace RimCoop.Sync;
 
-// The two Isekai renderers consume value-type records. Restore only those
-// records, never the attack, ability, random choices, audio or damage.
+/// <summary>
+/// Declarative schema for value-type burst/aura/particle record renderers on a <see cref="MapComponent"/>.
+/// Keeps <see cref="BurstVisualAdapter"/> 100% mod-agnostic; optional adapters supply only the field names
+/// and optional registry type name.
+/// </summary>
+internal sealed record StructVisualAdapterSpec(
+    ushort ChannelId,
+    byte Version,
+    string CollectionField,
+    string PositionField,
+    string ScaleField,
+    string StartTimeField,
+    bool UsesRealtimeSeconds,
+    string AppearanceField,
+    string? RegistryTypeFullName = null,
+    string RegistryDictionaryField = "All",
+    float MaxRealtimeAgeSeconds = 1.2f);
+
+// Generic adapter for value-type burst/aura VFX renderers. Restores only visual records,
+// never gameplay attacks, abilities, random choices, audio or damage.
 internal sealed class BurstVisualAdapter : MapVisualAdapter
 {
+    private static readonly StructVisualAdapterSpec PressurePreset = new(
+        ChannelId: 3,
+        Version: 1,
+        CollectionField: "active",
+        PositionField: "pos",
+        ScaleField: "radius",
+        StartTimeField: "start",
+        UsesRealtimeSeconds: true,
+        AppearanceField: "color");
+
+    private static readonly StructVisualAdapterSpec PuffPreset = new(
+        ChannelId: 2,
+        Version: 1,
+        CollectionField: "_puffs",
+        PositionField: "pos",
+        ScaleField: "scale",
+        StartTimeField: "startTick",
+        UsesRealtimeSeconds: false,
+        AppearanceField: "effect");
+
+    private readonly StructVisualAdapterSpec spec;
     private readonly FieldInfo position, scale, started, appearance;
-    private readonly bool pressure;
     private readonly Dictionary<string, object> effects = new(StringComparer.Ordinal);
     private readonly Dictionary<object, string> names = new(ReferenceEqualityComparer.Instance);
 
     internal BurstVisualAdapter(Type type, bool pressure, Type? registry = null)
-        : base(pressure ? (ushort)3 : (ushort)2, 1, type, pressure ? "active" : "_puffs")
+        : this(type, pressure ? PressurePreset : PuffPreset, registry)
     {
-        this.pressure = pressure;
+    }
+
+    internal BurstVisualAdapter(Type type, StructVisualAdapterSpec spec, Type? registryOverride = null)
+        : base(spec.ChannelId, spec.Version, type, spec.CollectionField)
+    {
+        this.spec = spec;
         if (!Element.IsValueType) throw new InvalidOperationException("Expected a burst struct");
-        position = Field(Element, "pos", typeof(Vector3));
-        scale = Field(Element, pressure ? "radius" : "scale", typeof(float));
-        started = Field(Element, pressure ? "start" : "startTick", pressure ? typeof(float) : typeof(int));
-        appearance = Field(Element, pressure ? "color" : "effect", pressure ? typeof(Color) : null);
-        if (pressure) return;
-        registry ??= type.Assembly.GetType("IsekaiCreatures.Vfx.IsekaiVfxRegistry", throwOnError: false);
+        position = Field(Element, spec.PositionField, typeof(Vector3));
+        scale = Field(Element, spec.ScaleField, typeof(float));
+        started = Field(Element, spec.StartTimeField, spec.UsesRealtimeSeconds ? typeof(float) : typeof(int));
+        appearance = Field(Element, spec.AppearanceField, spec.UsesRealtimeSeconds ? typeof(Color) : null);
+        if (spec.UsesRealtimeSeconds) return;
+
+        var registry = registryOverride ??
+            (!string.IsNullOrWhiteSpace(spec.RegistryTypeFullName)
+                ? type.Assembly.GetType(spec.RegistryTypeFullName, throwOnError: false)
+                : null);
         if (registry == null)
-            throw new MissingMemberException(type.Assembly.GetName().Name, "IsekaiCreatures.Vfx.IsekaiVfxRegistry");
-        if (registry.GetField("All", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(null) is not IDictionary all)
-            throw new MissingFieldException(registry.FullName, "All");
+            throw new MissingMemberException(type.Assembly.GetName().Name, spec.RegistryTypeFullName ?? "(registry)");
+        if (registry.GetField(spec.RegistryDictionaryField, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(null) is not IDictionary all)
+            throw new MissingFieldException(registry.FullName, spec.RegistryDictionaryField);
         foreach (DictionaryEntry pair in all)
         {
             if (pair.Key is not string key || !appearance.FieldType.IsInstanceOfType(pair.Value)) continue;
@@ -42,10 +89,10 @@ internal sealed class BurstVisualAdapter : MapVisualAdapter
     {
         var style = appearance.GetValue(item);
         if (style == null) return false;
-        if (pressure)
+        if (spec.UsesRealtimeSeconds)
         {
             float age = ClientVisualTicker.CurrentRealtimeSeconds - (float)started.GetValue(item)!;
-            if (age < 0 || age > 1.2f) return false;
+            if (age < 0 || age > spec.MaxRealtimeAgeSeconds) return false;
             w.Write(age);
             WriteColor(w, (Color)style);
         }
@@ -70,9 +117,9 @@ internal sealed class BurstVisualAdapter : MapVisualAdapter
         {
             object start;
             object? style;
-            if (api.pressure)
+            if (api.spec.UsesRealtimeSeconds)
             {
-                start = ClientVisualTicker.CurrentRealtimeSeconds - Number(reader, 0f, 1.21f);
+                start = ClientVisualTicker.CurrentRealtimeSeconds - Number(reader, 0f, api.spec.MaxRealtimeAgeSeconds + 0.01f);
                 style = ReadColor(reader);
             }
             else

@@ -63,19 +63,38 @@ public sealed partial class HostSyncPublisher
 
 	private const int MaxIncrementalWorldPawnAdditions = 16;
 
-	private long _lastReferenceSigPollMs;
+	private const int MaxIncrementalBattleUpserts = 16;
 
-	private long _lastBattlesRelationsPublishMs;
+	private const int MaxIncrementalRelationUpserts = 64;
 
-	private long _lastHistoryStatsPollMs;
+	private static readonly FieldInfo? RelationshipRecordReferencesField =
+			typeof(RelationshipRecord).GetField("references", BindingFlags.Instance | BindingFlags.NonPublic);
 
-	private bool _hasKnownHostWorldPawnIndex;
+		private long _lastReferenceSigPollMs;
 
-	private bool _worldPawnsDirtyFlag;
+		private long _lastBattlesRelationsPublishMs;
 
-	private readonly Dictionary<int, bool> _knownHostWorldPawnDeadById = new Dictionary<int, bool>();
+		private long _lastHistoryStatsPollMs;
 
-	private readonly Dictionary<int, bool> _scratchHostWorldPawnDeadById = new Dictionary<int, bool>();
+		private bool _hasKnownHostWorldPawnIndex;
+
+		private bool _hasKnownBattleIndex;
+
+		private bool _hasKnownRelationIndex;
+
+		private bool _worldPawnsDirtyFlag;
+
+		private readonly Dictionary<int, bool> _knownHostWorldPawnDeadById = new Dictionary<int, bool>();
+
+		private readonly Dictionary<int, bool> _scratchHostWorldPawnDeadById = new Dictionary<int, bool>();
+
+		private readonly Dictionary<string, ulong> _knownBattleSigs = new Dictionary<string, ulong>(StringComparer.Ordinal);
+
+		private readonly Dictionary<string, ulong> _scratchBattleSigs = new Dictionary<string, ulong>(StringComparer.Ordinal);
+
+		private readonly Dictionary<int, ulong> _knownRelationSigs = new Dictionary<int, ulong>();
+
+		private readonly Dictionary<int, ulong> _scratchRelationSigs = new Dictionary<int, ulong>();
 
 	private readonly Dictionary<(int MapId, MapSubstateKind Kind), HashSet<int>> _pendingPeerSubstateRetries = new Dictionary<(int, MapSubstateKind), HashSet<int>>();
 
@@ -194,7 +213,7 @@ public sealed partial class HostSyncPublisher
 
 	private static ulong ComputeFactionsListSignature(List<Faction>? factions)
 	{
-		ulong hash = 14695981039346656037uL;
+		ulong hash = SyncHash.OffsetBasis;
 		if (factions == null)
 		{
 			return hash;
@@ -204,15 +223,22 @@ public sealed partial class HostSyncPublisher
 			Faction f = factions[i];
 			if (f != null)
 			{
-				hash = unchecked((hash ^ (uint)f.loadID) * 1099511628211uL);
+				SyncHash.Mix(ref hash, f.loadID);
 			}
 		}
 		return hash;
 	}
 
+	private static ulong ComputeSingleBattleSignature(Battle b)
+	{
+		int h1 = HashCode.Combine(b.GetUniqueLoadID(), b.CreationTimestamp, b.Entries?.Count ?? 0, b.LastEntryTimestamp);
+		int h2 = HashCode.Combine(b.AbsorbedBy?.GetUniqueLoadID() ?? string.Empty);
+		return ((ulong)(uint)h1 << 32) | (uint)h2;
+	}
+
 	private static ulong ComputeBattlesListSignature(List<Battle>? battles)
 	{
-		ulong hash = 14695981039346656037uL;
+		ulong hash = SyncHash.OffsetBasis;
 		if (battles == null)
 		{
 			return hash;
@@ -222,11 +248,118 @@ public sealed partial class HostSyncPublisher
 			Battle b = battles[i];
 			if (b != null)
 			{
-				int combined = HashCode.Combine(b.GetUniqueLoadID(), b.Entries?.Count ?? 0, b.LastEntryTimestamp);
-				hash = unchecked((hash ^ (uint)combined) * 1099511628211uL);
+				SyncHash.Mix(ref hash, ComputeSingleBattleSignature(b));
 			}
 		}
 		return hash;
+	}
+
+	private static ulong ComputeSingleRelationSignature(RelationshipRecord r)
+	{
+		int refCount = 0;
+		ulong refXor = 0uL;
+		if (RelationshipRecordReferencesField?.GetValue(r) is IEnumerable<Pawn> refs)
+		{
+			foreach (Pawn p in refs)
+			{
+				if (p != null)
+				{
+					refCount++;
+					refXor ^= unchecked((ulong)(uint)p.thingIDNumber * 11400714819323198485uL);
+				}
+			}
+		}
+		int h1 = HashCode.Combine(r.ID, (int)r.Gender, r.Name ?? string.Empty, refCount);
+		return (((ulong)(uint)h1 << 32) | (uint)(refXor ^ (refXor >> 32)));
+	}
+
+	private static ulong ComputeRelationsDictionarySignature(IReadOnlyDictionary<int, RelationshipRecord>? records)
+	{
+		ulong hash = SyncHash.OffsetBasis;
+		if (records == null)
+		{
+			return hash;
+		}
+		ulong acc = 0uL;
+		foreach (KeyValuePair<int, RelationshipRecord> kv in records)
+		{
+			if (kv.Value == null) continue;
+			ulong itemSig = ComputeSingleRelationSignature(kv.Value);
+			acc ^= unchecked((itemSig ^ (uint)kv.Key) * 11400714819323198485uL);
+		}
+		SyncHash.Mix(ref hash, (ulong)records.Count ^ acc);
+		return hash;
+	}
+
+	private static void CaptureHostBattleIndex(
+		List<Battle>? battles,
+		Dictionary<string, ulong> dest,
+		List<Battle>? outUpserts = null,
+		Dictionary<string, ulong>? prevIndex = null)
+	{
+		dest.Clear();
+		if (battles == null) return;
+		for (int i = 0; i < battles.Count; i++)
+		{
+			Battle b = battles[i];
+			if (b == null) continue;
+			string id = b.GetUniqueLoadID();
+			if (string.IsNullOrEmpty(id)) continue;
+			ulong sig = ComputeSingleBattleSignature(b);
+			dest[id] = sig;
+			if (outUpserts != null && (prevIndex == null || !prevIndex.TryGetValue(id, out ulong prevSig) || prevSig != sig))
+			{
+				outUpserts.Add(b);
+			}
+		}
+	}
+
+	private static void CaptureHostRelationIndex(
+		IReadOnlyDictionary<int, RelationshipRecord>? records,
+		Dictionary<int, ulong> dest,
+		List<RelationshipRecord>? outUpserts = null,
+		Dictionary<int, ulong>? prevIndex = null)
+	{
+		dest.Clear();
+		if (records == null) return;
+		foreach (KeyValuePair<int, RelationshipRecord> kv in records)
+		{
+			RelationshipRecord r = kv.Value;
+			if (r == null) continue;
+			ulong sig = ComputeSingleRelationSignature(r);
+			dest[kv.Key] = sig;
+			if (outUpserts != null && (prevIndex == null || !prevIndex.TryGetValue(kv.Key, out ulong prevSig) || prevSig != sig))
+			{
+				outUpserts.Add(r);
+			}
+		}
+	}
+
+	internal void SeedReferenceBaselineFromCurrentWorld()
+	{
+		if (_referenceBaseline.HasValue)
+			return;
+		Game game = Current.Game;
+		if (game?.World?.factionManager == null || game.World.worldPawns == null)
+			return;
+
+		ulong num = ComputeFactionsListSignature(game.World.factionManager.AllFactionsListForReading);
+		ulong num2 = ComputeBattlesListSignature(game.battleLog?.Battles);
+		ulong num3 = ComputeRelationsDictionarySignature(game.relationshipRecords?.Records);
+		ulong num4 = ComputeWorldPawnsSignature(game.World.worldPawns);
+		ulong num5 = ComputeIdeosSignature(game.World.ideoManager);
+		ulong num6 = WorldReferenceBatch.ComputeFactionRelationsSignature(game.World.factionManager);
+		_referenceBaseline = (num, num2, num3, num4, num5, num6);
+
+		CaptureHostWorldPawnIndex(game.World.worldPawns, _knownHostWorldPawnDeadById);
+		_hasKnownHostWorldPawnIndex = true;
+		CaptureHostBattleIndex(game.battleLog?.Battles, _knownBattleSigs);
+		_hasKnownBattleIndex = true;
+		CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
+		_hasKnownRelationIndex = true;
+		_worldPawnsDirtyFlag = false;
+		_lastPolledCoreSubstateSig[(-1, MapSubstateKind.WorldPawns)] = num4;
+		_lastPolledCoreSubstateSig[(-1, MapSubstateKind.Ideos)] = num5;
 	}
 
 	// T6-06: ComputeIdeosListSignature retired in favor of unified ComputeIdeosSignature(IdeoManager?)
@@ -308,6 +441,12 @@ public sealed partial class HostSyncPublisher
 		{
 			_knownHostWorldPawnDeadById.Clear();
 			_hasKnownHostWorldPawnIndex = false;
+			_knownBattleSigs.Clear();
+			_scratchBattleSigs.Clear();
+			_hasKnownBattleIndex = false;
+			_knownRelationSigs.Clear();
+			_scratchRelationSigs.Clear();
+			_hasKnownRelationIndex = false;
 			_lastReferenceSigPollMs = 0L;
 			_lastBattlesRelationsPublishMs = 0L;
 		}
@@ -328,7 +467,7 @@ public sealed partial class HostSyncPublisher
 		_lastReferenceSigPollMs = nowMs;
 		ulong num = ComputeFactionsListSignature(game.World.factionManager.AllFactionsListForReading);
 		ulong num2 = ComputeBattlesListSignature(game.battleLog?.Battles);
-		ulong num3 = ((game.relationshipRecords?.Records != null) ? WorldReferenceBatch.Signature(game.relationshipRecords.Records.Keys) : 0uL);
+		ulong num3 = ComputeRelationsDictionarySignature(game.relationshipRecords?.Records);
 		ulong num4 = ComputeWorldPawnsSignature(game.World.worldPawns);
 		ulong num5 = ComputeIdeosSignature(game.World.ideoManager);
 		ulong num6 = WorldReferenceBatch.ComputeFactionRelationsSignature(game.World.factionManager);
@@ -340,13 +479,69 @@ public sealed partial class HostSyncPublisher
 		bool worldSigChanged = (referenceBaseline.HasValue && referenceBaseline.Value.Item4 != num4) || _worldPawnsDirtyFlag || hasWpRetry;
 		WorldReferenceBatch worldReferenceBatch = new WorldReferenceBatch
 		{
-		Ideos = ideosDirty,
-		Factions = factionsDirty,
-		FactionRelations = factionRelationsDirty,
-		 Battles = battlesDirty,
-		 Relations = relationsDirty,
-		 World = false
+			Ideos = ideosDirty,
+			Factions = factionsDirty,
+			FactionRelations = factionRelationsDirty,
+			Battles = false,
+			Relations = false,
+			World = false
 		};
+		bool usedIncrementalBattles = false;
+		if (battlesDirty)
+		{
+			if (referenceBaseline.HasValue && _hasKnownBattleIndex)
+			{
+				CaptureHostBattleIndex(game.battleLog?.Battles, _scratchBattleSigs, worldReferenceBatch.BattlesUpsert, _knownBattleSigs);
+				foreach (KeyValuePair<string, ulong> kvb in _knownBattleSigs)
+				{
+					if (!_scratchBattleSigs.ContainsKey(kvb.Key))
+						worldReferenceBatch.BattlesRemovedIds.Add(kvb.Key);
+				}
+				if (worldReferenceBatch.BattlesUpsert.Count <= MaxIncrementalBattleUpserts &&
+				    (worldReferenceBatch.BattlesUpsert.Count > 0 || worldReferenceBatch.BattlesRemovedIds.Count > 0))
+				{
+					usedIncrementalBattles = true;
+				}
+				else
+				{
+					worldReferenceBatch.BattlesUpsert.Clear();
+					worldReferenceBatch.BattlesRemovedIds.Clear();
+					worldReferenceBatch.Battles = true;
+				}
+			}
+			else
+			{
+				worldReferenceBatch.Battles = true;
+			}
+		}
+		bool usedIncrementalRelations = false;
+		if (relationsDirty)
+		{
+			if (referenceBaseline.HasValue && _hasKnownRelationIndex)
+			{
+				CaptureHostRelationIndex(game.relationshipRecords?.Records, _scratchRelationSigs, worldReferenceBatch.RelationsUpsert, _knownRelationSigs);
+				foreach (KeyValuePair<int, ulong> kvr in _knownRelationSigs)
+				{
+					if (!_scratchRelationSigs.ContainsKey(kvr.Key))
+						worldReferenceBatch.RelationsRemovedIds.Add(kvr.Key);
+				}
+				if (worldReferenceBatch.RelationsUpsert.Count <= MaxIncrementalRelationUpserts &&
+				    (worldReferenceBatch.RelationsUpsert.Count > 0 || worldReferenceBatch.RelationsRemovedIds.Count > 0))
+				{
+					usedIncrementalRelations = true;
+				}
+				else
+				{
+					worldReferenceBatch.RelationsUpsert.Clear();
+					worldReferenceBatch.RelationsRemovedIds.Clear();
+					worldReferenceBatch.Relations = true;
+				}
+			}
+			else
+			{
+				worldReferenceBatch.Relations = true;
+			}
+		}
 		foreach (var (num7, thing) in _pendingSpawns)
 		{
 		if (thing is Pawn pawn && thing.Spawned && pawn.Map != null && pawn.Map.uniqueID == num7 && !_stagedArrivals.Contains(pawn.thingIDNumber) && !worldReferenceBatch.Arrivals.Contains(pawn))
@@ -408,9 +603,11 @@ public sealed partial class HostSyncPublisher
 		fallbackReason = "IndexUnavailable";
 		}
 		}
+		bool hasBattlesWork = worldReferenceBatch.Battles || usedIncrementalBattles;
+		bool hasRelationsWork = worldReferenceBatch.Relations || usedIncrementalRelations;
 		bool hasStructuralWork = worldReferenceBatch.Ideos || worldReferenceBatch.Factions || worldReferenceBatch.FactionRelations ||
 		                         worldReferenceBatch.World || usedIncrementalWorldPawns || worldReferenceBatch.Arrivals.Count > 0;
-		if (!hasStructuralWork && (worldReferenceBatch.Battles || worldReferenceBatch.Relations))
+		if (!hasStructuralWork && (hasBattlesWork || hasRelationsWork))
 		{
 		 if (referenceBaseline.HasValue && !immediate && _lastBattlesRelationsPublishMs > 0L &&
 		     nowMs >= _lastBattlesRelationsPublishMs &&
@@ -419,13 +616,23 @@ public sealed partial class HostSyncPublisher
 		  return true;
 		 }
 		}
-		if (!hasStructuralWork && !worldReferenceBatch.Battles && !worldReferenceBatch.Relations)
+		if (!hasStructuralWork && !hasBattlesWork && !hasRelationsWork)
 		{
 		 if (!_hasKnownHostWorldPawnIndex)
 		 {
 		  CaptureHostWorldPawnIndex(game.World.worldPawns, _knownHostWorldPawnDeadById);
 		  _hasKnownHostWorldPawnIndex = true;
 		}
+		 if (!_hasKnownBattleIndex)
+		 {
+		  CaptureHostBattleIndex(game.battleLog?.Battles, _knownBattleSigs);
+		  _hasKnownBattleIndex = true;
+		 }
+		 if (!_hasKnownRelationIndex)
+		 {
+		  CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
+		  _hasKnownRelationIndex = true;
+		 }
 		 _worldPawnsDirtyFlag = false;
 		 _lastPolledCoreSubstateSig[(-1, MapSubstateKind.WorldPawns)] = num4;
 		 _lastPolledCoreSubstateSig[(-1, MapSubstateKind.Ideos)] = num5;
@@ -460,11 +667,37 @@ public sealed partial class HostSyncPublisher
 				return false;
 			}
 			ReferenceBatchesSent++;
-			if (referenceBaseline.HasValue && (worldReferenceBatch.Battles || worldReferenceBatch.Relations))
+			if (referenceBaseline.HasValue && (hasBattlesWork || hasRelationsWork))
 			{
 				_lastBattlesRelationsPublishMs = nowMs;
 			}
 			_referenceBaseline = (num, num2, num3, num4, num5, num6);
+			if (usedIncrementalBattles)
+			{
+				_knownBattleSigs.Clear();
+				foreach (KeyValuePair<string, ulong> kvb2 in _scratchBattleSigs)
+					_knownBattleSigs[kvb2.Key] = kvb2.Value;
+				_scratchBattleSigs.Clear();
+				_hasKnownBattleIndex = true;
+			}
+			else if (!_hasKnownBattleIndex || worldReferenceBatch.Battles || battlesDirty)
+			{
+				CaptureHostBattleIndex(game.battleLog?.Battles, _knownBattleSigs);
+				_hasKnownBattleIndex = true;
+			}
+			if (usedIncrementalRelations)
+			{
+				_knownRelationSigs.Clear();
+				foreach (KeyValuePair<int, ulong> kvr2 in _scratchRelationSigs)
+					_knownRelationSigs[kvr2.Key] = kvr2.Value;
+				_scratchRelationSigs.Clear();
+				_hasKnownRelationIndex = true;
+			}
+			else if (!_hasKnownRelationIndex || worldReferenceBatch.Relations || relationsDirty)
+			{
+				CaptureHostRelationIndex(game.relationshipRecords?.Records, _knownRelationSigs);
+				_hasKnownRelationIndex = true;
+			}
 			if (usedIncrementalWorldPawns)
 			{
 				_knownHostWorldPawnDeadById.Clear();
@@ -909,7 +1142,7 @@ public sealed partial class HostSyncPublisher
 			}
 			if (map.lordManager != null)
 			{
-				CheckKey(uniqueID, MapSubstateKind.Lords, ComputeLordsSignature(map.lordManager));
+			CheckKey(uniqueID, MapSubstateKind.Lords, ComputeCombinedLordsSignature(map.lordManager));
 			}
 			if (map.passingShipManager != null)
 			{
@@ -978,7 +1211,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		if (history != null)
 		{
 			List<HistoryAutoRecorderGroup> list = history.Groups();
@@ -1044,8 +1277,8 @@ public sealed partial class HostSyncPublisher
 								HistoryEventDef historyEventDef2 = allDefsListForReading[l];
 								if (historyEventDef2 != null && historyEventsManager.Any(historyEventDef2, faction))
 								{
-									num4 = (num4 ^ historyEventDef2.shortHash) * 1099511628211L;
-									num4 = (num4 ^ (uint)historyEventsManager.GetLastTicksGame(historyEventDef2, faction)) * 1099511628211L;
+									SyncHash.Mix(ref num4, historyEventDef2.shortHash);
+									SyncHash.Mix(ref num4, (uint)historyEventsManager.GetLastTicksGame(historyEventDef2, faction));
 								}
 							}
 						}
@@ -1071,11 +1304,7 @@ public sealed partial class HostSyncPublisher
 			Mix(ref reference, (uint)stats.greatestPopulation);
 		}
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	internal static ulong ComputeHiddenItemsSignature(HiddenItemsManager? mgr)
@@ -1101,7 +1330,11 @@ public sealed partial class HostSyncPublisher
 				num3 ^= num4;
 			}
 		}
-		return (((((0xCBF29CE484222325uL ^ num) * 1099511628211L) ^ num2) * 1099511628211L) ^ num3) * 1099511628211L;
+		ulong h = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref h, num);
+		SyncHash.Mix(ref h, num2);
+		SyncHash.Mix(ref h, num3);
+		return h;
 	}
 
 	internal static ulong ComputeEntityCodexSignature(EntityCodex? codex)
@@ -1110,9 +1343,8 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
-		num ^= (ulong)(codex.debug_UnhideAllResearch ? 1 : 0);
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (ulong)(codex.debug_UnhideAllResearch ? 1 : 0));
 		if (EntityCodexDiscoveredEntitiesField?.GetValue(codex) is HashSet<ThingDef> hashSet)
 		{
 			ulong num2 = 0uL;
@@ -1126,12 +1358,9 @@ public sealed partial class HostSyncPublisher
 					num3 ^= num4;
 				}
 			}
-			num ^= (ulong)hashSet.Count;
-			num *= 1099511628211L;
-			num ^= num2;
-			num *= 1099511628211L;
-			num ^= num3;
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, (ulong)hashSet.Count);
+			SyncHash.Mix(ref num, num2);
+			SyncHash.Mix(ref num, num3);
 		}
 		if (EntityCodexHiddenEntriesField?.GetValue(codex) is Dictionary<EntityCodexEntryDef, bool> dictionary)
 		{
@@ -1146,12 +1375,9 @@ public sealed partial class HostSyncPublisher
 					num6 ^= num7;
 				}
 			}
-			num ^= (ulong)dictionary.Count;
-			num *= 1099511628211L;
-			num ^= num5;
-			num *= 1099511628211L;
-			num ^= num6;
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, (ulong)dictionary.Count);
+			SyncHash.Mix(ref num, num5);
+			SyncHash.Mix(ref num, num6);
 		}
 		if (EntityCodexHiddenCategoriesField?.GetValue(codex) is Dictionary<EntityCategoryDef, bool> dictionary2)
 		{
@@ -1166,12 +1392,9 @@ public sealed partial class HostSyncPublisher
 					num9 ^= num10;
 				}
 			}
-			num ^= (ulong)dictionary2.Count;
-			num *= 1099511628211L;
-			num ^= num8;
-			num *= 1099511628211L;
-			num ^= num9;
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, (ulong)dictionary2.Count);
+			SyncHash.Mix(ref num, num8);
+			SyncHash.Mix(ref num, num9);
 		}
 		return num;
 	}
@@ -1183,7 +1406,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
+		ulong num = SyncHash.OffsetBasis;
 		int num2 = 0;
 		for (int i = 0; i < readOnlyList.Count; i++)
 		{
@@ -1193,12 +1416,9 @@ public sealed partial class HostSyncPublisher
 				num2++;
 				int num3 = Mathf.RoundToInt(room.Temperature * 10f);
 				int num4 = Mathf.RoundToInt(((RoomVacuumField?.GetValue(room) is float num5) ? num5 : 0f) * 50f);
-				num ^= (uint)room.ID;
-				num *= 1099511628211L;
-				num ^= (uint)num3;
-				num *= 1099511628211L;
-				num ^= (uint)num4;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)room.ID);
+				SyncHash.Mix(ref num, (uint)num3);
+				SyncHash.Mix(ref num, (uint)num4);
 			}
 		}
 		if (num2 != 0)
@@ -1253,7 +1473,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
+		ulong num = SyncHash.OffsetBasis;
 		int num2 = 0;
 		for (int i = 0; i < list.Count; i++)
 		{
@@ -1262,12 +1482,9 @@ public sealed partial class HostSyncPublisher
 			{
 				num2++;
 				int num3 = Mathf.RoundToInt(waterBody.Population * 10f);
-				num ^= (uint)waterBody.rootCell.x;
-				num *= 1099511628211L;
-				num ^= (uint)waterBody.rootCell.z;
-				num *= 1099511628211L;
-				num ^= (uint)num3;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)waterBody.rootCell.x);
+				SyncHash.Mix(ref num, (uint)waterBody.rootCell.z);
+				SyncHash.Mix(ref num, (uint)num3);
 			}
 		}
 		if (num2 != 0)
@@ -1310,7 +1527,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
+		ulong num = SyncHash.OffsetBasis;
 		int num2 = 0;
 		for (int i = 0; i < array.Length; i++)
 		{
@@ -1318,8 +1535,7 @@ public sealed partial class HostSyncPublisher
 			if (num3 != 0)
 			{
 				num2++;
-				num ^= ((ulong)(uint)i << 32) | num3;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ((ulong)(uint)i << 32) | num3);
 			}
 		}
 		if (num2 != 0)
@@ -1335,7 +1551,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
+		ulong num = SyncHash.OffsetBasis;
 		int num2 = 0;
 		ulong num3 = 0uL;
 		ulong num4 = 0uL;
@@ -1347,18 +1563,81 @@ public sealed partial class HostSyncPublisher
 				if (item != null)
 				{
 					num2++;
-					ulong num5 = (ulong)((long)(uint)item.id * 1099511628211L) ^ ((ulong)(uint)item.timesDone << 17) ^ ((ulong)(uint)item.required << 37);
+					ulong num5 = unchecked((ulong)(uint)item.id * SyncHash.Prime) ^ ((ulong)(uint)item.timesDone << 17) ^ ((ulong)(uint)item.required << 37);
 					num3 += num5;
 					num4 ^= num5;
 				}
 			}
 		}
-		num ^= (ulong)num2;
-		num *= 1099511628211L;
-		num ^= num3;
-		num *= 1099511628211L;
-		num ^= num4;
-		return num * 1099511628211L;
+		SyncHash.Mix(ref num, (ulong)num2);
+		SyncHash.Mix(ref num, num3);
+		SyncHash.Mix(ref num, num4);
+		return num;
+	}
+
+	private const ulong StencilDrawersNullMarker = 0x53544E434C4E554CUL;
+	private const ulong StencilDrawersEmptyMarker = 0x53544E434C454D50UL;
+
+	private sealed class StencilDrawersSigCache
+	{
+		public bool HasValue;
+		public ulong Signature;
+	}
+
+	private sealed class LordStencilDrawersProxy : IExposable
+	{
+		public List<StencilDrawerForCells>? Drawers;
+
+		public LordStencilDrawersProxy(List<StencilDrawerForCells>? drawers) => Drawers = drawers;
+
+		public void ExposeData()
+		{
+			Scribe_Collections.Look(ref Drawers, "stencilDrawers", LookMode.Deep);
+		}
+	}
+
+	private readonly ConditionalWeakTable<LordManager, StencilDrawersSigCache> _lordStencilDrawersSigCache = new();
+
+	internal bool TryComputeLordStencilDrawersSignature(LordManager lm, out ulong sig)
+	{
+		var drawers = lm.stencilDrawers;
+		if (drawers == null)
+		{
+			sig = StencilDrawersNullMarker;
+			return true;
+		}
+		if (drawers.Count == 0)
+		{
+			sig = StencilDrawersEmptyMarker;
+			return true;
+		}
+		var proxy = new LordStencilDrawersProxy(drawers);
+		if (!ThingScribeSerializer.TrySerializeExposable(proxy, out string xml) || string.IsNullOrEmpty(xml))
+		{
+			sig = 0uL;
+			return false;
+		}
+		sig = ComputeFnv1a64(xml);
+		return true;
+	}
+
+	internal ulong ComputeCombinedLordsSignature(LordManager lm)
+	{
+		ulong combined = ComputeLordsSignature(lm);
+		var cache = _lordStencilDrawersSigCache.GetOrCreateValue(lm);
+		ulong stencilSig;
+		if (TryComputeLordStencilDrawersSignature(lm, out ulong liveSig))
+		{
+			cache.HasValue = true;
+			cache.Signature = liveSig;
+			stencilSig = liveSig;
+		}
+		else
+		{
+			stencilSig = cache.HasValue ? cache.Signature : 0uL;
+		}
+		combined ^= stencilSig;
+		return combined * SyncHash.Prime;
 	}
 
 	internal static ulong ComputeLordsSignature(LordManager? lm)
@@ -1368,7 +1647,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		Mix(ref reference, (ulong)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
@@ -1433,11 +1712,7 @@ public sealed partial class HostSyncPublisher
 			}
 		}
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	internal static ulong ComputePassingShipsSignature(PassingShipManager? psm)
@@ -1447,7 +1722,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		Mix(ref reference, (ulong)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
@@ -1496,11 +1771,7 @@ public sealed partial class HostSyncPublisher
 			}
 		}
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	internal static ulong ComputeIdeosSignature(IdeoManager? im)
@@ -1510,7 +1781,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		Mix(ref reference, (ulong)(im.classicMode ? 1 : 0));
 		List<StyleCategoryDef> selectedStyleCategories = im.selectedStyleCategories;
 		Mix(ref reference, (ulong)(selectedStyleCategories?.Count ?? 0));
@@ -1569,8 +1840,8 @@ public sealed partial class HostSyncPublisher
 				foreach (KeyValuePair<ThingDef, StyleCategoryPair> item in dictionary)
 				{
 					ulong num2 = ComputeFnv1a64(item.Key?.defName ?? string.Empty);
-					num2 = (num2 ^ ComputeFnv1a64(item.Value?.category?.defName ?? string.Empty)) * 1099511628211L;
-					num2 = (num2 ^ ComputeFnv1a64(item.Value?.styleDef?.defName ?? string.Empty)) * 1099511628211L;
+					SyncHash.Mix(ref num2, ComputeFnv1a64(item.Value?.category?.defName ?? string.Empty));
+					SyncHash.Mix(ref num2, ComputeFnv1a64(item.Value?.styleDef?.defName ?? string.Empty));
 					num ^= num2;
 				}
 				Mix(ref reference, num);
@@ -1629,11 +1900,7 @@ public sealed partial class HostSyncPublisher
 			}
 		}
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	internal static ulong ComputeResearchSignature(ResearchManager? rm)
@@ -1642,7 +1909,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		ResearchProjectDef researchProjectDef = ResearchCurrentProjField?.GetValue(rm) as ResearchProjectDef;
 		Mix(ref reference, (uint)((researchProjectDef != null) ? ComputeFnv1a64(researchProjectDef.defName ?? string.Empty) : 0u));
 		Mix(ref reference, (ulong)(rm.gravEngineInspected ? 1 : 0));
@@ -1695,11 +1962,7 @@ public sealed partial class HostSyncPublisher
 		}
 		MixResearchAnomalyProjectsAndTabs(rm, ref reference);
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	internal static ulong ComputeResearchStructuralSignature(ResearchManager? rm)
@@ -1708,7 +1971,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		Mix(ref reference, (ulong)(rm.gravEngineInspected ? 1 : 0));
 		if (ResearchProgressField?.GetValue(rm) is Dictionary<ResearchProjectDef, float> dictionary)
 		{
@@ -1758,28 +2021,21 @@ public sealed partial class HostSyncPublisher
 		}
 		MixResearchAnomalyProjectsAndTabs(rm, ref reference);
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	private static void MixResearchAnomalyProjectsAndTabs(ResearchManager rm, ref ulong hash)
 	{
 		if (ResearchCurrentAnomalyKnowledgeProjectsField?.GetValue(rm) is List<ResearchManager.KnowledgeCategoryProject> list)
 		{
-			hash ^= (ulong)list.Count;
-			hash *= 1099511628211uL;
+			SyncHash.Mix(ref hash, (ulong)list.Count);
 			for (int i = 0; i < list.Count; i++)
 			{
 				ResearchManager.KnowledgeCategoryProject knowledgeCategoryProject = list[i];
 				if (knowledgeCategoryProject != null)
 				{
-					hash ^= ((knowledgeCategoryProject.category != null) ? ComputeFnv1a64(knowledgeCategoryProject.category.defName ?? string.Empty) : 0);
-					hash *= 1099511628211uL;
-					hash ^= ((knowledgeCategoryProject.project != null) ? ComputeFnv1a64(knowledgeCategoryProject.project.defName ?? string.Empty) : 0);
-					hash *= 1099511628211uL;
+					SyncHash.Mix(ref hash, (knowledgeCategoryProject.category != null) ? ComputeFnv1a64(knowledgeCategoryProject.category.defName ?? string.Empty) : 0);
+					SyncHash.Mix(ref hash, (knowledgeCategoryProject.project != null) ? ComputeFnv1a64(knowledgeCategoryProject.project.defName ?? string.Empty) : 0);
 				}
 			}
 		}
@@ -1798,10 +2054,8 @@ public sealed partial class HostSyncPublisher
 				num2 += num3;
 			}
 		}
-		hash ^= num;
-		hash *= 1099511628211uL;
-		hash ^= num2;
-		hash *= 1099511628211uL;
+		SyncHash.Mix(ref hash, num);
+		SyncHash.Mix(ref hash, num2);
 	}
 
 	internal static bool TryBuildResearchDeltaPayload(ResearchManager? rm, string? prevCurProjDefName, IReadOnlyDictionary<string, int> prevProgressBits, out string payload, out bool hasChange)
@@ -1886,7 +2140,11 @@ public sealed partial class HostSyncPublisher
 			AccumulateSet(aliveSet, deadSalt: 0uL, ref num, ref num2, ref num3);
 			AccumulateSet(mothballedSet, deadSalt: 0uL, ref num, ref num2, ref num3);
 			AccumulateSet(deadSet, deadSalt: 0x9E3779B97F4A7C15uL, ref num, ref num2, ref num3);
-			return (((((0xCBF29CE484222325uL ^ num) * 1099511628211L) ^ num2) * 1099511628211L) ^ num3) * 1099511628211L;
+			ulong h = SyncHash.OffsetBasis;
+			SyncHash.Mix(ref h, num);
+			SyncHash.Mix(ref h, num2);
+			SyncHash.Mix(ref h, num3);
+			return h;
 		}
 		List<Pawn> list = wp.AllPawnsAliveOrDead;
 		if (list == null)
@@ -1905,7 +2163,11 @@ public sealed partial class HostSyncPublisher
 				num3 += num4;
 			}
 		}
-		return (((((0xCBF29CE484222325uL ^ num) * 1099511628211L) ^ num2) * 1099511628211L) ^ num3) * 1099511628211L;
+		ulong hAll = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref hAll, num);
+		SyncHash.Mix(ref hAll, num2);
+		SyncHash.Mix(ref hAll, num3);
+		return hAll;
 		static void AccumulateSet(HashSet<Pawn> set, ulong deadSalt, ref ulong count, ref ulong xorAcc, ref ulong sumAcc)
 		{
 			foreach (Pawn pawn in set)
@@ -1928,7 +2190,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		Mix(ref reference, (ulong)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
@@ -1955,11 +2217,7 @@ public sealed partial class HostSyncPublisher
 			}
 		}
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	internal static ulong ComputeWorldObjectsMovementSignature(WorldObjectsHolder? wo)
@@ -1969,7 +2227,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		for (int i = 0; i < list.Count; i++)
 		{
 			WorldObject worldObject = list[i];
@@ -2041,11 +2299,7 @@ public sealed partial class HostSyncPublisher
 			}
 		}
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	private static bool TryReadWorldObjectTraveledPct(WorldObject wo, out float pct)
@@ -2255,52 +2509,38 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
-		num ^= (ulong)allZones.Count;
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (ulong)allZones.Count);
 		for (int i = 0; i < allZones.Count; i++)
 		{
 			Zone zone = allZones[i];
 			if (zone != null)
 			{
-				num ^= (uint)zone.ID;
-				num *= 1099511628211L;
-				num ^= (uint)zone.CellCount;
-				num *= 1099511628211L;
-				ulong num2 = num;
+				SyncHash.Mix(ref num, (uint)zone.ID);
+				SyncHash.Mix(ref num, (uint)zone.CellCount);
 				object obj = ZoneHiddenField?.GetValue(zone);
-				num = num2 ^ (ulong)((obj is bool && (bool)obj) ? 1 : 0);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, obj is bool && (bool)obj);
 				if (!string.IsNullOrEmpty(zone.label))
 				{
-					num ^= ComputeFnv1a64(zone.label);
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, ComputeFnv1a64(zone.label));
 				}
 				if (zone is IPlantToGrowSettable plantToGrowSettable)
 				{
 					string text = plantToGrowSettable.GetPlantDefToGrow()?.defName ?? string.Empty;
-					num ^= ComputeFnv1a64(text);
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, ComputeFnv1a64(text));
 				}
 				if (zone is Zone_Growing zone_Growing)
 				{
-					num ^= (uint)((zone_Growing.allowSow ? 1 : 0) | (zone_Growing.allowCut ? 2 : 0));
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, (uint)((zone_Growing.allowSow ? 1 : 0) | (zone_Growing.allowCut ? 2 : 0)));
 				}
 				if (zone is Zone_Fishing zone_Fishing)
 				{
-					num ^= (uint)zone_Fishing.repeatMode;
-					num *= 1099511628211L;
-					num ^= (uint)zone_Fishing.repeatCount;
-					num *= 1099511628211L;
-					num ^= (uint)zone_Fishing.targetCount;
-					num *= 1099511628211L;
-					num ^= (uint)BitConverter.SingleToInt32Bits(zone_Fishing.targetPopulationPct);
-					num *= 1099511628211L;
-					num ^= (uint)((zone_Fishing.pauseWhenSatisfied ? 1 : 0) | (zone_Fishing.Allowed ? 2 : 0));
-					num *= 1099511628211L;
-					num ^= (uint)zone_Fishing.unpauseAtCount;
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, (uint)zone_Fishing.repeatMode);
+					SyncHash.Mix(ref num, (uint)zone_Fishing.repeatCount);
+					SyncHash.Mix(ref num, (uint)zone_Fishing.targetCount);
+					SyncHash.MixFloatBits(ref num, zone_Fishing.targetPopulationPct);
+					SyncHash.Mix(ref num, (uint)((zone_Fishing.pauseWhenSatisfied ? 1 : 0) | (zone_Fishing.Allowed ? 2 : 0)));
+					SyncHash.Mix(ref num, (uint)zone_Fishing.unpauseAtCount);
 				}
 			}
 		}
@@ -2314,9 +2554,8 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
-		num ^= (ulong)list.Count;
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (ulong)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
 			Plan plan = list[i];
@@ -2324,23 +2563,18 @@ public sealed partial class HostSyncPublisher
 			{
 				continue;
 			}
-			num ^= ComputeFnv1a64(plan.GetUniqueLoadID());
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, ComputeFnv1a64(plan.GetUniqueLoadID()));
 			if (!string.IsNullOrEmpty(plan.label))
 			{
-				num ^= ComputeFnv1a64(plan.label);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ComputeFnv1a64(plan.label));
 			}
-			num ^= (ulong)(plan.Hidden ? 1 : 0);
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, plan.Hidden);
 			string text = plan.Color?.defName;
 			if (text != null && text.Length > 0)
 			{
-				num ^= ComputeFnv1a64(text);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ComputeFnv1a64(text));
 			}
-			num ^= (uint)plan.CellCount;
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, (uint)plan.CellCount);
 			ulong num2 = 0uL;
 			ulong num3 = 0uL;
 			foreach (IntVec3 item in plan)
@@ -2349,10 +2583,8 @@ public sealed partial class HostSyncPublisher
 				num2 ^= num4;
 				num3 += num4;
 			}
-			num ^= num2;
-			num *= 1099511628211L;
-			num ^= num3;
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, num2);
+			SyncHash.Mix(ref num, num3);
 		}
 		return num;
 	}
@@ -2364,9 +2596,8 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
-		num ^= (ulong)list.Count;
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (ulong)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
 			StorageGroup storageGroup = list[i];
@@ -2374,30 +2605,24 @@ public sealed partial class HostSyncPublisher
 			{
 				continue;
 			}
-			num ^= (uint)storageGroup.loadID;
-			num *= 1099511628211L;
-			num ^= (uint)storageGroup.MemberCount;
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, (uint)storageGroup.loadID);
+			SyncHash.Mix(ref num, (uint)storageGroup.MemberCount);
 			if (!string.IsNullOrEmpty(storageGroup.RenamableLabel))
 			{
-				num ^= ComputeFnv1a64(storageGroup.RenamableLabel);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ComputeFnv1a64(storageGroup.RenamableLabel));
 			}
 			StorageSettings storeSettings = storageGroup.GetStoreSettings();
 			if (storeSettings != null)
 			{
-				num ^= (ulong)storeSettings.Priority;
-				num *= 1099511628211L;
-				num ^= (uint)(storeSettings.filter?.AllowedDefCount ?? 0);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (ulong)storeSettings.Priority);
+				SyncHash.Mix(ref num, (uint)(storeSettings.filter?.AllowedDefCount ?? 0));
 			}
 			if (storageGroup.members != null)
 			{
 				for (int j = 0; j < storageGroup.members.Count; j++)
 				{
 					int num2 = (storageGroup.members[j] as Thing)?.thingIDNumber ?? (-1);
-					num ^= (uint)num2;
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, (uint)num2);
 				}
 			}
 		}
@@ -2411,24 +2636,19 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
-		num ^= (ulong)allAreas.Count;
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (ulong)allAreas.Count);
 		for (int i = 0; i < allAreas.Count; i++)
 		{
 			Area area = allAreas[i];
 			if (area != null)
 			{
-				num ^= (uint)area.ID;
-				num *= 1099511628211L;
-				num ^= (uint)area.TrueCount;
-				num *= 1099511628211L;
-				num ^= ComputeFnv1a64(area.Label ?? string.Empty);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)area.ID);
+				SyncHash.Mix(ref num, (uint)area.TrueCount);
+				SyncHash.Mix(ref num, ComputeFnv1a64(area.Label ?? string.Empty));
 				Color32 c = area.Color;
 				uint colorBits = (uint)c.r | ((uint)c.g << 8) | ((uint)c.b << 16) | ((uint)c.a << 24);
-				num ^= colorBits;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, colorBits);
 				if (area.TrueCount > 0)
 				{
 					BoolGrid? inner = AreaInnerGridField?.GetValue(area) as BoolGrid;
@@ -2438,13 +2658,11 @@ public sealed partial class HostSyncPublisher
 						ReadOnlySpan<ulong> chunks = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(bytes);
 						for (int k = 0; k < chunks.Length; k++)
 						{
-							num ^= chunks[k];
-							num *= 1099511628211L;
+							SyncHash.Mix(ref num, chunks[k]);
 						}
 						for (int t = chunks.Length * 8; t < bytes.Length; t++)
 						{
-							num ^= bytes[t];
-							num *= 1099511628211L;
+							SyncHash.Mix(ref num, bytes[t]);
 						}
 					}
 					else if (area.ActiveCells is { } activeCells)
@@ -2454,7 +2672,7 @@ public sealed partial class HostSyncPublisher
 							ulong ch = ((ulong)(uint)cell.x * 73856093uL) ^ ((ulong)(uint)cell.z * 83492791uL) ^ ((ulong)(uint)cell.y * 19349663uL);
 							num ^= ch * 0x9E3779B97F4A7C15uL;
 							num = (num << 13) | (num >> 51);
-							num *= 1099511628211L;
+							num = unchecked(num * SyncHash.Prime);
 						}
 					}
 				}
@@ -2465,9 +2683,12 @@ public sealed partial class HostSyncPublisher
 
 	internal static ulong ComputeWeatherSignature(WeatherManager wm)
 	{
-		ulong num = (((0xCBF29CE484222325uL ^ ((wm.curWeather != null) ? ComputeFnv1a64(wm.curWeather.defName ?? string.Empty) : 0)) * 1099511628211L) ^ ((wm.lastWeather != null) ? ComputeFnv1a64(wm.lastWeather.defName ?? string.Empty) : 0)) * 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (wm.curWeather != null) ? ComputeFnv1a64(wm.curWeather.defName ?? string.Empty) : 0);
+		SyncHash.Mix(ref num, (wm.lastWeather != null) ? ComputeFnv1a64(wm.lastWeather.defName ?? string.Empty) : 0);
 		int num2 = ((wm.curWeatherAge >= 0) ? Math.Min(wm.curWeatherAge / 500, 8) : 0);
-		return (num ^ (ulong)num2) * 1099511628211L;
+		SyncHash.Mix(ref num, (ulong)num2);
+		return num;
 	}
 
 	internal static ulong ComputeConditionsSignature(GameConditionManager gcm)
@@ -2477,7 +2698,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
+		ulong num = SyncHash.OffsetBasis;
 		if (gcm.ownerMap != null)
 		{
 			float num2 = 1f;
@@ -2486,26 +2707,19 @@ public sealed partial class HostSyncPublisher
 			{
 				num2 = num3;
 			}
-			num ^= (uint)Mathf.RoundToInt(num2 * 20f);
-			num *= 1099511628211L;
+			SyncHash.Mix(ref num, (uint)Mathf.RoundToInt(num2 * 20f));
 		}
-		num ^= (ulong)activeConditions.Count;
-		num *= 1099511628211L;
+		SyncHash.Mix(ref num, (ulong)activeConditions.Count);
 		for (int i = 0; i < activeConditions.Count; i++)
 		{
 			GameCondition gameCondition = activeConditions[i];
 			if (gameCondition != null)
 			{
-				num ^= ((gameCondition.def != null) ? ComputeFnv1a64(gameCondition.def.defName ?? string.Empty) : 0);
-				num *= 1099511628211L;
-				num ^= (ulong)(gameCondition.Permanent ? 1 : 0);
-				num *= 1099511628211L;
-				num ^= (uint)gameCondition.uniqueID;
-				num *= 1099511628211L;
-				num ^= (uint)gameCondition.startTick;
-				num *= 1099511628211L;
-				num ^= (uint)gameCondition.Duration;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (gameCondition.def != null) ? ComputeFnv1a64(gameCondition.def.defName ?? string.Empty) : 0);
+				SyncHash.Mix(ref num, gameCondition.Permanent);
+				SyncHash.Mix(ref num, (uint)gameCondition.uniqueID);
+				SyncHash.Mix(ref num, (uint)gameCondition.startTick);
+				SyncHash.Mix(ref num, (uint)gameCondition.Duration);
 			}
 		}
 		return num;
@@ -3148,19 +3362,7 @@ public sealed partial class HostSyncPublisher
 				Log.Warning($"[RimCoop] Skipped oversized or invalid MapSubstate '{item2}' (map={item}, chars={xml.Length}): {ex.Message}");
 			}
 		}
-		static int Order(MapSubstateKind k)
-		{
-			switch (k)
-			{
-			case MapSubstateKind.WorldPawns:
-				return 0;
-			case MapSubstateKind.Quests:
-			case MapSubstateKind.Ideos:
-				return 1;
-			default:
-				return 2;
-			}
-		}
+		static int Order(MapSubstateKind k) => NetStateCatchupDomainPolicy.GetFlushOrder(k);
 	}
 
 	internal void FlushWorldTradeSubstatesToPeerNow(int peerId)

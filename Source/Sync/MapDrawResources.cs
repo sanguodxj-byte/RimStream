@@ -17,11 +17,11 @@ internal sealed class MapDrawResources
 
     internal static ulong Token(string scope, string name)
     {
-        const ulong prime = 1099511628211;
-        ulong hash = 14695981039346656037;
-        foreach (char c in scope) hash = unchecked((hash ^ c) * prime);
-        hash = unchecked(hash * prime);
-        foreach (char c in name) hash = unchecked((hash ^ c) * prime);
+        // Scope and name are separated by one zero-mixed step (bit-compatible with the historical token).
+        ulong hash = SyncHash.OffsetBasis;
+        SyncHash.MixStringChars(ref hash, scope);
+        SyncHash.Mix(ref hash, 0UL);
+        SyncHash.MixStringChars(ref hash, name);
         return hash;
     }
 

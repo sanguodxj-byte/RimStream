@@ -19,44 +19,149 @@ public static class TolerantMirrorScribePatches
 {
     private static int _scopeDepth;
 
-    // Do not replay PostLoadInit. Only retry the presentation lookup on the mirror UI thread.
+    // Do not replay PostLoadInit. Rebuild deferred main-thread presentation resources cleanly on the Unity UI thread.
+    private const int MaxPendingGraphicRecoveries = 1024;
+    private const int MaxGraphicRecoveriesPerFrame = 16;
     private static readonly System.Collections.Concurrent.ConcurrentQueue<
         (System.WeakReference<Game> Game, System.WeakReference<Thing> Thing)> PendingGraphics = new();
-    private static readonly FieldInfo? CachedGraphic = AccessTools.Field(typeof(Thing), "graphicInt");
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Thing, object> QueuedGraphicThings = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo[]> GraphicFieldsByTypeCache = new();
 
-    internal static bool QueueGraphicRecovery(Game? game, IExposable item, string? trace)
+    private static FieldInfo[] GetGraphicFieldsForType(Type type) =>
+        GraphicFieldsByTypeCache.GetOrAdd(type, static t =>
+        {
+            var list = new List<FieldInfo>(4);
+            for (Type? cur = t; cur != null && cur != typeof(object); cur = cur.BaseType)
+            {
+                var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    if (typeof(Graphic).IsAssignableFrom(fields[i].FieldType))
+                        list.Add(fields[i]);
+                }
+            }
+            return list.ToArray();
+        });
+
+    private static bool IsPresentationLoadFailureTrace(string? text)
     {
-        if (game == null || item is not Thing thing || trace == null ||
-            !trace.Contains("Verse.Graphic", StringComparison.Ordinal) || PendingGraphics.Count >= 128)
+        if (string.IsNullOrEmpty(text))
             return false;
+        return text.Contains("Verse.Graphic", StringComparison.Ordinal) ||
+               text.Contains("GraphicDatabase", StringComparison.Ordinal) ||
+               text.Contains("GraphicData", StringComparison.Ordinal) ||
+               text.Contains("GraphicColoredFor", StringComparison.Ordinal) ||
+               text.Contains("GetColoredVersion", StringComparison.Ordinal) ||
+               text.Contains("MaterialPool", StringComparison.Ordinal) ||
+               text.Contains("ShaderDatabase", StringComparison.Ordinal) ||
+               text.Contains("ContentFinder", StringComparison.Ordinal) ||
+               text.Contains("UnityEngine.Texture", StringComparison.Ordinal) ||
+               text.Contains("UnityEngine.Material", StringComparison.Ordinal) ||
+               text.Contains("UnityEngine.Shader", StringComparison.Ordinal) ||
+               text.Contains("Recolour", StringComparison.Ordinal) ||
+               text.Contains("Recolor", StringComparison.Ordinal) ||
+               text.Contains("Notify_ColorChanged", StringComparison.Ordinal) ||
+               text.Contains("off the main thread", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool QueueGraphicRecovery(Game? game, IExposable? item, string? trace) =>
+        QueueGraphicRecovery(game, item, trace, exception: null);
+
+    internal static bool QueueGraphicRecovery(Game? game, IExposable? item, string? trace, Exception? exception)
+    {
+        Thing? thing = item as Thing ?? (item as ThingComp)?.parent;
+        if (game == null || thing == null || PendingGraphics.Count >= MaxPendingGraphicRecoveries)
+            return false;
+        if (!IsPresentationLoadFailureTrace(trace) && !IsPresentationLoadFailureTrace(exception?.Message))
+            return false;
+        lock (QueuedGraphicThings)
+        {
+            if (QueuedGraphicThings.TryGetValue(thing, out _))
+                return true;
+            QueuedGraphicThings.Add(thing, string.Empty);
+        }
         PendingGraphics.Enqueue((new(game), new(thing)));
         return true;
     }
 
+    internal static bool RecoverThingPresentationOnMainThread(Thing? thing)
+    {
+        if (thing == null || thing.Destroyed)
+            return false;
+
+        // 1. Clear BaseContent.BadGraphic across Thing.graphicInt and all subtype Graphic caches (e.g. Book.verticalGraphic / openGraphic).
+        var graphicFields = GetGraphicFieldsForType(thing.GetType());
+        for (int f = 0; f < graphicFields.Length; f++)
+        {
+            if (ReferenceEquals(graphicFields[f].GetValue(thing), BaseContent.BadGraphic))
+                graphicFields[f].SetValue(thing, null);
+        }
+
+        // 2. Invoke RimWorld's canonical virtual presentation rebuild hook so Thing, Book, GrimoireBook, Apparel,
+        // CompColorable, and arbitrary mod subclasses regenerate tinted/derived graphics on the Unity main thread.
+        if (thing.def != null)
+            thing.Notify_ColorChanged();
+
+        Graphic? resolved = null;
+        if (thing.def?.graphicData != null)
+            resolved = thing.Graphic;
+        if (thing is Book book && book.BookComp?.Props?.verticalGraphic != null)
+            _ = book.VerticalGraphic;
+
+        // 3. Dirty either the spawned Thing's own map mesh OR any ancestor IThingHolder container / Pawn renderer
+        // (e.g. Building_Bookcase, Building_OutfitStand, shelves, caskets, or Pawn equipment/apparel/inventory).
+        if (thing.Spawned && thing.Map is { Disposed: false, mapDrawer: not null } map)
+        {
+            if (resolved == null || !ReferenceEquals(resolved, BaseContent.BadGraphic))
+                thing.DirtyMapMesh(map);
+        }
+        else
+        {
+            IThingHolder? holder = thing.ParentHolder;
+            for (int hop = 0; hop < 8 && holder != null; hop++)
+            {
+                if (holder is Pawn holderPawn)
+                {
+                    holderPawn.Drawer?.renderer?.SetAllGraphicsDirty();
+                    break;
+                }
+                if (holder is Thing holderThing && holderThing.Spawned && holderThing.Map is { Disposed: false, mapDrawer: not null } holderMap)
+                {
+                    holderThing.DirtyMapMesh(holderMap);
+                    break;
+                }
+                holder = holder.ParentHolder;
+            }
+        }
+        return resolved == null || !ReferenceEquals(resolved, BaseContent.BadGraphic);
+    }
+
     internal static void PumpGraphicRecovery()
     {
-        if (PendingGraphics.IsEmpty || !MirrorWorldBootstrap.IsMirrorWorldReady ||
+        if (PendingGraphics.IsEmpty ||
+            MirrorWorldBootstrap.IsMirrorWorldLoading ||
+            (MirrorWorldBootstrap.IsCurrentGameMirror && !MirrorWorldBootstrap.IsMirrorWorldReady) ||
             Current.ProgramState != ProgramState.Playing || Scribe.mode != LoadSaveMode.Inactive || !UnityData.IsInMainThread)
             return;
-        for (int i = 0; i < 4 && PendingGraphics.TryDequeue(out var pending); i++)
+        for (int i = 0; i < MaxGraphicRecoveriesPerFrame && PendingGraphics.TryDequeue(out var pending); i++)
         {
+            if (pending.Thing.TryGetTarget(out var dequeuedThing))
+            {
+                lock (QueuedGraphicThings)
+                    QueuedGraphicThings.Remove(dequeuedThing);
+            }
             if (!pending.Game.TryGetTarget(out var game) || !ReferenceEquals(game, Current.Game) ||
-                !pending.Thing.TryGetTarget(out var thing) || thing.Destroyed || thing.def?.graphicData == null)
+                !pending.Thing.TryGetTarget(out var thing) || thing.Destroyed)
                 continue;
             try
             {
-                if (ReferenceEquals(CachedGraphic?.GetValue(thing), BaseContent.BadGraphic))
-                    CachedGraphic?.SetValue(thing, null);
-                if (thing.Graphic is { } graphic && !ReferenceEquals(graphic, BaseContent.BadGraphic) &&
-                    thing.Spawned && thing.Map is { Disposed: false } map)
-                    thing.DirtyMapMesh(map);
+                RecoverThingPresentationOnMainThread(thing);
             }
             catch (Exception ex)
             {
                 SyncFaultTracker.RecordRecoverable(SyncFaultCategory.VisualFallback,
                     "MirrorGraphicRefresh", ex, thing.GetType().Name);
             }
-            break;
         }
     }
 
@@ -144,6 +249,8 @@ public static class TolerantMirrorScribePatches
         };
         ThingScribeSerializer.ClientScribeScopeHook = static () =>
             MirrorWorldBootstrap.IsCurrentGameMirror ? EnterMirrorScribeScope() : null;
+        ThingScribeSerializer.AuthoritativeHostActiveHook = static () =>
+            RimCoopSession.IsHost && !MirrorWorldBootstrap.IsCurrentGameMirror;
 
         // 1. Missing Def resolution & silent removal (zero "Could not load reference to..." errors)
         var backCompatDefName = AccessTools.Method(typeof(BackCompatibility), nameof(BackCompatibility.BackCompatibleDefName),
@@ -715,7 +822,11 @@ public static class TolerantMirrorScribePatches
 
     private static bool PostLoadIniter_DoAllPostLoadInits_Prefix(PostLoadIniter __instance)
     {
-        if (!IsTolerantMirrorScribeActive || __instance == null)
+        if (__instance == null)
+            return true;
+        bool mirrorActive = IsTolerantMirrorScribeActive;
+        bool offMainThreadAsyncLoad = !UnityData.IsInMainThread && LongEventHandler.AnyEventNowOrWaiting;
+        if (!mirrorActive && !offMainThreadAsyncLoad)
             return true;
         if (SaveablesToPostLoadField?.GetValue(__instance) is not HashSet<IExposable> saveables)
             return true;
@@ -733,8 +844,15 @@ public static class TolerantMirrorScribePatches
             catch (Exception ex)
             {
                 var itemType = item.GetType();
-                QueueGraphicRecovery(Current.Game, item, ex.StackTrace);
-                if (ThingScribeSerializer.IsNonCoreModType(itemType) &&
+                bool queuedGraphic = QueueGraphicRecovery(Current.Game, item, ex.StackTrace, ex);
+                if (!mirrorActive)
+                {
+                    if (!queuedGraphic)
+                        Log.Error("Could not do PostLoadInit on " + item.ToStringSafe() + ": " + ex);
+                    continue;
+                }
+                if (!(queuedGraphic && !UnityData.IsInMainThread) &&
+                    ThingScribeSerializer.IsNonCoreModType(itemType) &&
                     (UI.RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true))
                 {
                     string pkg = SanitizeFaultDelimiter(itemType.Assembly.GetName().Name, "unknown");

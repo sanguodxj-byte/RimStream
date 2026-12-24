@@ -12,6 +12,9 @@ public sealed class RimCoopSettings : ModSettings
     public int Port = DefaultPort;
     public string HostAddress = "127.0.0.1";
     public string PlayerName = string.Empty;
+    public string SteamRoomTitle = string.Empty;
+    public int SteamLobbyVisibility = 0; // 0=FriendsOnly, 1=Public, 2=InviteOnly
+    public int MaxPlayers = 8;
     public bool LoopbackOnly = false;
     public bool AutoApproveJoin = true;
     public bool ShowOverlay = false;
@@ -96,6 +99,9 @@ public sealed class RimCoopSettings : ModSettings
         Scribe_Values.Look(ref Port, "Port", DefaultPort);
         Scribe_Values.Look(ref HostAddress, "HostAddress", "127.0.0.1");
         Scribe_Values.Look(ref PlayerName, "PlayerName", string.Empty);
+        Scribe_Values.Look(ref SteamRoomTitle, "SteamRoomTitle", string.Empty);
+        Scribe_Values.Look(ref SteamLobbyVisibility, "SteamLobbyVisibility", 0);
+        Scribe_Values.Look(ref MaxPlayers, "MaxPlayers", 8);
         Scribe_Values.Look(ref LoopbackOnly, "LoopbackOnly", false);
         Scribe_Values.Look(ref AutoApproveJoin, "AutoApproveJoin", true);
         Scribe_Values.Look(ref ShowOverlay, "ShowOverlay", false);
@@ -229,7 +235,10 @@ public sealed class RimCoopMod : Mod
         }
     }
 
-    public override string SettingsCategory() => "RimCoop";
+    public override string SettingsCategory() =>
+        LanguageDatabase.activeLanguage != null && "RimCoop_SettingsCategory".CanTranslate()
+            ? "RimCoop_SettingsCategory".Translate().ToString()
+            : "RimCoop";
 
     public override void WriteSettings()
     {

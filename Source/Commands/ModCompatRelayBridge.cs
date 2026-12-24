@@ -54,8 +54,32 @@ public static class ModCompatRelayBridge
     private static MethodInfo? _formationRecacheMethod;
     private static FieldInfo? _vehicleCaravanPatherField;
     private static MethodInfo? _vehiclePatherStartPathMethod;
+    private static FieldInfo? _giddyUpIsMountedField;
+    private static MethodInfo? _giddyUpGetExtendedPawnDataMethod;
+    private static PropertyInfo? _giddyUpMountProperty;
     private static readonly FieldInfo? VanillaCaravanPatherCaravanField =
         AccessTools.Field(typeof(Caravan_PathFollower), "caravan");
+
+    private static readonly StructVisualAdapterSpec IsekaiCreaturesVfxSpec = new(
+        ChannelId: 2,
+        Version: 1,
+        CollectionField: "_puffs",
+        PositionField: "pos",
+        ScaleField: "scale",
+        StartTimeField: "startTick",
+        UsesRealtimeSeconds: false,
+        AppearanceField: "effect",
+        RegistryTypeFullName: "IsekaiCreatures.Vfx.IsekaiVfxRegistry");
+
+    private static readonly StructVisualAdapterSpec IsekaiLevelingVfxSpec = new(
+        ChannelId: 3,
+        Version: 1,
+        CollectionField: "active",
+        PositionField: "pos",
+        ScaleField: "radius",
+        StartTimeField: "start",
+        UsesRealtimeSeconds: true,
+        AppearanceField: "color");
 
     internal const string AManaOdysseyAdapterId = "AManaOdyssey";
     private const string DisableAdaptersEnvVar = "RIMCOOP_DISABLE_ADAPTERS";
@@ -142,7 +166,14 @@ public static class ModCompatRelayBridge
             "BurstVisualAdapter via MapVisualRegistry",
             ["MapVisualRegistry", "ClientVisualTicker"],
             ["Skip optional burst/aura VFX projection"],
-            "Declaratively register via generic BurstVisualAdapter config instead of hardcoded assembly strings")
+            "Uses declarative StructVisualAdapterSpec config; move spec entries to optional adapter directory once T6-10a physical move is unlocked"),
+        new(
+            "GiddyUp",
+            "GiddyUp",
+            "ModCompatRelayBridge.ApplyGiddyUpMirrorNullMountGuard",
+            ["Harmony", "MirrorWorldBootstrap"],
+            ["Skip GiddyUp StatPart_Riding null-mount guard on Mirror Clients"],
+            "Retire when GiddyUp guards null Mount in StatPart_Riding or generic StatPart mirror guard replaces it")
     ];
 
     private static readonly Dictionary<string, bool> AdapterOverridesForTest = new(StringComparer.OrdinalIgnoreCase);
@@ -197,52 +228,149 @@ public static class ModCompatRelayBridge
             AdapterStates[adapterId] = state;
     }
 
-    internal static OptionalAdapterState ApplyAManaOdysseyAdapter(Assembly? mana)
+    internal static OptionalAdapterState TryApplyOptionalAdapter(string adapterId, bool targetPresent, Action apply)
     {
-        if (mana == null)
+        if (!targetPresent)
         {
-            SetAdapterState(AManaOdysseyAdapterId, OptionalAdapterState.NotPresent);
+            SetAdapterState(adapterId, OptionalAdapterState.NotPresent);
             return OptionalAdapterState.NotPresent;
         }
-        if (!IsOptionalAdapterEnabled(AManaOdysseyAdapterId))
+        if (!IsOptionalAdapterEnabled(adapterId))
         {
-            SetAdapterState(AManaOdysseyAdapterId, OptionalAdapterState.Disabled);
-            Log.Message("[RimCoop.ModCompat] Optional adapter 'AManaOdyssey' is disabled; generic sync remains active and Mana-specific operations will degrade safely.");
+            SetAdapterState(adapterId, OptionalAdapterState.Disabled);
+            Log.Message($"[RimCoop.ModCompat] Optional adapter '{adapterId}' is disabled; generic sync remains active and adapter-specific hooks are skipped.");
             return OptionalAdapterState.Disabled;
         }
-
-        if (!TargetVisualBridge.Register(new ManaTargetPreview(mana)))
-            Log.Warning("[RimCoop.ModCompat] Duplicate target preview provider or channel for AManaOdyssey.");
-        MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.Vfx.MapComponent_Vfx", type => new ManaVisualAdapter(type));
-        ManaInteractionBridge.Bind(mana);
-        MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.MapComponent_ManaCast", type =>
-        {
-            var adapter = new ManaPresentationAdapter(type);
-            adapter.BindControls();
-            return adapter;
-        });
-        SetAdapterState(AManaOdysseyAdapterId, OptionalAdapterState.Active);
+        apply();
+        SetAdapterState(adapterId, OptionalAdapterState.Active);
         return OptionalAdapterState.Active;
     }
+
+    internal static OptionalAdapterState ApplyAManaOdysseyAdapter(Assembly? mana) =>
+        TryApplyOptionalAdapter(AManaOdysseyAdapterId, mana != null, () =>
+        {
+            if (!TargetVisualBridge.Register(new ManaTargetPreview(mana!)))
+                Log.Warning("[RimCoop.ModCompat] Duplicate target preview provider or channel for AManaOdyssey.");
+            MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.Vfx.MapComponent_Vfx", type => new ManaVisualAdapter(type));
+            ManaInteractionBridge.Bind(mana!);
+            MapVisualRegistry.Bind("AManaOdyssey", "ManaOdyssey.MapComponent_ManaCast", type =>
+            {
+                var adapter = new ManaPresentationAdapter(type);
+                adapter.BindControls();
+                return adapter;
+            });
+        });
 
     public static void ApplyAll(Harmony harmony)
     {
         if (_patched) return;
         _patched = true;
 
-        ApplyVehicleFrameworkBridge(harmony);
-        ApplyGiantCreatureFrameworkBridge();
-        var mana = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "AManaOdyssey");
-        ApplyAManaOdysseyAdapter(mana);
-        MapVisualRegistry.Bind("IsekaiCreatures", "IsekaiCreatures.Vfx.IsekaiVfxRenderer", type => new BurstVisualAdapter(type, false));
-        MapVisualRegistry.Bind("IsekaiLeveling", "IsekaiLeveling.Effects.AuraPressureFxManager", type => new BurstVisualAdapter(type, true));
-        SustainedSoundMirrorBridge.ApplyAll(harmony);
-        ApplyNivarianStarryRoadBridge();
-        ApplyCharacterStudioHotkeyBridge();
-        ApplyFluffyWorkTabBridge();
-        VanillaExpandedCompatBridge.ApplyAll(harmony);
-        RimTalkCompatBridge.ApplyAll(harmony);
+        var loadedAssemblies = AppDomain.CurrentDomain.GetAssemblies();
+        Assembly? FindLoadedAssembly(string name) =>
+            loadedAssemblies.FirstOrDefault(a => string.Equals(a.GetName().Name, name, StringComparison.Ordinal));
+
+        bool hasVehicle = GenTypes.GetTypeInAnyAssembly("Vehicles.VehiclePawn") != null ||
+                          GenTypes.GetTypeInAnyAssembly("Vehicles.CompVehicleTurrets") != null ||
+                          GenTypes.GetTypeInAnyAssembly("Vehicles.VehicleTurret") != null;
+        TryApplyOptionalAdapter("VehicleFramework", hasVehicle, () => ApplyVehicleFrameworkBridge(harmony));
+
+        bool hasGiantCreature = FindLoadedAssembly("GiantCreatureFramework") != null ||
+                                GenTypes.GetTypeInAnyAssembly("GiantCreatureFramework.CompGiantCockpit") != null ||
+                                GenTypes.GetTypeInAnyAssembly("GiantCreatureFramework.GiantCrewProvisionsUtility") != null;
+        TryApplyOptionalAdapter("GiantCreatureFramework", hasGiantCreature, ApplyGiantCreatureFrameworkBridge);
+
+        ApplyAManaOdysseyAdapter(FindLoadedAssembly("AManaOdyssey"));
+
+        bool hasIsekaiCreatures = FindLoadedAssembly("IsekaiCreatures") != null;
+        bool hasIsekaiLeveling = FindLoadedAssembly("IsekaiLeveling") != null;
+        TryApplyOptionalAdapter("IsekaiVfx", hasIsekaiCreatures || hasIsekaiLeveling, () =>
+        {
+            if (hasIsekaiCreatures)
+                MapVisualRegistry.Bind("IsekaiCreatures", "IsekaiCreatures.Vfx.IsekaiVfxRenderer", type => new BurstVisualAdapter(type, IsekaiCreaturesVfxSpec));
+            if (hasIsekaiLeveling)
+                MapVisualRegistry.Bind("IsekaiLeveling", "IsekaiLeveling.Effects.AuraPressureFxManager", type => new BurstVisualAdapter(type, IsekaiLevelingVfxSpec));
+        });
+
+        TryApplyOptionalAdapter("SustainedSound", targetPresent: true, () => SustainedSoundMirrorBridge.ApplyAll(harmony));
+
+        bool hasNivarian = GenTypes.GetTypeInAnyAssembly("NivarianStarryRoad.NivarianDialogueNarrator") != null;
+        TryApplyOptionalAdapter("NivarianStarryRoad", hasNivarian, ApplyNivarianStarryRoadBridge);
+
+        bool hasCharStudio = GenTypes.GetTypeInAnyAssembly("CharacterStudio.Abilities.AbilityHotkeyRuntimeComponent") != null;
+        TryApplyOptionalAdapter("CharacterStudio", hasCharStudio, ApplyCharacterStudioHotkeyBridge);
+
+        bool hasFluffyWorkTab = GenTypes.GetTypeInAnyAssembly("WorkTab.Pawn_Extensions") != null;
+        TryApplyOptionalAdapter("FluffyWorkTab", hasFluffyWorkTab, ApplyFluffyWorkTabBridge);
+
+        bool hasVanillaExpanded = GenTypes.GetTypeInAnyAssembly("VEF.Abilities.CompAbilities") != null ||
+                                  GenTypes.GetTypeInAnyAssembly("VEF.Abilities.Ability") != null ||
+                                  GenTypes.GetTypeInAnyAssembly("PipeSystem.Process") != null ||
+                                  GenTypes.GetTypeInAnyAssembly("VanillaPsycastsExpanded.Hediff_PsycastAbilities") != null;
+        TryApplyOptionalAdapter("VanillaExpanded", hasVanillaExpanded, () => VanillaExpandedCompatBridge.ApplyAll(harmony));
+
+        bool hasRimTalk = GenTypes.GetTypeInAnyAssembly("RimTalk.Service.TalkService") != null;
+        TryApplyOptionalAdapter("RimTalk", hasRimTalk, () => RimTalkCompatBridge.ApplyAll(harmony));
+
+        bool hasGiddyUp = AccessTools.TypeByName("GiddyUp.StatPart_Riding") != null &&
+                          AccessTools.TypeByName("GiddyUp.ExtendedDataStorage") != null;
+        TryApplyOptionalAdapter("GiddyUp", hasGiddyUp, () => ApplyGiddyUpMirrorNullMountGuard(harmony));
+
+        SuppressRenderDrivenTickSchedulers();
     }
+
+    private static void ApplyGiddyUpMirrorNullMountGuard(Harmony harmony)
+    {
+        var statPartType = AccessTools.TypeByName("GiddyUp.StatPart_Riding");
+        var storageType = AccessTools.TypeByName("GiddyUp.ExtendedDataStorage");
+        var storageUtilityType = AccessTools.TypeByName("GiddyUp.StorageUtility");
+        var extendedPawnDataType = AccessTools.TypeByName("GiddyUp.ExtendedPawnData");
+        if (statPartType == null || storageType == null || storageUtilityType == null || extendedPawnDataType == null)
+            return;
+
+        var transformValue = AccessTools.DeclaredMethod(statPartType, "TransformValue", new[] { typeof(StatRequest), typeof(float).MakeByRefType() });
+        var isMountedField = AccessTools.Field(storageType, "isMounted");
+        var getExtendedPawnData = AccessTools.Method(storageUtilityType, "GetExtendedPawnData", new[] { typeof(Pawn) });
+        var mountProperty = AccessTools.Property(extendedPawnDataType, "Mount");
+        if (transformValue == null || isMountedField == null || getExtendedPawnData == null || mountProperty == null)
+            return;
+
+        _giddyUpIsMountedField = isMountedField;
+        _giddyUpGetExtendedPawnDataMethod = getExtendedPawnData;
+        _giddyUpMountProperty = mountProperty;
+
+        harmony.Patch(
+            transformValue,
+            prefix: new HarmonyMethod(typeof(ModCompatRelayBridge), nameof(GiddyUp_StatPart_Riding_TransformValue_Prefix)) { priority = Priority.First });
+    }
+
+    private static bool GiddyUp_StatPart_Riding_TransformValue_Prefix(StatRequest req)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
+            return true;
+
+        if (req.Thing is not Pawn pawn)
+            return true;
+
+        if (_giddyUpIsMountedField?.GetValue(null) is not HashSet<int> isMounted || !isMounted.Contains(pawn.thingIDNumber))
+            return true;
+
+        object? pawnData = _giddyUpGetExtendedPawnDataMethod?.Invoke(null, new object[] { pawn });
+        object? mount = pawnData != null ? _giddyUpMountProperty?.GetValue(pawnData) : null;
+        if (mount != null)
+            return true;
+
+        Log.WarningOnce(
+            $"[RimCoop.Mirror] Skipped GiddyUp.StatPart_Riding.TransformValue for pawn '{pawn.LabelShortCap}' ({pawn.thingIDNumber}) because ExtendedDataStorage.isMounted contained its ID while Mount was null.",
+            7841399);
+        return false;
+    }
+
+    internal static List<MethodInfo> SuppressRenderDrivenTickSchedulers(
+        Assembly? targetAssemblyOverride = null,
+        bool dryRunForTest = false) =>
+        RenderSideEffectSuppressor.SuppressRenderDrivenTickSchedulers(targetAssemblyOverride, dryRunForTest);
+
 
     private static void ApplyCharacterStudioHotkeyBridge()
     {

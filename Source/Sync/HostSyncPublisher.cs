@@ -401,6 +401,8 @@ public sealed partial class HostSyncPublisher
 
 	private double _dirtyScanFrameElapsedMs;
 
+	private double _coreVisualScanFrameElapsedMs;
+
 	private int _lastImmediatePoseHostTick = -1;
 
 	private long _lastImmediatePoseFlushMs;
@@ -627,6 +629,15 @@ public sealed partial class HostSyncPublisher
 	private void ResetPublisher(bool newWorld)
 	{
 		_referenceBaseline = null;
+		_hasKnownHostWorldPawnIndex = false;
+		_knownHostWorldPawnDeadById.Clear();
+		_scratchHostWorldPawnDeadById.Clear();
+		_hasKnownBattleIndex = false;
+		_knownBattleSigs.Clear();
+		_scratchBattleSigs.Clear();
+		_hasKnownRelationIndex = false;
+		_knownRelationSigs.Clear();
+		_scratchRelationSigs.Clear();
 		_stagedArrivals.Clear();
 		_mapVisuals.Reset(newWorld);
 		if (newWorld)
@@ -730,6 +741,7 @@ public sealed partial class HostSyncPublisher
 		_dirtyScanFrameWindowMs = 0L;
 		_dirtyScanFrameEvaluated = 0;
 		_dirtyScanFrameElapsedMs = 0.0;
+		_coreVisualScanFrameElapsedMs = 0.0;
 		_lastImmediatePoseHostTick = -1;
 		_lastImmediatePoseFlushMs = 0L;
 		_pendingDespawns.Clear();

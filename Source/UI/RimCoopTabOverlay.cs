@@ -673,12 +673,12 @@ public sealed class Window_RimCoopRoomPanel : Window
         if (entry.IsHost)
         {
             GUI.color = new Color(0.52f, 0.90f, 0.58f, 1f);
-            Widgets.Label(pingRect, "0 ms");
+            Widgets.Label(pingRect, "RimCoop_RoomMiniPingLocal".Translate());
         }
         else if (entry.RttMs <= 0)
         {
             GUI.color = Color.gray;
-            Widgets.Label(pingRect, "-- ms");
+            Widgets.Label(pingRect, "RimCoop_TabPingMeasuring".Translate());
         }
         else
         {

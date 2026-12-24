@@ -17,7 +17,8 @@ public enum RemotePromptKind : byte
     LocalFloatMenuReplay = 10,
     MessageBoxOpen = 11,
     MessageBoxResponse = 12,
-    CameraJump = 13
+    CameraJump = 13,
+    MapTargetPreview = 14
 }
 
 public readonly record struct RemoteCameraJump(
@@ -531,14 +532,20 @@ public static class RemotePromptProtocol
         }
     }
 
-    public static byte[] EncodeMapTargetConfirm(in RemoteMapTargetConfirm reply)
+    public static byte[] EncodeMapTargetConfirm(in RemoteMapTargetConfirm reply) =>
+        EncodeMapPoint(reply, RemotePromptKind.MapTargetConfirm);
+
+    internal static byte[] EncodeMapTargetPreview(in RemoteMapTargetConfirm point) =>
+        EncodeMapPoint(point, RemotePromptKind.MapTargetPreview);
+
+    private static byte[] EncodeMapPoint(in RemoteMapTargetConfirm reply, RemotePromptKind kind)
     {
         if (reply.HostEpoch <= 0 || reply.PromptSessionId <= 0)
             throw new ArgumentOutOfRangeException(nameof(reply));
 
         byte[] buf = new byte[30];
         buf[0] = WireVersion;
-        buf[1] = (byte)RemotePromptKind.MapTargetConfirm;
+        buf[1] = (byte)kind;
         BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(2, 8), reply.HostEpoch);
         BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(10, 8), reply.PromptSessionId);
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(18, 4), reply.CellX);
@@ -547,10 +554,16 @@ public static class RemotePromptProtocol
         return buf;
     }
 
-    public static bool TryDecodeMapTargetConfirm(ReadOnlySpan<byte> data, out RemoteMapTargetConfirm reply)
+    public static bool TryDecodeMapTargetConfirm(ReadOnlySpan<byte> data, out RemoteMapTargetConfirm reply) =>
+        TryDecodeMapPoint(data, RemotePromptKind.MapTargetConfirm, out reply);
+
+    internal static bool TryDecodeMapTargetPreview(ReadOnlySpan<byte> data, out RemoteMapTargetConfirm point) =>
+        TryDecodeMapPoint(data, RemotePromptKind.MapTargetPreview, out point) && point.TargetThingId >= -1;
+
+    private static bool TryDecodeMapPoint(ReadOnlySpan<byte> data, RemotePromptKind expected, out RemoteMapTargetConfirm reply)
     {
         reply = default;
-        if (data.Length != 30 || !TryPeekKind(data, out var kind) || kind != RemotePromptKind.MapTargetConfirm)
+        if (data.Length != 30 || !TryPeekKind(data, out var kind) || kind != expected)
             return false;
         long epoch = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(2, 8));
         long sessionId = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(10, 8));

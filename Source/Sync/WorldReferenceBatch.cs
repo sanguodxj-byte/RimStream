@@ -16,59 +16,59 @@ internal sealed class WorldReferenceBatch : IExposable
     internal List<Pawn> Arrivals = new();
     internal List<Pawn> WorldPawnAdditions = new();
     internal List<int> WorldPawnRemovedIds = new();
+    internal List<Battle> BattlesUpsert = new();
+    internal List<string> BattlesRemovedIds = new();
+    internal List<RelationshipRecord> RelationsUpsert = new();
+    internal List<int> RelationsRemovedIds = new();
     private bool _hasWorldPawnsAdded;
     private bool _hasWorldPawnsRemoved;
+    private bool _hasBattlesUpsert;
+    private bool _hasBattlesRemoved;
+    private bool _hasRelationsUpsert;
+    private bool _hasRelationsRemoved;
     private readonly List<Ideo> ideoAdditions = new();
     private readonly List<Faction> additions = new();
     private readonly List<(int FactionId, bool Defeated)> factionDefeatedStates = new();
     private readonly List<(int FactionId, string Name, Color Color)> factionPresentationUpdates = new();
     private readonly List<(int SrcId, int OtherId, int Goodwill, FactionRelationKind Kind)> factionRelationUpdates = new();
     private readonly List<Battle> battles = new();
+    private readonly List<Battle> battlesUpsertLoaded = new();
     private readonly List<RelationshipRecord> records = new();
+    private readonly List<RelationshipRecord> relationsUpsertLoaded = new();
 
     internal static ulong Signature(IEnumerable<int> ids)
     {
-        ulong hash = 14695981039346656037UL;
-        foreach (int id in ids) hash = unchecked((hash ^ (uint)id) * 1099511628211UL);
+        ulong hash = SyncHash.OffsetBasis;
+        foreach (int id in ids) SyncHash.Mix(ref hash, id);
         return hash;
     }
 
     internal static ulong ComputeFactionRelationsSignature(FactionManager? manager)
     {
-        ulong hash = 14695981039346656037UL;
+        ulong hash = SyncHash.OffsetBasis;
         var factions = manager?.AllFactionsListForReading;
         if (factions == null) return hash;
         for (int i = 0; i < factions.Count; i++)
         {
             var f = factions[i];
             if (f == null) continue;
-            hash = unchecked((hash ^ (uint)f.loadID) * 1099511628211UL);
-            hash = unchecked((hash ^ (f.defeated ? 1U : 0U)) * 1099511628211UL);
-            string name = FactionNameForSync(f);
-            for (int c = 0; c < name.Length; c++)
-                hash = unchecked((hash ^ name[c]) * 1099511628211UL);
-            hash = MixColor(hash, f.color.GetValueOrDefault());
+            SyncHash.Mix(ref hash, f.loadID);
+            SyncHash.Mix(ref hash, f.defeated);
+            SyncHash.MixStringChars(ref hash, FactionNameForSync(f));
+            SyncHash.MixColorBits(ref hash, f.color.GetValueOrDefault());
             if (FactionRelationsField?.GetValue(f) is List<FactionRelation> rels)
             {
                 for (int j = 0; j < rels.Count; j++)
                 {
                     var rel = rels[j];
                     if (rel?.other == null) continue;
-                    hash = unchecked((hash ^ (uint)rel.other.loadID) * 1099511628211UL);
-                    hash = unchecked((hash ^ (uint)(rel.baseGoodwill + 1000)) * 1099511628211UL);
-                    hash = unchecked((hash ^ (uint)rel.kind) * 1099511628211UL);
+                    SyncHash.Mix(ref hash, rel.other.loadID);
+                    SyncHash.Mix(ref hash, rel.baseGoodwill + 1000);
+                    SyncHash.Mix(ref hash, (int)rel.kind);
                 }
             }
         }
         return hash;
-    }
-
-    private static ulong MixColor(ulong hash, Color color)
-    {
-        hash = unchecked((hash ^ (uint)BitConverter.SingleToInt32Bits(color.r)) * 1099511628211UL);
-        hash = unchecked((hash ^ (uint)BitConverter.SingleToInt32Bits(color.g)) * 1099511628211UL);
-        hash = unchecked((hash ^ (uint)BitConverter.SingleToInt32Bits(color.b)) * 1099511628211UL);
-        return unchecked((hash ^ (uint)BitConverter.SingleToInt32Bits(color.a)) * 1099511628211UL);
     }
 
     private static string EncodeFactionPresentation(Faction faction)
@@ -110,6 +110,10 @@ internal sealed class WorldReferenceBatch : IExposable
         {
             _hasWorldPawnsAdded = WorldPawnAdditions is { Count: > 0 };
             _hasWorldPawnsRemoved = WorldPawnRemovedIds is { Count: > 0 };
+            _hasBattlesUpsert = BattlesUpsert is { Count: > 0 };
+            _hasBattlesRemoved = BattlesRemovedIds is { Count: > 0 };
+            _hasRelationsUpsert = RelationsUpsert is { Count: > 0 };
+            _hasRelationsRemoved = RelationsRemovedIds is { Count: > 0 };
         }
         else if (Scribe.mode == LoadSaveMode.LoadingVars)
         {
@@ -122,8 +126,16 @@ internal sealed class WorldReferenceBatch : IExposable
             World = root["pawnsAlive"] != null;
             _hasWorldPawnsAdded = root["worldPawnsAdded"] != null;
             _hasWorldPawnsRemoved = root["worldPawnsRemoved"] != null;
+            _hasBattlesUpsert = root["battlesUpsert"] != null;
+            _hasBattlesRemoved = root["battlesRemoved"] != null;
+            _hasRelationsUpsert = root["relationsUpsert"] != null;
+            _hasRelationsRemoved = root["relationsRemoved"] != null;
             if (!_hasWorldPawnsAdded) WorldPawnAdditions.Clear();
             if (!_hasWorldPawnsRemoved) WorldPawnRemovedIds.Clear();
+            if (!_hasBattlesUpsert) { BattlesUpsert.Clear(); battlesUpsertLoaded.Clear(); }
+            if (!_hasBattlesRemoved) BattlesRemovedIds.Clear();
+            if (!_hasRelationsUpsert) { RelationsUpsert.Clear(); relationsUpsertLoaded.Clear(); }
+            if (!_hasRelationsRemoved) RelationsRemovedIds.Clear();
         }
         if (Scribe.mode is LoadSaveMode.Saving or LoadSaveMode.LoadingVars)
         {
@@ -135,15 +147,25 @@ internal sealed class WorldReferenceBatch : IExposable
             if (Factions) Group("factions", game.World.factionManager.AllFactionsListForReading, additions, true);
             if (FactionRelations) ExposeFactionRelations(game.World?.factionManager);
             if (Battles) Group("battles", game.battleLog.Battles, battles, false);
+            if (_hasBattlesUpsert)
+                Group("battlesUpsert", BattlesUpsert, battlesUpsertLoaded, additionsOnly: false, liveLookupSource: game.battleLog?.Battles);
             if (Relations) Group("relations", game.relationshipRecords.Records.Values, records, false);
+            if (_hasRelationsUpsert)
+                Group("relationsUpsert", RelationsUpsert, relationsUpsertLoaded, additionsOnly: false, liveLookupSource: game.relationshipRecords?.Records?.Values);
         }
         if (World) Find.WorldPawns.ExposeData();
         if (_hasWorldPawnsAdded)
             Scribe_Collections.Look(ref WorldPawnAdditions, "worldPawnsAdded", saveDestroyedThings: true, LookMode.Deep);
         if (_hasWorldPawnsRemoved)
             Scribe_Collections.Look(ref WorldPawnRemovedIds, "worldPawnsRemoved", LookMode.Value);
+        if (_hasBattlesRemoved)
+            Scribe_Collections.Look(ref BattlesRemovedIds, "battlesRemoved", LookMode.Value);
+        if (_hasRelationsRemoved)
+            Scribe_Collections.Look(ref RelationsRemovedIds, "relationsRemoved", LookMode.Value);
         WorldPawnAdditions ??= new List<Pawn>();
         WorldPawnRemovedIds ??= new List<int>();
+        BattlesRemovedIds ??= new List<string>();
+        RelationsRemovedIds ??= new List<int>();
         Scribe_Collections.Look(ref Arrivals, "arrivals", LookMode.Deep);
     }
 
@@ -233,7 +255,7 @@ internal sealed class WorldReferenceBatch : IExposable
     // Refresh existing record instances so Pawn_RecordsTracker and virtual
     // relations keep their object identities. Existing factions are authoritative
     // snapshot objects and must never be replaced or passed through world generation.
-    private static void Group<T>(string label, IEnumerable<T> live, List<T> loaded, bool additionsOnly)
+    private static void Group<T>(string label, IEnumerable<T> live, List<T> loaded, bool additionsOnly, IEnumerable<T>? liveLookupSource = null)
         where T : class, IExposable, ILoadReferenceable, new()
     {
         if (Scribe.mode == LoadSaveMode.Saving)
@@ -241,6 +263,7 @@ internal sealed class WorldReferenceBatch : IExposable
             Scribe.saver.EnterNode(label);
             foreach (var item in live)
             {
+                if (item == null) continue;
                 Scribe.saver.EnterNode(item.GetUniqueLoadID());
                 item.ExposeData();
                 Scribe.saver.ExitNode();
@@ -248,7 +271,8 @@ internal sealed class WorldReferenceBatch : IExposable
             Scribe.saver.ExitNode();
             return;
         }
-        var existing = IndexLiveByLoadId(live);
+        loaded.Clear();
+        var existing = IndexLiveByLoadId(liveLookupSource ?? live);
         var loader = Scribe.loader;
         var root = loader.curXmlParent;
         var parent = loader.curParent;
@@ -494,11 +518,59 @@ internal sealed class WorldReferenceBatch : IExposable
             game.battleLog.Battles.AddRange(battles);
             BattleLogCachedActiveEntriesField?.SetValue(game.battleLog, null);
         }
+        else if ((_hasBattlesRemoved || _hasBattlesUpsert) && game.battleLog?.Battles is { } liveBattles)
+        {
+            if (_hasBattlesRemoved && BattlesRemovedIds.Count > 0)
+            {
+                var remSet = new HashSet<string>(BattlesRemovedIds, StringComparer.Ordinal);
+                liveBattles.RemoveAll(b => b == null || remSet.Contains(b.GetUniqueLoadID()));
+            }
+            if (_hasBattlesUpsert && battlesUpsertLoaded.Count > 0)
+            {
+                for (int i = 0; i < battlesUpsertLoaded.Count; i++)
+                {
+                    var b = battlesUpsertLoaded[i];
+                    if (b == null) continue;
+                    if (!liveBattles.Contains(b))
+                    {
+                        int insertIdx = liveBattles.FindIndex(existing => existing != null && b.CreationTimestamp >= existing.CreationTimestamp);
+                        if (insertIdx >= 0) liveBattles.Insert(insertIdx, b);
+                        else liveBattles.Add(b);
+                    }
+                    ThingScribeSerializer.RegisterLiveCrossRefObject(b);
+                    if (b.Entries != null)
+                    {
+                        for (int e = 0; e < b.Entries.Count; e++)
+                            ThingScribeSerializer.RegisterLiveCrossRefObject(b.Entries[e]);
+                    }
+                }
+            }
+            BattleLogCachedActiveEntriesField?.SetValue(game.battleLog, null);
+        }
         if (Relations)
         {
             if (game.relationshipRecords.Records is not IDictionary<int, RelationshipRecord> index) return false;
             index.Clear();
             foreach (var record in records) index.Add(record.ID, record);
+        }
+        else if (_hasRelationsRemoved || _hasRelationsUpsert)
+        {
+            if (game.relationshipRecords?.Records is not IDictionary<int, RelationshipRecord> index) return false;
+            if (_hasRelationsRemoved)
+            {
+                for (int i = 0; i < RelationsRemovedIds.Count; i++)
+                    index.Remove(RelationsRemovedIds[i]);
+            }
+            if (_hasRelationsUpsert)
+            {
+                for (int i = 0; i < relationsUpsertLoaded.Count; i++)
+                {
+                    var record = relationsUpsertLoaded[i];
+                    if (record == null) continue;
+                    index[record.ID] = record;
+                    ThingScribeSerializer.RegisterLiveCrossRefObject(record);
+                }
+            }
         }
         if (!World && (_hasWorldPawnsRemoved || _hasWorldPawnsAdded))
         {

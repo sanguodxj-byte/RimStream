@@ -772,6 +772,9 @@ public sealed class ShortDisconnectReplayService
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
             }
 
+            if (_catchingUpPeers.TryGetValue(peer.PeerId, out var reportSession))
+                reportSession.LastProgressMs = nowMs;
+
             return EvaluateCompletedVerifyReportOnHost(
                 peer,
                 report,
@@ -811,6 +814,11 @@ public sealed class ShortDisconnectReplayService
             if (status == SectorIntegrityReconciler.DigestChunkAssemblyStatus.Pending ||
                 status == SectorIntegrityReconciler.DigestChunkAssemblyStatus.DuplicateIgnored)
             {
+                if (status == SectorIntegrityReconciler.DigestChunkAssemblyStatus.Pending &&
+                    _catchingUpPeers.TryGetValue(peer.PeerId, out var chunkSession))
+                {
+                    chunkSession.LastProgressMs = nowMs;
+                }
                 return true;
             }
 
@@ -820,6 +828,9 @@ public sealed class ShortDisconnectReplayService
                 LastVerificationFailureDetail = $"Digest chunk assembly failed: {asmReason}";
                 return RejectAndFallback(peer.PeerId, ReplayFallbackReason.PostCatchupIntegrityMismatch, sendToPeer, fallbackToFullSnapshot);
             }
+
+            if (_catchingUpPeers.TryGetValue(peer.PeerId, out var completedChunkSession))
+                completedChunkSession.LastProgressMs = nowMs;
 
             return EvaluateCompletedVerifyReportOnHost(
                 peer,
@@ -923,7 +934,11 @@ public sealed class ShortDisconnectReplayService
             return false;
         }
 
-        if (nowMs - session.StartedAtMs >= maxCatchupDurationMs)
+        bool postVerifyCompleting = session.Phase is CatchupPhase.SendingTailBeforeComplete or CatchupPhase.SendingCompleted;
+        long stalledElapsedMs = nowMs - Math.Max(session.StartedAtMs, session.LastProgressMs);
+        long hardWallCeilingMs = Math.Max(maxCatchupDurationMs * 2, MaxRetentionWindowMs);
+        if (stalledElapsedMs >= maxCatchupDurationMs ||
+            (!postVerifyCompleting && nowMs - session.StartedAtMs >= hardWallCeilingMs))
         {
             SendTimeoutCount++;
             LastSendFailureKind = ReplaySendFailureKind.SendBudgetTimeout;
@@ -1258,7 +1273,7 @@ public sealed class ShortDisconnectReplayService
             {
                 var d = diffs[i];
                 if (TargetedIntegrityRepairer.Shared.IsSuppressedNonStructuralDrift(
-                        peer.PeerId, session.MapId, d.ThingId, d.Flags, nowMs))
+                        peer.PeerId, session.MapId, d.ThingId, d.Flags, nowMs, d.HostThing))
                 {
                     (suppressedDiffs ??= new List<EntityIntegrityDiff>()).Add(d);
                 }
@@ -1280,10 +1295,6 @@ public sealed class ShortDisconnectReplayService
             if (activeDiffs is { Count: > 0 })
             {
                 diffs = activeDiffs;
-                const IntegrityMismatchFlags CatchupRepairableMask =
-                    IntegrityMismatchFlags.ComponentValueDrift | IntegrityMismatchFlags.PawnHealthDrift;
-                const IntegrityMismatchFlags PawnCatchupRepairableMask =
-                    CatchupRepairableMask | IntegrityMismatchFlags.PawnHoldingDrift;
                 bool hasMidVerifyHostTail = _currentStateSeq > session.LastSentSeq;
                 List<EntityIntegrityDiff>? repairableDiffs = null;
                 if (!session.RepairAttempted)
@@ -1291,9 +1302,7 @@ public sealed class ShortDisconnectReplayService
                     for (int i = 0; i < diffs.Count; i++)
                     {
                         var d = diffs[i];
-                        var allowedMask = d.HostThing is Pawn ? PawnCatchupRepairableMask : CatchupRepairableMask;
-                        if (d.Flags != IntegrityMismatchFlags.None &&
-                            (d.Flags & ~allowedMask) == 0 &&
+                        if (TargetedIntegrityRepairer.IsThrottleableInPlaceDrift(d.HostThing, d.Flags) &&
                             d.HostThing is { Spawned: true })
                         {
                             (repairableDiffs ??= new List<EntityIntegrityDiff>(diffs.Count)).Add(d);
@@ -1339,12 +1348,8 @@ public sealed class ShortDisconnectReplayService
                     onPostPass2NonStructuralDrift != null &&
                     diffs.Count <= MaxCatchupRepairEntities &&
                     diffs.All(static d =>
-                    {
-                        var mask = d.HostThing is Pawn ? PawnCatchupRepairableMask : CatchupRepairableMask;
-                        return d.Flags != IntegrityMismatchFlags.None &&
-                               (d.Flags & ~mask) == 0 &&
-                               d.HostThing is { Spawned: true };
-                    }))
+                        TargetedIntegrityRepairer.IsThrottleableInPlaceDrift(d.HostThing, d.Flags) &&
+                        d.HostThing is { Spawned: true }))
                 {
                     PostCatchupSoftDriftAcceptedCount++;
                     string softSummary = string.Join(
@@ -1580,7 +1585,15 @@ public sealed class ShortDisconnectReplayService
                 int topoGen = r.ReadInt32();
                 long seq = r.ReadInt64();
                 if (epoch != expectedEpoch) return false;
-                bool revChanged = _clientWorldRevision != rev;
+                bool epochChanged = _clientHostEpoch != epoch;
+                bool revChanged = epochChanged || _clientWorldRevision != rev;
+                if (epochChanged)
+                {
+                    MirrorSyncRuntime.ClientApplier.ResetStateSeqWatermarks();
+                    TargetedIntegrityRepairer.Shared.ClearClientState();
+                    SectorIntegrityReconciler.Shared.ClearClientState();
+                }
+                _clientHostEpoch = epoch;
                 _clientWorldRevision = rev;
                 _clientSingleMapId = mapId;
                 _clientMapTopologyGen = topoGen;

@@ -523,22 +523,37 @@ public static class CoopPresenceManager
             summary);
     }
 
+    private static string Loc(string key, string fallback)
+    {
+        if (LanguageDatabase.activeLanguage == null || !key.CanTranslate())
+            return fallback;
+        return key.Translate().ToString();
+    }
+
+    private static string LocFmt(string key, string fallbackFormat, params object[] args)
+    {
+        string template = LanguageDatabase.activeLanguage != null && key.CanTranslate()
+            ? key.Translate().ToString()
+            : fallbackFormat;
+        return string.Format(template, args);
+    }
+
     public static string FormatPausePolicy(CoopPausePolicy policy) => policy switch
     {
-        CoopPausePolicy.PausePriority => "Pause Priority",
-        CoopPausePolicy.CoopPause => "Co-op Pause",
-        _ => "Free Control"
+        CoopPausePolicy.PausePriority => Loc("RimCoop_PausePolicy_PausePriority", "Pause Priority"),
+        CoopPausePolicy.CoopPause => Loc("RimCoop_PausePolicy_CoopPause", "Co-op Pause"),
+        _ => Loc("RimCoop_PausePolicy_FreeControl", "Free Control")
     };
 
     public static string FormatPauseReasons(CoopPauseReason reasons)
     {
         if (reasons == CoopPauseReason.None)
-            return "Running";
+            return Loc("RimCoop_PauseReason_Running", "Running");
         var parts = new List<string>(4);
-        if ((reasons & CoopPauseReason.EngineForced) != 0) parts.Add("Engine Forced");
-        if ((reasons & CoopPauseReason.PlayerPaused) != 0) parts.Add("Player Paused");
-        if ((reasons & CoopPauseReason.StartupWaiting) != 0) parts.Add("Waiting Ready");
-        if ((reasons & CoopPauseReason.PeerDisconnected) != 0) parts.Add("Peer Disconnected");
+        if ((reasons & CoopPauseReason.EngineForced) != 0) parts.Add(Loc("RimCoop_PauseReason_EngineForced", "Engine Forced"));
+        if ((reasons & CoopPauseReason.PlayerPaused) != 0) parts.Add(Loc("RimCoop_PauseReason_PlayerPaused", "Player Paused"));
+        if ((reasons & CoopPauseReason.StartupWaiting) != 0) parts.Add(Loc("RimCoop_PauseReason_StartupWaiting", "Waiting Ready"));
+        if ((reasons & CoopPauseReason.PeerDisconnected) != 0) parts.Add(Loc("RimCoop_PauseReason_PeerDisconnected", "Peer Disconnected"));
         return string.Join(" · ", parts);
     }
 
@@ -602,7 +617,7 @@ public static class CoopPresenceManager
 
     private static string ResolvePauseMemberName(int peerId)
     {
-        if (peerId == 0) return RimCoopSession.IsHost ? RimCoopSession.LocalPlayerName : "Host";
+        if (peerId == 0) return RimCoopSession.IsHost ? RimCoopSession.LocalPlayerName : Loc("RimCoop_TagHost", "Host");
         if (PeerPresences.TryGetValue(peerId, out var pres) && !string.IsNullOrWhiteSpace(pres.Name))
             return pres.Name;
         for (int i = 0; i < RemoteRoster.Count; i++)
@@ -610,7 +625,7 @@ public static class CoopPresenceManager
             if (RemoteRoster[i].PeerId == peerId && !string.IsNullOrWhiteSpace(RemoteRoster[i].Name))
                 return RemoteRoster[i].Name;
         }
-        return $"Peer {peerId}";
+        return LocFmt("RimCoop_PlayerFallback", "Peer {0}", peerId);
     }
 
     private static string BuildPauseReasonSummary(CoopPauseReason active, List<UnreadyMemberInfo> unready)
@@ -629,22 +644,22 @@ public static class CoopPresenceManager
             if (m.Reason == CoopPauseReason.PeerDisconnected)
             {
                 int secs = (int)Math.Ceiling(m.WaitRemainingMs / 1000.0);
-                items.Add($"{m.Name} ({secs}s)");
+                items.Add(LocFmt("RimCoop_PauseMember_Disconnected", "{0} ({1}s)", m.Name, secs));
             }
             else if (m.LoadFailed)
             {
-                items.Add($"{m.Name} (load failed)");
+                items.Add(LocFmt("RimCoop_PauseMember_LoadFailed", "{0} (load failed)", m.Name));
             }
             else if (m.Reason == CoopPauseReason.StartupWaiting)
             {
-                items.Add($"{m.Name} (loading)");
+                items.Add(LocFmt("RimCoop_PauseMember_Loading", "{0} (loading)", m.Name));
             }
             else
             {
-                items.Add($"{m.Name} (paused)");
+                items.Add(LocFmt("RimCoop_PauseMember_Paused", "{0} (paused)", m.Name));
             }
         }
-        return $"{head}: {string.Join(", ", items)}";
+        return LocFmt("RimCoop_PauseSummary_Format", "{0}: {1}", head, string.Join(", ", items));
     }
 
     public static float SmoothStep01(float t)

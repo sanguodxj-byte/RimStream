@@ -59,20 +59,15 @@ public sealed partial class ClientSyncApplier
 		return !unresolved;
 	}
 
-	private static ulong ComputeSubstatePayloadHash(string payload)
-	{
-		ulong num = 14695981039346656037uL;
-		for (int i = 0; i < payload.Length; i++)
-		{
-			num ^= payload[i];
-			num *= 1099511628211L;
-		}
-		return num;
-	}
+	private static ulong ComputeSubstatePayloadHash(string payload) => SyncHash.ComputeString(payload);
 
 	private static bool ShouldSkipDuplicateHeavySubstate(MapSubstateKind kind, int mapId, string? payload, out ulong hash)
 	{
 		hash = 0uL;
+		if (!NetStateCatchupDomainPolicy.DeduplicatesHeavyPayload(kind))
+		{
+			return false;
+		}
 		if (payload != null)
 		{
 			Game game = Current.Game;

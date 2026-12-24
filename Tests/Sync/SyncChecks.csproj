@@ -24,6 +24,8 @@
     <Compile Include="..\..\Source\Sync\ThingScribeSerializer.CrossReferences.cs" />
     <Compile Include="..\..\Source\Sync\MirrorPawnInterpolator.cs" />
     <Compile Include="..\..\Source\Sync\WorldEventProtocol.cs" />
+    <Compile Include="..\..\Source\Sync\SyncHash.cs" />
+    <Compile Include="..\..\Source\Sync\CompSchemaRegistry.cs" />
     <Compile Include="..\..\Source\Sync\SyncPerfTuning.cs" />
     <Compile Include="..\..\Source\Sync\SyncFaultTracker.cs" />
     <Compile Include="..\..\Source\Sync\ComponentScalarDeltaSync.cs" />

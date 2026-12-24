@@ -8,7 +8,7 @@ namespace RimCoop.Commands;
 internal static class TargetVisualBridge
 {
     internal sealed record Preview(Action<LocalTargetInfo> Highlight, Action<LocalTargetInfo> Update,
-        Action<LocalTargetInfo> Label);
+        Action<LocalTargetInfo> Label, Func<LocalTargetInfo, bool>? Validate = null);
 
     internal abstract class Provider(ushort channel, Assembly assembly)
     {
@@ -16,6 +16,7 @@ internal static class TargetVisualBridge
         internal Assembly Assembly { get; } = assembly;
         internal abstract TargetVisualHint? Capture(Delegate action, Pawn caster);
         internal abstract Preview? Resolve(TargetVisualHint hint, Pawn caster, Map map);
+        internal virtual Action<LocalTargetInfo>? HostPreview(Delegate action, TargetVisualHint hint, Pawn caster, Map map) => null;
     }
 
     private static readonly Dictionary<ushort, Provider> Channels = new();
@@ -66,6 +67,15 @@ internal static class TargetVisualBridge
             !Channels.TryGetValue(hint.Channel, out var provider)) return null;
         try { return provider.Resolve(hint, caster, map); }
         catch (Exception ex) { Warn(provider.Channel, ex); return null; }
+    }
+
+    internal static Action<LocalTargetInfo>? BindHostPreview(Delegate? action, TargetVisualHint? hint, Pawn? caster, Map? map)
+    {
+        if (action == null || hint == null || caster == null || map == null ||
+            !Channels.TryGetValue(hint.Channel, out var provider) ||
+            action.Method.DeclaringType?.Assembly != provider.Assembly) return null;
+        try { return provider.HostPreview(action, hint, caster, map); }
+        catch (Exception ex) { Warn(hint.Channel, ex); return null; }
     }
 
     internal static void Warn(ushort channel, Exception ex) =>

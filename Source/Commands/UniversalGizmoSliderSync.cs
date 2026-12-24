@@ -694,12 +694,7 @@ public static class UniversalGizmoSliderSync
             MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(owner, owner.Map);
     }
 
-    private static void NotifySendFailed()
-    {
-        if (CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null) return;
-        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-    }
+    private static void NotifySendFailed() => ColonyStateSync.NotifyClientSendFailed();
 
     private static void CommitSliderChangeOrRollback(Gizmo_Slider slider, bool isClient, float afterTarget, float baselineTarget)
     {

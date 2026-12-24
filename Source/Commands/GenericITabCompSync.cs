@@ -76,10 +76,7 @@ public static class GenericITabCompSync
         public bool SetFormingCaravanTab;
     }
 
-    private static readonly AccessTools.FieldRef<FloatMenu, List<FloatMenuOption>?> FloatMenuOptionsRef =
-        AccessTools.FieldRefAccess<FloatMenu, List<FloatMenuOption>?>("options");
-
-    private static readonly ConditionalWeakTable<FloatMenuOption, DropdownCaptureTarget> DropdownTargetsByOption = new();
+    private static readonly DropdownOptionTagTable<DropdownCaptureTarget> DropdownTargetsByOption = new();
     private static FieldInfo? _closureInspectTabField;
     private static CompTargetRef[]? _activeDropdownCaptureTargets;
     private static ZoneTargetRef? _activeDropdownCaptureZone;
@@ -634,12 +631,7 @@ public static class GenericITabCompSync
         }
     }
 
-    private static void NotifyClientSendFailed()
-    {
-        if (CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null) return;
-        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-    }
+    private static void NotifyClientSendFailed() => ColonyStateSync.NotifyClientSendFailed();
 
     private static bool TryBeginStudyNotesCapture(out (Thing? Studiable, CompStudiable? Comp, bool Enabled, bool IsClient) state)
     {
@@ -906,23 +898,17 @@ public static class GenericITabCompSync
         if ((targets == null || targets.Length == 0) && zoneTarget == null && !captureGlobals && worldObjId < 0 && !forcedPawn.HasValue) return;
         if (__0 is not FloatMenu menu) return;
 
-        var options = FloatMenuOptionsRef(menu);
+        var options = DropdownOptionCapture.Options(menu);
         if (options == null || options.Count == 0) return;
 
-        var capture = new DropdownCaptureTarget(targets ?? Array.Empty<CompTargetRef>(), zoneTarget, captureGlobals, worldObjId, forcedPawn);
-        for (int i = 0; i < options.Count; i++)
-        {
-            var opt = options[i];
-            if (opt == null) continue;
-            DropdownTargetsByOption.Remove(opt);
-            DropdownTargetsByOption.Add(opt, capture);
-        }
+        DropdownTargetsByOption.Tag(options,
+            new DropdownCaptureTarget(targets ?? Array.Empty<CompTargetRef>(), zoneTarget, captureGlobals, worldObjId, forcedPawn));
     }
 
     internal static object? BeginDropdownOptionCapture(FloatMenuOption? option)
     {
         if (MirrorSyncRuntime.IsApplyingRemote || option == null || option.Disabled) return null;
-        if (!DropdownTargetsByOption.TryGetValue(option, out var capture))
+        if (!DropdownTargetsByOption.TryGet(option, out var capture))
             return null;
         if (capture.Things.Length == 0 && capture.Zone == null && !capture.CaptureGlobalComps &&
             capture.WorldObjectId < 0 && !capture.ForcedApparelPawn.HasValue)

@@ -7,8 +7,12 @@ namespace RimCoop.Commands;
 
 internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.Provider(1, assembly)
 {
-    internal override TargetVisualHint? Capture(Delegate action, Pawn caster)
+    internal override TargetVisualHint? Capture(Delegate action, Pawn caster) =>
+        ReadAim(action, caster, out _);
+
+    private TargetVisualHint? ReadAim(Delegate action, Pawn caster, out object? context)
     {
+        context = null;
         object? closure = action.Target;
         IntVec3 first = IntVec3.Invalid;
         // The second target of a line captures its first cell and the outer
@@ -24,6 +28,7 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
             {
                 if (ctx.GetType().GetField("caster")?.GetValue(ctx) != caster ||
                     ctx.GetType().GetField("spell")?.GetValue(ctx) is not Def spell) return null;
+                context = ctx;
                 return first.IsValid ? new(Channel, spell.defName, first.x, first.z) : new(Channel, spell.defName);
             }
             closure = fields.FirstOrDefault(f => f.FieldType.DeclaringType == t.DeclaringType)?.GetValue(closure);
@@ -58,6 +63,54 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
         return match;
     }
 
+    internal override Action<LocalTargetInfo>? HostPreview(Delegate action, TargetVisualHint hint, Pawn caster, Map map)
+    {
+        if (ReadAim(action, caster, out var ctx) != hint || ctx == null ||
+            Assembly.GetType("ManaOdyssey.CompManaCast") is not { } type ||
+            Assembly.GetType("ManaOdyssey.ManaAim") is not { } aim ||
+            FindUniqueComp(caster, type) is not { } comp ||
+            ctx.GetType().GetField("spell")?.GetValue(ctx) is not Def spell ||
+            FindField(spell.GetType(), "cast")?.GetValue(spell) is not { } cast) return null;
+        var prepare = type.GetMethod("Prepare", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [ctx.GetType(), typeof(Pawn), typeof(Vector3?)], null);
+        var mode = FindField(cast.GetType(), "aim")?.GetValue(cast)?.ToString();
+        var middle = aim.GetMethod("LineMiddle", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        var first = new IntVec3(hint.StartX, 0, hint.StartZ);
+        if (prepare == null || string.IsNullOrEmpty(mode) ||
+            (hint.StartX >= 0 && (mode != "Line" || !first.InBounds(map) || middle == null))) return null;
+        // Prepare normally faces the local mouse. Restore direction from the remote
+        // point without changing the host's mouse, selection or active targeter.
+        var handle = FindField(type, "prepared");
+        var step = FindField(type, "preparedStep");
+        var job = FindField(type, "preparedJob");
+        var ahead = FindField(type, "preparedAhead");
+        var stand = step == null ? null : FindField(step.FieldType, "stand");
+        var distance = step == null ? null : FindField(step.FieldType, "ahead");
+        var rotate = handle?.FieldType.GetMethod("Stand", [typeof(float)]);
+        var offset = handle?.FieldType.GetMethod("SetOffset", [typeof(Vector3)]);
+        var current = FindField(type, "current");
+        return point =>
+        {
+            if (!caster.Spawned || caster.Dead || caster.Downed || caster.Map != map ||
+                !ReferenceEquals(FindUniqueComp(caster, type), comp) || job?.GetValue(comp) is int active && active >= 0 ||
+                current?.GetValue(comp) != null || !point.IsValid || !point.Cell.InBounds(map)) return;
+            var spot = point.Cell.ToVector3Shifted();
+            spot.y = 0;
+            if (hint.StartX >= 0 && middle!.Invoke(null, [ctx, first, point]) is Vector3 center) spot = center;
+            prepare.Invoke(comp, [ctx, mode == "Thing" ? point.Thing as Pawn : null, spot]);
+            if (step?.GetValue(comp) is not { } visualStep || handle?.GetValue(comp) is not { } fx) return;
+            bool upright = stand?.GetValue(visualStep) is true;
+            bool forward = distance?.GetValue(visualStep) is float length && length > 0;
+            if (!upright && !forward) return;
+            var direction = spot - caster.DrawPos;
+            direction.y = 0;
+            if (direction.sqrMagnitude < 0.01f) return;
+            if (upright) rotate?.Invoke(fx, [direction.AngleFlat()]);
+            if (forward && ahead?.GetValue(comp) is float amount)
+                offset?.Invoke(fx, [direction.normalized * amount]);
+        };
+    }
+
     internal override TargetVisualBridge.Preview? Resolve(TargetVisualHint hint, Pawn caster, Map map)
     {
         if (Assembly.GetType("ManaOdyssey.ManaAim", throwOnError: false) is not { } aim ||
@@ -83,6 +136,7 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
         var info = Bind("InfoFor");
         var preview = Bind("Preview");
         var lineEnd = Bind("LineEnd");
+        var lineFits = Bind("LineFits");
         var middle = Bind("LineMiddle");
         var label = Bind("Label");
         if (reach == null || check == null || info == null || preview == null || lineEnd == null || middle == null || label == null)
@@ -122,6 +176,18 @@ internal sealed class ManaTargetPreview(Assembly assembly) : TargetVisualBridge.
                 Widgets.MouseAttachedLabel((second ? "MO_Aim_LineEnd" : "MO_Aim_LineStart").Translate(spell.LabelCap.Named("SPELL")));
             else label.Invoke(null, [ctx, t]);
         });
-        return new(Highlight, Update, Label);
+        bool Validate(LocalTargetInfo t)
+        {
+            if (!t.IsValid || !caster.Spawned || caster.Map != map || !t.Cell.InBounds(map)) return false;
+            // Keep the targeter open on an invalid click. The host still validates
+            // the live target before committing. A missing optional API defers to it.
+            try
+            {
+                return second ? lineFits == null || lineFits.Invoke(null, [ctx, first, t]) is true
+                              : check.Invoke(null, [ctx, t, null]) is true;
+            }
+            catch (Exception ex) { TargetVisualBridge.Warn(Channel, ex); return true; }
+        }
+        return new(Highlight, Update, Label, Validate);
     }
 }

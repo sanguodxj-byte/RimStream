@@ -1,23 +1,15 @@
 extern alias Runtime;
 using System.Collections;
 using System.Reflection;
+using Verse;
 
 namespace RimCoop.Sync;
 
-internal readonly record struct CompScribeFieldBinding(
-    string? XmlLabel,
-    bool HasProvableLabel,
-    bool HasProvableDefault,
-    object? DefaultValue,
-    bool IsAmbiguous)
-{
-    internal static CompScribeFieldBinding Ambiguous => new(null, false, false, null, true);
-}
-
 /// <summary>
 /// Test-only bridge allowing standalone linked ThingScribeSerializer.ThingsAndComps.cs
-/// in SyncChecks.csproj to invoke the real Runtime::RimCoop.Sync.SectorIntegrityReconciler
-/// Scribe field-binding analyzer without pulling Host/Net/Mirror/UI sources into SyncChecks.
+/// and CompSchemaRegistry.cs in SyncChecks.csproj to invoke Runtime::RimCoop.Sync.SectorIntegrityReconciler's
+/// pure-IL Scribe field-binding analyzer without prematurely initializing 0Harmony-dependent runtime types
+/// (such as ClientAnimationDriver) before SyncChecks loads 0Harmony.dll.
 /// </summary>
 internal static class SectorIntegrityReconciler
 {
@@ -25,6 +17,29 @@ internal static class SectorIntegrityReconciler
         typeof(Runtime::RimCoop.Sync.SectorIntegrityReconciler).GetMethod(
             "GetCachedCompScribeFieldBindings",
             BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+
+    internal static FieldInfo[] GetPersistedDigestFields(Type compType)
+    {
+        var fallback = new List<FieldInfo>();
+        for (Type? t = compType; t != null && t != typeof(ThingComp) && t != typeof(object); t = t.BaseType)
+        {
+            var fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                var f = fields[i];
+                if (f.IsInitOnly || f.IsLiteral || f.IsDefined(typeof(UnsavedAttribute), inherit: true))
+                    continue;
+                fallback.Add(f);
+            }
+        }
+        return fallback.ToArray();
+    }
+
+    internal static FieldInfo[] GetDirtyScanDigestFields(Type compType, out bool isProvablyCovered)
+    {
+        isProvablyCovered = false;
+        return Array.Empty<FieldInfo>();
+    }
 
     internal static Dictionary<(Module Module, int MetadataToken), CompScribeFieldBinding>? GetCachedCompScribeFieldBindings(Type compType)
     {

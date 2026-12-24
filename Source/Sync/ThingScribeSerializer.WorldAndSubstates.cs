@@ -337,13 +337,30 @@ public static partial class ThingScribeSerializer
         bool UsedIncrementalPath,
         bool UsedFullFallback);
 
-    private static System.Runtime.CompilerServices.ConditionalWeakTable<Verse.AI.Group.LordManager, Dictionary<int, (Verse.AI.Group.Lord Lord, string Xml)>> _lordXmlFingerprints = new();
+    internal readonly record struct ParsedLordEntry(
+        int LoadId,
+        string LiOuterXml,
+        string StructuralXml,
+        int TicksInToil,
+        int LastPawnHarmTick,
+        (int TriggerIndex, int TicksPassed)[]? TriggerTicks);
+
+    private sealed class LordStencilDrawersCache
+    {
+        public bool HasValue;
+        public bool HasField;
+        public string? OuterXml;
+    }
+
+    private static System.Runtime.CompilerServices.ConditionalWeakTable<Verse.AI.Group.LordManager, Dictionary<int, (Verse.AI.Group.Lord Lord, string StructuralXml)>> _lordXmlFingerprints = new();
+    private static System.Runtime.CompilerServices.ConditionalWeakTable<Verse.AI.Group.LordManager, LordStencilDrawersCache> _lordStencilDrawersCache = new();
     internal static LordRefreshTimingSnapshot LastLordRefreshTiming { get; private set; }
     internal static LordRefreshTimingSnapshot PeakLordRefreshTiming { get; private set; }
 
     internal static void ResetLordRefreshState()
     {
         _lordXmlFingerprints = new();
+        _lordStencilDrawersCache = new();
         LastLordRefreshTiming = default;
         PeakLordRefreshTiming = default;
     }
@@ -409,9 +426,18 @@ public static partial class ThingScribeSerializer
             PeakLordRefreshTiming = snap;
     }
 
-    private static bool TryParseIncomingLordsByLoadId(string xml, out List<(int LoadId, string LiOuterXml)> incoming)
+    internal static bool TryParseIncomingLordsByLoadId(string xml, out List<ParsedLordEntry> incoming) =>
+        TryParseIncomingLordsByLoadId(xml, out incoming, out _, out _);
+
+    internal static bool TryParseIncomingLordsByLoadId(
+        string xml,
+        out List<ParsedLordEntry> incoming,
+        out bool hasStencilDrawers,
+        out string? stencilDrawersOuterXml)
     {
-        incoming = new List<(int, string)>();
+        incoming = new List<ParsedLordEntry>();
+        hasStencilDrawers = false;
+        stencilDrawersOuterXml = null;
         XmlDocument doc;
         try { doc = LoadXmlSafe(xml); }
         catch { return false; }
@@ -419,6 +445,12 @@ public static partial class ThingScribeSerializer
         var root = doc.DocumentElement;
         if (root == null) return false;
         XmlElement? targetEl = root["target"] ?? root;
+        XmlElement? stencilEl = targetEl["stencilDrawers"];
+        if (stencilEl != null)
+        {
+            hasStencilDrawers = true;
+            stencilDrawersOuterXml = stencilEl.OuterXml;
+        }
         XmlElement? lordsEl = targetEl["lords"];
         if (lordsEl == null) return false;
         if (string.Equals(lordsEl.GetAttribute("IsNull"), "True", StringComparison.OrdinalIgnoreCase))
@@ -431,15 +463,172 @@ public static partial class ThingScribeSerializer
                 continue;
             if (string.Equals(li.GetAttribute("IsNull"), "True", StringComparison.OrdinalIgnoreCase))
                 return false;
-            string? idText = li["loadID"]?.InnerText?.Trim();
-            if (string.IsNullOrEmpty(idText) ||
-                !int.TryParse(idText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int loadId) ||
-                loadId < 0 || !seenIds.Add(loadId))
+
+            // Preserve verbatim OuterXml for full Scribe deserialization whenever a structural delta runs.
+            string liOuterXml = li.OuterXml;
+
+            // Scribe_Values.Look(ref loadID, "loadID", 0) omits <loadID> when loadID == 0.
+            int loadId = 0;
+            XmlElement? loadIdEl = li["loadID"];
+            if (loadIdEl != null)
             {
-                return false;
+                string idText = loadIdEl.InnerText.Trim();
+                if (string.IsNullOrEmpty(idText) ||
+                    !int.TryParse(idText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out loadId) ||
+                    loadId < 0)
+                {
+                    return false;
+                }
+                if (loadId == 0)
+                    li.RemoveChild(loadIdEl);
             }
-            incoming.Add((loadId, li.OuterXml));
+            if (!seenIds.Add(loadId))
+                return false;
+
+            // Separate monotonic tick scalars (ticksInToil default 0, lastPawnHarmTick default -99999,
+            // and TriggerData_TicksPassed.ticksPassed default 0) from the structural StateGraph/LordJob XML.
+            int ticksInToil = 0;
+            if (li["ticksInToil"] is XmlElement ticksEl)
+            {
+                if (!int.TryParse(ticksEl.InnerText.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out ticksInToil))
+                    return false;
+                li.RemoveChild(ticksEl);
+            }
+
+            int lastPawnHarmTick = -99999;
+            if (li["lastPawnHarmTick"] is XmlElement harmEl)
+            {
+                if (!int.TryParse(harmEl.InnerText.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out lastPawnHarmTick))
+                    return false;
+                li.RemoveChild(harmEl);
+            }
+
+            List<(int TriggerIndex, int TicksPassed)>? triggerTicks = null;
+            if (li["triggerData"] is XmlElement tdEl &&
+                tdEl["keys"] is XmlElement keysEl &&
+                (tdEl["values"] ?? tdEl["vals"]) is XmlElement valsEl)
+            {
+                var keyLis = new List<XmlElement>();
+                for (XmlNode? kn = keysEl.FirstChild; kn != null; kn = kn.NextSibling)
+                    if (kn is XmlElement kEl && string.Equals(kEl.Name, "li", StringComparison.Ordinal))
+                        keyLis.Add(kEl);
+
+                var valLis = new List<XmlElement>();
+                for (XmlNode? vn = valsEl.FirstChild; vn != null; vn = vn.NextSibling)
+                    if (vn is XmlElement vEl && string.Equals(vEl.Name, "li", StringComparison.Ordinal))
+                        valLis.Add(vEl);
+
+                if (keyLis.Count != valLis.Count)
+                    return false;
+
+                for (int t = 0; t < keyLis.Count; t++)
+                {
+                    var vLi = valLis[t];
+                    string cls = vLi.GetAttribute("Class");
+                    if (!string.Equals(cls, "TriggerData_TicksPassed", StringComparison.Ordinal) &&
+                        !string.Equals(cls, "Verse.AI.Group.TriggerData_TicksPassed", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (!int.TryParse(keyLis[t].InnerText.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int trigIdx) ||
+                        trigIdx < 0)
+                    {
+                        return false;
+                    }
+                    bool hasOnlyTicksPassed = true;
+                    for (XmlNode? cn = vLi.FirstChild; cn != null; cn = cn.NextSibling)
+                    {
+                        if (cn is XmlElement ce && !string.Equals(ce.Name, "ticksPassed", StringComparison.Ordinal))
+                        {
+                            hasOnlyTicksPassed = false;
+                            break;
+                        }
+                    }
+                    if (!hasOnlyTicksPassed)
+                        continue;
+
+                    int ticksPassed = 0;
+                    if (vLi["ticksPassed"] is XmlElement tpEl)
+                    {
+                        if (!int.TryParse(tpEl.InnerText.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out ticksPassed))
+                            return false;
+                        vLi.RemoveChild(tpEl);
+                        if (!vLi.HasChildNodes)
+                            vLi.IsEmpty = true;
+                    }
+                    (triggerTicks ??= new List<(int, int)>(2)).Add((trigIdx, ticksPassed));
+                }
+            }
+
+            incoming.Add(new ParsedLordEntry(
+                loadId,
+                liOuterXml,
+                li.OuterXml,
+                ticksInToil,
+                lastPawnHarmTick,
+                triggerTicks?.ToArray()));
         }
+        return true;
+    }
+
+    private static bool TryApplyLordVolatileTickStateInPlace(Verse.AI.Group.Lord liveLord, in ParsedLordEntry entry)
+    {
+        if (entry.TriggerTicks is { Length: > 0 } trigTicks)
+        {
+            var transitions = liveLord.Graph?.transitions;
+            if (transitions == null)
+                return false;
+
+            for (int t = 0; t < trigTicks.Length; t++)
+            {
+                int targetIdx = trigTicks[t].TriggerIndex;
+                Verse.AI.Group.Trigger? matched = null;
+                int flatIdx = 0;
+                for (int i = 0; i < transitions.Count && matched == null; i++)
+                {
+                    var triggers = transitions[i]?.triggers;
+                    if (triggers == null) continue;
+                    for (int j = 0; j < triggers.Count; j++)
+                    {
+                        if (flatIdx == targetIdx)
+                        {
+                            matched = triggers[j];
+                            break;
+                        }
+                        flatIdx++;
+                    }
+                }
+                if (matched?.data is not Verse.AI.Group.TriggerData_TicksPassed)
+                    return false;
+            }
+
+            for (int t = 0; t < trigTicks.Length; t++)
+            {
+                var (targetIdx, ticksPassed) = trigTicks[t];
+                int flatIdx = 0;
+                for (int i = 0; i < transitions.Count; i++)
+                {
+                    var triggers = transitions[i]?.triggers;
+                    if (triggers == null) continue;
+                    bool applied = false;
+                    for (int j = 0; j < triggers.Count; j++)
+                    {
+                        if (flatIdx == targetIdx)
+                        {
+                            if (triggers[j]?.data is Verse.AI.Group.TriggerData_TicksPassed td)
+                                td.ticksPassed = ticksPassed;
+                            applied = true;
+                            break;
+                        }
+                        flatIdx++;
+                    }
+                    if (applied) break;
+                }
+            }
+        }
+
+        liveLord.ticksInToil = entry.TicksInToil;
+        liveLord.lastPawnHarmTick = entry.LastPawnHarmTick;
         return true;
     }
 
@@ -456,9 +645,19 @@ public static partial class ThingScribeSerializer
     {
         result = false;
         long tParse0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (!TryParseIncomingLordsByLoadId(xml, out var incoming))
+        if (!TryParseIncomingLordsByLoadId(xml, out var incoming, out bool hasStencilDrawers, out string? stencilDrawersOuterXml))
             return false;
         long tParse1 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // Check independent stencilDrawers field BEFORE unbinding any Lord.
+        // On first baseline, explicit change, or missing cache, return false to run RefreshLordManagerFullFallback.
+        if (!_lordStencilDrawersCache.TryGetValue(lordManager, out var stencilCache) ||
+            !stencilCache.HasValue ||
+            stencilCache.HasField != hasStencilDrawers ||
+            !string.Equals(stencilCache.OuterXml, stencilDrawersOuterXml, StringComparison.Ordinal))
+        {
+            return false;
+        }
 
         var fpMap = _lordXmlFingerprints.GetOrCreateValue(lordManager);
         var currentList = lordManager.lords ?? new List<Verse.AI.Group.Lord>();
@@ -470,28 +669,42 @@ public static partial class ThingScribeSerializer
                 return false;
         }
 
-        // Require at least one prior fingerprinted baseline OR an empty existing manager to do delta comparison;
-        // on the first refresh of a pre-populated snapshot manager with no XML baseline, seed fingerprints via full pass once.
+        // Lazily seed structural XML fingerprints from a pre-populated snapshot LordManager on its first packet
+        // so initial post-snapshot updates never force an unnecessary full teardown/rebuild of all Lords.
         if (currentList.Count > 0 && fpMap.Count == 0)
-            return false;
+        {
+            if (TrySerializeExposable(lordManager, out string seedXml) &&
+                TryParseIncomingLordsByLoadId(seedXml, out var seededBaseline))
+            {
+                for (int i = 0; i < seededBaseline.Count; i++)
+                {
+                    if (existingById.TryGetValue(seededBaseline[i].LoadId, out var existingLord))
+                        fpMap[seededBaseline[i].LoadId] = (existingLord, seededBaseline[i].StructuralXml);
+                }
+            }
+            if (fpMap.Count == 0)
+                return false;
+        }
 
         var incomingIds = new HashSet<int>(incoming.Count);
         var unchangedIds = new HashSet<int>();
         var deltaItems = new List<(int LoadId, string LiOuterXml)>();
         for (int i = 0; i < incoming.Count; i++)
         {
-            var (id, liXml) = incoming[i];
+            var entry = incoming[i];
+            int id = entry.LoadId;
             incomingIds.Add(id);
             if (existingById.TryGetValue(id, out var liveLord) &&
                 fpMap.TryGetValue(id, out var cached) &&
                 ReferenceEquals(cached.Lord, liveLord) &&
-                string.Equals(cached.Xml, liXml, StringComparison.Ordinal))
+                string.Equals(cached.StructuralXml, entry.StructuralXml, StringComparison.Ordinal) &&
+                TryApplyLordVolatileTickStateInPlace(liveLord, in entry))
             {
                 unchangedIds.Add(id);
             }
             else
             {
-                deltaItems.Add((id, liXml));
+                deltaItems.Add((id, entry.LiOuterXml));
             }
         }
 
@@ -612,10 +825,6 @@ public static partial class ThingScribeSerializer
                 }
                 nl.lordManager = lordManager;
             }
-            if (proxy.LoadedStencilDrawers != null)
-                lordManager.stencilDrawers = proxy.LoadedStencilDrawers;
-            else if (lordManager.stencilDrawers == null)
-                lordManager.stencilDrawers = new List<StencilDrawerForCells>();
         }
 
         // Reconcile ordered list, cross-Lord pawn migrations (preventing dual ownership on unchanged Lords), and fingerprints
@@ -655,6 +864,7 @@ public static partial class ThingScribeSerializer
         }
 
         lordManager.lords = nextList;
+        TryRefreshLiveCrossRefDomainInPlace(lordManager);
         var activeSet = new HashSet<Verse.AI.Group.Lord>(nextList);
         if (PawnLordField != null)
         {
@@ -674,7 +884,7 @@ public static partial class ThingScribeSerializer
 
         fpMap.Clear();
         for (int i = 0; i < incoming.Count; i++)
-            fpMap[incoming[i].LoadId] = (nextList[i], incoming[i].LiOuterXml);
+            fpMap[incoming[i].LoadId] = (nextList[i], incoming[i].StructuralXml);
 
         long tRebind1 = System.Diagnostics.Stopwatch.GetTimestamp();
         RecordLordTiming(new LordRefreshTimingSnapshot(
@@ -770,7 +980,9 @@ public static partial class ThingScribeSerializer
 
         if (PawnLordField != null)
         {
-            var allMapPawns = targetMap.mapPawns?.AllPawns;
+            IReadOnlyList<Pawn>? allMapPawns = null;
+            try { allMapPawns = targetMap.mapPawns?.AllPawns; }
+            catch { allMapPawns = targetMap.mapPawns?.AllPawnsSpawned; }
             if (allMapPawns != null)
             {
                 for (int i = 0; i < allMapPawns.Count; i++)
@@ -785,8 +997,9 @@ public static partial class ThingScribeSerializer
             }
         }
 
-        // Seed per-loadID XML fingerprints after a clean full pass so subsequent updates take the O(delta) incremental path
-        if (TryParseIncomingLordsByLoadId(xml, out var seeded) && lordManager.lords != null)
+        // Seed per-loadID structural XML fingerprints and independent stencilDrawers cache
+        // ONLY after a clean full pass so subsequent updates take the O(delta) incremental path.
+        if (TryParseIncomingLordsByLoadId(xml, out var seeded, out bool hasStencilDrawers, out string? stencilDrawersOuterXml) && lordManager.lords != null)
         {
             var fpMap = _lordXmlFingerprints.GetOrCreateValue(lordManager);
             fpMap.Clear();
@@ -799,8 +1012,12 @@ public static partial class ThingScribeSerializer
             for (int i = 0; i < seeded.Count; i++)
             {
                 if (byId.TryGetValue(seeded[i].LoadId, out var l))
-                    fpMap[seeded[i].LoadId] = (l, seeded[i].LiOuterXml);
+                    fpMap[seeded[i].LoadId] = (l, seeded[i].StructuralXml);
             }
+            var stencilCache = _lordStencilDrawersCache.GetOrCreateValue(lordManager);
+            stencilCache.HasValue = true;
+            stencilCache.HasField = hasStencilDrawers;
+            stencilCache.OuterXml = stencilDrawersOuterXml;
         }
 
         long tRebind1 = System.Diagnostics.Stopwatch.GetTimestamp();

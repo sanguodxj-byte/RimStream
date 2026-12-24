@@ -348,7 +348,8 @@ internal static class WorkReservationSync
                         return cell;
                     }
                     if (id < 0) throw new InvalidDataException();
-                    if (things.TryGetValue(id, out var thing)) return thing;
+                    if (things.TryGetValue(id, out var thing) && !thing.Destroyed && thing is not Corpse { Bugged: true })
+                        return thing;
                     okFlag = false;
                     return LocalTargetInfo.Invalid;
                 }
@@ -471,6 +472,7 @@ internal static class WorkReservationSync
     internal static void EnsurePassiveCurDriver(Pawn? pawn)
     {
         if (pawn?.jobs is not { } tracker) return;
+        SanitizePawnJobTargets(pawn);
         var job = tracker.curJob;
         if (job == null)
         {
@@ -555,6 +557,115 @@ internal static class WorkReservationSync
 
         if (changed)
             ThingScribeSerializer.RefreshSituationalThoughts(pawn);
+    }
+
+    internal static int RebindReplacedThingInJobs(Thing? replacement, Map? preferredMap = null) =>
+        ThingScribeSerializer.RebindReplacedThingInPawnJobs(replacement, preferredMap);
+
+    internal static int SanitizePawnJobTargets(Pawn? pawn)
+    {
+        if (pawn?.jobs == null) return 0;
+        int fixedCount = SanitizeSingleJobTargets(pawn, pawn.jobs.curJob);
+        if (pawn.jobs.jobQueue != null && JobQueueJobsField?.GetValue(pawn.jobs.jobQueue) is List<QueuedJob> qList)
+        {
+            for (int qi = 0; qi < qList.Count; qi++)
+                fixedCount += SanitizeSingleJobTargets(pawn, qList[qi]?.job);
+        }
+        return fixedCount;
+    }
+
+    private static int SanitizeSingleJobTargets(Pawn pawn, Job? job)
+    {
+        if (job == null) return 0;
+        int count = 0;
+        if (TrySanitizeSlot(pawn, ref job.targetA)) count++;
+        if (TrySanitizeSlot(pawn, ref job.targetB)) count++;
+        if (TrySanitizeSlot(pawn, ref job.targetC)) count++;
+        count += SanitizeTargetList(pawn, job.targetQueueA);
+        count += SanitizeTargetList(pawn, job.targetQueueB);
+        return count;
+    }
+
+    private static bool TrySanitizeSlot(Pawn pawn, ref LocalTargetInfo slot)
+    {
+        if (!slot.HasThing || slot.Thing is not { } cur)
+            return false;
+        bool invalidThing = cur.Destroyed || cur is Corpse { Bugged: true };
+        if (!invalidThing)
+            return false;
+
+        Thing? live = TryResolveLiveSameIdThing(pawn, cur.thingIDNumber, cur);
+        if (live != null)
+        {
+            slot = new LocalTargetInfo(live);
+            return true;
+        }
+
+        IntVec3 fallbackCell = cur.PositionHeld;
+        slot = fallbackCell.IsValid ? new LocalTargetInfo(fallbackCell) : LocalTargetInfo.Invalid;
+        return true;
+    }
+
+    private static int SanitizeTargetList(Pawn pawn, List<LocalTargetInfo>? list)
+    {
+        if (list == null) return 0;
+        int count = 0;
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            var item = list[i];
+            if (!TrySanitizeSlot(pawn, ref item))
+                continue;
+            if (item.IsValid)
+                list[i] = item;
+            else
+                list.RemoveAt(i);
+            count++;
+        }
+        return count;
+    }
+
+    private static Thing? TryResolveLiveSameIdThing(Pawn pawn, int thingId, Thing staleInstance)
+    {
+        if (thingId <= 0) return null;
+        if (pawn.carryTracker?.CarriedThing is { } carried &&
+            !ReferenceEquals(carried, staleInstance) &&
+            carried.thingIDNumber == thingId &&
+            !carried.Destroyed &&
+            carried is not Corpse { Bugged: true })
+        {
+            return carried;
+        }
+
+        var inv = pawn.inventory?.innerContainer;
+        if (inv != null)
+        {
+            for (int i = 0; i < inv.Count; i++)
+            {
+                var held = inv[i];
+                if (held != null &&
+                    !ReferenceEquals(held, staleInstance) &&
+                    held.thingIDNumber == thingId &&
+                    !held.Destroyed &&
+                    held is not Corpse { Bugged: true })
+                {
+                    return held;
+                }
+            }
+        }
+
+        if (pawn.Map is { } map)
+        {
+            var onMap = EntityLookup.FindThingOnMap(map, thingId);
+            if (onMap != null &&
+                !ReferenceEquals(onMap, staleInstance) &&
+                !onMap.Destroyed &&
+                onMap is not Corpse { Bugged: true })
+            {
+                return onMap;
+            }
+        }
+
+        return null;
     }
 
     private static bool ReadFlag(BinaryReader reader) => reader.ReadByte() switch

@@ -95,6 +95,18 @@ public static class WorldEventSync
     private static int _nextDialogId = 1;
     private static bool _questDirty;
     private static readonly List<WorldEventMessage> PendingQuestLetters = new();
+    internal readonly record struct PendingLetterSend(int PeerId, int LetterId, long HostEpoch, byte[] Payload);
+    internal const int MaxPendingLetters = 128;
+    internal const int MaxPendingLetterBytes = 1024 * 1024;
+    internal const int MaxPendingLettersPerFrame = 8;
+    internal const int MaxPendingLetterBytesPerFrame = 128 * 1024;
+    private static readonly Queue<PendingLetterSend> PendingLetters = new();
+    private static int _pendingLetterBytes;
+    private static int _pendingLetterOverflowCount;
+    internal static Func<int, PacketType, byte[], bool, bool>? TrySendLetterOverrideForTest;
+    internal static int PendingLetterCountForTest => PendingLetters.Count;
+    internal static int PendingLetterBytesForTest => _pendingLetterBytes;
+    internal static int PendingLetterOverflowCountForTest => _pendingLetterOverflowCount;
     private static ulong _lastPolledQuestSig;
     private static bool _hasPolledQuestSig;
     private static long _lastQuestPollMs;
@@ -171,6 +183,9 @@ public static class WorldEventSync
         _questDirty = false;
         _lastQuestPushMs = 0;
         PendingQuestLetters.Clear();
+        PendingLetters.Clear();
+        _pendingLetterBytes = 0;
+        _pendingLetterOverflowCount = 0;
         _lastPolledQuestSig = 0;
         _hasPolledQuestSig = false;
         _lastQuestPollMs = 0;
@@ -192,27 +207,21 @@ public static class WorldEventSync
         var quests = qm.QuestsListForReading;
         if (quests == null) return 0UL;
 
-        ulong h = 14695981039346656037UL;
-        static void Mix(ref ulong hash, ulong v)
-        {
-            hash ^= v;
-            hash *= 1099511628211UL;
-        }
-
-        Mix(ref h, (ulong)quests.Count);
+        ulong h = SyncHash.OffsetBasis;
+        SyncHash.Mix(ref h, (ulong)quests.Count);
         for (int i = 0; i < quests.Count; i++)
         {
             var q = quests[i];
             if (q == null) continue;
-            Mix(ref h, (ulong)(uint)q.id);
-            Mix(ref h, (ulong)(int)q.State);
+            SyncHash.Mix(ref h, (ulong)(uint)q.id);
+            SyncHash.Mix(ref h, (ulong)(int)q.State);
             uint flags = 0;
             if (q.Historical) flags |= 1u;
             if (q.dismissed) flags |= 2u;
             if (q.hidden) flags |= 4u;
             if (q.initiallyAccepted) flags |= 8u;
             if (q.hiddenInUI) flags |= 16u;
-            Mix(ref h, flags);
+            SyncHash.Mix(ref h, flags);
         }
         return h;
     }
@@ -220,6 +229,8 @@ public static class WorldEventSync
     public static void FlushTick(long nowMs)
     {
         if (!CanBroadcastFromHost) return;
+
+        FlushPendingLetters();
 
         var qm = Find.QuestManager;
         if (qm != null && nowMs - _lastQuestPollMs >= QuestPollIntervalMs)
@@ -2520,16 +2531,83 @@ public static class WorldEventSync
         RimCoopSession.TrySendToPeer(peerId, PacketType.WorldEventSync, bytes, dropIfFull: false);
     }
 
+    private static bool IsLetterEvent(WorldEventKind kind) =>
+        kind is WorldEventKind.LetterReceive or WorldEventKind.LetterRemove;
+
+    private static bool TrySendLetterPayload(int peerId, byte[] payload) =>
+        TrySendLetterOverrideForTest != null
+            ? TrySendLetterOverrideForTest(peerId, PacketType.WorldEventSync, payload, false)
+            : RimCoopSession.TrySendToPeer(peerId, PacketType.WorldEventSync, payload, dropIfFull: false);
+
+    internal static bool SendOrQueueLetter(int peerId, int letterId, long hostEpoch, byte[] payload)
+    {
+        if (peerId <= 0 || payload == null || payload.Length == 0)
+            return false;
+
+        if (PendingLetters.Count == 0 && TrySendLetterPayload(peerId, payload))
+            return true;
+
+        if (PendingLetters.Count >= MaxPendingLetters ||
+            payload.Length > MaxPendingLetterBytes - _pendingLetterBytes)
+        {
+            _pendingLetterOverflowCount++;
+            string detail = $"CRITICAL_SYNC_FAULT letterId={letterId} peerId={peerId} epoch={hostEpoch} queueLen={PendingLetters.Count} queuedBytes={_pendingLetterBytes} payloadBytes={payload.Length} capCount={MaxPendingLetters} capBytes={MaxPendingLetterBytes}";
+            Log.Error($"[RimCoop.WorldEvent] Pending letter queue overflow: {detail}");
+            SyncFaultTracker.RecordCritical(
+                SyncFaultCategory.TransportSend,
+                "WorldEventSync.PendingLettersOverflow",
+                detail: detail,
+                windowMs: 0);
+            return false;
+        }
+
+        PendingLetters.Enqueue(new PendingLetterSend(peerId, letterId, hostEpoch, payload));
+        _pendingLetterBytes += payload.Length;
+        return false;
+    }
+
+    internal static int FlushPendingLetters()
+    {
+        long currentEpoch = RimCoopSession.HostEpoch;
+        int sentCount = 0;
+        int sentBytes = 0;
+        while (PendingLetters.Count > 0 && sentCount < MaxPendingLettersPerFrame)
+        {
+            var head = PendingLetters.Peek();
+            if (head.HostEpoch != currentEpoch)
+            {
+                PendingLetters.Dequeue();
+                _pendingLetterBytes = Math.Max(0, _pendingLetterBytes - head.Payload.Length);
+                continue;
+            }
+            if (sentCount > 0 && head.Payload.Length > MaxPendingLetterBytesPerFrame - sentBytes)
+                break;
+            if (!TrySendLetterPayload(head.PeerId, head.Payload))
+                break;
+
+            PendingLetters.Dequeue();
+            _pendingLetterBytes = Math.Max(0, _pendingLetterBytes - head.Payload.Length);
+            sentCount++;
+            sentBytes += head.Payload.Length;
+        }
+        return sentCount;
+    }
+
     private static void Broadcast(in WorldEventMessage msg)
     {
         var peers = RimCoopSession.GetAuthenticatedPeersSnapshot();
         if (peers.Count == 0) return;
         MirrorSyncRuntime.HostPublisher.FlushPendingLifecycleBeforeWorldEvent();
         byte[] bytes = WorldEventProtocol.Encode(msg);
+        bool isLetter = IsLetterEvent(msg.Kind);
         for (int i = 0; i < peers.Count; i++)
         {
-            if (MirrorWorldBootstrap.CanPublish(peers[i].PeerId))
-                RimCoopSession.TrySendToPeer(peers[i].PeerId, PacketType.WorldEventSync, bytes, dropIfFull: false);
+            int peerId = peers[i].PeerId;
+            if (!MirrorWorldBootstrap.CanPublish(peerId)) continue;
+            if (isLetter)
+                SendOrQueueLetter(peerId, msg.PrimaryId, msg.HostEpoch, bytes);
+            else
+                RimCoopSession.TrySendToPeer(peerId, PacketType.WorldEventSync, bytes, dropIfFull: false);
         }
     }
 

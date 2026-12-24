@@ -959,6 +959,68 @@ public static class UniversalActionRelay
         return RimCoopSession.IsHost && !string.IsNullOrEmpty(entry.FrozenVersion) && request.Session.HostEpoch==ScopedAsync.HostEpoch() && request.Session.HostEpoch>0 &&
             (!entry.MutatesWorld || request.Mutating) && ScopedAsync.CurrentPeer(request.Caller) && ScopedAsync.Authorize(request.Caller,entry.HostPolicy!);
     }
+    // Shared authoritative host resolution, authorization, target-identity re-validation,
+    // and result encoding core used by both scoped AsyncServiceWire and legacy ChannelAsyncRpcReq/Resp.
+    private static bool TryResolveAuthorizedAsyncHostCall(
+        int peerId,
+        AsyncConnectionReceipt caller,
+        AsyncServiceEntry entry,
+        RelayCallEnvelope call,
+        int mapId,
+        out object? target,
+        out object?[] args)
+    {
+        target = null;
+        args = Array.Empty<object?>();
+        if (call.Mode != RelayMode.HostOnly || entry.HostPolicy == null)
+            return false;
+        if (!TryResolveCallTargetAndArgs(entry.Method, call, mapId, entry.CustomTargetResolver,
+                entry.CustomArgResolver, entry.CallGuard, false, out target, out args))
+            return false;
+        return ScopedAsync.Authorize(caller, entry.HostPolicy) &&
+               MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(peerId, entry.Method, target, args);
+    }
+
+    private static bool TryValidateCompletedAsyncHostTarget(
+        int peerId,
+        AsyncConnectionReceipt caller,
+        AsyncServiceEntry entry,
+        RelayCallEnvelope call,
+        int mapId,
+        object? originalTarget)
+    {
+        return TryResolveAuthorizedAsyncHostCall(peerId, caller, entry, call, mapId, out object? currentTarget, out _) &&
+               ReferenceEquals(originalTarget, currentTarget);
+    }
+
+    private static bool TryEncodeCompletedAsyncTaskValue(
+        AsyncServiceEntry entry,
+        Task task,
+        out RelayArgValue encoded)
+    {
+        encoded = RelayArgValue.NullValue;
+        if (!task.IsCompletedSuccessfully)
+            return false;
+        try
+        {
+            object? raw = entry.TaskResultProp.GetValue(task);
+            if (raw == null)
+                return true;
+            if (entry.ResultEncoder != null)
+            {
+                encoded = entry.ResultEncoder(raw);
+                return true;
+            }
+            int resultMapId = -1;
+            return TryEncodeValue(raw, out encoded, ref resultMapId);
+        }
+        catch
+        {
+            encoded = RelayArgValue.NullValue;
+            return false;
+        }
+    }
+
     private static (bool Accepted, Task<ImmutableServiceResult>? Result) DispatchScopedAsyncService(ImmutableServiceRequest request, CancellationToken token)
     {
         TaskCompletionSource<ImmutableServiceResult>? completion = null;
@@ -968,12 +1030,11 @@ public static class UniversalActionRelay
             if (entry == null) return (false, null);
             if (!ValidScopedRequest(request, entry) || token.IsCancellationRequested || ScopedHostAwaits.Count >= MaxPendingAsyncRpc)
                 return (false, null);
-            if (!TryDecodeScopedRequest(request.CopyPayload(), entry, out var call, out int mapId) || call.Mode != RelayMode.HostOnly)
+            if (!TryDecodeScopedRequest(request.CopyPayload(), entry, out var call, out int mapId))
                 return (false, null);
             // World/Map resolution and target invocation occur before any continuation is exposed to a worker.
-            if (!TryResolveCallTargetAndArgs(entry.Method, call, mapId, entry.CustomTargetResolver, entry.CustomArgResolver, entry.CallGuard,
-                false, out object? target, out object?[] args) || !ValidScopedRequest(request, entry) || token.IsCancellationRequested ||
-                !MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(request.Caller.PeerId, entry.Method, target, args))
+            if (!TryResolveAuthorizedAsyncHostCall(request.Caller.PeerId, request.Caller, entry, call, mapId, out object? target, out object?[] args) ||
+                !ValidScopedRequest(request, entry) || token.IsCancellationRequested)
                 return (false, null);
             using var remoteTradeScope = ColonyStateSync.EnterRemoteTradeOrderScope(request.Caller.PeerId);
             if (entry.Method.Invoke(target, args) is not Task task) return (true, Task.FromResult(ImmutableServiceResult.Unknown()));
@@ -1003,34 +1064,23 @@ public static class UniversalActionRelay
         {
             if (!pending.Task.IsCompletedSuccessfully || !ValidScopedRequest(pending.Input, pending.Entry) ||
                 pending.Nonce != pending.Input.RequestNonce ||
-                !TryDecodeScopedRequest(pending.Input.CopyPayload(), pending.Entry, out var call, out int mapId) ||
-                call.Mode != RelayMode.HostOnly ||
-                !TryResolveCallTargetAndArgs(pending.Entry.Method, call, mapId, pending.Entry.CustomTargetResolver,
-                    pending.Entry.CustomArgResolver, pending.Entry.CallGuard, false, out var target, out var args) ||
-                !ReferenceEquals(pending.Target, target)) return false;
-            return MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(pending.Input.Caller.PeerId,
-                pending.Entry.Method, target, args);
+                !TryDecodeScopedRequest(pending.Input.CopyPayload(), pending.Entry, out var call, out int mapId))
+                return false;
+            return TryValidateCompletedAsyncHostTarget(
+                pending.Input.Caller.PeerId,
+                pending.Input.Caller,
+                pending.Entry,
+                call,
+                mapId,
+                pending.Target);
         }
         catch { return false; }
     }
 
-    private static ImmutableServiceResult EncodeScopedHostResult(AsyncServiceEntry entry,Task task,ImmutableServiceRequest request)
-    {
-        if (!task.IsCompletedSuccessfully) return ImmutableServiceResult.Unknown();
-        try
-        {
-            object? raw=entry.TaskResultProp.GetValue(task);
-            RelayArgValue value=RelayArgValue.NullValue;
-            int mapId=-1;
-            if (raw!=null)
-            {
-                if (entry.ResultEncoder!=null) value = entry.ResultEncoder(raw);
-                else if (!TryEncodeValue(raw, out value, ref mapId)) return ImmutableServiceResult.Unknown();
-            }
-            return ImmutableServiceResult.Success(UniversalRelayCodec.EncodeAsyncResponse(new(request.RequestId,true,value)));
-        }
-        catch { return ImmutableServiceResult.Unknown(); }
-    }
+    private static ImmutableServiceResult EncodeScopedHostResult(AsyncServiceEntry entry, Task task, ImmutableServiceRequest request) =>
+        TryEncodeCompletedAsyncTaskValue(entry, task, out var value)
+            ? ImmutableServiceResult.Success(UniversalRelayCodec.EncodeAsyncResponse(new(request.RequestId, true, value)))
+            : ImmutableServiceResult.Unknown();
     private static byte[] ScopedResultForRequest(byte[] data,int requestId)
     {
         if (!UniversalRelayCodec.TryDecodeAsyncResponse(data, out var response)) throw new InvalidDataException("Invalid scoped service result.");
@@ -1093,14 +1143,11 @@ public static class UniversalActionRelay
             EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId);
             return;
         }
-        object? target=null;
-        object?[] args=Array.Empty<object?>();
-        bool targetAccepted=request.Call.Mode==RelayMode.HostOnly &&
-            TryResolveCallTargetAndArgs(entry.Method,request.Call,request.MapId,entry.CustomTargetResolver,
-                entry.CustomArgResolver,entry.CallGuard,false,out target,out args) &&
-            ScopedAsync.Authorize(caller,entry.HostPolicy) &&
-            MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(peerId,entry.Method,target,args);
-        if (!targetAccepted) { EnqueueAsyncFailure(peerId,packet.HostEpoch,request.RequestId); return; }
+        if (!TryResolveAuthorizedAsyncHostCall(peerId, caller, entry, request.Call, request.MapId, out object? target, out object?[] args))
+        {
+            EnqueueAsyncFailure(peerId, packet.HostEpoch, request.RequestId);
+            return;
+        }
         Task? task;
         try { task=entry.Method.Invoke(target,args) as Task; }
         catch { task=null; }
@@ -1138,25 +1185,18 @@ public static class UniversalActionRelay
         if (!RimCoopSession.IsHost || epoch!=RimCoopSession.HostEpoch || !TryScopedReceipt(peerId,out var receipt) ||
             caller!=receipt || entry.HostPolicy is not { } policy || !ScopedAsync.Authorize(receipt,policy) ||
             original.Mode!=RelayMode.HostOnly) return;
-        byte[] response=UniversalRelayCodec.EncodeAsyncResponse(new(requestId,false,RelayArgValue.NullValue));
+        byte[] response = UniversalRelayCodec.EncodeAsyncResponse(new(requestId, false, RelayArgValue.NullValue));
         try
         {
             if (task.IsCompletedSuccessfully &&
-                TryResolveCallTargetAndArgs(entry.Method,original,mapId,entry.CustomTargetResolver,entry.CustomArgResolver,
-                    entry.CallGuard,false,out object? currentTarget,out object?[] args) &&
-                ReferenceEquals(target,currentTarget) &&
-                MirrorInteractionGuard.CanPeerInvokeRelayMethodOnHost(peerId,entry.Method,currentTarget,args) &&
-                ScopedAsync.Authorize(receipt,policy) && epoch==RimCoopSession.HostEpoch)
+                epoch == RimCoopSession.HostEpoch &&
+                TryValidateCompletedAsyncHostTarget(peerId, receipt, entry, original, mapId, target) &&
+                TryEncodeCompletedAsyncTaskValue(entry, task, out var result))
             {
-                object? value=entry.TaskResultProp.GetValue(task);
-                var result=RelayArgValue.NullValue;
-                bool success=value==null;
-                if (value!=null && entry.ResultEncoder!=null) { result=entry.ResultEncoder(value); success=true; }
-                else if (value!=null) { int resultMapId=-1; success=TryEncodeValue(value,out result,ref resultMapId); }
-                if (success) response=UniversalRelayCodec.EncodeAsyncResponse(new(requestId,true,result));
+                response = UniversalRelayCodec.EncodeAsyncResponse(new(requestId, true, result));
             }
         }
-        catch { response=UniversalRelayCodec.EncodeAsyncResponse(new(requestId,false,RelayArgValue.NullValue)); }
+        catch { response = UniversalRelayCodec.EncodeAsyncResponse(new(requestId, false, RelayArgValue.NullValue)); }
         var key=new LegacyRequestKey(peerId,requestId);
         if (LegacyHostResults.TryAdd(key,new(caller,epoch,business,(byte[])response.Clone(),Environment.TickCount64)))
             LegacyHostResultAge.Enqueue(key);

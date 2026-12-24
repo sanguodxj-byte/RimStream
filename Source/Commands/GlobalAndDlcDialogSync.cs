@@ -342,13 +342,7 @@ public static class GlobalAndDlcDialogSync
         return false;
     }
 
-    private static void NotifyClientSendFailed()
-    {
-        if (Sync.CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null)
-            return;
-        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-    }
+    private static void NotifyClientSendFailed() => ColonyStateSync.NotifyClientSendFailed();
 
     private static void CreateXenogerm_StartAssembly_Postfix(Dialog_CreateXenogerm __instance)
     {

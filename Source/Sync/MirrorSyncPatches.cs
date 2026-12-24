@@ -78,6 +78,8 @@ public static class MirrorSyncRuntime
         long nowMs = Environment.TickCount64;
         if (RimCoopSession.IsHost)
         {
+            if (Current.ProgramState == ProgramState.Playing)
+                Commands.RemotePromptManager.Shared.PumpMapPreviews(nowMs);
             HostPublisher.FlushFrame(nowMs);
             Commands.Task3Session.FlushHostIntentResults();
             WorldEventSync.FlushTick(nowMs);

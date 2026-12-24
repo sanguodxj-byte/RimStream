@@ -15,6 +15,19 @@ internal static class InteractionSixChecks
     internal static void Run(Action<string, Action> run)
     {
         run("Interactions_WireBoundaries", Wire);
+        run("Interactions_TargetPreviewIsNotConfirmation", PreviewLifetime);
+        run("Interactions_TargetObserverPreservesSessionAndCoordinates", () =>
+        {
+            var events = new List<(string, long, int, string, int, int, int)>();
+            void Track(string stage, long session, int actor, string key, int x, int z, int id) =>
+                events.Add((stage, session, actor, key, x, z, id));
+            RemotePromptBridge.TargetObserved += Track;
+            try { RemotePromptBridge.ObserveTarget("executed", 42, 873, "sample", 13, 21, 99); }
+            finally { RemotePromptBridge.TargetObserved -= Track; }
+            RemotePromptBridge.ObserveTarget("sent", 43, 873, null);
+            Require(events.Count == 1 && events[0] == ("executed", 42L, 873, "sample", 13, 21, 99),
+                "observer lost identity or survived unsubscription");
+        });
         run("Interactions_ConfirmationAndPrice", Confirm);
         run("Interactions_DelayedCompletionAndTimeout", Delay);
         run("Interactions_PausedReservationAndCancellation", PausedReservation);
@@ -25,6 +38,54 @@ internal static class InteractionSixChecks
         run("Interactions_DirectCommandDefinitionIdentity", DirectCommands);
         run("Interactions_AuthenticatedCustomOrderAndReceipt", RoutedOrder);
         UniversalLayerChecks.Run(run);
+    }
+
+    private static void PreviewLifetime()
+    {
+        var manager = new RemotePromptManager(sessionTtlMs: 1500);
+        manager.BindHostEpoch(8);
+        int casts = 0, draws = 0;
+        long id = manager.RegisterMapTarget(1, 8, 12, [84], (_, _, _) => casts++, 100);
+        var pt = new RemoteMapTargetConfirm(8, id, 30, 40, -1);
+        byte[] bytes = RemotePromptProtocol.EncodeMapTargetPreview(pt);
+        Require(!RemotePromptProtocol.TryDecodeMapTargetConfirm(bytes, out _) &&
+            !RemotePromptProtocol.TryDecodeMapTargetPreview(RemotePromptProtocol.EncodeMapTargetConfirm(pt), out _) &&
+            !RemotePromptProtocol.TryDecodeMapTargetPreview(bytes.AsSpan(1), out _) &&
+            RemotePromptProtocol.TryDecodeMapTargetPreview(bytes, out var decoded) && decoded == pt, "aim and cast wire overlap");
+        Require(!manager.UpdateMapPreview(1, pt, 101), "unbound visual accepted");
+        manager.AttachMapPreview(id, (x, z, _) => { Require(x == 30 && z == 40, "wrong cell"); draws++; });
+        Require(!manager.UpdateMapPreview(2, pt, 102) &&
+                !manager.UpdateMapPreview(1, pt with { HostEpoch = 9 }, 102) &&
+                !manager.UpdateMapPreview(1, pt with { CellX = -1 }, 102), "foreign or invalid point accepted");
+        Require(manager.UpdateMapPreview(1, pt, 110), "visual rejected");
+        manager.PumpMapPreviews(110);
+        manager.PumpMapPreviews(145);
+        manager.PumpMapPreviews(110 + RemotePromptManager.PreviewLifetimeMs);
+        Require(draws == 2 && casts == 0 && manager.ActiveSessionCount == 1, "preview expired late or committed an order");
+        Require(manager.UpdateMapPreview(1, pt, 700), "fresh sample rejected");
+        Require(manager.TryConsumeMapTarget(1, pt, 730, out _, out var confirm), "cannot confirm");
+        confirm!(30, 40, -1);
+        manager.PumpMapPreviews(735);
+        Require(draws == 2 && casts == 1 && !manager.UpdateMapPreview(1, pt, 740) &&
+            !manager.TryConsumeMapTarget(1, pt, 740, out _, out _), "consumed session replayed");
+        long next = manager.RegisterMapTarget(1, 8, 12, [84], (_, _, _) => casts++, 800);
+        manager.AttachMapPreview(next, (_, _, _) => draws++);
+        Require(manager.UpdateMapPreview(1, pt with { PromptSessionId = next }, 810), "second stage missing");
+        long final = manager.RegisterMapTarget(1, 8, 12, [84], (_, _, _) => casts++, 812);
+        manager.AttachMapPreview(final, (_, _, _) => draws++);
+        var current = pt with { PromptSessionId = final };
+        Require(!manager.UpdateMapPreview(1, pt with { PromptSessionId = next }, 813), "old stage regained preview");
+        Require(manager.UpdateMapPreview(1, current, 814) &&
+                manager.UpdateMapPreview(1, current with { CellX = -1, CellZ = -1 }, 815) &&
+                !manager.UpdateMapPreview(1, current, 816), "cancelled preview restarted");
+        manager.PumpMapPreviews(817);
+        Require(draws == 2, "cancelled stage drew");
+        long last = manager.RegisterMapTarget(1, 8, 12, [84], (_, _, _) => casts++, 818);
+        manager.AttachMapPreview(last, (_, _, _) => draws++);
+        Require(manager.UpdateMapPreview(1, pt with { PromptSessionId = last }, 819), "last stage missing");
+        manager.OnPeerDisconnected(1);
+        manager.PumpMapPreviews(820);
+        Require(draws == 2 && casts == 1, "disconnected peer retained preview");
     }
 
     private static void RoutedOrder()
@@ -301,6 +362,7 @@ internal static class InteractionSixChecks
         {
             var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.GetFullPath(path));
             run("Interactions_ManaAssemblyBindings", () => CheckNativeBindings(assembly));
+            run("Interactions_ManaNativeRemoteAimAndCommit", () => CheckRemoteAim(assembly));
             run("Interactions_ManaSenseLateAndReplacedActor", () => CheckSenseRebind(assembly));
             run("Interactions_ManaDraftIdentityAndWire", () => CheckRecipe(assembly));
             run("Interactions_ManaForgeActualDefLifecycle", () => CheckForge(assembly));
@@ -308,6 +370,99 @@ internal static class InteractionSixChecks
             run("UniversalLayers_ManaCapabilityScan", () => UniversalLayerChecks.CheckMana(assembly));
         }
         finally { AppDomain.CurrentDomain.AssemblyResolve -= Resolve; }
+    }
+
+    private static void CheckRemoteAim(Assembly assembly)
+    {
+        Type T(string n) => assembly.GetType("ManaOdyssey." + n, true)!;
+        object New(string n) => RuntimeHelpers.GetUninitializedObject(T(n));
+        WithHostQueue(f =>
+        {
+            var root = Bare<Root_Play>();
+            var ui = Bare<UIRoot_Play>();
+            var targeter = new Targeter();
+            ui.mapUI = Bare<MapInterface>();
+            ui.mapUI.targeter = targeter;
+            root.uiRoot = ui;
+            var oldRoot = Read<Root>(typeof(Current), "rootInt");
+            Set(typeof(Current), "rootInt", root);
+            try
+            {
+                f.Map.info = new MapInfo { Size = new IntVec3(50, 1, 50) };
+                f.Map.cellIndices = new CellIndices(f.Map);
+                Current.Game.currentMapIndex = 0;
+                var pawn = Bare<Pawn>();
+                pawn.thingIDNumber = 873;
+                pawn.health = Bare<Pawn_HealthTracker>();
+                Set(typeof(Pawn_HealthTracker), "healthState", PawnHealthState.Mobile, pawn.health);
+                Set(typeof(Thing), "mapIndexOrState", (sbyte)0, pawn);
+                var comp = (ThingComp)New("CompManaCast");
+                comp.parent = pawn;
+                Set(typeof(ThingWithComps), "comps", new List<ThingComp>{comp}, pawn);
+                var spell = (Def)New("SpellDef");
+                spell.defName = "RemoteAimTest";
+                var cast = New("SpellCast");
+                Set(cast.GetType(), "aim", Enum.Parse(T("SpellAim"), "Direction"), cast);
+                Set(spell.GetType(), "cast", cast, spell);
+                var ctx = New("SpellContext");
+                Set(ctx.GetType(), "caster", pawn, ctx);
+                Set(ctx.GetType(), "spell", spell, ctx);
+                int orders = 0;
+                Action<LocalTargetInfo> chosen = _ => orders++;
+                T("ManaAim").GetMethod("Pick", All)!.Invoke(null, [ctx, chosen, true]);
+                var action = Read<Action<LocalTargetInfo>>(typeof(Targeter), "action", targeter);
+                var api = new ManaTargetPreview(assembly);
+                var hint = api.Capture(action, pawn);
+                Require(hint?.Definition == spell.defName, "real ManaAim closure lost spell identity");
+                var draw = api.HostPreview(action, hint!, pawn, f.Map);
+                Require(draw != null, "remote prepare binding unavailable");
+                var instance = New("Vfx.VfxInstance");
+                var fx = New("Vfx.VfxHandle");
+                Set(fx.GetType(), "instance", instance, fx);
+                Set(comp.GetType(), "prepared", fx, comp);
+                Set(comp.GetType(), "preparedJob", -1, comp);
+                Set(comp.GetType(), "preparedFrame", -10, comp);
+                Set(comp.GetType(), "preparedSpell", spell, comp);
+                LocalTargetInfo point = new IntVec3(3, 0, 4);
+                Require(pawn.Spawned && !pawn.Dead && !pawn.Downed && pawn.Map == f.Map && point.Cell.InBounds(f.Map),
+                    "offline caster unavailable");
+                var watch = comp.GetType().GetMethod("WatchPrepared", All)!;
+                Require(!(bool)watch.Invoke(comp, null)! && Read<float>(instance.GetType(), "fadeRate", instance) > 0,
+                    "stale native preparation should disappear without remote samples");
+                Set(instance.GetType(), "fadeRate", 0f, instance);
+                Set(comp.GetType(), "prepared", fx, comp);
+                Set(comp.GetType(), "preparedSpell", spell, comp);
+                var manager = new RemotePromptManager();
+                manager.BindHostEpoch(708);
+                long id = manager.RegisterMapTarget(1, 708, f.Map.uniqueID, [873], (x, z, _) => action(new IntVec3(x, 0, z)), 1);
+                manager.AttachMapPreview(id, (x, z, _) => draw!(new IntVec3(x, 0, z)));
+                var pt = new RemoteMapTargetConfirm(708, id, point.Cell.x, point.Cell.z, -1);
+                Require(RemotePromptProtocol.TryDecodeMapTargetPreview(RemotePromptProtocol.EncodeMapTargetPreview(pt),
+                    out var received) && manager.UpdateMapPreview(1, received, 500), "remote aim packet dropped");
+                manager.PumpMapPreviews(502);
+                Require(orders == 0 && Read<int>(comp.GetType(), "preparedFrame", comp) == UnityEngine.Time.frameCount,
+                    "aim did not refresh the native effect or sent an early cast");
+                Require((bool)comp.GetType().GetMethod("WatchPrepared", All)!.Invoke(comp, null)!,
+                    "native cleanup dismissed the remote aim");
+                Require(manager.TryConsumeMapTarget(1, pt, 520, out _, out var finish), "native confirm unavailable");
+                finish!(pt.CellX, pt.CellZ, pt.TargetThingId);
+                var job = Bare<Verse.AI.Job>();
+                job.loadID = 42;
+                comp.GetType().GetMethod("Commit", All)!.Invoke(comp, [job, spell]);
+                var transferred = comp.GetType().GetMethod("TakePrepared", All)!.Invoke(comp, [job, spell])!;
+                Require(orders == 1 && ReferenceEquals(Read<object>(fx.GetType(), "instance", transferred), instance),
+                    "cast lost its original visual handle");
+                Set(cast.GetType(), "aim", Enum.Parse(T("SpellAim"), "Line"), cast);
+                T("ManaAim").GetMethod("PickLine", All)!.Invoke(null, [ctx]);
+                var first = Read<Action<LocalTargetInfo>>(typeof(Targeter), "action", targeter);
+                first(point);
+                var line = Read<Action<LocalTargetInfo>>(typeof(Targeter), "action", targeter);
+                var lineHint = api.Capture(line, pawn);
+                Require(lineHint is { StartX: 3, StartZ: 4 } && api.HostPreview(line, lineHint, pawn, f.Map) != null,
+                    "two-stage spell lost the starting point");
+            }
+            finally { Set(typeof(Current), "rootInt", oldRoot); }
+        });
     }
 
     private static void CheckNativeBindings(Assembly assembly)
@@ -319,6 +474,8 @@ internal static class InteractionSixChecks
             spell.defName = "TestSpell";
             Set(command.GetType(), "spell", spell, command);
             Require(IntentIdentity.CommandKey(command) != 0, "real custom spell has no operation identity");
+            Require(!UniversalGizmoInteractionObserver.IsStatefulModCommand(command),
+                "spell command bypasses authoritative remote gizmo dispatch");
             long errors = SyncFaultTracker.TotalFaultCount;
             ManaInteractionBridge.Bind(assembly);
             Require(HostInteractionBus.OwnsTargetCommand((Command)RuntimeHelpers.GetUninitializedObject(T("Command_ShadowKeep"))) &&

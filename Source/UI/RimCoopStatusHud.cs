@@ -543,6 +543,21 @@ public static class RimCoopStatusHud
         return _cachedPillSummaryText;
     }
 
+    private static string Loc(string key, string fallback)
+    {
+        return LanguageDatabase.activeLanguage != null && key.CanTranslate()
+            ? key.Translate().ToString()
+            : fallback;
+    }
+
+    private static string LocFmt(string key, string fallbackFormat, params object[] args)
+    {
+        string template = LanguageDatabase.activeLanguage != null && key.CanTranslate()
+            ? key.Translate().ToString()
+            : fallbackFormat;
+        return string.Format(template, args);
+    }
+
     internal static string FormatStatusPillSuffix(
         PredictionBacklogStats backlog,
         int isolatedFaults,
@@ -552,7 +567,7 @@ public static class RimCoopStatusHud
         if (isolatedFaults > 0)
         {
             isAbnormal = true;
-            return $" · 降级!{isolatedFaults}";
+            return LocFmt("RimCoop_HudSuffixDegradedCount", " · Degraded!{0}", isolatedFaults);
         }
 
         bool hasRealBacklog = backlog.OldestPendingAgeMs >= 1500 || backlog.MaxStateLagVersion > 0;
@@ -560,8 +575,8 @@ public static class RimCoopStatusHud
         {
             isAbnormal = true;
             return backlog.OldestPendingAgeMs >= 1000
-                ? $" · 追赶 {backlog.OldestPendingAgeMs / 1000.0:0.0}s"
-                : $" · 追赶 Δ{backlog.MaxStateLagVersion}";
+                ? LocFmt("RimCoop_HudSuffixCatchupSec", " · Catchup {0}s", $"{backlog.OldestPendingAgeMs / 1000.0:0.0}")
+                : LocFmt("RimCoop_HudSuffixCatchupDelta", " · Catchup Δ{0}", backlog.MaxStateLagVersion);
         }
 
         if (bottleneck is SyncBottleneckKind.HostQueued or SyncBottleneckKind.ClientApplyLag or SyncBottleneckKind.Degraded)
@@ -569,9 +584,9 @@ public static class RimCoopStatusHud
             isAbnormal = true;
             return bottleneck switch
             {
-                SyncBottleneckKind.HostQueued => " · 主机排队",
-                SyncBottleneckKind.ClientApplyLag => " · 追赶",
-                SyncBottleneckKind.Degraded => " · 降级",
+                SyncBottleneckKind.HostQueued => Loc("RimCoop_HudSuffixHostQueued", " · Host queue"),
+                SyncBottleneckKind.ClientApplyLag => Loc("RimCoop_HudSuffixClientApplyLag", " · Catchup"),
+                SyncBottleneckKind.Degraded => Loc("RimCoop_HudSuffixDegraded", " · Degraded"),
                 _ => string.Empty
             };
         }
@@ -588,32 +603,44 @@ public static class RimCoopStatusHud
         OperationLatencyDiagnostics diag,
         int isolatedFaults)
     {
+        string unknown = Loc("RimCoop_HudDiagUnknown", "Unknown");
         string rttStr = currentRttMs.HasValue
             ? $"{currentRttMs.Value}ms"
-            : diag.Rtt.SampleCount > 0 ? $"{diag.Rtt.P50Ms:0.#}/{diag.Rtt.P95Ms:0.#}ms" : "未知";
+            : diag.Rtt.SampleCount > 0 ? $"{diag.Rtt.P50Ms:0.#}/{diag.Rtt.P95Ms:0.#}ms" : unknown;
         string confirmStr = diag.ConfirmLatency.SampleCount > 0
             ? $"{diag.ConfirmLatency.P50Ms:0.#}/{diag.ConfirmLatency.P95Ms:0.#}ms(n={diag.ConfirmLatency.SampleCount})"
             : backlog.ConfirmSampleCount > 0
                 ? $"{backlog.ConfirmP50Ms:0.#}/{backlog.ConfirmP95Ms:0.#}ms(n={backlog.ConfirmSampleCount})"
-                : "未知";
+                : unknown;
         string visibleStr = diag.VisibleLatency.SampleCount > 0
             ? $"{diag.VisibleLatency.P50Ms:0.#}/{diag.VisibleLatency.P95Ms:0.#}ms(n={diag.VisibleLatency.SampleCount})"
             : backlog.VisibleSampleCount > 0
                 ? $"{backlog.VisibleP50Ms:0.#}/{backlog.VisibleP95Ms:0.#}ms(n={backlog.VisibleSampleCount})"
-                : "未知";
+                : unknown;
         string stateLabel = diag.PrimaryBottleneck switch
         {
-            SyncBottleneckKind.HostQueued => "主机排队",
-            SyncBottleneckKind.ClientApplyLag => "客机应用滞后",
-            SyncBottleneckKind.NetworkRtt => "网络高延迟",
-            SyncBottleneckKind.CatchingUp => "追赶中",
-            SyncBottleneckKind.Degraded => "局部降级",
-            SyncBottleneckKind.PausedIdle => "已暂停(空闲)",
-            SyncBottleneckKind.Normal => "正常",
-            _ => "未知"
+            SyncBottleneckKind.HostQueued => Loc("RimCoop_HudStateHostQueued", "Host queued"),
+            SyncBottleneckKind.ClientApplyLag => Loc("RimCoop_HudStateClientApplyLag", "Client apply lag"),
+            SyncBottleneckKind.NetworkRtt => Loc("RimCoop_HudStateNetworkRtt", "High network latency"),
+            SyncBottleneckKind.CatchingUp => Loc("RimCoop_HudStateCatchingUp", "Catching up"),
+            SyncBottleneckKind.Degraded => Loc("RimCoop_HudStateDegraded", "Partially degraded"),
+            SyncBottleneckKind.PausedIdle => Loc("RimCoop_HudStatePausedIdle", "Paused (idle)"),
+            SyncBottleneckKind.Normal => Loc("RimCoop_HudStateNormal", "Normal"),
+            _ => unknown
         };
 
-        return $"{baseTip}\nRTT: {rttStr} · 确认(P50/P95): {confirmStr} · 可见: {visibleStr}\n待处理最老: {backlog.OldestPendingAgeMs}ms (n={backlog.PendingCount}) · 落后版本: {backlog.MaxStateLagVersion} · 降级/修复: {isolatedFaults} · 状态: {stateLabel}";
+        return LocFmt(
+            "RimCoop_HudDiagTooltip",
+            "{0}\nRTT: {1} · Confirm(P50/P95): {2} · Visible: {3}\nOldest pending: {4}ms (n={5}) · Lag ver: {6} · Fault/Fix: {7} · State: {8}",
+            baseTip,
+            rttStr,
+            confirmStr,
+            visibleStr,
+            backlog.OldestPendingAgeMs,
+            backlog.PendingCount,
+            backlog.MaxStateLagVersion,
+            isolatedFaults,
+            stateLabel);
     }
 
     private static void UpdatePillDragFromScreenMouse(float pillWidth, float pillHeight)
@@ -762,13 +789,24 @@ public static class RimCoopStatusHud
             {
                 try
                 {
-                    string reconnectHost = !string.IsNullOrWhiteSpace(RimCoopSession.LastClientHost)
-                        ? RimCoopSession.LastClientHost
-                        : RimCoopMod.Settings.HostAddress;
-                    int reconnectPort = RimCoopSession.LastClientPort is >= 1024 and <= 65535
-                        ? RimCoopSession.LastClientPort
-                        : RimCoopMod.Settings.Port;
-                    RimCoopSession.StartClient(reconnectHost, reconnectPort);
+                    if (RimCoopSession.ActiveTransportMode == RimCoopTransportMode.Steam &&
+                        (RimCoopSession.LastSteamLobbyId != 0 || RimCoopSession.LastSteamHostId != 0))
+                    {
+                        if (RimCoopSession.LastSteamLobbyId != 0)
+                            RimCoopSession.StartSteamClientByLobby(RimCoopSession.LastSteamLobbyId, RimCoopSession.LastSteamRoomLabel);
+                        else
+                            RimCoopSession.StartSteamClientByHostId(RimCoopSession.LastSteamHostId, RimCoopSession.LastSteamRoomLabel);
+                    }
+                    else
+                    {
+                        string reconnectHost = !string.IsNullOrWhiteSpace(RimCoopSession.LastClientHost)
+                            ? RimCoopSession.LastClientHost
+                            : RimCoopMod.Settings.HostAddress;
+                        int reconnectPort = RimCoopSession.LastClientPort is >= 1024 and <= 65535
+                            ? RimCoopSession.LastClientPort
+                            : RimCoopMod.Settings.Port;
+                        RimCoopSession.StartClient(reconnectHost, reconnectPort);
+                    }
                 }
                 catch (Exception ex)
                 {

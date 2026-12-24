@@ -111,13 +111,7 @@ public static class VanillaExpandedCompatBridge
         return 1;
     }
 
-    private static void NotifyClientSendFailed()
-    {
-        if (Sync.CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null)
-            return;
-        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-    }
+    private static void NotifyClientSendFailed() => ColonyStateSync.NotifyClientSendFailed();
 
     internal static int BindVpeMethods(Type? hediffType, Type? pathDefType, Type? dialogCreatePsyringType, Type? abilityDefType)
     {

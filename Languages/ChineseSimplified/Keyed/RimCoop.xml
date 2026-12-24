@@ -7,7 +7,7 @@
   <RimCoop_ShowOverlay>显示左上角状态面板（仅开发模式）</RimCoop_ShowOverlay>
   <RimCoop_LoopbackOnly>仅限本机连接 (127.0.0.1)</RimCoop_LoopbackOnly>
   <RimCoop_AutoApproveJoin>自动允许已验证玩家加入世界</RimCoop_AutoApproveJoin>
-  <RimCoop_ShowAdvanced>高级连接选项</RimCoop_ShowAdvanced>
+  <RimCoop_ShowAdvanced>高级选项（IP / 端口直连）</RimCoop_ShowAdvanced>
   <RimCoop_HideAdvanced>收起高级选项</RimCoop_HideAdvanced>
   <RimCoop_PlayerName>玩家名称</RimCoop_PlayerName>
   <RimCoop_HostAddress>加入地址（可带端口）</RimCoop_HostAddress>
@@ -298,4 +298,94 @@
   <RimCoop_CapReview>待核查</RimCoop_CapReview>
   <RimCoop_CapEmpty>未加载程序集或未发现可分类入口</RimCoop_CapEmpty>
   <RimCoop_CapSearch>搜索模组、包名、类型或能力</RimCoop_CapSearch>
+
+  <!-- 界面对话框、时间策略、状态胶囊与暂停状态本地化 -->
+  <RimCoop_DialogCompatPeers>兼容客机: 缺失={0}, 版本差异={1}, 拒绝写入={2}, 重试={3}</RimCoop_DialogCompatPeers>
+  <RimCoop_DialogTipMissing>缺失: {0}</RimCoop_DialogTipMissing>
+  <RimCoop_DialogTipVersionMismatch>版本不一致: {0}</RimCoop_DialogTipVersionMismatch>
+  <RimCoop_DialogTipCompatStats>拒绝写入: {0}, 目录重试: {1}, 恢复次数: {2} ({3})</RimCoop_DialogTipCompatStats>
+  <RimCoop_TimePolicyLabel>时间策略:</RimCoop_TimePolicyLabel>
+  <RimCoop_TimePolicyFree>自由</RimCoop_TimePolicyFree>
+  <RimCoop_TimePolicyPausePriority>暂停优先</RimCoop_TimePolicyPausePriority>
+  <RimCoop_TimePolicyCoop>协作暂停</RimCoop_TimePolicyCoop>
+  <RimCoop_TimePolicyWaitDesignated>等待指定玩家</RimCoop_TimePolicyWaitDesignated>
+  <RimCoop_TimePolicyDcWaitLabel>掉线等待:</RimCoop_TimePolicyDcWaitLabel>
+  <RimCoop_TimePolicyTimeoutSec>{0}秒</RimCoop_TimePolicyTimeoutSec>
+  <RimCoop_TimePolicyReleaseWaits>释放等待</RimCoop_TimePolicyReleaseWaits>
+  <RimCoop_PeerWaitSkip>跳过</RimCoop_PeerWaitSkip>
+  <RimCoop_PeerWaitActive>等待*</RimCoop_PeerWaitActive>
+  <RimCoop_PeerWaitIdle>等待</RimCoop_PeerWaitIdle>
+  <RimCoop_HudSuffixDegradedCount> · 降级!{0}</RimCoop_HudSuffixDegradedCount>
+  <RimCoop_HudSuffixCatchupSec> · 追赶 {0}s</RimCoop_HudSuffixCatchupSec>
+  <RimCoop_HudSuffixCatchupDelta> · 追赶 Δ{0}</RimCoop_HudSuffixCatchupDelta>
+  <RimCoop_HudSuffixHostQueued> · 主机排队</RimCoop_HudSuffixHostQueued>
+  <RimCoop_HudSuffixClientApplyLag> · 追赶</RimCoop_HudSuffixClientApplyLag>
+  <RimCoop_HudSuffixDegraded> · 降级</RimCoop_HudSuffixDegraded>
+  <RimCoop_HudDiagUnknown>未知</RimCoop_HudDiagUnknown>
+  <RimCoop_HudStateHostQueued>主机排队</RimCoop_HudStateHostQueued>
+  <RimCoop_HudStateClientApplyLag>客机应用滞后</RimCoop_HudStateClientApplyLag>
+  <RimCoop_HudStateNetworkRtt>网络高延迟</RimCoop_HudStateNetworkRtt>
+  <RimCoop_HudStateCatchingUp>追赶中</RimCoop_HudStateCatchingUp>
+  <RimCoop_HudStateDegraded>局部降级</RimCoop_HudStateDegraded>
+  <RimCoop_HudStatePausedIdle>已暂停(空闲)</RimCoop_HudStatePausedIdle>
+  <RimCoop_HudStateNormal>正常</RimCoop_HudStateNormal>
+  <RimCoop_HudDiagTooltip>{0}\nRTT: {1} · 确认(P50/P95): {2} · 可见: {3}\n待处理最老: {4}ms (n={5}) · 落后版本: {6} · 降级/修复: {7} · 状态: {8}</RimCoop_HudDiagTooltip>
+  <RimCoop_SettingsCategory>RimCoop</RimCoop_SettingsCategory>
+  <RimCoop_TitleIdle>RimCoop</RimCoop_TitleIdle>
+  <RimCoop_RoomMiniPingLocal>0 ms</RimCoop_RoomMiniPingLocal>
+  <RimCoop_PausePolicy_PausePriority>暂停优先</RimCoop_PausePolicy_PausePriority>
+  <RimCoop_PausePolicy_CoopPause>协作暂停</RimCoop_PausePolicy_CoopPause>
+  <RimCoop_PausePolicy_FreeControl>自由控制</RimCoop_PausePolicy_FreeControl>
+  <RimCoop_PauseReason_Running>运行中</RimCoop_PauseReason_Running>
+  <RimCoop_PauseReason_EngineForced>系统强制暂停</RimCoop_PauseReason_EngineForced>
+  <RimCoop_PauseReason_PlayerPaused>玩家暂停</RimCoop_PauseReason_PlayerPaused>
+  <RimCoop_PauseReason_StartupWaiting>等待就绪</RimCoop_PauseReason_StartupWaiting>
+  <RimCoop_PauseReason_PeerDisconnected>玩家掉线</RimCoop_PauseReason_PeerDisconnected>
+  <RimCoop_PauseMember_Disconnected>{0} ({1}秒)</RimCoop_PauseMember_Disconnected>
+  <RimCoop_PauseMember_LoadFailed>{0} (加载失败)</RimCoop_PauseMember_LoadFailed>
+  <RimCoop_PauseMember_Loading>{0} (加载中)</RimCoop_PauseMember_Loading>
+  <RimCoop_PauseMember_Paused>{0} (已暂停)</RimCoop_PauseMember_Paused>
+  <RimCoop_PauseSummary_Format>{0}：{1}</RimCoop_PauseSummary_Format>
+
+  <!-- Steam Lobby & Direct IP Fallback -->
+  <RimCoop_SteamSection>Steam 房间联机</RimCoop_SteamSection>
+  <RimCoop_SteamUnavailable>未检测到在线 Steam，请展开下方高级选项使用 IP 直连。</RimCoop_SteamUnavailable>
+  <RimCoop_SteamRoomTitle>房间名称</RimCoop_SteamRoomTitle>
+  <RimCoop_SteamVisibility>房间可见性</RimCoop_SteamVisibility>
+  <RimCoop_SteamVisFriends>仅好友</RimCoop_SteamVisFriends>
+  <RimCoop_SteamVisPublic>公开</RimCoop_SteamVisPublic>
+  <RimCoop_SteamVisInvite>仅邀请</RimCoop_SteamVisInvite>
+  <RimCoop_SteamLobbyIdLabel>房间号</RimCoop_SteamLobbyIdLabel>
+  <RimCoop_SteamBtnRefresh>刷新房间</RimCoop_SteamBtnRefresh>
+  <RimCoop_SteamBtnInvite>邀请好友</RimCoop_SteamBtnInvite>
+  <RimCoop_SteamBtnCopyId>复制房号</RimCoop_SteamBtnCopyId>
+  <RimCoop_SteamIdCopied>已复制 Steam 房间号。</RimCoop_SteamIdCopied>
+  <RimCoop_SteamRefreshing>正在搜索房间...</RimCoop_SteamRefreshing>
+  <RimCoop_SteamNoRooms>暂未发现可加入的房间。</RimCoop_SteamNoRooms>
+  <RimCoop_SteamRoomsHeader>可加入房间（{0}）</RimCoop_SteamRoomsHeader>
+  <RimCoop_SteamRoomRow>{0} · {1}/{2}人 · {3}模组</RimCoop_SteamRoomRow>
+  <RimCoop_SteamRoomRowIncompatible>{0} · {1}/{2}人 · 版本不符</RimCoop_SteamRoomRowIncompatible>
+  <RimCoop_SteamHostingLine>Steam 房间已开启 | 玩家：{0}</RimCoop_SteamHostingLine>
+  <RimCoop_SteamLobbyCreating>正在创建 Steam 房间...</RimCoop_SteamLobbyCreating>
+  <RimCoop_SteamLobbyActive>房间号：{0}</RimCoop_SteamLobbyActive>
+  <RimCoop_SteamHostEnterSaveHint>Steam 房间已开启：请先读取存档或开始新殖民地。</RimCoop_SteamHostEnterSaveHint>
+  <RimCoop_SteamHostLoadSaveHint>Steam 房间已开启，已有 {0} 位玩家就绪，进入存档后自动同步。</RimCoop_SteamHostLoadSaveHint>
+  <RimCoop_SteamInvalidLobbyId>请输入有效的 Steam 房间号或房主 SteamID。</RimCoop_SteamInvalidLobbyId>
+  <RimCoop_BtnDirectHost>直连开房</RimCoop_BtnDirectHost>
+  <RimCoop_BtnDirectJoin>直连加入</RimCoop_BtnDirectJoin>
+  <RimCoop_TabJoinRoom>加入房间</RimCoop_TabJoinRoom>
+  <RimCoop_TabCreateRoom>创建房间</RimCoop_TabCreateRoom>
+  <RimCoop_TabAdvancedDirect>高级直连</RimCoop_TabAdvancedDirect>
+  <RimCoop_SteamOnlineBadge>Steam 在线</RimCoop_SteamOnlineBadge>
+  <RimCoop_SteamOfflineBadge>Steam 离线</RimCoop_SteamOfflineBadge>
+  <RimCoop_SteamOfflineDirectHint>未检测到在线 Steam，已切换为 IP / 端口直连。</RimCoop_SteamOfflineDirectHint>
+  <RimCoop_SteamMaxPlayers>人数上限</RimCoop_SteamMaxPlayers>
+  <RimCoop_SteamBtnCreateRoom>创建 Steam 房间</RimCoop_SteamBtnCreateRoom>
+  <RimCoop_SteamJoinByIdHeader>按房间号或房主 SteamID 加入</RimCoop_SteamJoinByIdHeader>
+  <RimCoop_BtnCloseRoom>关闭房间</RimCoop_BtnCloseRoom>
+  <RimCoop_BtnDisconnect>断开连接</RimCoop_BtnDisconnect>
+  <RimCoop_HostRoomSettingsToggle>房间设置</RimCoop_HostRoomSettingsToggle>
+  <RimCoop_HostRoomSettingsHide>收起房间设置</RimCoop_HostRoomSettingsHide>
+  <RimCoop_TrafficCompactHost>上传 {0} KB/s · 下载 {1} KB/s · {2} 包/秒</RimCoop_TrafficCompactHost>
+  <RimCoop_TrafficCompactClient>下载 {0} KB/s · 上传 {1} KB/s · 延迟 {2} ms</RimCoop_TrafficCompactClient>
 </LanguageData>

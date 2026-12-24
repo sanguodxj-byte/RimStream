@@ -36,9 +36,12 @@ public static partial class ThingScribeSerializer
     internal static string LastUnresolvedRefDiagnostic { get; private set; } = string.Empty;
 
     internal const long LiveCrossRefCacheTtlMs = 250;
+    internal const long NegativeCrossRefCacheTtlMs = 2000;
+    private const int MaxNegativeCrossRefCacheEntries = 4096;
     private static readonly Dictionary<string, ILoadReferenceable> CachedLiveByLoadId = new(StringComparer.Ordinal);
     private static readonly Dictionary<int, ILoadReferenceable> CachedLiveByThingId = new();
     private static readonly Dictionary<object, List<(string LoadId, int? ThingId)>> CachedLiveDomainKeys = new(ReferenceEqualityComparer.Instance);
+    private static readonly Dictionary<string, long> CachedUnresolvableLoadIds = new(StringComparer.Ordinal);
     private static readonly HashSet<string> ReusableWantedLoadIds = new(StringComparer.Ordinal);
     private static System.WeakReference<Game>? _cachedLiveGameRef;
     private static System.WeakReference<Map>? _cachedLiveMapRef;
@@ -604,6 +607,7 @@ public static partial class ThingScribeSerializer
         CachedLiveByLoadId.Clear();
         CachedLiveByThingId.Clear();
         CachedLiveDomainKeys.Clear();
+        CachedUnresolvableLoadIds.Clear();
     }
 
     internal static void ResetLiveCrossReferenceDiagnostics()
@@ -626,6 +630,8 @@ public static partial class ThingScribeSerializer
         try
         {
             string id = obj.GetUniqueLoadID();
+            if (!string.IsNullOrEmpty(id))
+                CachedUnresolvableLoadIds.Remove(id);
             if (obj is Pawn) SnapshotPawnCollections.RegisterPawn(Current.Game, id);
             if (!_cachedLiveValid) return;
             if (!string.IsNullOrEmpty(id))
@@ -1632,6 +1638,7 @@ public static partial class ThingScribeSerializer
             int? thingId = null;
             if (!string.IsNullOrEmpty(id))
             {
+                CachedUnresolvableLoadIds.Remove(id);
                 if (obj is Pawn) SnapshotPawnCollections.RegisterPawn(Current.Game, id);
                 if (overwriteExisting || !CachedLiveByLoadId.ContainsKey(id))
                     CachedLiveByLoadId[id] = obj;
@@ -1963,6 +1970,7 @@ public static partial class ThingScribeSerializer
         CachedLiveByLoadId.Clear();
         CachedLiveByThingId.Clear();
         CachedLiveDomainKeys.Clear();
+        CachedUnresolvableLoadIds.Clear();
         _cachedLiveGameRef = Current.Game != null ? new System.WeakReference<Game>(Current.Game) : null;
         var liveMapsForBind = Current.Game?.Maps;
         bool isDetachedTargetMap = targetMap != null && (liveMapsForBind == null || !liveMapsForBind.Contains(targetMap));
@@ -2288,6 +2296,15 @@ public static partial class ThingScribeSerializer
 
         if (hasWantedInfo)
         {
+            int currentMapThingCount = ComputeLiveMapThingCount(Current.Game, targetMap);
+            if (currentMapThingCount != _cachedLiveMapThingCount)
+                CachedUnresolvableLoadIds.Clear();
+
+            bool IsNegativelyCached(string id) =>
+                CachedUnresolvableLoadIds.TryGetValue(id, out long negAtMs) &&
+                nowMs >= negAtMs &&
+                nowMs - negAtMs < NegativeCrossRefCacheTtlMs;
+
             // PLAY-03 Fast Path #2: Targeted O(K) seeding of ONLY the wanted loadIDs from the cached snapshot.
             bool SeedWantedFromCache()
             {
@@ -2343,32 +2360,111 @@ public static partial class ThingScribeSerializer
                         continue;
                     }
 
-                    anyMissing = true;
+                    if (!IsNegativelyCached(wantedId))
+                        anyMissing = true;
                 }
                 return anyMissing;
             }
 
+            // Two-tier live resolver: resolve non-core mod ILoadReferenceable instances
+            // (both single Scribe_References and list Scribe_Collections) via ComponentReferences
+            // BEFORE deciding whether a full Tier-1 world rescan is warranted. Do NOT cache deep-scribed
+            // ComponentReferences targets in CachedLiveByLoadId, because refreshing their owning
+            // GameComponent/WorldComponent/MapComponent replaces the owner's collection instances in place.
+            void ResolveNonCoreWanted()
+            {
+                if (Current.Game is not { } live)
+                    return;
+
+                if (WantedIdsReadField?.GetValue(crossRefs.loadIDs) is System.Collections.IDictionary singles)
+                {
+                    foreach (object? record in singles.Values)
+                    {
+                        if (record == null || IdRecordTargetLoadIdField?.GetValue(record) is not string id ||
+                            !ReusableWantedLoadIds.Contains(id) ||
+                            (reservedLoadIds != null && reservedLoadIds.Contains(id)) ||
+                            byLoadId.ContainsKey(id) ||
+                            IsNegativelyCached(id) ||
+                            IdRecordTargetTypeField?.GetValue(record) is not Type type || !IsNonCoreModType(type))
+                            continue;
+
+                        TrySeed(ComponentReferences.Resolve(live, targetMap, type, id));
+                    }
+                }
+
+                if (WantedIdListsReadField?.GetValue(crossRefs.loadIDs) is System.Collections.IDictionary listMap &&
+                    IdListRecordTargetLoadIdsField != null)
+                {
+                    foreach (System.Collections.DictionaryEntry entry in listMap)
+                    {
+                        if (entry.Key == null || entry.Value == null)
+                            continue;
+                        Type keyType = entry.Key.GetType();
+                        if (!keyType.IsGenericType)
+                            continue;
+                        Type[] gArgs = keyType.GetGenericArguments();
+                        if (gArgs.Length != 1 || !IsNonCoreModType(gArgs[0]) ||
+                            IdListRecordTargetLoadIdsField.GetValue(entry.Value) is not List<string> targetIds)
+                            continue;
+
+                        Type elemType = gArgs[0];
+                        for (int i = 0; i < targetIds.Count; i++)
+                        {
+                            string id = targetIds[i];
+                            if (string.IsNullOrEmpty(id) || !ReusableWantedLoadIds.Contains(id) ||
+                                (reservedLoadIds != null && reservedLoadIds.Contains(id)) ||
+                                byLoadId.ContainsKey(id) ||
+                                IsNegativelyCached(id))
+                                continue;
+
+                            TrySeed(ComponentReferences.Resolve(live, targetMap, elemType, id));
+                        }
+                    }
+                }
+            }
+
+            bool HasUnresolvedNonNegativeWanted()
+            {
+                foreach (string wantedId in ReusableWantedLoadIds)
+                {
+                    if ((reservedLoadIds != null && reservedLoadIds.Contains(wantedId)) ||
+                        byLoadId.ContainsKey(wantedId) ||
+                        IsNegativelyCached(wantedId))
+                        continue;
+                    return true;
+                }
+                return false;
+            }
+
             bool anyMissing = SeedWantedFromCache();
-            int currentMapThingCount = ComputeLiveMapThingCount(Current.Game, targetMap);
+            if (anyMissing)
+            {
+                ResolveNonCoreWanted();
+                anyMissing = HasUnresolvedNonNegativeWanted();
+            }
+
             if (anyMissing && !rebuiltThisCall &&
                 (nowMs - _cachedLiveBuiltAtMs >= LiveCrossRefCacheTtlMs || currentMapThingCount != _cachedLiveMapThingCount))
             {
                 RebuildLiveCrossReferenceCache(targetMap, nowMs);
                 rebuiltThisCall = true;
                 anyMissing = SeedWantedFromCache();
+                if (anyMissing)
+                {
+                    ResolveNonCoreWanted();
+                    anyMissing = HasUnresolvedNonNegativeWanted();
+                }
             }
 
-            if (anyMissing && Current.Game is { } live &&
-                WantedIdsReadField?.GetValue(crossRefs.loadIDs) is System.Collections.IDictionary singles)
+            if (rebuiltThisCall && anyMissing)
             {
-                foreach (object? record in singles.Values)
+                foreach (string wantedId in ReusableWantedLoadIds)
                 {
-                    if (record == null || IdRecordTargetLoadIdField?.GetValue(record) is not string id ||
-                        !ReusableWantedLoadIds.Contains(id) || (reservedLoadIds != null && reservedLoadIds.Contains(id)) || byLoadId.ContainsKey(id) ||
-                        IdRecordTargetTypeField?.GetValue(record) is not Type type || !IsNonCoreModType(type))
+                    if ((reservedLoadIds != null && reservedLoadIds.Contains(wantedId)) || byLoadId.ContainsKey(wantedId))
                         continue;
-
-                    TrySeed(ComponentReferences.Resolve(live, targetMap, type, id));
+                    if (CachedUnresolvableLoadIds.Count >= MaxNegativeCrossRefCacheEntries)
+                        CachedUnresolvableLoadIds.Clear();
+                    CachedUnresolvableLoadIds[wantedId] = nowMs;
                 }
             }
 

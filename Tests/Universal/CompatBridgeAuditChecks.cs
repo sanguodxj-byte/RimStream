@@ -29,6 +29,10 @@ internal static class CompatBridgeAuditChecks
         run("ArchU23_VisualAdapters_DerivedSubclasses_SharedClock_AndMissingFieldDegradation", VisualAdapterConsolidation);
         run("T6_10_AManaOdysseyAdapter_Isolation_Toggle_And_Degradation", AManaOdysseyAdapterIsolationAndToggle);
         run("T6_10_CoverageSummary_StaticCandidatesNeverCountAsPassed", CoverageSummaryStaticGuard);
+        run("ULC_Batch1_OptionalAdapterGating_GenericNullableColor_StructVisualSpec_AndClassifiers", UniversalLayerBatch1Consolidation);
+        run("ULC_Batch2_SyncHash_CompSchemaRegistry_AndScalarFieldParity", UniversalLayerBatch2Consolidation);
+        run("ULC_Batch3_DropdownOptionCapture_AndSyncHashHelperParity", UniversalLayerBatch3Consolidation);
+        run("ULC_Batch4_SyncHashComplete_SubstatePolicy_AndTransferableHelpers", UniversalLayerBatch4Consolidation);
     }
 
     private static void WithSyntheticMap(int mapId, Action<Map> body)
@@ -612,5 +616,463 @@ internal static class CompatBridgeAuditChecks
             $"State breakdown mismatch: {summary.State}");
         Check(summary.Presentation == new CoverageBreakdown(3, 0, 1, 0, 1, 1),
             $"Presentation breakdown mismatch: {summary.Presentation}");
+    }
+
+    private sealed class CustomCosmeticColorComp : ThingComp
+    {
+        public Color? primaryTint = null;
+        public Color? legalNullTint = null;
+        public List<Color?> customTintSlots = new() { null, null, Color.green };
+    }
+
+    private struct CustomBurstRecord
+    {
+        public Vector3 location;
+        public float size;
+        public float bornAt;
+        public Color tint;
+    }
+
+    private sealed class CustomBurstMapComp : MapComponent
+    {
+        public List<CustomBurstRecord> items = new();
+        public CustomBurstMapComp(Map map) : base(map) { }
+    }
+
+    private sealed class SyntheticVehicleLikePawn : Pawn
+    {
+        public object? Handlers => null;
+    }
+
+    private static void UniversalLayerBatch1Consolidation()
+    {
+        string? prevEnv = Environment.GetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS");
+        float? prevClock = ClientVisualTicker.VisualRealtimeSecondsOverrideForTest;
+        try
+        {
+            Environment.SetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS", null);
+            ModCompatRelayBridge.ResetOptionalAdapterStateForTest();
+
+            // 1. All 11 OptionalAdapters (including GiddyUp migrated out of Core) obey unified TryApplyOptionalAdapter
+            Check(ModCompatRelayBridge.OptionalAdapters.Length >= 11 &&
+                  ModCompatRelayBridge.OptionalAdapters.Any(a => a.AdapterId == "GiddyUp"),
+                "OptionalAdapters must include GiddyUp and all registered adapters");
+
+            int invokeCount = 0;
+            Check(ModCompatRelayBridge.TryApplyOptionalAdapter("GiddyUp", targetPresent: false, () => invokeCount++) ==
+                  ModCompatRelayBridge.OptionalAdapterState.NotPresent && invokeCount == 0,
+                "Missing adapter target must return NotPresent without invoking apply");
+
+            ModCompatRelayBridge.SetOptionalAdapterEnabledForTest("GiddyUp", false);
+            Check(ModCompatRelayBridge.TryApplyOptionalAdapter("GiddyUp", targetPresent: true, () => invokeCount++) ==
+                  ModCompatRelayBridge.OptionalAdapterState.Disabled && invokeCount == 0 &&
+                  ModCompatRelayBridge.GetOptionalAdapterState("GiddyUp") == ModCompatRelayBridge.OptionalAdapterState.Disabled,
+                "Disabled adapter must return Disabled without invoking apply");
+
+            ModCompatRelayBridge.SetOptionalAdapterEnabledForTest("GiddyUp", true);
+            Check(ModCompatRelayBridge.TryApplyOptionalAdapter("GiddyUp", targetPresent: true, () => invokeCount++) ==
+                  ModCompatRelayBridge.OptionalAdapterState.Active && invokeCount == 1 &&
+                  ModCompatRelayBridge.GetOptionalAdapterState("GiddyUp") == ModCompatRelayBridge.OptionalAdapterState.Active,
+                "Enabled present adapter must invoke apply once and record Active");
+
+            // 2. Extracted Core.RenderSideEffectSuppressor matches ModCompatRelayBridge forwarding wrapper
+            var directFound = RenderSideEffectSuppressor.SuppressRenderDrivenTickSchedulers(typeof(CompatBridgeAuditChecks).Assembly, dryRunForTest: true);
+            var forwardedFound = ModCompatRelayBridge.SuppressRenderDrivenTickSchedulers(typeof(CompatBridgeAuditChecks).Assembly, dryRunForTest: true);
+            Check(directFound.Count == forwardedFound.Count,
+                $"RenderSideEffectSuppressor direct ({directFound.Count}) and forwarded ({forwardedFound.Count}) counts must match");
+
+            // 3. Generic ThingComp Nullable<Color> and List<Color?> hydration works for non-HAR comps
+            var customComp = new CustomCosmeticColorComp();
+            Check(ThingScribeSerializer.IsCustomAppearanceColorCompType(typeof(CustomCosmeticColorComp)) &&
+                  ThingScribeSerializer.HasNullableColorCompFields(typeof(CustomCosmeticColorComp)),
+                "Custom non-HAR comp with Color?/List<Color?> must be detected structurally");
+            var xmlDoc = new System.Xml.XmlDocument();
+            xmlDoc.LoadXml("<thing><primaryTint>(0.2, 0.4, 0.6, 1)</primaryTint><legalNullTint IsNull=\"true\" /><customTintSlots><li>(1, 0, 0, 1)</li><li IsNull=\"true\" /><li>(0, 1, 0, 1)</li></customTintSlots></thing>");
+            ThingScribeSerializer.EnsureCompNullableColorsInitializedFromXml(customComp, xmlDoc.DocumentElement);
+            Check(customComp.primaryTint.HasValue && Math.Abs(customComp.primaryTint.Value.g - 0.4f) < 0.01f,
+                "Non-HAR scalar Color? field must hydrate from authoritative XML");
+            Check(!customComp.legalNullTint.HasValue,
+                "IsNull=true Color? field must remain null");
+            Check(customComp.customTintSlots[0].HasValue && Math.Abs(customComp.customTintSlots[0]!.Value.r - 1f) < 0.01f &&
+                  !customComp.customTintSlots[1].HasValue,
+                "Non-HAR List<Color?> must hydrate non-null XML slots while preserving IsNull=true slots");
+
+            // 4. Structural pawn & vehicle classifiers require no hardcoded mod names
+            Check(MirrorXmlSanitizer.LooksLikePawnClassName("Verse.Pawn") &&
+                  MirrorXmlSanitizer.LooksLikePawnClassName("Vehicles.VehiclePawn") &&
+                  MirrorXmlSanitizer.LooksLikePawnClassName("AnyMod.CustomMechPawn") &&
+                  !MirrorXmlSanitizer.LooksLikePawnClassName("AnyMod.CompPawn") &&
+                  !MirrorXmlSanitizer.LooksLikePawnClassName("AnyMod.BuildingPawn"),
+                "LooksLikePawnClassName must classify pawn subclasses structurally");
+
+            var vehicleDef = new ThingDef
+            {
+                thingClass = typeof(SyntheticVehicleLikePawn),
+                race = new RaceProperties { intelligence = Intelligence.Humanlike }
+            };
+            var plainPawnDef = new ThingDef
+            {
+                thingClass = typeof(Pawn),
+                race = new RaceProperties { intelligence = Intelligence.Humanlike }
+            };
+            Check(HostDefCatalogBuilder.IsVehicleLikePawnDef(vehicleDef) &&
+                  !HostDefCatalogBuilder.IsVehicleLikePawnDef(plainPawnDef),
+                "IsVehicleLikePawnDef must detect structural vehicle-like Pawn subclasses without substring matching");
+
+            // 5. Declarative StructVisualAdapterSpec works end-to-end with arbitrary custom field names
+            var customSpec = new StructVisualAdapterSpec(
+                ChannelId: 99,
+                Version: 1,
+                CollectionField: "items",
+                PositionField: "location",
+                ScaleField: "size",
+                StartTimeField: "bornAt",
+                UsesRealtimeSeconds: true,
+                AppearanceField: "tint",
+                MaxRealtimeAgeSeconds: 2.0f);
+            var customVisualAdapter = new BurstVisualAdapter(typeof(CustomBurstMapComp), customSpec);
+            var map = Bare<Map>();
+            var hostComp = new CustomBurstMapComp(map);
+            var clientComp = new CustomBurstMapComp(map);
+            hostComp.items.Add(new CustomBurstRecord
+            {
+                location = new Vector3(7f, 0f, 9f),
+                size = 2.5f,
+                bornAt = 59.5f,
+                tint = Color.yellow
+            });
+            ClientVisualTicker.VisualRealtimeSecondsOverrideForTest = 60.0f;
+            byte[] payload = customVisualAdapter.Capture(hostComp);
+            Check(payload.Length > 2, "Declarative StructVisualAdapterSpec must capture active custom burst records");
+            ClientVisualTicker.VisualRealtimeSecondsOverrideForTest = 120.0f;
+            var player = customVisualAdapter.Create(map, clientComp);
+            Check(player.Apply(new MapVisualFrame(1, 1, 10, 1, 99, 1, payload)) &&
+                  clientComp.items.Count == 1 &&
+                  Math.Abs(clientComp.items[0].bornAt - 119.5f) < 0.01f &&
+                  Math.Abs(clientComp.items[0].size - 2.5f) < 0.01f,
+                "Declarative StructVisualAdapterSpec must replay custom burst records accurately");
+        }
+        finally
+        {
+            ClientVisualTicker.VisualRealtimeSecondsOverrideForTest = prevClock;
+            Environment.SetEnvironmentVariable("RIMCOOP_DISABLE_ADAPTERS", prevEnv);
+            ModCompatRelayBridge.ResetOptionalAdapterStateForTest();
+        }
+    }
+
+    private sealed class SchemaParityComp : ThingComp
+    {
+        public int chargeCount = 7;
+        public float progress = 0.25f;
+        public bool active = true;
+        public IntRange range = new(2, 8);
+        public Thing? linkedThing = null;
+        public List<Thing>? linkedList = null;
+        public Color? accentColor = null;
+
+        public override void PostExposeData()
+        {
+            Scribe_Values.Look(ref chargeCount, "chargeCount", 7);
+            Scribe_Values.Look(ref progress, "progress", 0.25f);
+            Scribe_Values.Look(ref active, "active", true);
+            Scribe_Values.Look(ref range, "range");
+            Scribe_References.Look(ref linkedThing, "linkedThing");
+            Scribe_Collections.Look(ref linkedList, "linkedList", LookMode.Reference);
+            Scribe_Values.Look(ref accentColor, "accentColor");
+        }
+    }
+
+    private static void UniversalLayerBatch2Consolidation()
+    {
+        // 1. SyncHash bit-for-bit parity with SyncPerfTuning.ComputeFnv1a64 and WorldReferenceBatch.Signature
+        Check(SyncHash.ComputeString("RimCoop_Hash_Parity") == SyncPerfTuning.ComputeFnv1a64("RimCoop_Hash_Parity"),
+            "SyncHash.ComputeString must match SyncPerfTuning.ComputeFnv1a64");
+        Check(SyncHash.ComputeString(string.Empty) == SyncHash.OffsetBasis,
+            "Empty string hash must equal FNV-1a OffsetBasis");
+
+        ulong manual = SyncHash.OffsetBasis;
+        SyncHash.Mix(ref manual, 10);
+        SyncHash.Mix(ref manual, 20);
+        SyncHash.Mix(ref manual, 30);
+        Check(manual == WorldReferenceBatch.Signature(new[] { 10, 20, 30 }),
+            "SyncHash.Mix(int) must match WorldReferenceBatch.Signature");
+
+        ulong hNull = SyncHash.OffsetBasis;
+        SyncHash.MixStringOrZero(ref hNull, null);
+        Check(hNull == unchecked((SyncHash.OffsetBasis ^ 0UL) * SyncHash.Prime),
+            "MixStringOrZero must emit 0 sentinel for null/empty strings");
+
+        // 2. CompSchemaRegistry single authoritative schema unifies SectorIntegrityReconciler,
+        // ThingScribeSerializer, and ComponentScalarDeltaSync
+        CompSchemaRegistry.ClearCacheForTest();
+        var schema = CompSchemaRegistry.Get(typeof(SchemaParityComp));
+        var reconcilerFields = SectorIntegrityReconciler.GetPersistedDigestFields(typeof(SchemaParityComp));
+        Check(schema.PersistedFields.Length == reconcilerFields.Length && schema.PersistedFields.Length >= 6,
+            $"CompSchemaRegistry persisted fields ({schema.PersistedFields.Length}) must match SectorIntegrityReconciler ({reconcilerFields.Length})");
+        Check(schema.IsDirtyScanProvablyCovered,
+            "SchemaParityComp with all provably fast-digestable fields must report IsDirtyScanProvablyCovered");
+        Check(schema.IsCustomAppearanceColorComp && schema.HasNullableColorFields && schema.NullableColorFields.Length == 1,
+            "SchemaParityComp nullable Color? field must populate NullableColorFields");
+
+        var chargeEntry = schema.Fields.FirstOrDefault(f => f.Field.Name == nameof(SchemaParityComp.chargeCount));
+        Check(chargeEntry.Field != null && chargeEntry.IsOmittedDefaultResetEligible &&
+              chargeEntry.ScalarKind == ScalarFieldKind.Int32 &&
+              chargeEntry.HasScribeBinding && chargeEntry.ScribeBinding.XmlLabel == "chargeCount" &&
+              Equals(chargeEntry.ScribeBinding.DefaultValue, 7),
+            "CompSchemaRegistry must unify scalar kind, omitted-default eligibility, and IL Scribe binding");
+
+        var linkedEntry = schema.Fields.FirstOrDefault(f => f.Field.Name == nameof(SchemaParityComp.linkedThing));
+        var listEntry = schema.Fields.FirstOrDefault(f => f.Field.Name == nameof(SchemaParityComp.linkedList));
+        Check(linkedEntry.Field != null && linkedEntry.IsThingReference && !linkedEntry.IsThingReferenceList,
+            "Thing reference field must be classified as IsThingReference");
+        Check(listEntry.Field != null && listEntry.IsThingReferenceList && !listEntry.IsThingReference,
+            "List<Thing> field must be classified as IsThingReferenceList");
+
+        // ComponentScalarDeltaSync uses CompSchemaRegistry as its single scalar classifier
+        var scalarFields = ComponentScalarDeltaSync.GetSchemaScalarFields(typeof(SchemaParityComp));
+        Check(scalarFields.Length == 4 &&
+              scalarFields.Any(x => x.Field.Name == nameof(SchemaParityComp.chargeCount) && x.Kind == ScalarFieldKind.Int32) &&
+              scalarFields.Any(x => x.Field.Name == nameof(SchemaParityComp.progress) && x.Kind == ScalarFieldKind.Single) &&
+              scalarFields.Any(x => x.Field.Name == nameof(SchemaParityComp.active) && x.Kind == ScalarFieldKind.Boolean) &&
+              scalarFields.Any(x => x.Field.Name == nameof(SchemaParityComp.range) && x.Kind == ScalarFieldKind.IntRange),
+            $"ComponentScalarDeltaSync.GetSchemaScalarFields must expose all 4 pure scalar fields (got {scalarFields.Length})");
+
+        // Cached default instance resolution matches initial field values
+        object? defaultCharge = CompSchemaRegistry.GetPersistedFieldDefaultValue(
+            typeof(SchemaParityComp), typeof(SchemaParityComp).GetField(nameof(SchemaParityComp.chargeCount))!);
+        Check(Equals(defaultCharge, 7), $"Expected default chargeCount=7, got {defaultCharge}");
+    }
+
+    private static ulong LegacyFnv(string text)
+    {
+        ulong h = 14695981039346656037UL;
+        foreach (char c in text) h = unchecked((h ^ c) * 1099511628211UL);
+        return h;
+    }
+
+    private static void UniversalLayerBatch3Consolidation()
+    {
+        // 1. Shared dropdown capture lifecycle keeps the historical participant order and tags per option.
+        var keys = DropdownOptionCapture.ParticipantKeys;
+        Check(keys.Count >= 2 && keys[0] == "GenericITabCompSync" && keys[1] == "UniversalGizmoInteractionObserver",
+            "DropdownOptionCapture must register ITab then Gizmo participants first");
+        Check(DropdownOptionCapture.Begin(null) == null, "Begin(null) must not produce capture state");
+        DropdownOptionCapture.End(null);
+        DropdownOptionCapture.End(new object());
+        Check(!DropdownOptionCapture.Register("GenericITabCompSync", _ => null, _ => { }),
+            "Duplicate participant keys must be rejected");
+
+        var option = Bare<FloatMenuOption>();
+        option.action = () => { };
+        var other = Bare<FloatMenuOption>();
+        other.action = () => { };
+        var menu = Bare<FloatMenu>();
+        typeof(FloatMenu).GetField("options", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(menu, new List<FloatMenuOption> { option, null! });
+        Check(ReferenceEquals(DropdownOptionCapture.Options(menu), DropdownOptionCapture.OptionsRef(menu)),
+            "Options accessor must read FloatMenu.options");
+
+        var table = new DropdownOptionTagTable<string>();
+        Check(table.Tag(menu, "first") == 1, "Tag must skip null options and count tagged ones");
+        Check(table.TryGet(option, out var tag) && tag == "first", "Tagged option must resolve");
+        Check(table.Tag(menu, "second") == 1 && table.TryGet(option, out tag) && tag == "second",
+            "Re-tagging must replace the previous tag");
+        Check(!table.TryGet(other, out _) && !table.TryGet(null, out _), "Untagged or null options must not resolve");
+
+        int begun = 0, ended = 0;
+        object? endedState = null;
+        string key = "ULC_Batch3_Probe_" + Guid.NewGuid().ToString("N");
+        var probeTable = new DropdownOptionTagTable<string>();
+        probeTable.Tag(menu, "probe");
+        Check(DropdownOptionCapture.Register(key,
+            o =>
+            {
+                if (!probeTable.TryGet(o, out var t)) return null;
+                begun++;
+                return t;
+            },
+            s => { ended++; endedState = s; }), "New participant must register");
+        var state = DropdownOptionCapture.Begin(option);
+        Check(state is DropdownOptionCapture.CaptureState && begun == 1, "Begin must invoke the registered participant");
+        DropdownOptionCapture.End(state);
+        Check(ended == 1 && Equals(endedState, "probe"), "End must hand each participant its own baseline");
+        Check(DropdownOptionCapture.Begin(other) == null && begun == 1, "Untagged options must not capture");
+
+        // 2. Standalone FNV helpers delegate to SyncHash bit-for-bit.
+        ulong legacyToken = 14695981039346656037UL;
+        foreach (char c in "scope") legacyToken = unchecked((legacyToken ^ c) * 1099511628211UL);
+        legacyToken = unchecked(legacyToken * 1099511628211UL);
+        foreach (char c in "name") legacyToken = unchecked((legacyToken ^ c) * 1099511628211UL);
+        Check(MapDrawResources.Token("scope", "name") == legacyToken, "MapDrawResources.Token must stay bit-compatible");
+
+        var payloadHash = typeof(ClientSyncApplier).GetMethod("ComputeSubstatePayloadHash", All)!;
+        Check((ulong)payloadHash.Invoke(null, new object[] { "<substate a=\"1\"/>" })! == LegacyFnv("<substate a=\"1\"/>"),
+            "ClientSyncApplier substate payload hash must stay bit-compatible");
+
+        var factionsSig = typeof(HostSyncPublisher).GetMethod("ComputeFactionsListSignature", All)!;
+        var f1 = Bare<Faction>(); f1.loadID = 3;
+        var f2 = Bare<Faction>(); f2.loadID = -5;
+        ulong legacyFactions = 14695981039346656037UL;
+        legacyFactions = unchecked((legacyFactions ^ 3U) * 1099511628211UL);
+        legacyFactions = unchecked((legacyFactions ^ unchecked((uint)-5)) * 1099511628211UL);
+        Check((ulong)factionsSig.Invoke(null, new object?[] { new List<Faction> { f1, null!, f2 } })! == legacyFactions,
+            "HostSyncPublisher faction list signature must stay bit-compatible");
+        Check((ulong)factionsSig.Invoke(null, new object?[] { null })! == SyncHash.OffsetBasis,
+            "Null faction list must hash to OffsetBasis");
+
+        var relationsSig = typeof(HostSyncPublisher).GetMethod("ComputeRelationsDictionarySignature", All)!;
+        var emptyRelations = new Dictionary<int, RelationshipRecord>();
+        Check((ulong)relationsSig.Invoke(null, new object?[] { emptyRelations })! ==
+              unchecked((SyncHash.OffsetBasis ^ 0UL ^ 0UL) * SyncHash.Prime),
+            "Empty relation dictionary signature must stay bit-compatible");
+    }
+
+    private static void UniversalLayerBatch4Consolidation()
+    {
+        // 1. SyncHash bit-for-bit parity for migrated HostSyncPublisher signatures
+        Check(unchecked((ulong)(-3750763034362895579L)) == SyncHash.OffsetBasis,
+            "Signed FNV offset literal must match SyncHash.OffsetBasis exactly");
+
+        // Weather signature parity (null weather + curWeatherAge clamp)
+        var wm = Bare<WeatherManager>();
+        wm.curWeather = Bare<WeatherDef>(); wm.curWeather.defName = "Clear";
+        wm.lastWeather = Bare<WeatherDef>(); wm.lastWeather.defName = "Rain";
+        wm.curWeatherAge = 99999; // clamped to 8
+        ulong expectedWeather = unchecked((((0xCBF29CE484222325UL ^ SyncHash.ComputeString("Clear")) * 1099511628211UL) ^ SyncHash.ComputeString("Rain")) * 1099511628211UL);
+        expectedWeather = unchecked((expectedWeather ^ 8UL) * 1099511628211UL);
+        Check(HostSyncPublisher.ComputeWeatherSignature(wm) == expectedWeather,
+            "ComputeWeatherSignature must match legacy FNV math bit-for-bit");
+
+        // HiddenItems signature parity
+        var hiddenMgr = Bare<HiddenItemsManager>();
+        var hiddenField = (FieldInfo?)typeof(HostSyncPublisher).GetField("HiddenItemsDefsField", All)!.GetValue(null);
+        Check(hiddenField != null, "HiddenItemsDefsField must resolve");
+        var tdHidden = Bare<ThingDef>(); tdHidden.defName = "SecretCrate"; tdHidden.shortHash = 42;
+        var tdSeen = Bare<ThingDef>(); tdSeen.defName = "KnownCrate"; tdSeen.shortHash = 43;
+        hiddenField!.SetValue(hiddenMgr, new Dictionary<ThingDef, bool> { [tdHidden] = false, [tdSeen] = true });
+        ulong itemH = unchecked((ulong)((long)tdHidden.shortHash * 2654435761L) ^ SyncHash.ComputeString("SecretCrate"));
+        ulong expectedHidden = unchecked((((((0xCBF29CE484222325UL ^ 1UL) * 1099511628211UL) ^ itemH) * 1099511628211UL) ^ itemH) * 1099511628211UL);
+        Check(HostSyncPublisher.ComputeHiddenItemsSignature(hiddenMgr) == expectedHidden,
+            "ComputeHiddenItemsSignature must match legacy FNV math bit-for-bit");
+
+        // AnalysisManager signature parity (empty + null)
+        Check(HostSyncPublisher.ComputeAnalysisSignature(null) == 0UL, "Null AnalysisManager must return 0");
+        var analysisMgr = Bare<AnalysisManager>();
+        var detailsField = typeof(AnalysisManager).GetField("analysisDetails", All);
+        Check(detailsField != null, "AnalysisManager.analysisDetails must resolve");
+        var det = Bare<AnalysisDetails>(); det.id = 5; det.timesDone = 2; det.required = 3;
+        detailsField!.SetValue(analysisMgr, new Dictionary<int, AnalysisDetails> { [5] = det });
+        ulong detMix = unchecked((ulong)((long)(uint)5 * 1099511628211L) ^ ((ulong)2U << 17) ^ ((ulong)3U << 37));
+        ulong expectedAnalysis = unchecked((((((14695981039346656037UL ^ 1UL) * 1099511628211UL) ^ detMix) * 1099511628211UL) ^ detMix) * 1099511628211UL);
+        Check(HostSyncPublisher.ComputeAnalysisSignature(analysisMgr) == expectedAnalysis,
+            "ComputeAnalysisSignature must match legacy FNV math bit-for-bit");
+
+        // WaterBodies signature parity
+        var wbTracker = Bare<WaterBodyTracker>();
+        var wbListField = typeof(WaterBodyTracker).GetField("bodies", All);
+        Check(wbListField != null, "WaterBodyTracker.bodies must resolve");
+        var wb = Bare<WaterBody>(); wb.rootCell = new IntVec3(12, 0, 34);
+        var wbPopField = typeof(WaterBody).GetField("population", All);
+        Check(wbPopField != null, "WaterBody.population must resolve");
+        wbPopField!.SetValue(wb, 5.6f);
+        wbListField!.SetValue(wbTracker, new List<WaterBody> { wb });
+        ulong expWb = 14695981039346656037UL;
+        expWb = unchecked((expWb ^ 12U) * 1099511628211UL);
+        expWb = unchecked((expWb ^ 34U) * 1099511628211UL);
+        expWb = unchecked((expWb ^ (uint)Mathf.RoundToInt(5.6f * 10f)) * 1099511628211UL);
+        expWb ^= 1U;
+        Check(HostSyncPublisher.ComputeWaterBodiesSignature(wbTracker) == expWb,
+            "ComputeWaterBodiesSignature must match legacy FNV math bit-for-bit");
+
+        // Core visual & container signatures parity
+        var box = Bare<ThingWithComps>();
+        box.def = Bare<ThingDef>(); box.def.defName = "Crate"; box.def.useHitPoints = true;
+        box.HitPoints = 88;
+        ulong expectedHp = unchecked((14695981039346656037UL ^ 88U) * 1099511628211UL);
+        Check(HostSyncPublisher.ComputeCoreVisualSignature(box) == expectedHp,
+            "ComputeCoreVisualSignature must match legacy FNV math bit-for-bit");
+        Check(HostSyncPublisher.ComputeCoreContainerAndHibernatableSignature(box) == expectedHp,
+            "ComputeCoreContainerAndHibernatableSignature must match legacy FNV math bit-for-bit");
+
+        // Colonist entropy signature parity (formerly signed -3750763034362895579L offset)
+        var entPawn = Bare<Pawn>();
+        var ent = Bare<Pawn_PsychicEntropyTracker>();
+        typeof(Pawn_PsychicEntropyTracker).GetField("currentEntropy", All)!.SetValue(ent, 25f);
+        typeof(Pawn_PsychicEntropyTracker).GetField("currentPsyfocus", All)!.SetValue(ent, 0.75f);
+        typeof(Pawn_PsychicEntropyTracker).GetField("targetPsyfocus", All)!.SetValue(ent, 0.5f);
+        ent.limitEntropyAmount = true;
+        entPawn.psychicEntropy = ent;
+        ulong expEnt = unchecked((ulong)((((((-3750763034362895579L ^ (uint)(int)Math.Round(ent.EntropyValue)) * 1099511628211L) ^ (uint)(int)Math.Round(ent.CurrentPsyfocus * 100f)) * 1099511628211L) ^ (uint)(int)Math.Round(ent.TargetPsyfocus * 100f)) * 1099511628211L) ^ 1UL) * 1099511628211UL;
+        Check(HostSyncPublisher.ComputeColonistEntropySignature(entPawn) == expEnt,
+            "ComputeColonistEntropySignature must match legacy signed-offset FNV math bit-for-bit");
+
+        // 2. NetStateCatchupDomainPolicy unified metadata covers all 25 MapSubstateKind values
+        var allKinds = Enum.GetValues<MapSubstateKind>();
+        Check(allKinds.Length == 25 && NetStateCatchupDomainPolicy.Matrix.Count == 25,
+            $"Expected 25 MapSubstateKind domains, got enum={allKinds.Length}, matrix={NetStateCatchupDomainPolicy.Matrix.Count}");
+        foreach (var kind in allKinds)
+        {
+            Check(NetStateCatchupDomainPolicy.TryGetPolicy(kind, out var policy),
+                $"Missing NetStateCatchupDomainPolicy entry for {kind}");
+            Check(NetStateCatchupDomainPolicy.IsWorldScoped(kind) == policy.IsWorldScoped,
+                $"IsWorldScoped mismatch for {kind}");
+            int expectedOrder = kind switch
+            {
+                MapSubstateKind.WorldPawns => 0,
+                MapSubstateKind.Quests or MapSubstateKind.Ideos => 1,
+                _ => 2
+            };
+            Check(NetStateCatchupDomainPolicy.GetFlushOrder(kind) == expectedOrder,
+                $"GetFlushOrder mismatch for {kind}");
+            bool expectedHeavy = kind is MapSubstateKind.WorldReferences or MapSubstateKind.Lords or MapSubstateKind.Ideos;
+            Check(NetStateCatchupDomainPolicy.DeduplicatesHeavyPayload(kind) == expectedHeavy,
+                $"DeduplicatesHeavyPayload mismatch for {kind}");
+        }
+
+        // 3. UniversalTransferableRelay.SubmitMapCargoAction blocks spectators cleanly
+        CoopPresenceManager.LocalSpectatorOverrideForTest = true;
+        try
+        {
+            Check(!UniversalTransferableRelay.SubmitMapCargoAction(
+                    1, ColonyStateActionKind.EnterPortal, 99, 0, string.Empty, "1:1"),
+                "SubmitMapCargoAction must reject spectators without sending");
+        }
+        finally
+        {
+            CoopPresenceManager.LocalSpectatorOverrideForTest = null;
+        }
+
+        // 4. UniversalTransferableRelay.BuildMergedTransferables has no 32-entry cap and clamps/dedups safely
+        var cargoThings = new Dictionary<int, Thing>();
+        var sb = new System.Text.StringBuilder();
+        var destroyed = Bare<Thing>(); destroyed.thingIDNumber = 999; destroyed.stackCount = 5;
+        typeof(Thing).GetField("mapIndexOrState", All)?.SetValue(destroyed, (sbyte)-2); // Destroyed state
+        for (int i = 1; i <= 40; i++)
+        {
+            var t = Bare<Thing>();
+            t.thingIDNumber = i;
+            t.stackCount = 10;
+            var td = Bare<ThingDef>();
+            td.defName = "CargoItem_" + i;
+            td.category = ThingCategory.Item;
+            td.stackLimit = 75;
+            td.thingClass = typeof(Thing);
+            t.def = td;
+            cargoThings[i] = t;
+            if (sb.Length > 0) sb.Append(';');
+            sb.Append(i).Append(':').Append(i == 1 ? 99 : 3); // item 1 tests clamping 99 -> 10
+        }
+        // Duplicate ID, zero count, missing ID, and destroyed ID must be skipped cleanly
+        sb.Append(";1:2;2:0;888:4;999:1");
+        cargoThings[999] = destroyed;
+        var merged = UniversalTransferableRelay.BuildMergedTransferables(
+            sb.ToString(),
+            id => cargoThings.TryGetValue(id, out var found) ? found : null);
+        Check(merged.Count == 40, $"BuildMergedTransferables must preserve all 40 distinct stacks (got {merged.Count})");
+        var firstEntry = merged.FirstOrDefault(e => e.AnyThing?.thingIDNumber == 1);
+        Check(firstEntry != null && firstEntry.CountToTransfer == 10,
+            $"Entry 1 must clamp to stackCount=10 (got {firstEntry?.CountToTransfer})");
+        Check(merged.All(e => e.AnyThing?.thingIDNumber is >= 1 and <= 40),
+            "Missing/destroyed/zero-count entries must not leak into merged transferables");
     }
 }

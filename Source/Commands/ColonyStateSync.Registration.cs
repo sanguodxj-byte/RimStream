@@ -1117,14 +1117,8 @@ public static partial class ColonyStateSync
 
     internal static ulong ComputeBillStackSignature(BillStack stack)
     {
-        const ulong offset = 14695981039346656037UL;
-        const ulong prime = 1099511628211UL;
-        ulong h = offset;
-        static void Mix(ref ulong hash, ulong v)
-        {
-            hash ^= v;
-            hash *= prime;
-        }
+        ulong h = SyncHash.OffsetBasis;
+        static void Mix(ref ulong hash, ulong v) => SyncHash.Mix(ref hash, v);
 
         Mix(ref h, (ulong)stack.Count);
         for (int i = 0; i < stack.Count; i++)
@@ -1132,8 +1126,7 @@ public static partial class ColonyStateSync
             var b = stack[i];
             if (b == null) continue;
             Mix(ref h, (ulong)(uint)RuntimeHelpers.GetHashCode(b));
-            string rDef = b.recipe?.defName ?? string.Empty;
-            for (int c = 0; c < rDef.Length; c++) Mix(ref h, rDef[c]);
+            SyncHash.MixStringChars(ref h, b.recipe?.defName);
             Mix(ref h, b.suspended ? 1UL : 0UL);
             Mix(ref h, b.deleted ? 2UL : 0UL);
             Mix(ref h, (ulong)(uint)b.allowedSkillRange.min);
@@ -1148,10 +1141,8 @@ public static partial class ColonyStateSync
                 Mix(ref h, (ulong)(uint)bp.unpauseWhenYouHave);
                 Mix(ref h, bp.includeEquipped ? 16UL : 0UL);
                 Mix(ref h, bp.includeTainted ? 32UL : 0UL);
-                string rm = bp.repeatMode?.defName ?? string.Empty;
-                for (int c = 0; c < rm.Length; c++) Mix(ref h, rm[c]);
-                string sm = bp.GetStoreMode()?.defName ?? string.Empty;
-                for (int c = 0; c < sm.Length; c++) Mix(ref h, sm[c]);
+                SyncHash.MixStringChars(ref h, bp.repeatMode?.defName);
+                SyncHash.MixStringChars(ref h, bp.GetStoreMode()?.defName);
             }
             else if (b is Bill_Medical bm)
             {

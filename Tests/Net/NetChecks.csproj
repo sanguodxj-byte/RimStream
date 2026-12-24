@@ -15,6 +15,7 @@
     <Compile Include="ContentChecks.cs" />
     <Compile Include="ModSetupAlignmentChecks.cs" />
     <Compile Include="SecureRoomAndRelayChecks.cs" />
+    <Compile Include="SteamStreamTransportChecks.cs" />
     <Compile Include="Task4PlaceholderMarkerChecks.cs" />
     <Compile Include="..\..\Source\Net\PackageContentStamp.cs" />
     <Compile Include="..\..\Source\Net\PacketType.cs" />

@@ -18,6 +18,16 @@ namespace RimCoop.Commands;
 /// </summary>
 public static class RemotePromptBridge
 {
+    // A listener can observe prompt boundaries, never replace the confirmation.
+    internal static event Action<string, long, int, string, int, int, int>? TargetObserved;
+
+    internal static void ObserveTarget(string stage, long session, int actor, string? key,
+        int x = -1, int z = -1, int thing = -1)
+    {
+        try { TargetObserved?.Invoke(stage, session, actor, key ?? string.Empty, x, z, thing); }
+        catch (Exception ex) { Log.WarningOnce($"[RimCoop] Target observer failed: {ex.Message}", 914526); }
+    }
+
     internal readonly record struct ChainedFloatMenuOrigin(
         FloatMenuInvokePayload SourceFloatMenu,
         int ChainedOptionIndex,
@@ -64,7 +74,7 @@ public static class RemotePromptBridge
     }
 
     private static readonly AccessTools.FieldRef<FloatMenu, List<FloatMenuOption>?> FloatMenuOptionsRef =
-        AccessTools.FieldRefAccess<FloatMenu, List<FloatMenuOption>?>("options");
+        DropdownOptionCapture.OptionsRef;
     private static readonly AccessTools.FieldRef<FloatMenu, string?> FloatMenuTitleRef =
         AccessTools.FieldRefAccess<FloatMenu, string?>("title");
     private static readonly AccessTools.FieldRef<FloatMenu, bool> FloatMenuGivesOrdersRef =
@@ -701,6 +711,32 @@ public static class RemotePromptBridge
         bool allowNonSelected = TargeterAllowNonSelectedRef(targeter);
         bool requiresAvailableVerb = TargeterRequiresAvailableVerbRef(targeter);
 
+        var visual = TargetVisualBridge.Capture(action, caster);
+        int actorId = caster?.thingIDNumber ?? (scope.TargetThingIds.Length == 1 ? scope.TargetThingIds[0] : -1);
+        long sessionId = 0;
+        var previewMap = Find.CurrentMap;
+        int owner = scope.PeerId;
+        var preview = TargetVisualBridge.BindHostPreview(action, visual, caster, previewMap);
+        void RefreshPreview(LocalTargetInfo point)
+        {
+            if (preview == null) return;
+            try
+            {
+                if (caster == null || previewMap == null || previewMap.Disposed || !caster.Spawned ||
+                    caster.Map != previewMap || !point.IsValid || !point.Cell.InBounds(previewMap) ||
+                    !PeerPermissionManager.Shared.CanControl(owner) ||
+                    !MirrorInteractionGuard.CanPeerMutateEntityOnHost(owner, caster) ||
+                    !MirrorInteractionGuard.CanPeerTargetOnHost(owner, capturedMapId, point.Cell.x,
+                        point.Cell.z, point.Thing?.thingIDNumber ?? -1)) return;
+                preview(point);
+            }
+            catch (Exception ex)
+            {
+                preview = null;
+                TargetVisualBridge.Warn(visual!.Channel, ex);
+            }
+        }
+
         // Detach callbacks cleanly from the temporary RemoteActionContext Targeter without invoking cancel hooks.
         targeter.targetingSource = null;
         TargeterActionRef(targeter) = null;
@@ -716,6 +752,7 @@ public static class RemotePromptBridge
             {
                 if (!source.ValidateTarget(localTarget, showMessages: false)) return;
                 source.OrderForceTarget(localTarget);
+                ObserveTarget("executed", sessionId, actorId, visual?.Definition, cellX, cellZ, targetThingId);
 
                 var nextSource = sourceGetter?.Invoke(localTarget) ?? source.DestinationSelector;
                 if (nextSource != null && Find.Targeter != null && !Find.Targeter.IsTargeting)
@@ -747,7 +784,10 @@ public static class RemotePromptBridge
             {
                 if (tp != null && !tp.CanTarget(localTarget.ToTargetInfo(liveMap))) return;
                 if (validator != null && !validator(localTarget)) return;
+                // Confirmation may arrive before the first cursor sample, or after a dropped update.
+                RefreshPreview(localTarget);
                 action(localTarget);
+                ObserveTarget("executed", sessionId, actorId, visual?.Definition, cellX, cellZ, targetThingId);
                 if (Find.Targeter == null || !Find.Targeter.IsTargeting)
                     actionWhenFinished?.Invoke();
             }
@@ -755,11 +795,37 @@ public static class RemotePromptBridge
 
         var dto = PackTargetingParameters(tp, caster);
         long nowMs = Environment.TickCount64;
-        long sessionId = RemotePromptManager.Shared.RegisterMapTarget(
+        sessionId = RemotePromptManager.Shared.RegisterMapTarget(
             scope.PeerId, scope.HostEpoch, capturedMapId, scope.TargetThingIds, Continuation, nowMs);
+        ObserveTarget("opened", sessionId, actorId, visual?.Definition);
 
+        if (preview != null && previewMap != null)
+        {
+            RemotePromptManager.Shared.AttachMapPreview(sessionId, (x, z, id) =>
+            {
+                try
+                {
+                    if (preview == null || Find.CurrentMap != previewMap || previewMap.Disposed ||
+                        !MirrorWorldBootstrap.CanControl(owner) || !new IntVec3(x, 0, z).InBounds(previewMap)) return;
+                    // The native preparation slot belongs to the caster. Don't take
+                    // it over when the host is aiming with that very same pawn.
+                    if (Find.MapUI?.targeter is { IsTargeting: true } local &&
+                        ReferenceEquals(local.targetingSource?.CasterPawn ?? TargeterCasterRef(local), caster)) return;
+                    if (TryResolveLocalTarget(previewMap, x, z, id, out var point))
+                    {
+                        RefreshPreview(point);
+                        if (TargetObserved != null) ObserveTarget("aim", sessionId, actorId, visual?.Definition, x, z, id);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    preview = null;
+                    TargetVisualBridge.Warn(visual!.Channel, ex);
+                }
+            });
+        }
         var open = new RemoteMapTargetOpen(scope.HostEpoch, sessionId, capturedMapId, scope.TargetThingIds, dto,
-            TargetVisualBridge.Capture(action, caster));
+            visual);
         byte[] wire = RemotePromptProtocol.EncodeMapTargetOpen(open);
         RimCoopSession.TrySendToPeer(scope.PeerId, PacketType.RemotePromptSync, wire);
         scope.CapturedAny = true;
@@ -1188,6 +1254,13 @@ public static class RemotePromptBridge
                 return;
 
             ExecuteWithTargetContext(peerId, activeEpoch, target, () => confirmAction(value));
+            return;
+        }
+
+        if (kind == RemotePromptKind.MapTargetPreview)
+        {
+            if (RemotePromptProtocol.TryDecodeMapTargetPreview(payload, out var point) && point.HostEpoch == activeEpoch)
+                RemotePromptManager.Shared.UpdateMapPreview(peerId, point, nowMs);
             return;
         }
 
@@ -1867,10 +1940,35 @@ public static class RemotePromptBridge
         var tp = UnpackTargetingParameters(open.Params, map, out var caster);
         void Confirm(LocalTargetInfo target) => SendMapTargetConfirm(open.HostEpoch, open.PromptSessionId, target);
         if (TargetVisualBridge.Resolve(open.Visual, caster, map) is { } preview)
-            Find.Targeter?.BeginTargeting(tp, Confirm, preview.Highlight, null, caster,
-                onGuiAction: preview.Label, onUpdateAction: preview.Update);
+        {
+            long nextPreviewMs = 0;
+            void Update(LocalTargetInfo point)
+            {
+                preview.Update(point);
+                long now = Environment.TickCount64;
+                if (now < nextPreviewMs || Find.CurrentMap != map || !point.IsValid || !point.Cell.InBounds(map) ||
+                    !MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != open.HostEpoch ||
+                    CoopPresenceManager.IsLocalSpectator) return;
+                nextPreviewMs = now + RemotePromptManager.PreviewIntervalMs;
+                var sample = new RemoteMapTargetConfirm(open.HostEpoch, open.PromptSessionId,
+                    point.Cell.x, point.Cell.z, point.Thing?.thingIDNumber ?? -1);
+                RimCoopSession.TrySendToHost(PacketType.RemotePromptSync,
+                    RemotePromptProtocol.EncodeMapTargetPreview(sample), dropIfFull: true);
+            }
+            void Finished()
+            {
+                if (!MirrorWorldBootstrap.IsMirrorWorldReady || RimCoopSession.HostEpoch != open.HostEpoch) return;
+                var stop = new RemoteMapTargetConfirm(open.HostEpoch, open.PromptSessionId, -1, -1, -1);
+                RimCoopSession.TrySendToHost(PacketType.RemotePromptSync,
+                    RemotePromptProtocol.EncodeMapTargetPreview(stop), dropIfFull: true);
+            }
+            Find.Targeter?.BeginTargeting(tp, Confirm, preview.Highlight, preview.Validate, caster, Finished,
+                onGuiAction: preview.Label, onUpdateAction: Update);
+        }
         else
             Find.Targeter?.BeginTargeting(tp, Confirm, caster);
+        ObserveTarget("opened", open.PromptSessionId, caster?.thingIDNumber ??
+            (open.TargetThingIds.Length == 1 ? open.TargetThingIds[0] : -1), open.Visual?.Definition);
     }
 
     private static void ShowClientWorldTargeter(RemoteWorldTargetOpen open)
@@ -1903,7 +2001,10 @@ public static class RemotePromptBridge
             return;
         var reply = new RemoteMapTargetConfirm(hostEpoch, promptSessionId, target.Cell.x, target.Cell.z, thingId);
         if (RimCoopSession.TrySendToHost(PacketType.RemotePromptSync, RemotePromptProtocol.EncodeMapTargetConfirm(reply)))
+        {
+            ObserveTarget("sent", promptSessionId, -1, null, target.Cell.x, target.Cell.z, thingId);
             ClearSelectedInspectSuppression();
+        }
         else
             NotifyRemotePromptSendFailed();
     }
@@ -1936,13 +2037,7 @@ public static class RemotePromptBridge
         return false;
     }
 
-    private static void NotifyRemotePromptSendFailed()
-    {
-        if (CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null)
-            return;
-        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-    }
+    private static void NotifyRemotePromptSendFailed() => ColonyStateSync.NotifyClientSendFailed();
 
     private static void ClearSelectedInspectSuppression()
     {

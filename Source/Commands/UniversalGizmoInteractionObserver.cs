@@ -74,9 +74,7 @@ public static class UniversalGizmoInteractionObserver
 
     private sealed record GizmoDropdownTarget(List<(int MapId, int ThingId)> Things, bool CaptureGlobalComps);
 
-    private static readonly AccessTools.FieldRef<FloatMenu, List<FloatMenuOption>?> FloatMenuOptionsRef =
-        AccessTools.FieldRefAccess<FloatMenu, List<FloatMenuOption>?>("options");
-    private static readonly ConditionalWeakTable<FloatMenuOption, GizmoDropdownTarget> DropdownTargetsByOption = new();
+    private static readonly DropdownOptionTagTable<GizmoDropdownTarget> DropdownTargetsByOption = new();
     private static readonly Dictionary<Type, bool> StatefulCommandTypeCache = new();
     private static readonly Dictionary<Type, bool> InteractiveModGizmoOnGuiCache = new();
     private static readonly Dictionary<Type, FieldInfo[]> GizmoOwnerFieldsCache = new();
@@ -226,7 +224,7 @@ public static class UniversalGizmoInteractionObserver
         if (_gridDepth <= 0 || win is not FloatMenu menu || MirrorSyncRuntime.IsApplyingRemote)
             return;
 
-        var options = FloatMenuOptionsRef(menu);
+        var options = DropdownOptionCapture.Options(menu);
         if (options == null || options.Count == 0)
             return;
 
@@ -255,35 +253,17 @@ public static class UniversalGizmoInteractionObserver
             }
         }
 
-        var target = new GizmoDropdownTarget(thingRefs, CaptureGlobalComps: true);
-        for (int i = 0; i < options.Count; i++)
-        {
-            var opt = options[i];
-            if (opt == null) continue;
-            DropdownTargetsByOption.Remove(opt);
-            DropdownTargetsByOption.Add(opt, target);
-        }
+        DropdownTargetsByOption.Tag(options, new GizmoDropdownTarget(thingRefs, CaptureGlobalComps: true));
     }
 
-    internal static void TagDropdownMenuForTest(FloatMenu menu, List<(int MapId, int ThingId)> things, bool captureGlobalComps = true)
-    {
-        var options = FloatMenuOptionsRef(menu);
-        if (options == null) return;
-        var target = new GizmoDropdownTarget(things, captureGlobalComps);
-        for (int i = 0; i < options.Count; i++)
-        {
-            var opt = options[i];
-            if (opt == null) continue;
-            DropdownTargetsByOption.Remove(opt);
-            DropdownTargetsByOption.Add(opt, target);
-        }
-    }
+    internal static void TagDropdownMenuForTest(FloatMenu menu, List<(int MapId, int ThingId)> things, bool captureGlobalComps = true) =>
+        DropdownTargetsByOption.Tag(menu, new GizmoDropdownTarget(things, captureGlobalComps));
 
     internal static object? BeginDropdownOptionCapture(FloatMenuOption? option)
     {
         if (MirrorSyncRuntime.IsApplyingRemote || option == null || option.Disabled) return null;
         if (CoopPresenceManager.IsLocalSpectator) return null;
-        if (!DropdownTargetsByOption.TryGetValue(option, out var target)) return null;
+        if (!DropdownTargetsByOption.TryGet(option, out var target)) return null;
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorWorldBootstrap.IsMirrorWorldReady) return null;
 
         var thingSnaps = new List<ThingSnapshot>(target.Things.Count);

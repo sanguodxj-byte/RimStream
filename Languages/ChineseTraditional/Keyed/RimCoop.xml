@@ -1,0 +1,391 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <RimCoop_Multiplayer>多人連線</RimCoop_Multiplayer>
+  <RimCoop_DialogTitle>RimCoop 多人連線</RimCoop_DialogTitle>
+  <RimCoop_InvalidHost>請輸入有效的 IP 或主機名稱，可附帶連接埠。</RimCoop_InvalidHost>
+  <RimCoop_InvalidPort>連接埠必須在 1024 - 65535 之間</RimCoop_InvalidPort>
+  <RimCoop_ShowOverlay>顯示左上角狀態面板（僅開發模式）</RimCoop_ShowOverlay>
+  <RimCoop_LoopbackOnly>僅限本機連線 (127.0.0.1)</RimCoop_LoopbackOnly>
+  <RimCoop_AutoApproveJoin>自動允許已驗證玩家加入世界</RimCoop_AutoApproveJoin>
+  <RimCoop_ShowAdvanced>進階選項（IP / 連接埠直連）</RimCoop_ShowAdvanced>
+  <RimCoop_HideAdvanced>收起進階選項</RimCoop_HideAdvanced>
+  <RimCoop_PlayerName>玩家名稱</RimCoop_PlayerName>
+  <RimCoop_HostAddress>加入位址（可帶連接埠）</RimCoop_HostAddress>
+  <RimCoop_Port>連接埠：</RimCoop_Port>
+  <RimCoop_BtnStartHost>開房</RimCoop_BtnStartHost>
+  <RimCoop_BtnJoin>加入</RimCoop_BtnJoin>
+  <RimCoop_BtnStop>停止</RimCoop_BtnStop>
+
+  <RimCoop_TitleHost>RimCoop ({0})</RimCoop_TitleHost>
+  <RimCoop_TitleConnected>RimCoop (已連線)</RimCoop_TitleConnected>
+  <RimCoop_TitleConnecting>RimCoop (連線中)</RimCoop_TitleConnecting>
+  <RimCoop_HostingLine>房主 :{0} | 玩家：{1}</RimCoop_HostingLine>
+  <RimCoop_TrafficHost>上傳：{0} KB/s | 下載：{1} KB/s</RimCoop_TrafficHost>
+  <RimCoop_TrafficClient>下載：{0} KB/s | 上傳：{1} KB/s</RimCoop_TrafficClient>
+  <RimCoop_AllowJoin>允許加入 ({0})</RimCoop_AllowJoin>
+  <RimCoop_EnterSaveToAllow>進入存檔後可允許加入 ({0})</RimCoop_EnterSaveToAllow>
+  <RimCoop_ReadyLine>就緒 | 連接埠：{0}</RimCoop_ReadyLine>
+  <RimCoop_TargetLine>目標：{0}:{1}</RimCoop_TargetLine>
+
+  <RimCoop_StatusConnected>已連線 ({0} ms)</RimCoop_StatusConnected>
+  <RimCoop_StatusSyncing>正在同步世界 ({0}%)</RimCoop_StatusSyncing>
+  <RimCoop_StatusConnecting>正在連線...</RimCoop_StatusConnecting>
+  <RimCoop_StatusDisconnected>未連線</RimCoop_StatusDisconnected>
+  <RimCoop_StatusRejected>已拒絕加入 ({0})</RimCoop_StatusRejected>
+
+  <RimCoop_DiagPackets>網路：{0} 封包/秒 | {1} KB/s</RimCoop_DiagPackets>
+  <RimCoop_DiagHostExtra>正在同步玩家：{0}</RimCoop_DiagHostExtra>
+  <RimCoop_DiagClientExtra>延遲：{0} ms | 狀態：{1}</RimCoop_DiagClientExtra>
+  <RimCoop_SnapshotProgress>世界同步進度：{0}%</RimCoop_SnapshotProgress>
+  <RimCoop_RejectDetailHeader>連線提示（{0}）</RimCoop_RejectDetailHeader>
+  <RimCoop_BtnCopyDiag>複製</RimCoop_BtnCopyDiag>
+  <RimCoop_DiagCopied>已複製連線詳情到剪貼簿。</RimCoop_DiagCopied>
+  <RimCoop_PeersHeader>線上玩家（{0}）</RimCoop_PeersHeader>
+  <RimCoop_NoPeers>暫無已連線玩家。</RimCoop_NoPeers>
+  <RimCoop_PeerLine>#{0} {1} ({2} ms)</RimCoop_PeerLine>
+  <RimCoop_PeerSpectator>觀戰</RimCoop_PeerSpectator>
+  <RimCoop_PeerControl>控制</RimCoop_PeerControl>
+  <RimCoop_BtnKick>踢出</RimCoop_BtnKick>
+  <RimCoop_CoopPinged>{0} 標記了位置 ({1}, {2})</RimCoop_CoopPinged>
+  <RimCoop_CoopPingedLabeled>{0} 標記了 [{3}] ({1}, {2})</RimCoop_CoopPingedLabeled>
+  <RimCoop_PhaseDisconnected>未連線</RimCoop_PhaseDisconnected>
+  <RimCoop_PhaseConnecting>正在連線</RimCoop_PhaseConnecting>
+  <RimCoop_PhaseWaitingWelcome>等待房主回應</RimCoop_PhaseWaitingWelcome>
+  <RimCoop_PhaseAuthenticated>已連線</RimCoop_PhaseAuthenticated>
+  <RimCoop_PhaseRejected>被拒絕</RimCoop_PhaseRejected>
+
+  <RimCoop_RejectNone>未知原因</RimCoop_RejectNone>
+  <RimCoop_RejectProtocolVersionMismatch>連線模組版本不一致</RimCoop_RejectProtocolVersionMismatch>
+  <RimCoop_RejectGameVersionMismatch>遊戲版本不一致</RimCoop_RejectGameVersionMismatch>
+  <RimCoop_RejectModListMismatch>模組清單不一致</RimCoop_RejectModListMismatch>
+  <RimCoop_RejectMalformedHandshake>連線請求格式無效</RimCoop_RejectMalformedHandshake>
+  <RimCoop_RejectHandshakeTimeout>連線回應逾時</RimCoop_RejectHandshakeTimeout>
+  <RimCoop_RejectUnauthenticatedPacket>工作階段已失效</RimCoop_RejectUnauthenticatedPacket>
+  <RimCoop_RejectServerBusy>房間人數已滿</RimCoop_RejectServerBusy>
+  <RimCoop_RejectHostStopping>房主已關閉房間</RimCoop_RejectHostStopping>
+  <RimCoop_RejectDefDatabaseMismatch>模組設定或定義不一致</RimCoop_RejectDefDatabaseMismatch>
+  <RimCoop_MissingModPlaceholder>未安裝對應模組（佔位顯示）</RimCoop_MissingModPlaceholder>
+  <RimCoop_CompatMissingMods>缺少 {0} 個房主模組（相關內容已以佔位顯示）</RimCoop_CompatMissingMods>
+  <RimCoop_CompatMissingModNamed>未安裝對應模組：{0}（唯讀佔位）</RimCoop_CompatMissingModNamed>
+  <RimCoop_CompatVersionDiff>模組版本不同（唯讀保護）</RimCoop_CompatVersionDiff>
+  <RimCoop_CompatVersionDiffNamed>模組版本不同：{0}（唯讀保護）</RimCoop_CompatVersionDiffNamed>
+  <RimCoop_CompatPartialBillsCount>部分配方不可用（缺少 {0} 項模組配方，生產清單唯讀）</RimCoop_CompatPartialBillsCount>
+  <RimCoop_CompatPartialBillsGeneric>部分配方不可用（生產清單唯讀）</RimCoop_CompatPartialBillsGeneric>
+  <RimCoop_CompatPartialDomainReadOnly>包含未安裝的模組內容（{0}為唯讀）</RimCoop_CompatPartialDomainReadOnly>
+  <RimCoop_CompatCatalogPending>模組目錄同步中，請稍候...</RimCoop_CompatCatalogPending>
+  <RimCoop_CompatValueUnavailable>暫不可用</RimCoop_CompatValueUnavailable>
+  <RimCoop_CompatActionDisabledMissingMod>不可操作：未安裝模組 {0}。</RimCoop_CompatActionDisabledMissingMod>
+  <RimCoop_CompatActionDisabledMissingModGeneric>不可操作：未安裝對應的房主模組。</RimCoop_CompatActionDisabledMissingModGeneric>
+  <RimCoop_CompatActionDisabledVersionDiff>不可操作：模組版本與房主不一致（{0}）。</RimCoop_CompatActionDisabledVersionDiff>
+  <RimCoop_CompatActionDisabledPartialCollection>唯讀保護：該清單包含未安裝的房主項目，為防止覆寫房主資料已鎖定編輯。</RimCoop_CompatActionDisabledPartialCollection>
+  <RimCoop_CompatActionDisabledMixedSelection>不可操作：所選目標包含缺模組唯讀物件。</RimCoop_CompatActionDisabledMixedSelection>
+  <RimCoop_CompatMixedSelectionSkipped>已略過 {0} 個缺模組唯讀物件。</RimCoop_CompatMixedSelectionSkipped>
+  <RimCoop_CompatPlaceholderCellUnknown>位置 ({0}, {1}) 存在未載入模組佔位物件，佔用未知（由房主最終裁決）。</RimCoop_CompatPlaceholderCellUnknown>
+  <RimCoop_CompatPlaceholderInspect>{0} [{1}x{2}] — {3}</RimCoop_CompatPlaceholderInspect>
+  <RimCoop_CompatDialogSummary>相容模式：缺包 {0}、異版 {1} | 唯讀實體 {2}、視覺標記 {3}、裁剪項 {4}</RimCoop_CompatDialogSummary>
+  <RimCoop_CompatInstallAdvice>補裝與房主一致的模組並重啟遊戲後即可恢復完整操作。</RimCoop_CompatInstallAdvice>
+
+  <RimCoop_HostPeerJoinedMsg>玩家 {0} 已加入，正在同步世界...</RimCoop_HostPeerJoinedMsg>
+  <RimCoop_HostPeerWaitingMsg>玩家 {0} 請求加入，請在「多人連線」視窗中允許加入。</RimCoop_HostPeerWaitingMsg>
+  <RimCoop_HostEnterSaveHint>房間已開啟（連接埠 {0}）：請先讀取存檔或開始新殖民地。</RimCoop_HostEnterSaveHint>
+  <RimCoop_HostLoadSaveHint>房間已開啟（連接埠 {0}），已有 {1} 位玩家就緒，進入存檔後自動同步。</RimCoop_HostLoadSaveHint>
+
+  <RimCoop_StatusLoadingWorld>正在載入同步的世界...</RimCoop_StatusLoadingWorld>
+  <RimCoop_StatusInWorld>已進入連線世界 ({0} ms)</RimCoop_StatusInWorld>
+  <RimCoop_StatusWaitingWorld>已連線 ({0} ms)，等待房主進入存檔或允許加入...</RimCoop_StatusWaitingWorld>
+  <RimCoop_StatusVerifying>正在驗證房間資訊...</RimCoop_StatusVerifying>
+  <RimCoop_StatusConnectingTarget>正在連線 {0}...</RimCoop_StatusConnectingTarget>
+
+  <RimCoop_ErrStartHostPortInUse>開房失敗：連接埠 {0} 已被佔用，請更換連接埠或先點擊停止。</RimCoop_ErrStartHostPortInUse>
+  <RimCoop_ErrStartHostFailed>開房失敗：{0}</RimCoop_ErrStartHostFailed>
+  <RimCoop_ErrStartClientFailed>加入失敗：{0}</RimCoop_ErrStartClientFailed>
+
+  <RimCoop_NetErrRefused>連線被拒絕：請確認房主已開房、未勾選「僅限本機」，且防火牆放行連接埠。</RimCoop_NetErrRefused>
+  <RimCoop_NetErrTimeout>連線逾時：無法連上房主，請檢查 IP/連接埠與網路連通性。</RimCoop_NetErrTimeout>
+  <RimCoop_NetErrHostNotFound>無法解析房主位址，請檢查 IP 或網域名稱是否正確。</RimCoop_NetErrHostNotFound>
+  <RimCoop_NetErrUnreachable>網路無法到達，請檢查區域網路或連線網路設定。</RimCoop_NetErrUnreachable>
+  <RimCoop_NetErrOther>連線暫未成功，正在重試...</RimCoop_NetErrOther>
+
+  <RimCoop_TabTitle>RimCoop 連線房間</RimCoop_TabTitle>
+  <RimCoop_TabRoomSettings>房間設定...</RimCoop_TabRoomSettings>
+  <RimCoop_TabShowCursors>顯示隊友游標</RimCoop_TabShowCursors>
+  <RimCoop_TabSummaryHost>房主 :{0}  |  線上玩家：{1} 人  |  上傳 {2} KB/s · 下載 {3} KB/s</RimCoop_TabSummaryHost>
+  <RimCoop_TabSummaryClient>已連線 {0}  |  線上玩家：{1} 人  |  本機延遲：{2} ms</RimCoop_TabSummaryClient>
+  <RimCoop_TabPendingJoin>有 {0} 位玩家等待允許加入世界</RimCoop_TabPendingJoin>
+  <RimCoop_TabColColor>顏色</RimCoop_TabColColor>
+  <RimCoop_TabColPlayer>玩家</RimCoop_TabColPlayer>
+  <RimCoop_TabColPing>延遲</RimCoop_TabColPing>
+  <RimCoop_TabColActions>操作</RimCoop_TabColActions>
+  <RimCoop_TabNoSession>目前未加入或開啟連線房間。</RimCoop_TabNoSession>
+  <RimCoop_TabBtnJump>定位</RimCoop_TabBtnJump>
+  <RimCoop_TagHost>房主</RimCoop_TagHost>
+  <RimCoop_TagYou>我</RimCoop_TagYou>
+  <RimCoop_TagSyncing>同步中</RimCoop_TagSyncing>
+  <RimCoop_TabPingHost>0 ms (本機)</RimCoop_TabPingHost>
+  <RimCoop_TabPingMeasuring>測速中...</RimCoop_TabPingMeasuring>
+  <RimCoop_TabPingMs>{0} ms</RimCoop_TabPingMs>
+  <RimCoop_TabHoldHint>按住 {0} 鍵檢視 · 放開關閉</RimCoop_TabHoldHint>
+  <RimCoop_SelectionTooLarge>所選範圍過大，請分次框選。</RimCoop_SelectionTooLarge>
+  <RimCoop_SendFailed>操作傳送失敗，請檢查連線狀態後重試。</RimCoop_SendFailed>
+  <RimCoop_TradeWaiting>交易已送出，正在等待主機確認。</RimCoop_TradeWaiting>
+  <RimCoop_TradeCompleted>交易已完成。</RimCoop_TradeCompleted>
+  <RimCoop_TradeRejected>交易未通過，請核對最新報價後重試。</RimCoop_TradeRejected>
+  <RimCoop_TradeUnknown>交易結果未知，請先核對庫存再決定是否重新交易。</RimCoop_TradeUnknown>
+
+  <RimCoop_ChatTitle>連線聊天</RimCoop_ChatTitle>
+  <RimCoop_ChatEmpty>暫無聊天記錄，按 {0} 開啟聊天並輸入訊息。</RimCoop_ChatEmpty>
+  <RimCoop_ChatBtnSend>傳送</RimCoop_ChatBtnSend>
+  <RimCoop_ChatHint>Enter 傳送 · Esc 關閉 · 快捷鍵 {0}</RimCoop_ChatHint>
+  <RimCoop_ChatSendFailed>訊息傳送失敗：{0}</RimCoop_ChatSendFailed>
+  <RimCoop_ChatPassiveReplyPrompt>點擊此處或按 {0} 鍵輸入回覆...</RimCoop_ChatPassiveReplyPrompt>
+
+  <RimCoop_EnableCompanionApi>啟用本地 AI 陪玩介面</RimCoop_EnableCompanionApi>
+  <RimCoop_CompanionPort>陪玩連接埠：</RimCoop_CompanionPort>
+  <RimCoop_CompanionMode>陪玩權限</RimCoop_CompanionMode>
+  <RimCoop_CompanionModeCoop>共同操控</RimCoop_CompanionModeCoop>
+  <RimCoop_CompanionModeAdvisor>僅觀戰建議</RimCoop_CompanionModeAdvisor>
+
+  <!-- In-Game UI Panels & Mod Settings Toggles -->
+  <RimCoop_SettingsSectionGeneral>基礎與房間入口</RimCoop_SettingsSectionGeneral>
+  <RimCoop_SettingsSectionInGameUi>局內介面與面板開關</RimCoop_SettingsSectionInGameUi>
+  <RimCoop_SettingsSectionCompanion>本地 AI 陪玩與委派</RimCoop_SettingsSectionCompanion>
+  <RimCoop_OpenRoomPanelBtn>開啟局內協作面板</RimCoop_OpenRoomPanelBtn>
+  <RimCoop_OpenRoomPanelShortBtn>協作面板</RimCoop_OpenRoomPanelShortBtn>
+  <RimCoop_OpenCompanionConsoleBtn>開啟 AI 陪玩權限與殖民者委派主控台...</RimCoop_OpenCompanionConsoleBtn>
+
+  <RimCoop_ToggleStatusHud>顯示局內右上角常駐連線狀態膠囊</RimCoop_ToggleStatusHud>
+  <RimCoop_ToggleStatusHudTip>在局內顯示線上人數、延遲與待准入提醒膠囊；支援左鍵開啟協作面板、右鍵拖曳移動位置。</RimCoop_ToggleStatusHudTip>
+  <RimCoop_ToggleAlertBanners>顯示局內世界同步進度、斷線重連與觀戰提示橫幅</RimCoop_ToggleAlertBanners>
+  <RimCoop_ToggleAlertBannersTip>在接收世界同步、與房主斷線或處於觀戰模式時，於畫面上方顯示進度條與快捷重連按鈕。</RimCoop_ToggleAlertBannersTip>
+  <RimCoop_TogglePlayerListPanel>啟用線上玩家列表（\ 速覽）與可互動協作面板</RimCoop_TogglePlayerListPanel>
+  <RimCoop_TogglePlayerListPanelTip>允許按住 \ 鍵速覽玩家與延遲，或透過狀態膠囊 / Shift+\ 開啟可定位隊友的協作面板。</RimCoop_TogglePlayerListPanelTip>
+  <RimCoop_ToggleRoomPanelMini>局內協作面板使用迷你模式（僅名單、延遲與定位）</RimCoop_ToggleRoomPanelMini>
+  <RimCoop_ToggleRoomPanelMiniTip>開啟後協作面板以緊湊半透明小卡片常駐展示玩家名單、延遲與一鍵定位按鈕，也可在面板右上角隨時切換迷你/展開。</RimCoop_ToggleRoomPanelMiniTip>
+  <RimCoop_ToggleChatOverlay>啟用局內連線聊天框</RimCoop_ToggleChatOverlay>
+  <RimCoop_ToggleChatOverlayTip>開啟左下角連線聊天視窗與快捷鍵（預設 =）。</RimCoop_ToggleChatOverlayTip>
+  <RimCoop_ToggleChatAutoPop>收到新訊息時自動半透明浮出聊天框</RimCoop_ToggleChatAutoPop>
+  <RimCoop_ToggleChatAutoPopTip>隊友或 AI 傳送訊息時，在左下角以半透明玻璃框柔和浮出（不搶佔鍵盤焦點）。</RimCoop_ToggleChatAutoPopTip>
+  <RimCoop_ToggleMapPing>啟用局內地圖標記與標記羅盤（- 或 Alt+中鍵）</RimCoop_ToggleMapPing>
+  <RimCoop_ToggleMapPingTip>允許使用快捷鍵或 Alt+滑鼠中鍵呼出四向標記羅盤，並在地面及畫面邊緣顯示可點擊跳轉的標記信標。</RimCoop_ToggleMapPingTip>
+  <RimCoop_ToggleRemoteCursors>顯示隊友即時滑鼠游標與框選框</RimCoop_ToggleRemoteCursors>
+  <RimCoop_ToggleRemoteCursorsTip>在目前地圖上即時繪製線上隊友的滑鼠位置與拖曳框選範圍。</RimCoop_ToggleRemoteCursorsTip>
+  <RimCoop_ToggleRemoteSelections>顯示隊友目前選取目標高亮框</RimCoop_ToggleRemoteSelections>
+  <RimCoop_ToggleRemoteSelectionsTip>高亮標記隊友正在選取的殖民者、建築或物品。</RimCoop_ToggleRemoteSelectionsTip>
+  <RimCoop_ToggleVirtualCursor>顯示本地 AI 陪玩虛擬游標與點擊波紋</RimCoop_ToggleVirtualCursor>
+  <RimCoop_ToggleVirtualCursorTip>本地 AI 陪玩執行操作時，在畫面上展示平滑移動的虛擬游標與操作標籤。</RimCoop_ToggleVirtualCursorTip>
+  <RimCoop_TogglePlaySettingsIcon>在右下角原版地圖控制列顯示連線游標快捷開關</RimCoop_TogglePlaySettingsIcon>
+  <RimCoop_TogglePlaySettingsIconTip>在右下角屋頂/溫度等原版小圖示旁增加一鍵切換隊友游標與標記顯示的快捷按鈕。</RimCoop_TogglePlaySettingsIconTip>
+  <RimCoop_ToggleConflictToast>顯示多人同時操作同一目標的協作輕提示</RimCoop_ToggleConflictToast>
+  <RimCoop_ToggleConflictToastTip>當選取隊友正在操作的物件時，顯示不遮擋操作的輕量提示。</RimCoop_ToggleConflictToastTip>
+  <RimCoop_ToggleCompanionEntry>在局內協作面板顯示 AI 陪玩主控台入口</RimCoop_ToggleCompanionEntry>
+  <RimCoop_ToggleCompanionEntryTip>在局內協作面板與狀態膠囊右鍵選單中保留 AI 陪玩設定快捷入口。</RimCoop_ToggleCompanionEntryTip>
+  <RimCoop_ResetHudPosBtn>重置狀態膠囊位置</RimCoop_ResetHudPosBtn>
+  <RimCoop_ResetUiTogglesBtn>恢復預設介面開關</RimCoop_ResetUiTogglesBtn>
+
+  <!-- Map Ping & Radial Compass -->
+  <RimCoop_PingRally>集合</RimCoop_PingRally>
+  <RimCoop_PingLook>看這裡</RimCoop_PingLook>
+  <RimCoop_PingBuild>建造</RimCoop_PingBuild>
+  <RimCoop_PingDanger>危險!</RimCoop_PingDanger>
+  <RimCoop_PingCompassHint>拖曳選擇標記 · 放開傳送 · 右鍵取消</RimCoop_PingCompassHint>
+
+  <!-- Status Pill, Alert Banners & Quick Toggles -->
+  <RimCoop_StatusPillTip>左鍵：開啟/關閉局內協作面板\n右鍵：快捷選單\n按住右鍵拖曳：自由移動狀態膠囊位置</RimCoop_StatusPillTip>
+  <RimCoop_PillHostSummary>連線 {0}人 · 房主</RimCoop_PillHostSummary>
+  <RimCoop_PillClientSummary>連線 {0}人 · {1} ms</RimCoop_PillClientSummary>
+  <RimCoop_PillDisconnected>連線已中斷</RimCoop_PillDisconnected>
+  <RimCoop_PillCompanionOnly>AI 陪玩 :{0}</RimCoop_PillCompanionOnly>
+  <RimCoop_HideStatusHudMenu>隱藏此狀態膠囊（可在模組設定重新開啟）</RimCoop_HideStatusHudMenu>
+  <RimCoop_BannerDisconnectedDesc>與房主的連線已中斷，世界同步已暫停</RimCoop_BannerDisconnectedDesc>
+  <RimCoop_BannerReconnectBtn>立即重連</RimCoop_BannerReconnectBtn>
+  <RimCoop_BannerMainMenuBtn>返回主選單</RimCoop_BannerMainMenuBtn>
+  <RimCoop_BannerSpectatorHint>觀戰模式 · 僅可瀏覽、聊天與標記</RimCoop_BannerSpectatorHint>
+  <RimCoop_ClientSaveBlockedMsg>連線客機無需在本地手動儲存，殖民地存檔由房主統一儲存。</RimCoop_ClientSaveBlockedMsg>
+  <RimCoop_HostOnlyStorytellerMsg>連線中僅房主可變更故事敘述者或難度設定。</RimCoop_HostOnlyStorytellerMsg>
+  <RimCoop_PlaySettingsToggleCursorsTip>顯示/隱藏連線隊友即時游標與地圖標記</RimCoop_PlaySettingsToggleCursorsTip>
+  <RimCoop_ConflictSelectingToast>隊友 {0} 正在檢視/操作：{1}</RimCoop_ConflictSelectingToast>
+
+  <!-- Interactive Room Panel -->
+  <RimCoop_TabHoldAndPinHint>按住 {0} 速覽 · 按 Shift+{0} 或點擊右上連線膠囊開啟互動面板</RimCoop_TabHoldAndPinHint>
+  <RimCoop_RoomMiniTitle>連線名單 ({0})</RimCoop_RoomMiniTitle>
+  <RimCoop_RoomBtnMini>迷你</RimCoop_RoomBtnMini>
+  <RimCoop_RoomBtnExpand>展開</RimCoop_RoomBtnExpand>
+  <RimCoop_RoomBtnCompanion>AI 陪玩...</RimCoop_RoomBtnCompanion>
+  <RimCoop_RoomBtnResyncAll>全員重同步世界</RimCoop_RoomBtnResyncAll>
+  <RimCoop_RoomResyncTriggeredMsg>已向所有線上玩家重新傳送世界同步。</RimCoop_RoomResyncTriggeredMsg>
+  <RimCoop_QuickToggleSelections>隊友選取框</RimCoop_QuickToggleSelections>
+  <RimCoop_QuickTogglePing>地圖標記與羅盤</RimCoop_QuickTogglePing>
+  <RimCoop_QuickToggleChatAuto>新訊息自動浮出</RimCoop_QuickToggleChatAuto>
+  <RimCoop_QuickToggleVirtualCursor>AI 虛擬游標</RimCoop_QuickToggleVirtualCursor>
+  <RimCoop_QuickToggleStatusHud>右上狀態膠囊</RimCoop_QuickToggleStatusHud>
+
+  <!-- AI Companion Console & Pawn Delegation -->
+  <RimCoop_CompanionConsoleTitle>RimCoop 本地 AI 陪玩與委派主控台</RimCoop_CompanionConsoleTitle>
+  <RimCoop_CompanionStatusRunning>服務執行中 · 127.0.0.1:{0}</RimCoop_CompanionStatusRunning>
+  <RimCoop_CompanionStatusStopped>服務未啟動</RimCoop_CompanionStatusStopped>
+  <RimCoop_CompanionTokenLabel>金鑰(可選)：</RimCoop_CompanionTokenLabel>
+  <RimCoop_CompanionApplyBtn>套用服務設定</RimCoop_CompanionApplyBtn>
+  <RimCoop_CompanionPermissionsHeader>AI 允許執行的操作類別</RimCoop_CompanionPermissionsHeader>
+  <RimCoop_PolicyPresetFull>全權協作</RimCoop_PolicyPresetFull>
+  <RimCoop_PolicyPresetLogistics>僅後勤建造</RimCoop_PolicyPresetLogistics>
+  <RimCoop_PolicyBuild>規劃與建造藍圖</RimCoop_PolicyBuild>
+  <RimCoop_PolicyDeconstruct>拆除、取消與開採</RimCoop_PolicyDeconstruct>
+  <RimCoop_PolicyWork>工作優先順序與管制方案</RimCoop_PolicyWork>
+  <RimCoop_PolicyBills>工作台製造清單</RimCoop_PolicyBills>
+  <RimCoop_PolicyGizmos>建築開關與角色技能</RimCoop_PolicyGizmos>
+  <RimCoop_PolicyResearch>切換研究項目</RimCoop_PolicyResearch>
+  <RimCoop_PolicyMedical>醫療與照護方案</RimCoop_PolicyMedical>
+  <RimCoop_PolicyQuests>接受與處理任務</RimCoop_PolicyQuests>
+  <RimCoop_PolicyTrade>商隊與通訊台貿易</RimCoop_PolicyTrade>
+  <RimCoop_PolicyCaravan>組建與指揮遠行隊</RimCoop_PolicyCaravan>
+  <RimCoop_PolicyTime>控制暫停與時間倍速</RimCoop_PolicyTime>
+  <RimCoop_PolicySession>管理連線房間連線</RimCoop_PolicySession>
+  <RimCoop_CompanionPawnsHeader>殖民者操控委派名單</RimCoop_CompanionPawnsHeader>
+  <RimCoop_CompanionRestrictPawns>僅允許 AI 操控下方勾選的殖民者</RimCoop_CompanionRestrictPawns>
+  <RimCoop_CompanionEnterGameForPawns>進入殖民地存檔後，可在此勾選允許 AI 託管的具體角色。</RimCoop_CompanionEnterGameForPawns>
+  <RimCoop_CompanionNoColonists>目前沒有可委派的自由殖民者。</RimCoop_CompanionNoColonists>
+  <RimCoop_CompanionRecentEvents>最近 AI 感知與協作動態</RimCoop_CompanionRecentEvents>
+  <RimCoop_CompanionNoEvents>暫無事件記錄。</RimCoop_CompanionNoEvents>
+  <RimCoop_PlayerFallback>玩家 #{0}</RimCoop_PlayerFallback>
+  <RimCoop_EventTypeChat>聊天</RimCoop_EventTypeChat>
+  <RimCoop_EventTypePing>標記</RimCoop_EventTypePing>
+  <RimCoop_EventTypePeerJoined>加入</RimCoop_EventTypePeerJoined>
+  <RimCoop_EventTypePeerLeft>離開</RimCoop_EventTypePeerLeft>
+  <RimCoop_EventTypeConnected>已連線</RimCoop_EventTypeConnected>
+  <RimCoop_EventTypeDisconnected>已中斷</RimCoop_EventTypeDisconnected>
+  <RimCoop_EventTypeWorldReady>世界就緒</RimCoop_EventTypeWorldReady>
+  <RimCoop_EventTypeLetter>信件</RimCoop_EventTypeLetter>
+  <RimCoop_EventTypePawnDead>陣亡</RimCoop_EventTypePawnDead>
+  <RimCoop_EventTypePawnDowned>倒地</RimCoop_EventTypePawnDowned>
+  <RimCoop_EventTypePawnRecovered>恢復</RimCoop_EventTypePawnRecovered>
+  <RimCoop_EventTypeOther>動態</RimCoop_EventTypeOther>
+  <RimCoop_EventSummaryPeerJoined>{0} 加入了房間</RimCoop_EventSummaryPeerJoined>
+  <RimCoop_EventSummaryPeerLeft>{0} 離開了房間</RimCoop_EventSummaryPeerLeft>
+  <RimCoop_EventSummaryConnected>已連線至房主</RimCoop_EventSummaryConnected>
+  <RimCoop_EventSummaryDisconnected>與房主的連線已中斷</RimCoop_EventSummaryDisconnected>
+  <RimCoop_EventSummaryWorldReady>殖民地世界已載入就緒</RimCoop_EventSummaryWorldReady>
+  <RimCoop_EventSummaryPawnDead>{0} 已陣亡</RimCoop_EventSummaryPawnDead>
+  <RimCoop_EventSummaryPawnDowned>{0} 已倒地</RimCoop_EventSummaryPawnDowned>
+  <RimCoop_EventSummaryPawnRecovered>{0} 已從倒地狀態恢復</RimCoop_EventSummaryPawnRecovered>
+  <RimCoop_InteractionRejected>操作不可用或條件已變化，請核對目前狀態。</RimCoop_InteractionRejected>
+  <RimCoop_InteractionUnknown>尚未確認房主執行結果，請先核對狀態再重試。</RimCoop_InteractionUnknown>
+  <RimCoop_RuntimeStop>停止{0}</RimCoop_RuntimeStop>
+  <RimCoop_RuntimeSteer>重新瞄準{0}</RimCoop_RuntimeSteer>
+  <RimCoop_HeldUnits>{0} · 部隊管理</RimCoop_HeldUnits>
+  <RimCoop_ContainerEmpty>暫無可操作的單位。</RimCoop_ContainerEmpty>
+  <RimCoop_ReleaseMember>召回</RimCoop_ReleaseMember>
+  <RimCoop_StoreMember>收納</RimCoop_StoreMember>
+  <RimCoop_DismissMember>遣散</RimCoop_DismissMember>
+  <RimCoop_ConfirmDismiss>確認永久遣散{0}？</RimCoop_ConfirmDismiss>
+  <RimCoop_ToggleActionPrediction>啟用客機高頻操作本地預測預覽</RimCoop_ToggleActionPrediction>
+  <RimCoop_ToggleActionPredictionTip>在等待房主權威確認期間，為藍圖/區域劃定、徵召移動與滑桿/工作優先順序顯示不改寫真實存檔狀態的臨時預覽。</RimCoop_ToggleActionPredictionTip>
+  <RimCoop_ToggleFaultIsolation>啟用模組局部故障自動隔離與狀態提示</RimCoop_ToggleFaultIsolation>
+  <RimCoop_ToggleFaultIsolationTip>當個別模組介面或視覺掛鉤連續異常時僅暫停該子功能並定期唯讀探測恢復，避免整局斷線或洗版。</RimCoop_ToggleFaultIsolationTip>
+  <RimCoop_PredictionAwaitingHost>等待房主確認</RimCoop_PredictionAwaitingHost>
+  <RimCoop_PredictionMoving>移動中</RimCoop_PredictionMoving>
+  <RimCoop_PredictionMovingQueued>排隊移動 #{0}</RimCoop_PredictionMovingQueued>
+  <RimCoop_FaultOverlayTitle>RimCoop · 已隔離異常功能 ({0})</RimCoop_FaultOverlayTitle>
+  <RimCoop_FaultStateRecovered>已於 {0} 秒前恢復</RimCoop_FaultStateRecovered>
+  <RimCoop_FaultStateProbing>正在執行唯讀恢復探測</RimCoop_FaultStateProbing>
+  <RimCoop_FaultStatePaused>已暫停（冷卻剩餘 {0} 秒）</RimCoop_FaultStatePaused>
+  <RimCoop_CapTitle>模組相容能力掃描  {0} / {1}</RimCoop_CapTitle>
+  <RimCoop_CapCounts>{0} 個組件 · {1} 個類型</RimCoop_CapCounts>
+  <RimCoop_CapNote>候選僅表示發現通用入口。待核查項可能是本地顯示或快取，需實測確認。</RimCoop_CapNote>
+  <RimCoop_CapCopy>複製篩選結果</RimCoop_CapCopy>
+  <RimCoop_CapReviewOnly>僅待核查</RimCoop_CapReviewOnly>
+  <RimCoop_CapRegistered>已註冊</RimCoop_CapRegistered>
+  <RimCoop_CapCandidate>候選</RimCoop_CapCandidate>
+  <RimCoop_CapReview>待核查</RimCoop_CapReview>
+  <RimCoop_CapEmpty>未載入組件或未發現可分類入口</RimCoop_CapEmpty>
+  <RimCoop_CapSearch>搜尋模組、套件名稱、類型或能力</RimCoop_CapSearch>
+
+  <!-- 介面對話框、時間策略、狀態膠囊與暫停狀態本地化 -->
+  <RimCoop_DialogCompatPeers>相容客機: 缺失={0}, 版本差異={1}, 拒絕寫入={2}, 重試={3}</RimCoop_DialogCompatPeers>
+  <RimCoop_DialogTipMissing>缺失: {0}</RimCoop_DialogTipMissing>
+  <RimCoop_DialogTipVersionMismatch>版本不一致: {0}</RimCoop_DialogTipVersionMismatch>
+  <RimCoop_DialogTipCompatStats>拒絕寫入: {0}, 目錄重試: {1}, 恢復次數: {2} ({3})</RimCoop_DialogTipCompatStats>
+  <RimCoop_TimePolicyLabel>時間策略:</RimCoop_TimePolicyLabel>
+  <RimCoop_TimePolicyFree>自由</RimCoop_TimePolicyFree>
+  <RimCoop_TimePolicyPausePriority>暫停優先</RimCoop_TimePolicyPausePriority>
+  <RimCoop_TimePolicyCoop>協作暫停</RimCoop_TimePolicyCoop>
+  <RimCoop_TimePolicyWaitDesignated>等待指定玩家</RimCoop_TimePolicyWaitDesignated>
+  <RimCoop_TimePolicyDcWaitLabel>斷線等待:</RimCoop_TimePolicyDcWaitLabel>
+  <RimCoop_TimePolicyTimeoutSec>{0}秒</RimCoop_TimePolicyTimeoutSec>
+  <RimCoop_TimePolicyReleaseWaits>釋放等待</RimCoop_TimePolicyReleaseWaits>
+  <RimCoop_PeerWaitSkip>略過</RimCoop_PeerWaitSkip>
+  <RimCoop_PeerWaitActive>等待*</RimCoop_PeerWaitActive>
+  <RimCoop_PeerWaitIdle>等待</RimCoop_PeerWaitIdle>
+  <RimCoop_HudSuffixDegradedCount> · 降級!{0}</RimCoop_HudSuffixDegradedCount>
+  <RimCoop_HudSuffixCatchupSec> · 追趕 {0}s</RimCoop_HudSuffixCatchupSec>
+  <RimCoop_HudSuffixCatchupDelta> · 追趕 Δ{0}</RimCoop_HudSuffixCatchupDelta>
+  <RimCoop_HudSuffixHostQueued> · 主機排隊</RimCoop_HudSuffixHostQueued>
+  <RimCoop_HudSuffixClientApplyLag> · 追趕</RimCoop_HudSuffixClientApplyLag>
+  <RimCoop_HudSuffixDegraded> · 降級</RimCoop_HudSuffixDegraded>
+  <RimCoop_HudDiagUnknown>未知</RimCoop_HudDiagUnknown>
+  <RimCoop_HudStateHostQueued>主機排隊</RimCoop_HudStateHostQueued>
+  <RimCoop_HudStateClientApplyLag>客機套用滯後</RimCoop_HudStateClientApplyLag>
+  <RimCoop_HudStateNetworkRtt>網路高延遲</RimCoop_HudStateNetworkRtt>
+  <RimCoop_HudStateCatchingUp>追趕中</RimCoop_HudStateCatchingUp>
+  <RimCoop_HudStateDegraded>局部降級</RimCoop_HudStateDegraded>
+  <RimCoop_HudStatePausedIdle>已暫停(閒置)</RimCoop_HudStatePausedIdle>
+  <RimCoop_HudStateNormal>正常</RimCoop_HudStateNormal>
+  <RimCoop_HudDiagTooltip>{0}\nRTT: {1} · 確認(P50/P95): {2} · 可見: {3}\n待處理最老: {4}ms (n={5}) · 落後版本: {6} · 降級/修復: {7} · 狀態: {8}</RimCoop_HudDiagTooltip>
+  <RimCoop_SettingsCategory>RimCoop</RimCoop_SettingsCategory>
+  <RimCoop_TitleIdle>RimCoop</RimCoop_TitleIdle>
+  <RimCoop_RoomMiniPingLocal>0 ms</RimCoop_RoomMiniPingLocal>
+  <RimCoop_PausePolicy_PausePriority>暫停優先</RimCoop_PausePolicy_PausePriority>
+  <RimCoop_PausePolicy_CoopPause>協作暫停</RimCoop_PausePolicy_CoopPause>
+  <RimCoop_PausePolicy_FreeControl>自由控制</RimCoop_PausePolicy_FreeControl>
+  <RimCoop_PauseReason_Running>執行中</RimCoop_PauseReason_Running>
+  <RimCoop_PauseReason_EngineForced>系統強制暫停</RimCoop_PauseReason_EngineForced>
+  <RimCoop_PauseReason_PlayerPaused>玩家暫停</RimCoop_PauseReason_PlayerPaused>
+  <RimCoop_PauseReason_StartupWaiting>等待就緒</RimCoop_PauseReason_StartupWaiting>
+  <RimCoop_PauseReason_PeerDisconnected>玩家斷線</RimCoop_PauseReason_PeerDisconnected>
+  <RimCoop_PauseMember_Disconnected>{0} ({1}秒)</RimCoop_PauseMember_Disconnected>
+  <RimCoop_PauseMember_LoadFailed>{0} (載入失敗)</RimCoop_PauseMember_LoadFailed>
+  <RimCoop_PauseMember_Loading>{0} (載入中)</RimCoop_PauseMember_Loading>
+  <RimCoop_PauseMember_Paused>{0} (已暫停)</RimCoop_PauseMember_Paused>
+  <RimCoop_PauseSummary_Format>{0}：{1}</RimCoop_PauseSummary_Format>
+
+  <!-- Steam Lobby & Direct IP Fallback -->
+  <RimCoop_SteamSection>Steam 房間連線</RimCoop_SteamSection>
+  <RimCoop_SteamUnavailable>未偵測到線上 Steam，請展開下方進階選項使用 IP 直連。</RimCoop_SteamUnavailable>
+  <RimCoop_SteamRoomTitle>房間名稱</RimCoop_SteamRoomTitle>
+  <RimCoop_SteamVisibility>房間可見性</RimCoop_SteamVisibility>
+  <RimCoop_SteamVisFriends>僅好友</RimCoop_SteamVisFriends>
+  <RimCoop_SteamVisPublic>公開</RimCoop_SteamVisPublic>
+  <RimCoop_SteamVisInvite>僅邀請</RimCoop_SteamVisInvite>
+  <RimCoop_SteamLobbyIdLabel>房間號</RimCoop_SteamLobbyIdLabel>
+  <RimCoop_SteamBtnRefresh>重新整理</RimCoop_SteamBtnRefresh>
+  <RimCoop_SteamBtnInvite>邀請好友</RimCoop_SteamBtnInvite>
+  <RimCoop_SteamBtnCopyId>複製房號</RimCoop_SteamBtnCopyId>
+  <RimCoop_SteamIdCopied>已複製 Steam 房間號。</RimCoop_SteamIdCopied>
+  <RimCoop_SteamRefreshing>正在搜尋房間...</RimCoop_SteamRefreshing>
+  <RimCoop_SteamNoRooms>暫未發現可加入的房間。</RimCoop_SteamNoRooms>
+  <RimCoop_SteamRoomsHeader>可加入房間（{0}）</RimCoop_SteamRoomsHeader>
+  <RimCoop_SteamRoomRow>{0} · {1}/{2}人 · {3}模組</RimCoop_SteamRoomRow>
+  <RimCoop_SteamRoomRowIncompatible>{0} · {1}/{2}人 · 版本不符</RimCoop_SteamRoomRowIncompatible>
+  <RimCoop_SteamHostingLine>Steam 房間已開啟 | 玩家：{0}</RimCoop_SteamHostingLine>
+  <RimCoop_SteamLobbyCreating>正在建立 Steam 房間...</RimCoop_SteamLobbyCreating>
+  <RimCoop_SteamLobbyActive>房間號：{0}</RimCoop_SteamLobbyActive>
+  <RimCoop_SteamHostEnterSaveHint>Steam 房間已開啟：請先讀取存檔或開始新殖民地。</RimCoop_SteamHostEnterSaveHint>
+  <RimCoop_SteamHostLoadSaveHint>Steam 房間已開啟，已有 {0} 位玩家就緒，進入存檔後自動同步。</RimCoop_SteamHostLoadSaveHint>
+  <RimCoop_SteamInvalidLobbyId>請輸入有效的 Steam 房間號或房主 SteamID。</RimCoop_SteamInvalidLobbyId>
+  <RimCoop_BtnDirectHost>直連開房</RimCoop_BtnDirectHost>
+  <RimCoop_BtnDirectJoin>直連加入</RimCoop_BtnDirectJoin>
+  <RimCoop_TabJoinRoom>加入房間</RimCoop_TabJoinRoom>
+  <RimCoop_TabCreateRoom>建立房間</RimCoop_TabCreateRoom>
+  <RimCoop_TabAdvancedDirect>進階直連</RimCoop_TabAdvancedDirect>
+  <RimCoop_SteamOnlineBadge>Steam 線上</RimCoop_SteamOnlineBadge>
+  <RimCoop_SteamOfflineBadge>Steam 離線</RimCoop_SteamOfflineBadge>
+  <RimCoop_SteamOfflineDirectHint>未偵測到線上 Steam，已切換為 IP / 連接埠直連。</RimCoop_SteamOfflineDirectHint>
+  <RimCoop_SteamMaxPlayers>人數上限</RimCoop_SteamMaxPlayers>
+  <RimCoop_SteamBtnCreateRoom>建立 Steam 房間</RimCoop_SteamBtnCreateRoom>
+  <RimCoop_SteamJoinByIdHeader>依房間號或房主 SteamID 加入</RimCoop_SteamJoinByIdHeader>
+  <RimCoop_BtnCloseRoom>關閉房間</RimCoop_BtnCloseRoom>
+  <RimCoop_BtnDisconnect>斷開連線</RimCoop_BtnDisconnect>
+  <RimCoop_HostRoomSettingsToggle>房間設定</RimCoop_HostRoomSettingsToggle>
+  <RimCoop_HostRoomSettingsHide>收起房間設定</RimCoop_HostRoomSettingsHide>
+  <RimCoop_TrafficCompactHost>上傳 {0} KB/s · 下載 {1} KB/s · {2} 封包/秒</RimCoop_TrafficCompactHost>
+  <RimCoop_TrafficCompactClient>下載 {0} KB/s · 上傳 {1} KB/s · 延遲 {2} ms</RimCoop_TrafficCompactClient>
+</LanguageData>

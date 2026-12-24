@@ -621,13 +621,7 @@ public static class RitualAndLaunchSync
         return false;
     }
 
-    private static void NotifyClientSendFailed()
-    {
-        if (CoopPresenceManager.IsLocalSpectator || LanguageDatabase.activeLanguage == null)
-            return;
-        MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-            Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-    }
+    private static void NotifyClientSendFailed() => ColonyStateSync.NotifyClientSendFailed();
 
     private static bool ApplyBeginPsychicRitualOnHost(in ColonyStateActionPayload act)
     {
@@ -709,7 +703,7 @@ public static class RitualAndLaunchSync
         sb.Append('|');
         UniversalTransferableRelay.AppendSelectedTransferables(sb, transferables);
 
-        bool sent = !CoopPresenceManager.IsLocalSpectator && ColonyStateSync.SendClientStateAction(
+        bool sent = UniversalTransferableRelay.SubmitMapCargoAction(
             map.uniqueID,
             ColonyStateActionKind.TransporterLoad,
             transporters[0].parent.thingIDNumber,
@@ -719,11 +713,6 @@ public static class RitualAndLaunchSync
 
         if (!sent)
         {
-            if (!CoopPresenceManager.IsLocalSpectator && LanguageDatabase.activeLanguage != null)
-            {
-                MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-                    Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-            }
             __result = false;
             return false;
         }
@@ -749,24 +738,9 @@ public static class RitualAndLaunchSync
         }
         if (transporters.Count == 0) return false;
 
-        var hostTransferables = new List<TransferableOneWay>();
-        var addedThings = new HashSet<Thing>(ReferenceEqualityComparer.Instance);
-        foreach (var (thingId, count) in UniversalTransferableRelay.ParseEntries(act.XmlPayload.Substring(sep + 1)))
-        {
-            var thing = ResolveTransporterThing(map, transporters, thingId);
-            if (thing == null || !addedThings.Add(thing)) continue;
-            int clamped = Math.Clamp(count, 0, thing.stackCount);
-            if (clamped <= 0) continue;
-
-            var tow = TransferableUtility.TransferableMatching(thing, hostTransferables, TransferAsOneMode.PodsOrCaravanPacking);
-            if (tow == null)
-            {
-                tow = new TransferableOneWay();
-                hostTransferables.Add(tow);
-            }
-            tow.things.Add(thing);
-            tow.AdjustBy(clamped);
-        }
+        var hostTransferables = UniversalTransferableRelay.BuildMergedTransferables(
+            act.XmlPayload.Substring(sep + 1),
+            thingId => ResolveTransporterThing(map, transporters, thingId));
 
         if (LoadTransporters_TransferablesField != null && LoadTransporters_TryAcceptMethod != null)
         {

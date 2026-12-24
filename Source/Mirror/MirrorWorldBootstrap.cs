@@ -437,6 +437,8 @@ public static class MirrorWorldBootstrap
             return false;
         }
 
+        Sync.ThingScribeSerializer.NormalizeAllAuthoritativePawnsForSyncOnHost();
+
         string? fallbackTempPath = null;
         var stackLetters = Find.LetterStack != null
             ? LetterStackLettersField?.GetValue(Find.LetterStack) as IList<Letter>
@@ -685,6 +687,7 @@ public static class MirrorWorldBootstrap
                 ApprovedWaitingPeers.Add(peerIds[i]);
             return;
         }
+        MirrorSyncRuntime.HostPublisher.SeedReferenceBaselineFromCurrentWorld();
 
         byte[] sha256 = SnapshotProtocol.ComputeSha256(bytes);
         var authPeers = RimCoopSession.GetAuthenticatedPeersSnapshot();
@@ -732,6 +735,7 @@ public static class MirrorWorldBootstrap
             Log.Warning($"[RimCoop.Mirror] Snapshot capture failed for peer {peerId}.");
             return false;
         }
+        MirrorSyncRuntime.HostPublisher.SeedReferenceBaselineFromCurrentWorld();
 
         byte[] sha256 = SnapshotProtocol.ComputeSha256(bytes);
         var authPeers = RimCoopSession.GetAuthenticatedPeersSnapshot();
@@ -1160,6 +1164,7 @@ public static class MirrorWorldBootstrap
         _snapshotGeneration = RimCoopSession.ClientConnection?.ActiveGeneration ?? 0;
         _readyGeneration = _snapshotGeneration;
         _loadedSnapshot = null;
+        ModCompatRelayBridge.SuppressRenderDrivenTickSchedulers();
         ClientSyncApplier.RefreshMirrorTileTemperatures(0, Current.Game?.tickManager?.TicksGame ?? 0, forceClear: true);
     }
 
@@ -1178,6 +1183,7 @@ public static class MirrorWorldBootstrap
         Commands.MirrorPartialStateGuard.ResetClientState();
         Commands.MirrorInteractionGuard.ResetClientState();
         Commands.Task3Session.ResetClient();
+        ShortDisconnectReplayService.Shared.ClearClientState();
         MirrorSyncRuntime.ClientApplier.Reset();
         ThingScribeSerializer.ResetSessionState();
         ClientVisualTicker.Reset();
@@ -1205,6 +1211,7 @@ public static class MirrorWorldBootstrap
         if (packet.Type == PacketType.WorldSnapshotBegin)
         {
             SupersedePendingClientCatchup();
+            ShortDisconnectReplayService.Shared.ClearClientState();
             MirrorSyncRuntime.ClientApplier.Reset();
             ClientVisualTicker.Reset();
             WorldEventSync.Reset();
@@ -1503,16 +1510,21 @@ public static class MirrorWorldBootstrap
             return;
         }
 
-        int budget = 128;
+        int backlog = DeferredDeltas.Count;
+        int minDrain = backlog >= 1024 ? 128 : (backlog >= 256 ? 48 : 8);
+        int budget = Math.Max(128, minDrain * 4);
+        double budgetMs = backlog >= 1024 ? 18.0 : (backlog >= 256 ? 8.0 : 3.0);
+        int drained = 0;
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         IsReplayingDeferredUpdates = true;
         try
         {
-            while (budget-- > 0 && DeferredDeltas.TryDequeue(out var packet))
+            while (drained < budget && DeferredDeltas.TryDequeue(out var packet))
             {
+                drained++;
                 _deferredBytes -= packet.Payload.Length;
                 RimCoopSession.ReplayWorldUpdate(packet);
-                if (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 3) break;
+                if (drained >= minDrain && System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds >= budgetMs) break;
             }
         }
         finally
@@ -1533,6 +1545,7 @@ public static class MirrorWorldBootstrap
         }
         _readyGeneration = _snapshotGeneration;
         _loadedSnapshot = null;
+        ModCompatRelayBridge.SuppressRenderDrivenTickSchedulers();
         var readyMaps = Current.Game?.Maps;
         int singleMapId = readyMaps is { Count: 1 } && readyMaps[0] != null && !readyMaps[0].Disposed
             ? readyMaps[0].uniqueID

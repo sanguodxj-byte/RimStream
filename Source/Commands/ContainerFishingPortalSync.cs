@@ -518,7 +518,7 @@ public static class ContainerFishingPortalSync
             return false;
         }
 
-        bool sent = ColonyStateSync.SendClientStateAction(
+        bool sent = UniversalTransferableRelay.SubmitMapCargoAction(
             portal.Map.uniqueID,
             ColonyStateActionKind.EnterPortal,
             portal.thingIDNumber,
@@ -527,11 +527,6 @@ public static class ContainerFishingPortalSync
             UniversalTransferableRelay.PackTransferables(transferables));
         if (!sent)
         {
-            if (LanguageDatabase.activeLanguage != null)
-            {
-                MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-                    Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-            }
             __result = false;
             return false;
         }

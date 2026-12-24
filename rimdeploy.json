@@ -12,6 +12,11 @@
     "Languages/ChineseSimplified/DefInjected/KeyBindingCategoryDef/RimCoop_KeyBindings.xml",
     "Languages/ChineseSimplified/DefInjected/KeyBindingDef/RimCoop_KeyBindings.xml",
     "Languages/ChineseSimplified/Keyed/RimCoop.xml",
+    "Languages/ChineseTraditional/DefInjected/KeyBindingCategoryDef/RimCoop_KeyBindings.xml",
+    "Languages/ChineseTraditional/DefInjected/KeyBindingDef/RimCoop_KeyBindings.xml",
+    "Languages/ChineseTraditional/Keyed/RimCoop.xml",
+    "Languages/English/DefInjected/KeyBindingCategoryDef/RimCoop_KeyBindings.xml",
+    "Languages/English/DefInjected/KeyBindingDef/RimCoop_KeyBindings.xml",
     "Languages/English/Keyed/RimCoop.xml",
     "LoadFolders.xml"
   ],

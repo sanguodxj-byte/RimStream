@@ -893,23 +893,18 @@ public sealed partial class HostSyncPublisher
 			return 0uL;
 		}
 		bool flag = Current.Game?.tickManager != null;
-		ulong num = 14695981039346656037uL;
-		num ^= (uint)list.Count;
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (uint)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
 			Ability ability = list[i];
 			if (ability?.def != null)
 			{
-				num ^= ability.def.shortHash;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ability.def.shortHash);
 				int num2 = (flag ? (ability.CooldownTicksRemaining / 60) : 0);
-				num ^= (uint)num2;
-				num *= 1099511628211L;
-				num ^= (uint)ability.RemainingCharges;
-				num *= 1099511628211L;
-				num ^= (uint)ability.maxCharges;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)num2);
+				SyncHash.Mix(ref num, (uint)ability.RemainingCharges);
+				SyncHash.Mix(ref num, (uint)ability.maxCharges);
 			}
 		}
 		return num;
@@ -922,19 +917,15 @@ public sealed partial class HostSyncPublisher
 			{
 				return 0uL;
 			}
-			ulong num = 14695981039346656037uL;
-			num ^= (ulong)list.Count;
-			num *= 1099511628211uL;
+			ulong num = SyncHash.OffsetBasis;
+			SyncHash.Mix(ref num, (ulong)list.Count);
 			for (int i = 0; i < list.Count; i++)
 			{
 				var rec = list[i];
 				if (rec == null) continue;
-				num ^= rec.hediffDef?.shortHash ?? 0u;
-				num *= 1099511628211uL;
-				num ^= rec.source?.shortHash ?? 0u;
-				num *= 1099511628211uL;
-				num ^= (uint)(int)Math.Round(rec.immunity * 100f);
-				num *= 1099511628211uL;
+				SyncHash.Mix(ref num, rec.hediffDef?.shortHash ?? 0u);
+				SyncHash.Mix(ref num, rec.source?.shortHash ?? 0u);
+				SyncHash.Mix(ref num, (uint)(int)Math.Round(rec.immunity * 100f));
 			}
 			return num;
 		}
@@ -946,7 +937,12 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		return ((ulong)((((((-3750763034362895579L ^ (uint)(int)Math.Round(psychicEntropy.EntropyValue)) * 1099511628211L) ^ (uint)(int)Math.Round(psychicEntropy.CurrentPsyfocus * 100f)) * 1099511628211L) ^ (uint)(int)Math.Round(psychicEntropy.TargetPsyfocus * 100f)) * 1099511628211L) ^ (psychicEntropy.limitEntropyAmount ? 1uL : 0uL)) * 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (uint)(int)Math.Round(psychicEntropy.EntropyValue));
+		SyncHash.Mix(ref num, (uint)(int)Math.Round(psychicEntropy.CurrentPsyfocus * 100f));
+		SyncHash.Mix(ref num, (uint)(int)Math.Round(psychicEntropy.TargetPsyfocus * 100f));
+		SyncHash.Mix(ref num, psychicEntropy.limitEntropyAmount);
+		return num;
 	}
 
 	internal static ulong ComputeColonistSkillsSignature(Pawn pawn)
@@ -956,23 +952,18 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
+		ulong num = SyncHash.OffsetBasis;
 		for (int i = 0; i < list.Count; i++)
 		{
 			SkillRecord skillRecord = list[i];
 			if (skillRecord?.def != null)
 			{
-				num ^= ComputeFnv1a64(skillRecord.def.defName);
-				num *= 1099511628211L;
-				num ^= (uint)skillRecord.levelInt;
-				num *= 1099511628211L;
-				num ^= (ulong)skillRecord.passion;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ComputeFnv1a64(skillRecord.def.defName));
+				SyncHash.Mix(ref num, (uint)skillRecord.levelInt);
+				SyncHash.Mix(ref num, (ulong)skillRecord.passion);
 				int num2 = (int)(skillRecord.xpSinceLastLevel / 100f);
-				num ^= (uint)num2;
-				num *= 1099511628211L;
-				num ^= (skillRecord.TotallyDisabled ? 1uL : 0uL);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)num2);
+				SyncHash.Mix(ref num, skillRecord.TotallyDisabled);
 			}
 		}
 		return num;
@@ -985,26 +976,20 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
-		num ^= (uint)list.Count;
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (uint)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
 			Thought_Memory thought_Memory = list[i];
 			if (thought_Memory?.def != null)
 			{
-				num ^= ComputeFnv1a64(thought_Memory.def.defName);
-				num *= 1099511628211L;
-				num ^= (uint)thought_Memory.CurStageIndex;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ComputeFnv1a64(thought_Memory.def.defName));
+				SyncHash.Mix(ref num, (uint)thought_Memory.CurStageIndex);
 				int num2 = (int)Math.Round(thought_Memory.MoodOffset());
-				num ^= (uint)num2;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)num2);
 				int num3 = thought_Memory.age / 2500;
-				num ^= (uint)num3;
-				num *= 1099511628211L;
-				num ^= (uint)(thought_Memory.otherPawn?.thingIDNumber ?? 0);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)num3);
+				SyncHash.Mix(ref num, (uint)(thought_Memory.otherPawn?.thingIDNumber ?? 0));
 			}
 		}
 		return num;
@@ -1017,22 +1002,19 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
+		ulong num = SyncHash.OffsetBasis;
 		for (int i = 0; i < list.Count; i++)
 		{
 			Need need = list[i];
 			if (need?.def != null)
 			{
-				num ^= ComputeFnv1a64(need.def.defName);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ComputeFnv1a64(need.def.defName));
 				int num2 = (int)Math.Floor(need.CurLevelPercentage * 100f);
-				num ^= (uint)num2;
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, (uint)num2);
 				int needCategoryCode = GetNeedCategoryCode(need);
 				if (needCategoryCode >= 0)
 				{
-					num ^= (uint)(needCategoryCode + 1);
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, (uint)(needCategoryCode + 1));
 				}
 			}
 		}
@@ -1099,43 +1081,33 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong num = 14695981039346656037uL;
-		num ^= (ulong)list.Count;
-		num *= 1099511628211L;
+		ulong num = SyncHash.OffsetBasis;
+		SyncHash.Mix(ref num, (ulong)list.Count);
 		for (int i = 0; i < list.Count; i++)
 		{
 			Hediff hediff = list[i];
 			if (hediff?.def != null)
 			{
-				num ^= ComputeFnv1a64(hediff.def.defName);
-				num *= 1099511628211L;
-				num ^= (uint)(hediff.Part?.Index ?? (-1));
-				num *= 1099511628211L;
-				num ^= (uint)(int)Math.Round(hediff.Severity * 50f);
-				num *= 1099511628211L;
-				num ^= (uint)(hediff.CurStageIndex + 1);
-				num *= 1099511628211L;
-				num ^= (ulong)(hediff.IsTended() ? 1 : 0);
-				num *= 1099511628211L;
+				SyncHash.Mix(ref num, ComputeFnv1a64(hediff.def.defName));
+				SyncHash.Mix(ref num, (uint)(hediff.Part?.Index ?? (-1)));
+				SyncHash.Mix(ref num, (uint)(int)Math.Round(hediff.Severity * 50f));
+				SyncHash.Mix(ref num, (uint)(hediff.CurStageIndex + 1));
+				SyncHash.Mix(ref num, (ulong)(hediff.IsTended() ? 1 : 0));
 				if (hediff is Hediff_Injury hediff_Injury)
 				{
-				uint num2 = (hediff_Injury.IsPermanent() ? 1u : 0u) | (uint)(hediff_Injury.Bleeding ? 2 : 0);
-				num ^= num2;
-				num *= 1099511628211L;
+					uint num2 = (hediff_Injury.IsPermanent() ? 1u : 0u) | (uint)(hediff_Injury.Bleeding ? 2 : 0);
+					SyncHash.Mix(ref num, num2);
 				}
 				HediffComp_TendDuration hediffComp_TendDuration = hediff.TryGetComp<HediffComp_TendDuration>();
 				if (hediffComp_TendDuration != null)
 				{
-					num ^= (uint)(int)Math.Round(hediffComp_TendDuration.tendQuality * 20f);
-					num *= 1099511628211L;
-					num ^= (uint)(Math.Max(-1, hediffComp_TendDuration.tendTicksLeft) / 2500);
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, (uint)(int)Math.Round(hediffComp_TendDuration.tendQuality * 20f));
+					SyncHash.Mix(ref num, (uint)(Math.Max(-1, hediffComp_TendDuration.tendTicksLeft) / 2500));
 				}
 				HediffComp_Disappears hediffComp_Disappears = hediff.TryGetComp<HediffComp_Disappears>();
 				if (hediffComp_Disappears != null)
 				{
-					num ^= (uint)(Math.Max(0, hediffComp_Disappears.ticksToDisappear) / 2500);
-					num *= 1099511628211L;
+					SyncHash.Mix(ref num, (uint)(Math.Max(0, hediffComp_Disappears.ticksToDisappear) / 2500));
 				}
 			}
 		}
@@ -1293,7 +1265,7 @@ public sealed partial class HostSyncPublisher
 		{
 		patientImmXml = pImm;
 		}
-		ulong num2 = ComputeFnv1a64(xml) ^ (ComputeFnv1a64(patientImmXml) * 1099511628211uL);
+		ulong num2 = ComputeFnv1a64(xml) ^ (ComputeFnv1a64(patientImmXml) * SyncHash.Prime);
 			if (!flag || value.CarrierId != carrierId || value.Hash != num2)
 			{
 				if (Encoding.UTF8.GetByteCount(xml) > 16777216)
@@ -1313,7 +1285,7 @@ public sealed partial class HostSyncPublisher
 		{
 			return 0uL;
 		}
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		Mix(ref reference, (ulong)((p.mindState?.wantsToTradeWithColony ?? false) ? 1 : 0));
 		Mix(ref reference, (p.mindState?.inspirationHandler?.CurStateDef?.shortHash).GetValueOrDefault());
 		if (p.mindState != null)
@@ -1692,11 +1664,7 @@ public sealed partial class HostSyncPublisher
 			Mix(ref reference, (uint)p.creepjoiner.joinedTick);
 		}
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	private static void MixHeldGearItemComps(ref ulong reference, ThingWithComps item)
@@ -1713,35 +1681,35 @@ public sealed partial class HostSyncPublisher
 			{
 				if (compShield.parent != null)
 				{
-					reference = (reference ^ (ulong)compShield.ShieldState) * 1099511628211L;
+					SyncHash.Mix(ref reference, (ulong)compShield.ShieldState);
 				}
-				reference = (reference ^ (uint)(int)(compShield.Energy * 20f)) * 1099511628211L;
+				SyncHash.Mix(ref reference, (uint)(int)(compShield.Energy * 20f));
 			}
 			else if (thingComp is ICompWithCharges compWithCharges)
 			{
-				reference = (reference ^ (uint)compWithCharges.RemainingCharges) * 1099511628211L;
+				SyncHash.Mix(ref reference, (uint)compWithCharges.RemainingCharges);
 			}
 			else if (thingComp is CompBiocodable compBiocodable)
 			{
-				reference = (reference ^ (ulong)(compBiocodable.Biocoded ? 1 : 0)) * 1099511628211L;
-				reference = (reference ^ (uint)(compBiocodable.CodedPawn?.thingIDNumber ?? 0)) * 1099511628211L;
+				SyncHash.Mix(ref reference, (ulong)(compBiocodable.Biocoded ? 1 : 0));
+				SyncHash.Mix(ref reference, (uint)(compBiocodable.CodedPawn?.thingIDNumber ?? 0));
 			}
 			else if (thingComp is CompColorable compColorable)
 			{
-				reference = (reference ^ (ulong)(compColorable.Active ? 1 : 0)) * 1099511628211L;
+				SyncHash.Mix(ref reference, (ulong)(compColorable.Active ? 1 : 0));
 				Color32 col = compColorable.Color;
 				uint colBits = (uint)col.r | ((uint)col.g << 8) | ((uint)col.b << 16) | ((uint)col.a << 24);
-				reference = (reference ^ colBits) * 1099511628211L;
+				SyncHash.Mix(ref reference, colBits);
 				if (compColorable.DesiredColor is { } desired)
 				{
 					Color32 dc = desired;
 					uint dBits = (uint)dc.r | ((uint)dc.g << 8) | ((uint)dc.b << 16) | ((uint)dc.a << 24);
-					reference = (reference ^ 1uL) * 1099511628211L;
-					reference = (reference ^ dBits) * 1099511628211L;
+					SyncHash.Mix(ref reference, 1uL);
+					SyncHash.Mix(ref reference, dBits);
 				}
 				else
 				{
-					reference = (reference ^ 0uL) * 1099511628211L;
+					SyncHash.Mix(ref reference, 0uL);
 				}
 			}
 		}

@@ -7,7 +7,7 @@
   <RimCoop_ShowOverlay>Show top-left status overlay (Dev mode only)</RimCoop_ShowOverlay>
   <RimCoop_LoopbackOnly>Local machine only (127.0.0.1)</RimCoop_LoopbackOnly>
   <RimCoop_AutoApproveJoin>Automatically allow verified players to join world</RimCoop_AutoApproveJoin>
-  <RimCoop_ShowAdvanced>Advanced connection options</RimCoop_ShowAdvanced>
+  <RimCoop_ShowAdvanced>Advanced (Direct IP / Port)</RimCoop_ShowAdvanced>
   <RimCoop_HideAdvanced>Hide advanced options</RimCoop_HideAdvanced>
   <RimCoop_PlayerName>Player name</RimCoop_PlayerName>
   <RimCoop_HostAddress>Join address (host or host:port)</RimCoop_HostAddress>
@@ -299,4 +299,94 @@
   <RimCoop_CapReview>Review</RimCoop_CapReview>
   <RimCoop_CapEmpty>No assemblies loaded or no recognized entry points</RimCoop_CapEmpty>
   <RimCoop_CapSearch>Search mod, package, type or feature</RimCoop_CapSearch>
+
+  <!-- UI Dialogs, Time Policy, Status HUD & Presence Pause Localization -->
+  <RimCoop_DialogCompatPeers>Compat peers: missing={0}, versionDiff={1}, rejectedWrites={2}, retries={3}</RimCoop_DialogCompatPeers>
+  <RimCoop_DialogTipMissing>Missing: {0}</RimCoop_DialogTipMissing>
+  <RimCoop_DialogTipVersionMismatch>Version mismatch: {0}</RimCoop_DialogTipVersionMismatch>
+  <RimCoop_DialogTipCompatStats>Rejected writes: {0}, Catalog retries: {1}, Recoveries: {2} ({3})</RimCoop_DialogTipCompatStats>
+  <RimCoop_TimePolicyLabel>Time policy:</RimCoop_TimePolicyLabel>
+  <RimCoop_TimePolicyFree>Free</RimCoop_TimePolicyFree>
+  <RimCoop_TimePolicyPausePriority>Pause-1st</RimCoop_TimePolicyPausePriority>
+  <RimCoop_TimePolicyCoop>Co-op</RimCoop_TimePolicyCoop>
+  <RimCoop_TimePolicyWaitDesignated>Wait designated</RimCoop_TimePolicyWaitDesignated>
+  <RimCoop_TimePolicyDcWaitLabel>DC wait:</RimCoop_TimePolicyDcWaitLabel>
+  <RimCoop_TimePolicyTimeoutSec>{0}s</RimCoop_TimePolicyTimeoutSec>
+  <RimCoop_TimePolicyReleaseWaits>Release Waits</RimCoop_TimePolicyReleaseWaits>
+  <RimCoop_PeerWaitSkip>Skip</RimCoop_PeerWaitSkip>
+  <RimCoop_PeerWaitActive>Wait*</RimCoop_PeerWaitActive>
+  <RimCoop_PeerWaitIdle>Wait</RimCoop_PeerWaitIdle>
+  <RimCoop_HudSuffixDegradedCount> · Degraded!{0}</RimCoop_HudSuffixDegradedCount>
+  <RimCoop_HudSuffixCatchupSec> · Catchup {0}s</RimCoop_HudSuffixCatchupSec>
+  <RimCoop_HudSuffixCatchupDelta> · Catchup Δ{0}</RimCoop_HudSuffixCatchupDelta>
+  <RimCoop_HudSuffixHostQueued> · Host queue</RimCoop_HudSuffixHostQueued>
+  <RimCoop_HudSuffixClientApplyLag> · Catchup</RimCoop_HudSuffixClientApplyLag>
+  <RimCoop_HudSuffixDegraded> · Degraded</RimCoop_HudSuffixDegraded>
+  <RimCoop_HudDiagUnknown>Unknown</RimCoop_HudDiagUnknown>
+  <RimCoop_HudStateHostQueued>Host queued</RimCoop_HudStateHostQueued>
+  <RimCoop_HudStateClientApplyLag>Client apply lag</RimCoop_HudStateClientApplyLag>
+  <RimCoop_HudStateNetworkRtt>High network latency</RimCoop_HudStateNetworkRtt>
+  <RimCoop_HudStateCatchingUp>Catching up</RimCoop_HudStateCatchingUp>
+  <RimCoop_HudStateDegraded>Partially degraded</RimCoop_HudStateDegraded>
+  <RimCoop_HudStatePausedIdle>Paused (idle)</RimCoop_HudStatePausedIdle>
+  <RimCoop_HudStateNormal>Normal</RimCoop_HudStateNormal>
+  <RimCoop_HudDiagTooltip>{0}\nRTT: {1} · Confirm(P50/P95): {2} · Visible: {3}\nOldest pending: {4}ms (n={5}) · Lag ver: {6} · Fault/Fix: {7} · State: {8}</RimCoop_HudDiagTooltip>
+  <RimCoop_SettingsCategory>RimCoop</RimCoop_SettingsCategory>
+  <RimCoop_TitleIdle>RimCoop</RimCoop_TitleIdle>
+  <RimCoop_RoomMiniPingLocal>0 ms</RimCoop_RoomMiniPingLocal>
+  <RimCoop_PausePolicy_PausePriority>Pause Priority</RimCoop_PausePolicy_PausePriority>
+  <RimCoop_PausePolicy_CoopPause>Co-op Pause</RimCoop_PausePolicy_CoopPause>
+  <RimCoop_PausePolicy_FreeControl>Free Control</RimCoop_PausePolicy_FreeControl>
+  <RimCoop_PauseReason_Running>Running</RimCoop_PauseReason_Running>
+  <RimCoop_PauseReason_EngineForced>Engine Forced</RimCoop_PauseReason_EngineForced>
+  <RimCoop_PauseReason_PlayerPaused>Player Paused</RimCoop_PauseReason_PlayerPaused>
+  <RimCoop_PauseReason_StartupWaiting>Waiting Ready</RimCoop_PauseReason_StartupWaiting>
+  <RimCoop_PauseReason_PeerDisconnected>Peer Disconnected</RimCoop_PauseReason_PeerDisconnected>
+  <RimCoop_PauseMember_Disconnected>{0} ({1}s)</RimCoop_PauseMember_Disconnected>
+  <RimCoop_PauseMember_LoadFailed>{0} (load failed)</RimCoop_PauseMember_LoadFailed>
+  <RimCoop_PauseMember_Loading>{0} (loading)</RimCoop_PauseMember_Loading>
+  <RimCoop_PauseMember_Paused>{0} (paused)</RimCoop_PauseMember_Paused>
+  <RimCoop_PauseSummary_Format>{0}: {1}</RimCoop_PauseSummary_Format>
+
+  <!-- Steam Lobby & Direct IP Fallback -->
+  <RimCoop_SteamSection>Steam Lobby</RimCoop_SteamSection>
+  <RimCoop_SteamUnavailable>Steam is offline. Expand Advanced options below for direct IP.</RimCoop_SteamUnavailable>
+  <RimCoop_SteamRoomTitle>Room name</RimCoop_SteamRoomTitle>
+  <RimCoop_SteamVisibility>Visibility</RimCoop_SteamVisibility>
+  <RimCoop_SteamVisFriends>Friends Only</RimCoop_SteamVisFriends>
+  <RimCoop_SteamVisPublic>Public</RimCoop_SteamVisPublic>
+  <RimCoop_SteamVisInvite>Invite Only</RimCoop_SteamVisInvite>
+  <RimCoop_SteamLobbyIdLabel>Lobby ID</RimCoop_SteamLobbyIdLabel>
+  <RimCoop_SteamBtnRefresh>Refresh</RimCoop_SteamBtnRefresh>
+  <RimCoop_SteamBtnInvite>Invite Friends</RimCoop_SteamBtnInvite>
+  <RimCoop_SteamBtnCopyId>Copy ID</RimCoop_SteamBtnCopyId>
+  <RimCoop_SteamIdCopied>Lobby ID copied.</RimCoop_SteamIdCopied>
+  <RimCoop_SteamRefreshing>Searching rooms...</RimCoop_SteamRefreshing>
+  <RimCoop_SteamNoRooms>No rooms found.</RimCoop_SteamNoRooms>
+  <RimCoop_SteamRoomsHeader>Available Rooms ({0})</RimCoop_SteamRoomsHeader>
+  <RimCoop_SteamRoomRow>{0} · {1}/{2} · {3} mods</RimCoop_SteamRoomRow>
+  <RimCoop_SteamRoomRowIncompatible>{0} · {1}/{2} · Version mismatch</RimCoop_SteamRoomRowIncompatible>
+  <RimCoop_SteamHostingLine>Steam room open | Players: {0}</RimCoop_SteamHostingLine>
+  <RimCoop_SteamLobbyCreating>Creating Steam room...</RimCoop_SteamLobbyCreating>
+  <RimCoop_SteamLobbyActive>Lobby ID: {0}</RimCoop_SteamLobbyActive>
+  <RimCoop_SteamHostEnterSaveHint>Steam room open: load a save or start a colony to begin.</RimCoop_SteamHostEnterSaveHint>
+  <RimCoop_SteamHostLoadSaveHint>Steam room open ({0} player(s) ready). Load a save to start syncing.</RimCoop_SteamHostLoadSaveHint>
+  <RimCoop_SteamInvalidLobbyId>Enter a valid Steam Lobby ID or Host SteamID.</RimCoop_SteamInvalidLobbyId>
+  <RimCoop_BtnDirectHost>Direct Host</RimCoop_BtnDirectHost>
+  <RimCoop_BtnDirectJoin>Direct Join</RimCoop_BtnDirectJoin>
+  <RimCoop_TabJoinRoom>Join Room</RimCoop_TabJoinRoom>
+  <RimCoop_TabCreateRoom>Host Room</RimCoop_TabCreateRoom>
+  <RimCoop_TabAdvancedDirect>Direct IP</RimCoop_TabAdvancedDirect>
+  <RimCoop_SteamOnlineBadge>Steam Online</RimCoop_SteamOnlineBadge>
+  <RimCoop_SteamOfflineBadge>Steam Offline</RimCoop_SteamOfflineBadge>
+  <RimCoop_SteamOfflineDirectHint>Steam is offline. Switched to direct IP / port.</RimCoop_SteamOfflineDirectHint>
+  <RimCoop_SteamMaxPlayers>Max players</RimCoop_SteamMaxPlayers>
+  <RimCoop_SteamBtnCreateRoom>Create Steam Room</RimCoop_SteamBtnCreateRoom>
+  <RimCoop_SteamJoinByIdHeader>Join by Lobby ID or Host SteamID</RimCoop_SteamJoinByIdHeader>
+  <RimCoop_BtnCloseRoom>Close Room</RimCoop_BtnCloseRoom>
+  <RimCoop_BtnDisconnect>Disconnect</RimCoop_BtnDisconnect>
+  <RimCoop_HostRoomSettingsToggle>Room Settings</RimCoop_HostRoomSettingsToggle>
+  <RimCoop_HostRoomSettingsHide>Hide Settings</RimCoop_HostRoomSettingsHide>
+  <RimCoop_TrafficCompactHost>Up {0} KB/s · Down {1} KB/s · {2} pkt/s</RimCoop_TrafficCompactHost>
+  <RimCoop_TrafficCompactClient>Down {0} KB/s · Up {1} KB/s · Ping {2} ms</RimCoop_TrafficCompactClient>
 </LanguageData>

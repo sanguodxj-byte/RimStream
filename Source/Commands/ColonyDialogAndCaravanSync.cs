@@ -531,7 +531,7 @@ public static class ColonyDialogAndCaravanSync
         sb.Append(UniversalTransferableRelay.PackTilePair(startTile, destTile)).Append('|');
         UniversalTransferableRelay.AppendSelectedTransferables(sb, transferables);
 
-        bool sent = !CoopPresenceManager.IsLocalSpectator && ColonyStateSync.SendClientStateAction(
+        bool sent = UniversalTransferableRelay.SubmitMapCargoAction(
             map.uniqueID,
             ColonyStateActionKind.FormCaravan,
             0,
@@ -542,11 +542,6 @@ public static class ColonyDialogAndCaravanSync
         if (sent)
         {
             dlg?.Close();
-        }
-        else if (!CoopPresenceManager.IsLocalSpectator && LanguageDatabase.activeLanguage != null)
-        {
-            MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-                Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
         }
     }
 
@@ -585,7 +580,7 @@ public static class ColonyDialogAndCaravanSync
         sb.Append(UniversalTransferableRelay.PackTilePair(startTile, destTile)).Append('|');
         UniversalTransferableRelay.AppendSelectedTransferables(sb, transferables);
 
-        bool sent = !CoopPresenceManager.IsLocalSpectator && ColonyStateSync.SendClientStateAction(
+        bool sent = UniversalTransferableRelay.SubmitMapCargoAction(
             map.uniqueID,
             ColonyStateActionKind.FormCaravan,
             0,
@@ -595,11 +590,6 @@ public static class ColonyDialogAndCaravanSync
 
         if (!sent)
         {
-            if (!CoopPresenceManager.IsLocalSpectator && LanguageDatabase.activeLanguage != null)
-            {
-                MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-                    Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-            }
             result = false;
             return false;
         }
@@ -895,11 +885,7 @@ public static class ColonyDialogAndCaravanSync
 
         if (!sent)
         {
-            if (!CoopPresenceManager.IsLocalSpectator && LanguageDatabase.activeLanguage != null)
-            {
-                MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
-                    Messages.Message("RimCoop_SendFailed".Translate(), MessageTypeDefOf.RejectInput, historical: false));
-            }
+            ColonyStateSync.NotifyClientSendFailed();
             __result = false;
             return false;
         }

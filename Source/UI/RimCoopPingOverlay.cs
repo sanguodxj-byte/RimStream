@@ -348,9 +348,15 @@ public static class RimCoopPingOverlay
 
                 float alpha = remMs < 1200 ? Mathf.Clamp01(remMs / 1200f) : 1f;
                 Color peerColor = CoopPresenceManager.GetPeerColor(ping.SenderPeerId);
+                string? localizedDanger = LanguageDatabase.activeLanguage != null && "RimCoop_PingDanger".CanTranslate()
+                    ? "RimCoop_PingDanger".Translate().ToString()
+                    : null;
                 bool isDanger = !string.IsNullOrEmpty(ping.Label) &&
-                                (ping.Label.Contains("危险", StringComparison.Ordinal) ||
-                                 ping.Label.Contains("Danger", StringComparison.OrdinalIgnoreCase));
+                                (ping.Label.Contains("\u5371\u9669", StringComparison.Ordinal) ||
+                                 ping.Label.Contains("\u5371\u96aa", StringComparison.Ordinal) ||
+                                 ping.Label.Contains("Danger", StringComparison.OrdinalIgnoreCase) ||
+                                 (!string.IsNullOrEmpty(localizedDanger) &&
+                                  ping.Label.Contains(localizedDanger, StringComparison.OrdinalIgnoreCase)));
                 Color accent = isDanger ? new Color(1.00f, 0.38f, 0.34f, 1f) : peerColor;
 
                 var cell = new IntVec3(Mathf.FloorToInt(ping.PosX), 0, Mathf.FloorToInt(ping.PosZ));

@@ -451,14 +451,22 @@ public static class MirrorXmlSanitizer
 
     private static bool LooksLikePawnElement(XmlElement el, string className)
     {
-        if (!string.IsNullOrEmpty(className) &&
-            (className.Equals("Pawn", StringComparison.Ordinal) ||
-             className.EndsWith(".Pawn", StringComparison.Ordinal) ||
-             className.Contains("VehiclePawn", StringComparison.Ordinal)))
-        {
+        if (LooksLikePawnClassName(className))
             return true;
-        }
         return el["health"] != null || el["kindDef"] != null || el["pather"] != null || el["jobs"] != null;
+    }
+
+    internal static bool LooksLikePawnClassName(string? className)
+    {
+        if (string.IsNullOrEmpty(className))
+            return false;
+        int sep = Math.Max(className.LastIndexOf('.'), className.LastIndexOf('+'));
+        string simple = sep >= 0 ? className[(sep + 1)..] : className;
+        return simple.Equals("Pawn", StringComparison.Ordinal) ||
+               (simple.EndsWith("Pawn", StringComparison.Ordinal) &&
+                !simple.StartsWith("Comp", StringComparison.Ordinal) &&
+                !simple.StartsWith("Hediff", StringComparison.Ordinal) &&
+                !simple.StartsWith("Building", StringComparison.Ordinal));
     }
 
     public static bool TryExtractTrailingIntId(string? rawLoadId, out int numericId)

@@ -594,15 +594,5 @@ public static class SyncPerfTuning
         return 125;
     }
 
-    public static ulong ComputeFnv1a64(string text)
-    {
-        ulong hash = 14695981039346656037UL;
-        if (string.IsNullOrEmpty(text)) return hash;
-        for (int i = 0; i < text.Length; i++)
-        {
-            hash ^= text[i];
-            hash *= 1099511628211UL;
-        }
-        return hash;
-    }
+    public static ulong ComputeFnv1a64(string text) => SyncHash.ComputeString(text);
 }

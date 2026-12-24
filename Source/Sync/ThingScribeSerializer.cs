@@ -19,6 +19,7 @@ public static partial class ThingScribeSerializer
     /// </summary>
     public static Func<string, string>? ClientXmlSanitizerHook { get; set; }
     public static Func<IDisposable?>? ClientScribeScopeHook { get; set; }
+    public static Func<bool>? AuthoritativeHostActiveHook { get; set; }
 
     private static readonly FieldInfo? SaverWriterField =
         typeof(ScribeSaver).GetField("writer", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -159,6 +160,7 @@ public static partial class ThingScribeSerializer
         ResetCrossRefSanitizationDiagnostics();
         ResetScribeTimingDiagnostics();
         ResetLordRefreshState();
+        ResetAuthoritativePawnSyncNormalizationCache();
         _keepCompsTarget = null;
         Volatile.Write(ref _inPlaceExposableRefreshDepth, 0);
     }

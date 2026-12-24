@@ -600,19 +600,65 @@ public sealed class TargetedIntegrityRepairer
     }
 
     private const IntegrityMismatchFlags NonStructuralDriftMask =
-        IntegrityMismatchFlags.ComponentValueDrift | IntegrityMismatchFlags.PawnHealthDrift;
+        IntegrityMismatchFlags.ComponentValueDrift |
+        IntegrityMismatchFlags.PawnHealthDrift |
+        IntegrityMismatchFlags.PawnHoldingDrift;
+
+    internal static bool HasDirectlyHeldNonCoreCompItems(Thing? hostThing)
+    {
+        if (hostThing == null) return false;
+        static bool HolderHasModCompItem(IThingHolder holder)
+        {
+            ThingOwner? held = null;
+            try { held = holder.GetDirectlyHeldThings(); } catch { }
+            if (held == null || held.Count == 0) return false;
+            for (int i = 0; i < held.Count; i++)
+            {
+                if (held[i] is ThingWithComps { AllComps: { Count: > 0 } itemComps })
+                {
+                    for (int c = 0; c < itemComps.Count; c++)
+                    {
+                        var comp = itemComps[c];
+                        if (comp != null && ThingScribeSerializer.IsNonCoreModType(comp.GetType()))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (hostThing is not Pawn && hostThing is IThingHolder directHolder && HolderHasModCompItem(directHolder))
+            return true;
+        if (hostThing is not Pawn && hostThing is ThingWithComps { AllComps: { Count: > 0 } comps })
+        {
+            for (int i = 0; i < comps.Count; i++)
+            {
+                if (comps[i] is IThingHolder compHolder && HolderHasModCompItem(compHolder))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsThrottleableInPlaceDrift(Thing? hostThing, IntegrityMismatchFlags flags)
+    {
+        if (flags == IntegrityMismatchFlags.None)
+            return false;
+        var allowed = NonStructuralDriftMask;
+        if (HasDirectlyHeldNonCoreCompItems(hostThing))
+            allowed |= IntegrityMismatchFlags.ReferenceDrift;
+        return (flags & allowed) != 0 && (flags & ~allowed) == 0;
+    }
 
     public bool IsSuppressedNonStructuralDrift(
         int peerId,
         int mapId,
         int thingId,
         IntegrityMismatchFlags flags,
-        long nowMs)
+        long nowMs,
+        Thing? hostThing = null)
     {
-        bool isNonStructuralDriftOnly =
-            (flags & NonStructuralDriftMask) != 0 &&
-            (flags & ~NonStructuralDriftMask) == 0;
-        if (!isNonStructuralDriftOnly)
+        if (!IsThrottleableInPlaceDrift(hostThing, flags))
             return false;
         return _suppressedCompDriftUntilMs.TryGetValue((peerId, mapId, thingId), out long suppressUntilMs) &&
                nowMs < suppressUntilMs;
@@ -681,16 +727,12 @@ public sealed class TargetedIntegrityRepairer
         // enforcing MaxRootObjectsPerBatch, so a cluster of suppressed ticking/mod comps or continuously
         // ticking Hediff severities (e.g. hives/glowpods/larvae) does not falsely trip RootObjectCountExceeded
         // or force a 17 MB full-world snapshot reload loop.
-        const IntegrityMismatchFlags NonStructuralDriftMask =
-            IntegrityMismatchFlags.ComponentValueDrift | IntegrityMismatchFlags.PawnHealthDrift;
         List<EntityIntegrityDiff>? activeDiffs = null;
         for (int i = 0; i < diffs.Count; i++)
         {
             var d = diffs[i];
             var eKey = (peerId, report.MapId, d.ThingId);
-            bool isNonStructuralDriftOnly =
-                (d.Flags & NonStructuralDriftMask) != 0 &&
-                (d.Flags & ~NonStructuralDriftMask) == 0;
+            bool isNonStructuralDriftOnly = IsThrottleableInPlaceDrift(d.HostThing, d.Flags);
             if (isNonStructuralDriftOnly &&
                 _suppressedCompDriftUntilMs.TryGetValue(eKey, out long suppressUntilMs) &&
                 nowMs < suppressUntilMs)
@@ -707,10 +749,16 @@ public sealed class TargetedIntegrityRepairer
             }
 
             int priorAttempts = _entityRetryCounts.TryGetValue(eKey, out int c) ? c : 0;
+            bool missingFreshForensics =
+                !_latestClientForensics.TryGetValue(eKey, out var existingForensics) ||
+                existingForensics.HostEpoch != hostEpoch ||
+                existingForensics.WorldRevision != worldRevision ||
+                existingForensics.AppliedStateSeq < report.AppliedStateSeq;
             if (sendForensicsToPeer != null &&
-                isNonStructuralDriftOnly && (priorAttempts >= 1 || report.IsReverify) && d.HostThing != null)
+                isNonStructuralDriftOnly && (missingFreshForensics || priorAttempts >= 1 || report.IsReverify) && d.HostThing != null)
             {
-                // R5-03: Rate-limited on-demand client component field forensics for persistent drift targets
+                // Request rate-limited client field forensics as soon as an uncached drift target is spotted
+                // so retry #1 and throttle diagnostics already possess confirmed field-level evidence.
                 if (!_lastForensicsRequestAtMs.TryGetValue(eKey, out long lastReqMs) ||
                     nowMs - lastReqMs >= SectorIntegrityReconciler.MinForensicsIntervalMs)
                 {
@@ -1597,16 +1645,32 @@ public sealed class TargetedIntegrityRepairer
                 return false; // Multiple distinct components differ -> escalate to single-pass entity refresh
         }
 
-        if (string.IsNullOrEmpty(singleDiffComp))
+        if (string.IsNullOrEmpty(singleDiffComp) ||
+            string.Equals(singleDiffComp, "<entity>", StringComparison.Ordinal))
+        {
             return false;
-        if (!ThingScribeSerializer.TryResolveUniqueCompByKey(hostThing, singleDiffComp, out _, out bool isAmbiguous) || isAmbiguous)
+        }
+        if (!ThingScribeSerializer.TryResolveUniqueCompByKey(hostThing, singleDiffComp, out var resolvedComp, out bool isAmbiguous) ||
+            isAmbiguous ||
+            resolvedComp == null ||
+            HasCrossEntityRepairInvariants(resolvedComp))
+        {
             return false;
+        }
         if (!ThingScribeSerializer.TrySerializeSingleComp(hostThing, singleDiffComp, out compXml))
             return false;
 
         targetCompKey = singleDiffComp;
         return true;
     }
+
+    /// <summary>
+    /// Components maintaining bidirectional cross-entity invariants (e.g. Bed.assignedPawns &lt;-&gt; Pawn.ownership.OwnedBed,
+    /// facility link tables, or nested IThingHolder containers) must escalate to KeepComps entity-level RefreshInPlace
+    /// so cross-entity reconciliation hooks (such as ReconcileAssignableBuildingPawnOwnershipBeforeFinalize) run atomically.
+    /// </summary>
+    internal static bool HasCrossEntityRepairInvariants(ThingComp comp) =>
+        comp is CompAssignableToPawn or CompAffectedByFacilities or CompFacility or IThingHolder;
 
     private static bool RefreshExistingEntityInPlace(Map map, Thing existing, string xml)
     {

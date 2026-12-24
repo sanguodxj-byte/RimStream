@@ -1030,10 +1030,7 @@ public static class HostDefCatalogBuilder
         if (td.race?.Humanlike == true) flags |= SurrogateThingFlags.IsHumanlike;
         if (td.race?.Animal == true) flags |= SurrogateThingFlags.IsAnimal;
         if (td.race?.IsMechanoid == true) flags |= SurrogateThingFlags.IsMech;
-        if (typeof(Pawn).IsAssignableFrom(td.thingClass) &&
-            td.thingClass != typeof(Pawn) &&
-            ((td.race?.Humanlike != true && td.race?.Animal != true && td.race?.IsMechanoid != true) ||
-             td.thingClass?.FullName?.Contains("Vehicle", StringComparison.OrdinalIgnoreCase) == true))
+        if (IsVehicleLikePawnDef(td))
             flags |= SurrogateThingFlags.IsVehicle;
         if (td.IsBlueprint || td.IsFrame) flags |= SurrogateThingFlags.IsBlueprintOrFrame;
         if (td.category == ThingCategory.Plant || td.plant != null) flags |= SurrogateThingFlags.IsPlant;
@@ -1248,6 +1245,29 @@ public static class HostDefCatalogBuilder
         byte b = (byte)Math.Clamp(Mathf.RoundToInt(c.b * 255f), 0, 255);
         byte a = (byte)Math.Clamp(Mathf.RoundToInt(c.a * 255f), 0, 255);
         return ((uint)r << 24) | ((uint)g << 16) | ((uint)b << 8) | a;
+    }
+
+    internal static bool IsVehicleLikePawnDef(ThingDef? td)
+    {
+        if (td?.thingClass == null || !typeof(Pawn).IsAssignableFrom(td.thingClass) || td.thingClass == typeof(Pawn))
+            return false;
+        if (td.race?.Humanlike != true && td.race?.Animal != true && td.race?.IsMechanoid != true)
+            return true;
+
+        const System.Reflection.BindingFlags Flags =
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic;
+        for (Type? cur = td.thingClass; cur != null && cur != typeof(Pawn) && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.GetField("handlers", Flags | System.Reflection.BindingFlags.DeclaredOnly) != null ||
+                cur.GetProperty("Handlers", Flags | System.Reflection.BindingFlags.DeclaredOnly) != null ||
+                cur.GetProperty("VehicleDef", Flags | System.Reflection.BindingFlags.DeclaredOnly) != null)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static string KeyOf(SurrogateDefKind kind, string defName) => $"{(byte)kind}:{defName}";

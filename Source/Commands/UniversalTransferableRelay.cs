@@ -977,6 +977,57 @@ public static class UniversalTransferableRelay
         return result;
     }
 
+    /// <summary>
+    /// Shared spectator-safe submission helper for map cargo dialogs (caravan, transporter, portal).
+    /// Emits <c>RimCoop_SendFailed</c> locally on transport failure for non-spectator clients.
+    /// </summary>
+    internal static bool SubmitMapCargoAction(
+        int mapId,
+        ColonyStateActionKind kind,
+        int targetId,
+        int intParam,
+        string defName,
+        string payload)
+    {
+        if (CoopPresenceManager.IsLocalSpectator)
+            return false;
+        bool sent = ColonyStateSync.SendClientStateAction(mapId, kind, targetId, intParam, defName, payload);
+        if (!sent)
+            ColonyStateSync.NotifyClientSendFailed();
+        return sent;
+    }
+
+    /// <summary>
+    /// Reconstructs and merges transferable stacks from <c>thingId:count;...</c> using a caller-supplied
+    /// resolver without any artificial stack count cap (preserves transporter multi-stack loading).
+    /// </summary>
+    internal static List<TransferableOneWay> BuildMergedTransferables(
+        string entriesSegment,
+        Func<int, Thing?> resolveThing,
+        TransferAsOneMode mode = TransferAsOneMode.PodsOrCaravanPacking)
+    {
+        ArgumentNullException.ThrowIfNull(resolveThing);
+        var hostTransferables = new List<TransferableOneWay>();
+        var addedThings = new HashSet<Thing>(ReferenceEqualityComparer.Instance);
+        foreach (var (thingId, count) in ParseEntries(entriesSegment))
+        {
+            var thing = resolveThing(thingId);
+            if (thing == null || thing.Destroyed || !addedThings.Add(thing)) continue;
+            int clamped = Math.Clamp(count, 0, thing.stackCount);
+            if (clamped <= 0) continue;
+
+            var tow = TransferableUtility.TransferableMatching(thing, hostTransferables, mode);
+            if (tow == null)
+            {
+                tow = new TransferableOneWay();
+                hostTransferables.Add(tow);
+            }
+            tow.things.Add(thing);
+            tow.AdjustBy(clamped);
+        }
+        return hostTransferables;
+    }
+
     public static void ReconstructMapTransferables(
         Map map,
         string entriesSegment,

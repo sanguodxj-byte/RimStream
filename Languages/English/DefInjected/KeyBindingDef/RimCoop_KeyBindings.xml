@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <RimCoop_PlayerList.label>show player list (hold to peek / Shift+key for interactive panel)</RimCoop_PlayerList.label>
+  <RimCoop_ToggleChat.label>toggle multiplayer chat</RimCoop_ToggleChat.label>
+  <RimCoop_MapPing.label>ping map location (tap to ping / hold for ping compass)</RimCoop_MapPing.label>
+</LanguageData>

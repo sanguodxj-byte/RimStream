@@ -92,7 +92,9 @@ public static class RimCoopOverlay
             {
                 _cachedHostPort = port;
                 _cachedHostAuthPeers = authPeers;
-                _cachedHostLine1Content.text = "RimCoop_HostingLine".Translate(port, authPeers);
+                _cachedHostLine1Content.text = RimCoopSession.ActiveTransportMode == RimCoopTransportMode.Steam && !server.IsListeningTcp
+                    ? "RimCoop_SteamHostingLine".Translate(authPeers)
+                    : "RimCoop_HostingLine".Translate(port, authPeers);
             }
             if (_lastHostLinesRefreshMs == 0 ||
                 (nowMs - _lastHostLinesRefreshMs >= StatusCacheIntervalMs &&
@@ -270,7 +272,9 @@ public static class RimCoopOverlay
                 ? "RimCoop_TitleConnected".Translate()
                 : "RimCoop_TitleConnecting".Translate();
         }
-        return "RimCoop";
+        return LanguageDatabase.activeLanguage != null && "RimCoop_TitleIdle".CanTranslate()
+            ? "RimCoop_TitleIdle".Translate().ToString()
+            : "RimCoop";
     }
 
     internal static string BuildClientStatusText()
@@ -306,7 +310,11 @@ public static class RimCoopOverlay
 
         if (RimCoopSession.ClientHandshakePhase == ClientHandshakePhase.Connecting)
         {
-            return "RimCoop_StatusConnectingTarget".Translate(RimCoopSession.ClientTargetEndpoint);
+            string target = RimCoopSession.ActiveTransportMode == RimCoopTransportMode.Steam &&
+                            !string.IsNullOrWhiteSpace(RimCoopSession.LastSteamRoomLabel)
+                ? RimCoopSession.LastSteamRoomLabel
+                : RimCoopSession.ClientTargetEndpoint;
+            return "RimCoop_StatusConnectingTarget".Translate(target);
         }
 
         return "RimCoop_StatusDisconnected".Translate();

@@ -380,6 +380,7 @@ public sealed partial class ClientSyncApplier
                     else
                     {
                         InitializeRuntimeSpawnedNonPawnThingOnMainThread(spawned, map);
+                        WorkReservationSync.RebindReplacedThingInJobs(spawned, map);
                         if (spawned is Corpse)
                             ReconcileMapTooltipGiverList(map);
                     }
@@ -721,6 +722,15 @@ public sealed partial class ClientSyncApplier
                 : null;
             map.designationManager?.RemoveAllDesignationsOn(existing);
             existing.DeSpawn((DestroyMode)msg.DestroyMode);
+            if (existing is Corpse despawnedCorpse && map.mapPawns?.AllPawnsSpawned is { } livePawnsForCorpse)
+            {
+                for (int pi = 0; pi < livePawnsForCorpse.Count; pi++)
+                {
+                    if (livePawnsForCorpse[pi]?.carryTracker?.CarriedThing is { } cThing && cThing.thingIDNumber == despawnedCorpse.thingIDNumber)
+                        WorkReservationSync.RebindReplacedThingInJobs(cThing, map);
+                    WorkReservationSync.SanitizePawnJobTargets(livePawnsForCorpse[pi]);
+                }
+            }
             if (existing is GravshipLandingMarker despawnedMarker)
                 ClearGravshipLandingConfirmationIfMatching(despawnedMarker);
             ReconcileMapTooltipGiverList(map);
@@ -929,7 +939,12 @@ public sealed partial class ClientSyncApplier
                     return;
                 }
                 if (pawnOk)
+                {
+                    if (existingPawn.carryTracker?.CarriedThing is { } refreshedCarried)
+                        WorkReservationSync.RebindReplacedThingInJobs(refreshedCarried, map);
+                    WorkReservationSync.SanitizePawnJobTargets(existingPawn);
                     CaptureEntityConfirmedBaselines(map.uniqueID, existingPawn);
+                }
                 outcome = new ClientApplyResult(pawnOk ? ClientApplyOutcome.Applied : ClientApplyOutcome.Failed, map.uniqueID, msg.ThingId);
                 return;
             }

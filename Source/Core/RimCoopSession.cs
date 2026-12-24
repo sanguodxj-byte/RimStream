@@ -12,6 +12,12 @@ public enum RimCoopRole
     Client
 }
 
+public enum RimCoopTransportMode
+{
+    Steam = 0,
+    DirectTcp = 1
+}
+
 public static class RimCoopSession
 {
     static RimCoopSession()
@@ -35,8 +41,13 @@ public static class RimCoopSession
     private static readonly object TestDelayGate = new();
 
     public static RimCoopRole Role { get; private set; } = RimCoopRole.Off;
+    public static RimCoopTransportMode ActiveTransportMode { get; private set; } = RimCoopTransportMode.Steam;
     public static StreamHostServer? HostServer { get; private set; }
     public static StreamClientConnection? ClientConnection { get; private set; }
+    public static ulong ActiveSteamLobbyId => IsHost ? SteamRoomService.ActiveHostLobbyId : SteamRoomService.ActiveClientLobbyId;
+    public static ulong LastSteamLobbyId { get; private set; }
+    public static ulong LastSteamHostId { get; private set; }
+    public static string LastSteamRoomLabel { get; private set; } = string.Empty;
 
     public static bool IsHost => Role == RimCoopRole.Host && HostServer != null;
     public static bool IsMirrorClient => Role == RimCoopRole.Client && ClientConnection != null;
@@ -231,8 +242,170 @@ public static class RimCoopSession
                 coordinator.PacketReceived += OnHostPacketReceived;
 
                 _hostHandshake = coordinator;
+                ActiveTransportMode = RimCoopTransportMode.DirectTcp;
                 Role = RimCoopRole.Host;
                 Log.Message($"[RimCoop] Host started on {bindAddr}:{HostServer.Port} (epoch={epoch}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
+            }
+            catch
+            {
+                StopAllLocked(preserveClientMirrorResume: false);
+                throw;
+            }
+        }
+    }
+
+    public static void StartSteamHost(
+        string roomTitle = "",
+        SteamLobbyVisibility visibility = SteamLobbyVisibility.FriendsOnly,
+        int maxPlayers = 8,
+        bool alsoListenTcp = false,
+        int tcpPort = 0,
+        bool loopbackOnly = false)
+    {
+        lock (Gate)
+        {
+            _preservedClientResumeKey = Guid.Empty;
+            _preservedClientEndpoint = string.Empty;
+            StopAllLocked(preserveClientMirrorResume: false);
+            try
+            {
+                if (!SteamRoomService.IsSteamAvailable)
+                    throw new InvalidOperationException("Steam is not running or not signed in.");
+
+                var manifest = CaptureLocalModManifest();
+                var bindAddr = loopbackOnly ? IPAddress.Loopback : IPAddress.Any;
+                var server = new StreamHostServer(startTcpListener: alsoListenTcp, port: tcpPort, bindAddress: bindAddr);
+                HostServer = server;
+
+                var serverId = Guid.NewGuid();
+                long epoch = NextHostEpoch();
+                _hostNeedsDefsHash = string.IsNullOrEmpty(manifest.DefsHash);
+                var coordinator = new HostHandshakeCoordinator(serverId, epoch, manifest);
+                coordinator.PeerAuthenticated += OnHostPeerAuthenticated;
+                coordinator.PeerRejected += OnHostPeerRejected;
+                coordinator.PeerDisconnected += OnHostPeerDisconnected;
+                coordinator.PacketReceived += OnHostPacketReceived;
+
+                string effectiveTitle = string.IsNullOrWhiteSpace(roomTitle)
+                    ? LocalPlayerName
+                    : roomTitle.Trim();
+
+                if (!SteamRoomService.TryStartHost(
+                        serverId,
+                        effectiveTitle,
+                        manifest.GameVersion,
+                        manifest.FingerprintHex,
+                        manifest.ActiveMods.Count,
+                        maxPlayers,
+                        visibility,
+                        (steamStream, remoteSteamId) =>
+                        {
+                            int acceptedId = server.AcceptExternalStream(steamStream, () => steamStream.IsOpen, remoteSteamId);
+                            if (acceptedId <= 0)
+                                steamStream.Dispose();
+                        },
+                        out string failure))
+                {
+                    throw new InvalidOperationException(failure);
+                }
+
+                _hostHandshake = coordinator;
+                ActiveTransportMode = RimCoopTransportMode.Steam;
+                Role = RimCoopRole.Host;
+                Log.Message($"[RimCoop] Steam host started (visibility={visibility}, maxPlayers={maxPlayers}, epoch={epoch}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
+            }
+            catch
+            {
+                StopAllLocked(preserveClientMirrorResume: false);
+                throw;
+            }
+        }
+    }
+
+    public static void StartSteamClientByLobby(ulong lobbyId, string? roomLabel = null)
+    {
+        if (lobbyId == 0)
+            throw new ArgumentOutOfRangeException(nameof(lobbyId), "Lobby ID must be non-zero.");
+        string label = string.IsNullOrWhiteSpace(roomLabel) ? $"Steam {lobbyId}" : roomLabel.Trim();
+        StartSteamClientCore($"steam:{lobbyId}", label, lobbyId, hostSteamId: 0,
+            async ct =>
+            {
+                var (stream, ownerId, resolvedLabel) = await SteamRoomService.ConnectToLobbyAsync(lobbyId, ct).ConfigureAwait(false);
+                LastSteamHostId = ownerId;
+                if (!string.IsNullOrWhiteSpace(resolvedLabel))
+                    LastSteamRoomLabel = resolvedLabel;
+                return (stream, () => stream.IsOpen, resolvedLabel);
+            });
+    }
+
+    public static void StartSteamClientByHostId(ulong hostSteamId, string? roomLabel = null)
+    {
+        if (hostSteamId == 0)
+            throw new ArgumentOutOfRangeException(nameof(hostSteamId), "Host Steam ID must be non-zero.");
+        string label = string.IsNullOrWhiteSpace(roomLabel) ? $"Steam {hostSteamId}" : roomLabel.Trim();
+        StartSteamClientCore($"steamid:{hostSteamId}", label, lobbyId: 0, hostSteamId,
+            async ct =>
+            {
+                var (stream, resolvedOwner, resolvedLabel) = await SteamRoomService.ConnectToHostSteamIdAsync(hostSteamId, ct).ConfigureAwait(false);
+                LastSteamHostId = resolvedOwner;
+                return (stream, () => stream.IsOpen, resolvedLabel);
+            });
+    }
+
+    private static void StartSteamClientCore(
+        string targetEndpoint,
+        string roomLabel,
+        ulong lobbyId,
+        ulong hostSteamId,
+        Func<CancellationToken, Task<(Stream Stream, Func<bool>? IsConnected, string ConnectedLabel)>> connector)
+    {
+        lock (Gate)
+        {
+            if (!SteamRoomService.IsSteamAvailable)
+                throw new InvalidOperationException("Steam is not running or not signed in.");
+
+            bool sameMirrorSessionEndpoint =
+                MirrorWorldBootstrap.IsCurrentGameMirror &&
+                _preservedClientResumeKey != Guid.Empty &&
+                string.Equals(_preservedClientEndpoint, targetEndpoint, StringComparison.OrdinalIgnoreCase);
+
+            if (!sameMirrorSessionEndpoint && Role == RimCoopRole.Off)
+                Sync.ShortDisconnectReplayService.Shared.ClearClientState();
+
+            StopAllLocked(preserveClientMirrorResume: sameMirrorSessionEndpoint || (Role == RimCoopRole.Client &&
+                MirrorWorldBootstrap.IsCurrentGameMirror &&
+                string.Equals(_preservedClientEndpoint, targetEndpoint, StringComparison.OrdinalIgnoreCase)));
+
+            try
+            {
+                bool reuseResumeKey =
+                    MirrorWorldBootstrap.IsCurrentGameMirror &&
+                    _preservedClientResumeKey != Guid.Empty &&
+                    string.Equals(_preservedClientEndpoint, targetEndpoint, StringComparison.OrdinalIgnoreCase);
+                Guid resumeKey = reuseResumeKey ? _preservedClientResumeKey : Guid.NewGuid();
+
+                var manifest = CaptureLocalModManifest();
+                _clientNeedsDefsHash = string.IsNullOrEmpty(manifest.DefsHash);
+                var coordinator = new ClientHandshakeCoordinator(
+                    manifest,
+                    GetLocalPlayerName(),
+                    resumeKey: resumeKey);
+                coordinator.Authenticated += OnClientAuthenticated;
+                coordinator.Rejected += OnClientRejected;
+                coordinator.Disconnected += OnClientDisconnected;
+                coordinator.PacketReceived += OnClientPacketReceived;
+
+                _clientHandshake = coordinator;
+                _preservedClientResumeKey = resumeKey;
+                _preservedClientEndpoint = targetEndpoint;
+                ClientConnection = new StreamClientConnection(roomLabel, connector);
+                ClientTargetEndpoint = targetEndpoint;
+                LastSteamLobbyId = lobbyId;
+                LastSteamHostId = hostSteamId;
+                LastSteamRoomLabel = roomLabel;
+                ActiveTransportMode = RimCoopTransportMode.Steam;
+                Role = RimCoopRole.Client;
+                Log.Message($"[RimCoop] Connecting via Steam ({targetEndpoint}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
             }
             catch
             {
@@ -288,6 +461,7 @@ public static class RimCoopSession
                 ClientTargetEndpoint = targetEndpoint;
                 LastClientHost = trimmedHost;
                 LastClientPort = port;
+                ActiveTransportMode = RimCoopTransportMode.DirectTcp;
                 Role = RimCoopRole.Client;
                 Log.Message($"[RimCoop] Connecting to {trimmedHost}:{port} (mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
             }
@@ -364,6 +538,8 @@ public static class RimCoopSession
             return;
 
         EnsureLoadedDefsHashes();
+        SteamRoomService.Pump();
+        Mirror.TolerantMirrorScribePatches.PumpGraphicRecovery();
 
         long nowMs = Environment.TickCount64;
 
@@ -563,11 +739,18 @@ public static class RimCoopSession
         }
         if (HostServer != null)
         {
+            SteamRoomService.StopHost();
             HostServer.Dispose();
             HostServer = null;
         }
+        else if (SteamRoomService.IsHostingLobby)
+        {
+            SteamRoomService.StopHost();
+        }
         if (ClientConnection != null)
         {
+            if (!keepClientMirrorResume)
+                SteamRoomService.LeaveClientLobby();
             ClientConnection.Dispose();
             ClientConnection = null;
         }

@@ -166,16 +166,6 @@ public readonly record struct EntityIntegrityDiff(
 /// Building/ThingWithComps stable component values (keyed via ComponentIdentity), and cross-references,
 /// while strictly excluding pure animations, camera, local UI fields, inspect-suppressed edits, and in-flight unapplied sequences.
 /// </summary>
-internal readonly record struct CompScribeFieldBinding(
-    string? XmlLabel,
-    bool HasProvableLabel,
-    bool HasProvableDefault,
-    object? DefaultValue,
-    bool IsAmbiguous)
-{
-    internal static CompScribeFieldBinding Ambiguous => new(null, false, false, null, true);
-}
-
 public sealed class SectorIntegrityReconciler
 {
     public const int GridDim = 4;
@@ -188,8 +178,8 @@ public sealed class SectorIntegrityReconciler
     public const long DigestChunkTimeoutMs = 10_000;
     public const long DefaultSectorProbeIntervalMs = 250;
     public const long MaxDeferredProbeWaitMs = 1_500;
-    private const ulong FnvOffset = 14695981039346656037UL;
-    private const ulong FnvPrime = 1099511628211UL;
+    private const ulong FnvOffset = SyncHash.OffsetBasis;
+    private const ulong FnvPrime = SyncHash.Prime;
 
     private static readonly Dictionary<Type, FieldInfo[]> CompDigestFieldsCache = new();
     private static readonly Dictionary<Type, bool> CompDigestUsedFallbackCache = new();
@@ -300,35 +290,8 @@ public sealed class SectorIntegrityReconciler
         }
     }
 
-    private static bool IsProvablyFastDigestableType(Type fieldType)
-    {
-        Type t = Nullable.GetUnderlyingType(fieldType) ?? fieldType;
-        if (t == typeof(bool) || t == typeof(byte) || t == typeof(sbyte) ||
-            t == typeof(short) || t == typeof(ushort) || t == typeof(int) ||
-            t == typeof(uint) || t == typeof(long) || t == typeof(ulong) ||
-            t == typeof(float) || t == typeof(double) || t == typeof(string) ||
-            t.IsEnum || typeof(Def).IsAssignableFrom(t) ||
-            t == typeof(IntVec3) || t == typeof(IntRange) || t == typeof(FloatRange) ||
-            t == typeof(UnityEngine.Color) ||
-            typeof(Thing).IsAssignableFrom(t))
-        {
-            return true;
-        }
-        if (typeof(ILoadReferenceable).IsAssignableFrom(t) &&
-            !typeof(IExposable).IsAssignableFrom(t))
-        {
-            return true;
-        }
-        if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>))
-        {
-            Type elem = t.GetGenericArguments()[0];
-            return elem == typeof(int) || elem == typeof(float) || elem == typeof(bool) ||
-                   elem == typeof(string) || elem.IsEnum ||
-                   typeof(Def).IsAssignableFrom(elem) ||
-                   typeof(Thing).IsAssignableFrom(elem);
-        }
-        return false;
-    }
+    private static bool IsProvablyFastDigestableType(Type fieldType) =>
+        CompSchemaRegistry.IsProvablyFastDigestableType(fieldType);
 
     /// <summary>
     /// T6-05b..d: Computes an exact, zero-false-negative fast field digest for a mod ThingWithComps
@@ -1161,8 +1124,8 @@ public sealed class SectorIntegrityReconciler
         _ => raw.GetType().Name
     };
 
-    public const int MaxForensicsEntriesPerReport = 64;
-    public const int MaxForensicsPayloadBytes = 16 * 1024;
+    public const int MaxForensicsEntriesPerReport = 512;
+    public const int MaxForensicsPayloadBytes = 64 * 1024;
     public const long MinForensicsIntervalMs = 5_000;
 
     private static bool IsDefaultOrEmptyFieldValue(object? raw) => raw switch
@@ -1230,6 +1193,103 @@ public sealed class SectorIntegrityReconciler
         return FormatDigestDiagnosticValue(raw);
     }
 
+    private static bool TryCaptureCanonicalCoreCompForensics(
+        ThingComp comp,
+        string key,
+        string typeName,
+        bool dup,
+        Map? liveMap,
+        List<CompFieldSnapshotEntry> entries,
+        int maxEntries,
+        out bool truncated)
+    {
+        bool isTruncated = false;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        bool AddEntry(string fieldName, string norm, bool isDefault, bool unready = false)
+        {
+            if (entries.Count >= maxEntries)
+            {
+                isTruncated = true;
+                return false;
+            }
+            entries.Add(new CompFieldSnapshotEntry(key, typeName, dup, fieldName, norm, isDefault, unready));
+            return true;
+        }
+
+        bool matched = true;
+        switch (comp)
+        {
+            case CompRefuelable refuel:
+                if (AddEntry("allowAutoRefuel", refuel.allowAutoRefuel ? "T" : "F", !refuel.allowAutoRefuel))
+                {
+                    string fuelNorm = refuel.Fuel > 0f
+                        ? $">0:{Math.Max(0, (int)MathF.Floor(refuel.Fuel)).ToString(inv)}"
+                        : "0";
+                    if (AddEntry("fuelBucket", fuelNorm, refuel.Fuel <= 0f) && refuel.props != null)
+                    {
+                        int qTarget = (int)MathF.Round(refuel.TargetFuelLevel * 4f);
+                        AddEntry("targetFuelQ4", qTarget.ToString(inv), qTarget == 0);
+                    }
+                }
+                break;
+
+            case CompPowerBattery battery:
+                int eBucket = (int)(battery.StoredEnergy / 10f);
+                AddEntry("storedEnergyDiv10", eBucket.ToString(inv), eBucket == 0);
+                break;
+
+            case CompTempControl tempControl:
+                int tRound = (int)MathF.Round(tempControl.targetTemperature);
+                AddEntry("targetTemperature", tRound.ToString(inv), tRound == 0);
+                break;
+
+            case CompPowerTrader powerTrader:
+                AddEntry("powerOn", powerTrader.PowerOn ? "T" : "F", !powerTrader.PowerOn);
+                break;
+
+            case CompFlickable flickable:
+                if (AddEntry("switchIsOn", flickable.SwitchIsOn ? "T" : "F", !flickable.SwitchIsOn))
+                    AddEntry("wantsFlick", flickable.WantsFlick() ? "T" : "F", !flickable.WantsFlick());
+                break;
+
+            case CompBreakdownable breakdownable:
+                AddEntry("brokenDown", breakdownable.BrokenDown ? "T" : "F", !breakdownable.BrokenDown);
+                break;
+
+            case CompGlower glower:
+                if (glower.parent != null && glower.props != null &&
+                    AddEntry("glows", glower.Glows ? "T" : "F", !glower.Glows))
+                {
+                    ColorInt gc = glower.GlowColor;
+                    if (AddEntry("glowColor", $"{gc.r},{gc.g},{gc.b},{gc.a}", false))
+                    {
+                        int rQ20 = (int)MathF.Round(glower.GlowRadius * 20f);
+                        AddEntry("glowRadiusQ20", rQ20.ToString(inv), rQ20 == 0);
+                    }
+                }
+                break;
+
+            case CompStyleable styleable:
+                string sDef = styleable.styleDef?.defName ?? "null";
+                if (AddEntry("styleDef", sDef, styleable.styleDef == null))
+                {
+                    string pNorm = NormalizeForensicsValue(styleable.SourcePrecept, liveMap, out bool pUnready);
+                    AddEntry("sourcePrecept", pNorm, styleable.SourcePrecept == null, pUnready);
+                }
+                break;
+
+            case CompRottable rottable:
+                AddEntry("stage", rottable.Stage.ToString(), rottable.Stage == RotStage.Fresh);
+                break;
+
+            default:
+                matched = false;
+                break;
+        }
+        truncated = isTruncated;
+        return matched;
+    }
+
     internal static CompFieldForensicsReport CaptureCompFieldForensics(
         Thing? thing,
         long hostEpoch,
@@ -1241,8 +1301,34 @@ public sealed class SectorIntegrityReconciler
     {
         var entries = new List<CompFieldSnapshotEntry>();
         bool truncated = false;
-        if (thing is not ThingWithComps { AllComps: { Count: > 0 } comps })
-            return new CompFieldForensicsReport(hostEpoch, worldRevision, mapId, thing?.thingIDNumber ?? -1, appliedStateSeq, entries, false);
+        if (thing == null)
+            return new CompFieldForensicsReport(hostEpoch, worldRevision, mapId, -1, appliedStateSeq, entries, false);
+
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (!nonCoreOnly && thing is not Pawn)
+        {
+            // Align 1:1 with MixStaticNonPawnIntrinsicState so intrinsic Thing value drift (Position, Rotation,
+            // stackCount, HitPoints) on non-Pawn items/buildings (including pure Thing stacks with 0 ThingComps)
+            // never falls into false "allCapturedFieldsEqual" -> PendingConfirmation.
+            string entityType = thing.GetType().Name;
+            void AddIntrinsic(string field, string val, bool isDefault)
+            {
+                if (entries.Count >= maxEntries) { truncated = true; return; }
+                entries.Add(new CompFieldSnapshotEntry("<entity>", entityType, false, field, val, isDefault, false));
+            }
+            AddIntrinsic("position", $"{thing.Position.x.ToString(inv)},{thing.Position.z.ToString(inv)}", thing.Position == IntVec3.Zero);
+            AddIntrinsic("rotation", thing.Rotation.AsByte.ToString(inv), thing.Rotation.AsByte == 0);
+            int effectiveStack = thing.def is { stackLimit: > 1 } ? Math.Max(0, thing.stackCount) : 1;
+            AddIntrinsic("stackCount", effectiveStack.ToString(inv), effectiveStack <= 1);
+            if (thing.def?.useHitPoints == true)
+            {
+                int hp = Math.Max(0, thing.HitPoints);
+                AddIntrinsic("hitPoints", hp.ToString(inv), hp == 0);
+            }
+        }
+
+        if (truncated || thing is not ThingWithComps { AllComps: { Count: > 0 } comps })
+            return new CompFieldForensicsReport(hostEpoch, worldRevision, mapId, thing.thingIDNumber, appliedStateSeq, entries, truncated);
 
         Map? liveMap = thing.Map;
         var keyCounts = new Dictionary<string, int>(comps.Count, StringComparer.Ordinal);
@@ -1263,6 +1349,11 @@ public sealed class SectorIntegrityReconciler
 
             string key = ComponentIdentity.Key(comp);
             bool dup = keyCounts.TryGetValue(key, out int kc) && kc > 1;
+            if (!dup && TryCaptureCanonicalCoreCompForensics(comp, key, ct.Name, dup, liveMap, entries, maxEntries, out truncated))
+            {
+                if (truncated) break;
+                continue;
+            }
             var fields = GetDigestFields(ct);
             if (dup && fields.Length == 0)
             {
@@ -2150,22 +2241,9 @@ public sealed class SectorIntegrityReconciler
 
     // ==================== Hashing Helpers ====================
 
-    private static void Mix(ref ulong h, ulong v)
-    {
-        h ^= v;
-        h *= FnvPrime;
-    }
+    private static void Mix(ref ulong h, ulong v) => SyncHash.Mix(ref h, v);
 
-    private static void MixString(ref ulong h, string? s)
-    {
-        if (string.IsNullOrEmpty(s))
-        {
-            Mix(ref h, 0);
-            return;
-        }
-        for (int i = 0; i < s.Length; i++)
-            Mix(ref h, s[i]);
-    }
+    private static void MixString(ref ulong h, string? s) => SyncHash.MixStringOrZero(ref h, s);
 
     private static ulong ComputePawnHoldingHash(Pawn pawn, int filterForPeerId = 0)
     {
@@ -3989,11 +4067,17 @@ public sealed class SectorIntegrityReconciler
             if (map.gameConditionManager?.ActiveConditions is { } conds)
             {
                 hasConds = true;
-                Mix(ref condsHash, (ulong)conds.Count);
+                var orderedConds = new List<GameCondition>(conds.Count);
                 for (int i = 0; i < conds.Count; i++)
                 {
-                    var gc = conds[i];
-                    if (gc == null) continue;
+                    if (conds[i] != null)
+                        orderedConds.Add(conds[i]);
+                }
+                orderedConds.Sort(static (a, b) => a.uniqueID.CompareTo(b.uniqueID));
+                Mix(ref condsHash, (ulong)orderedConds.Count);
+                for (int i = 0; i < orderedConds.Count; i++)
+                {
+                    var gc = orderedConds[i];
                     Mix(ref condsHash, (ulong)(uint)gc.uniqueID);
                     MixString(ref condsHash, gc.def?.defName);
                     Mix(ref condsHash, gc.Permanent ? 1UL : 0UL);
@@ -4272,5 +4356,402 @@ public sealed class SectorIntegrityReconciler
             SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "SectorIntegrityReconciler.DecodeSubstateReport", ex);
             return false;
         }
+    }
+
+    public Dictionary<string, string> CaptureColonySubstateDigests(Map? map) =>
+        CaptureColonySubstateDigestsStatic(map, this);
+
+    public static Dictionary<string, string> CaptureColonySubstateDigestsStatic(Map? map, SectorIntegrityReconciler? reconciler = null)
+    {
+        var digests = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (map == null || map.Disposed)
+            return digests;
+
+        var inst = reconciler ?? Shared;
+        var baseReport = inst.CaptureMapSubstateDigest(map, hostEpoch: 1, worldRevision: 1, sectorIndex: AllSectorsIndex, appliedStateSeq: 0);
+        if (baseReport != null)
+        {
+            if (baseReport.HasTerrain) digests["terrain"] = baseReport.TerrainHash.ToString("X16");
+            if (baseReport.HasRoof) digests["roof"] = baseReport.RoofHash.ToString("X16");
+            if (baseReport.HasZones) digests["zones"] = baseReport.ZonesHash.ToString("X16");
+            if (baseReport.HasAreas) digests["areas"] = baseReport.AreasHash.ToString("X16");
+            if (baseReport.HasGameConditions) digests["game_conditions"] = baseReport.GameConditionsHash.ToString("X16");
+        }
+
+        // 6. Designations (order-independent commutative XOR+SUM)
+        if (map.designationManager?.AllDesignations is { } allDes)
+        {
+            ulong desH = FnvOffset;
+            ulong xorDes = 0UL;
+            ulong sumDes = 0UL;
+            int countDes = 0;
+            for (int i = 0; i < allDes.Count; i++)
+            {
+                var d = allDes[i];
+                if (d?.def == null) continue;
+                ulong itemH = FnvOffset;
+                MixString(ref itemH, d.def.defName);
+                if (d.target.HasThing && d.target.Thing != null)
+                {
+                    Mix(ref itemH, 1UL);
+                    Mix(ref itemH, (ulong)(uint)d.target.Thing.thingIDNumber);
+                }
+                else
+                {
+                    Mix(ref itemH, 0UL);
+                    Mix(ref itemH, PackCellHash(d.target.Cell.x, d.target.Cell.z));
+                }
+                MixString(ref itemH, d.colorDef?.defName);
+                xorDes ^= itemH;
+                unchecked { sumDes += itemH; }
+                countDes++;
+            }
+            Mix(ref desH, (ulong)countDes);
+            Mix(ref desH, xorDes);
+            Mix(ref desH, sumDes);
+            digests["designations"] = desH.ToString("X16");
+        }
+
+        // 7. Plans (order-independent across Plan instances and cells)
+        if (map.planManager?.AllPlans is { } allPlans)
+        {
+            ulong planH = FnvOffset;
+            ulong xorPlans = 0UL;
+            ulong sumPlans = 0UL;
+            int countPlans = 0;
+            for (int i = 0; i < allPlans.Count; i++)
+            {
+                var p = allPlans[i];
+                if (p == null) continue;
+                ulong ph = FnvOffset;
+                MixString(ref ph, p.GetUniqueLoadID());
+                MixString(ref ph, p.label);
+                Mix(ref ph, p.Hidden ? 1UL : 0UL);
+                MixString(ref ph, p.Color?.defName);
+                ulong xorCells = 0UL;
+                ulong sumCells = 0UL;
+                int cellCount = 0;
+                foreach (IntVec3 c in p)
+                {
+                    ulong ch = PackCellHash(c.x, c.z);
+                    xorCells ^= ch;
+                    unchecked { sumCells += ch; }
+                    cellCount++;
+                }
+                Mix(ref ph, (ulong)cellCount);
+                Mix(ref ph, xorCells);
+                Mix(ref ph, sumCells);
+                xorPlans ^= ph;
+                unchecked { sumPlans += ph; }
+                countPlans++;
+            }
+            Mix(ref planH, (ulong)countPlans);
+            Mix(ref planH, xorPlans);
+            Mix(ref planH, sumPlans);
+            digests["plans"] = planH.ToString("X16");
+        }
+
+        // 8. Storage settings (Zone_Stockpile + IStoreSettingsParent buildings + StorageGroups)
+        {
+            ulong storeH = FnvOffset;
+            bool anyStorage = false;
+            if (map.zoneManager?.AllZones is { } zList)
+            {
+                anyStorage = true;
+                var stockpiles = new List<Zone_Stockpile>();
+                for (int i = 0; i < zList.Count; i++)
+                {
+                    if (zList[i] is Zone_Stockpile zs)
+                        stockpiles.Add(zs);
+                }
+                stockpiles.Sort(static (a, b) => a.ID.CompareTo(b.ID));
+                Mix(ref storeH, (ulong)stockpiles.Count);
+                for (int i = 0; i < stockpiles.Count; i++)
+                {
+                    Mix(ref storeH, (ulong)(uint)stockpiles[i].ID);
+                    MixStorageSettings(ref storeH, stockpiles[i].GetStoreSettings());
+                }
+            }
+            if (map.listerThings?.AllThings is { } allThingsForStorage)
+            {
+                anyStorage = true;
+                var parents = new List<(int Id, IStoreSettingsParent Parent)>();
+                for (int i = 0; i < allThingsForStorage.Count; i++)
+                {
+                    var t = allThingsForStorage[i];
+                    if (t is { Spawned: true, Destroyed: false } && t is IStoreSettingsParent sp)
+                        parents.Add((t.thingIDNumber, sp));
+                }
+                parents.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+                Mix(ref storeH, (ulong)parents.Count);
+                for (int i = 0; i < parents.Count; i++)
+                {
+                    Mix(ref storeH, (ulong)(uint)parents[i].Id);
+                    MixStorageSettings(ref storeH, parents[i].Parent.GetStoreSettings());
+                }
+            }
+            if (anyStorage)
+                digests["storage_settings"] = storeH.ToString("X16");
+        }
+
+        // 9. BillStacks on all spawned IBillGiver entities
+        if (map.listerThings?.AllThings is { } allThingsForBills)
+        {
+            ulong billH = FnvOffset;
+            var givers = new List<(int Id, BillStack Stack)>();
+            for (int i = 0; i < allThingsForBills.Count; i++)
+            {
+                var t = allThingsForBills[i];
+                if (t is { Spawned: true, Destroyed: false } && t is IBillGiver bg && bg.BillStack?.Bills != null)
+                    givers.Add((t.thingIDNumber, bg.BillStack));
+            }
+            givers.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+            Mix(ref billH, (ulong)givers.Count);
+            for (int i = 0; i < givers.Count; i++)
+            {
+                Mix(ref billH, (ulong)(uint)givers[i].Id);
+                var bills = givers[i].Stack.Bills;
+                Mix(ref billH, (ulong)bills.Count);
+                for (int bi = 0; bi < bills.Count; bi++)
+                {
+                    var b = bills[bi];
+                    if (b == null) continue;
+                    MixString(ref billH, b.recipe?.defName);
+                    Mix(ref billH, b.suspended ? 1UL : 0UL);
+                    if (b is Bill_Production bp)
+                    {
+                        MixString(ref billH, bp.repeatMode?.defName);
+                        Mix(ref billH, (ulong)(uint)bp.repeatCount);
+                        Mix(ref billH, (ulong)(uint)bp.targetCount);
+                        Mix(ref billH, bp.pauseWhenSatisfied ? 1UL : 0UL);
+                        Mix(ref billH, bp.paused ? 1UL : 0UL);
+                        Mix(ref billH, (ulong)(uint)Math.Clamp((int)MathF.Round(bp.ingredientSearchRadius * 10f), 0, 100000));
+                    }
+                }
+            }
+            digests["bill_stacks"] = billH.ToString("X16");
+        }
+
+        // 10. Pawn schedules, work priorities, player settings & assigned policy IDs
+        if (map.mapPawns?.AllPawnsSpawned is { } spawnedPawns)
+        {
+            ulong schedH = FnvOffset;
+            var playerPawns = new List<Pawn>();
+            for (int i = 0; i < spawnedPawns.Count; i++)
+            {
+                var p = spawnedPawns[i];
+                if (p != null && !p.Destroyed && p.Faction != null && p.Faction.IsPlayer)
+                    playerPawns.Add(p);
+            }
+            playerPawns.Sort(static (a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
+            var workDefs = DefDatabase<WorkTypeDef>.AllDefsListForReading;
+            Mix(ref schedH, (ulong)playerPawns.Count);
+            for (int i = 0; i < playerPawns.Count; i++)
+            {
+                var p = playerPawns[i];
+                Mix(ref schedH, (ulong)(uint)p.thingIDNumber);
+                if (p.workSettings is { EverWork: true, Initialized: true } ws && workDefs != null)
+                {
+                    Mix(ref schedH, 1UL);
+                    for (int wi = 0; wi < workDefs.Count; wi++)
+                    {
+                        var wd = workDefs[wi];
+                        if (wd == null) continue;
+                        MixString(ref schedH, wd.defName);
+                        Mix(ref schedH, (ulong)(uint)ws.GetPriority(wd));
+                    }
+                }
+                else
+                {
+                    Mix(ref schedH, 0UL);
+                }
+
+                if (p.timetable?.times is { } times)
+                {
+                    Mix(ref schedH, (ulong)times.Count);
+                    for (int ti = 0; ti < times.Count; ti++)
+                        MixString(ref schedH, times[ti]?.defName);
+                }
+
+                if (p.playerSettings is { } ps)
+                {
+                    Mix(ref schedH, (ulong)(uint)ps.medCare);
+                    Mix(ref schedH, ps.selfTend ? 1UL : 0UL);
+                    Mix(ref schedH, (ulong)(uint)ps.hostilityResponse);
+                    Mix(ref schedH, (ulong)(uint)(ps.AreaRestrictionInPawnCurrentMap?.ID ?? -1));
+                    Mix(ref schedH, (ulong)(uint)(ps.Master?.thingIDNumber ?? -1));
+                }
+
+                Mix(ref schedH, (ulong)(uint)(p.outfits?.CurrentApparelPolicy?.id ?? -1));
+                Mix(ref schedH, (ulong)(uint)(p.foodRestriction?.CurrentFoodPolicy?.id ?? -1));
+                Mix(ref schedH, (ulong)(uint)(p.drugs?.CurrentPolicy?.id ?? -1));
+                Mix(ref schedH, (ulong)(uint)(p.reading?.CurrentPolicy?.id ?? -1));
+            }
+            digests["pawn_schedules"] = schedH.ToString("X16");
+        }
+
+        // 11. Global Colony Policy Databases (Apparel, Food, Drug, Reading)
+        if (Current.Game is { } game)
+        {
+            ulong polH = FnvOffset;
+            bool anyPol = false;
+            if (game.outfitDatabase?.AllOutfits is { } outfits)
+            {
+                anyPol = true;
+                var sorted = outfits.Where(static x => x != null).OrderBy(static x => x.id).ToList();
+                Mix(ref polH, (ulong)sorted.Count);
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    Mix(ref polH, (ulong)(uint)sorted[i].id);
+                    MixString(ref polH, sorted[i].label);
+                    MixThingFilterDefs(ref polH, sorted[i].filter);
+                }
+            }
+            if (game.foodRestrictionDatabase?.AllFoodRestrictions is { } foods)
+            {
+                anyPol = true;
+                var sorted = foods.Where(static x => x != null).OrderBy(static x => x.id).ToList();
+                Mix(ref polH, (ulong)sorted.Count);
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    Mix(ref polH, (ulong)(uint)sorted[i].id);
+                    MixString(ref polH, sorted[i].label);
+                    MixThingFilterDefs(ref polH, sorted[i].filter);
+                }
+            }
+            if (game.drugPolicyDatabase?.AllPolicies is { } drugs)
+            {
+                anyPol = true;
+                var sorted = drugs.Where(static x => x != null).OrderBy(static x => x.id).ToList();
+                Mix(ref polH, (ulong)sorted.Count);
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    var dp = sorted[i];
+                    Mix(ref polH, (ulong)(uint)dp.id);
+                    MixString(ref polH, dp.label);
+                    Mix(ref polH, (ulong)dp.Count);
+                    for (int di = 0; di < dp.Count; di++)
+                    {
+                        var entry = dp[di];
+                        if (entry == null) continue;
+                        MixString(ref polH, entry.drug?.defName);
+                        Mix(ref polH, entry.allowedForAddiction ? 1UL : 0UL);
+                        Mix(ref polH, entry.allowedForJoy ? 1UL : 0UL);
+                        Mix(ref polH, (ulong)(uint)entry.takeToInventory);
+                    }
+                }
+            }
+            if (game.readingPolicyDatabase?.AllReadingPolicies is { } readings)
+            {
+                anyPol = true;
+                var sorted = readings.Where(static x => x != null).OrderBy(static x => x.id).ToList();
+                Mix(ref polH, (ulong)sorted.Count);
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    Mix(ref polH, (ulong)(uint)sorted[i].id);
+                    MixString(ref polH, sorted[i].label);
+                    MixThingFilterDefs(ref polH, sorted[i].defFilter);
+                }
+            }
+            if (anyPol)
+                digests["policies"] = polH.ToString("X16");
+        }
+
+        // 12. Research active project/finished set & WorldObjects structural presence
+        {
+            ulong rwH = FnvOffset;
+            bool anyRw = false;
+            if (Current.Game?.researchManager is { } rm)
+            {
+                anyRw = true;
+                MixString(ref rwH, rm.GetProject()?.defName ?? "none");
+                var allProj = DefDatabase<ResearchProjectDef>.AllDefsListForReading;
+                ulong xorFin = 0UL;
+                ulong sumFin = 0UL;
+                int finCount = 0;
+                if (allProj != null)
+                {
+                    for (int i = 0; i < allProj.Count; i++)
+                    {
+                        var rp = allProj[i];
+                        if (rp == null || !rp.IsFinished) continue;
+                        ulong fh = FnvOffset;
+                        MixString(ref fh, rp.defName);
+                        xorFin ^= fh;
+                        unchecked { sumFin += fh; }
+                        finCount++;
+                    }
+                }
+                Mix(ref rwH, (ulong)finCount);
+                Mix(ref rwH, xorFin);
+                Mix(ref rwH, sumFin);
+            }
+            if (Current.Game?.World?.worldObjects?.AllWorldObjects is { } worldObjs)
+            {
+                anyRw = true;
+                var sortedWo = new List<RimWorld.Planet.WorldObject>(worldObjs.Count);
+                for (int i = 0; i < worldObjs.Count; i++)
+                {
+                    if (worldObjs[i] != null)
+                        sortedWo.Add(worldObjs[i]);
+                }
+                sortedWo.Sort(static (a, b) => a.ID.CompareTo(b.ID));
+                Mix(ref rwH, (ulong)sortedWo.Count);
+                for (int i = 0; i < sortedWo.Count; i++)
+                {
+                    var wo = sortedWo[i];
+                    Mix(ref rwH, (ulong)(uint)wo.ID);
+                    MixString(ref rwH, wo.def?.defName);
+                    Mix(ref rwH, wo.Tile.Valid ? (ulong)(uint)wo.Tile.tileId : ulong.MaxValue);
+                    Mix(ref rwH, (ulong)(uint)(wo.Faction?.loadID ?? -1));
+                }
+            }
+            if (anyRw)
+                digests["research_and_world"] = rwH.ToString("X16");
+        }
+
+        return digests;
+    }
+
+    private static void MixStorageSettings(ref ulong h, StorageSettings? settings)
+    {
+        if (settings == null)
+        {
+            Mix(ref h, 0UL);
+            return;
+        }
+        Mix(ref h, 1UL);
+        Mix(ref h, (ulong)(uint)settings.Priority);
+        MixThingFilterDefs(ref h, settings.filter);
+    }
+
+    private static void MixThingFilterDefs(ref ulong h, ThingFilter? filter)
+    {
+        if (filter == null)
+        {
+            Mix(ref h, 0UL);
+            return;
+        }
+        ulong xorDefs = 0UL;
+        ulong sumDefs = 0UL;
+        int count = 0;
+        foreach (var td in filter.AllowedThingDefs)
+        {
+            if (td?.defName == null) continue;
+            ulong dh = FnvOffset;
+            MixString(ref dh, td.defName);
+            xorDefs ^= dh;
+            unchecked { sumDefs += dh; }
+            count++;
+        }
+        Mix(ref h, (ulong)count);
+        Mix(ref h, xorDefs);
+        Mix(ref h, sumDefs);
+        var hp = filter.AllowedHitPointsPercents;
+        Mix(ref h, (ulong)(uint)Math.Clamp((int)MathF.Round(hp.min * 100f), 0, 100));
+        Mix(ref h, (ulong)(uint)Math.Clamp((int)MathF.Round(hp.max * 100f), 0, 100));
+        var qr = filter.AllowedQualityLevels;
+        Mix(ref h, (ulong)(uint)qr.min);
+        Mix(ref h, (ulong)(uint)qr.max);
     }
 }

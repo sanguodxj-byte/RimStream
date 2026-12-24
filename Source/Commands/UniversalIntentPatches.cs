@@ -1002,13 +1002,8 @@ public static class UniversalIntentPatches
         __result = tagged;
     }
 
-    private static object? BeginLocalDropdownCaptures(FloatMenuOption? option)
-    {
-        object? itab = GenericITabCompSync.BeginDropdownOptionCapture(option);
-        object? gizmo = UniversalGizmoInteractionObserver.BeginDropdownOptionCapture(option);
-        if (itab == null && gizmo == null) return null;
-        return (itab, gizmo);
-    }
+    private static object? BeginLocalDropdownCaptures(FloatMenuOption? option) =>
+        DropdownOptionCapture.Begin(option);
 
     [HarmonyPriority(Priority.First)]
     private static bool FloatMenuOption_Chosen_Prefix(FloatMenuOption __instance, out object? __state)
@@ -1090,18 +1085,8 @@ public static class UniversalIntentPatches
         return true;
     }
 
-    private static void FloatMenuOption_Chosen_Postfix(object? __state)
-    {
-        if (__state is ValueTuple<object?, object?> pair)
-        {
-            GenericITabCompSync.EndDropdownOptionCapture(pair.Item1);
-            UniversalGizmoInteractionObserver.EndDropdownOptionCapture(pair.Item2);
-        }
-        else
-        {
-            GenericITabCompSync.EndDropdownOptionCapture(__state);
-        }
-    }
+    private static void FloatMenuOption_Chosen_Postfix(object? __state) =>
+        DropdownOptionCapture.End(__state);
 
     [HarmonyPriority(Priority.First)]
     private static bool Command_ProcessInput_Prefix(Command __instance, Event? __0, out object? __state)

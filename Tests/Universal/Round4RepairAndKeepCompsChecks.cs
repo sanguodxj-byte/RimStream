@@ -162,6 +162,11 @@ internal static class Round4RepairAndKeepCompsChecks
         run("R503_DualEndFieldForensics_PendingConfirmation_AndFiveCauses", VerifyR503DualEndFieldForensics);
         run("R504_CompScopedRepair_SkipsHediffAndSiblings_DuplicateEscalates_AndTwoComparableReverifies", VerifyR504CompScopedRepairAndDoubleReverify);
         run("R505_R506_ScribeTimingBatchCacheInvalidation_AndIncrementalLordRefresh", VerifyR505AndR506ScribeAndLords);
+        run("R601_LordsDefaultZeroOmittedId_MonotonicTickInPlace_TriggerTicksPassed_AndLazySnapshotSeed", VerifyR601LordsDefaultZeroAndMonotonicTicks);
+        run("R602_TwoTierCrossRefModWriteBack_NegativeCache_AndIncrementalWorldReferencesBattlesRelations", VerifyR602CrossRefWriteBackAndIncrementalWorldRefs);
+        run("R603_OffMainThreadPresentationRecovery_BookSubclassRecolour_AndParentContainerMeshDirty", VerifyR603PresentationRecoveryAndContainerDirty);
+        run("R604_CrossEntityCompEscalation_IntrinsicForensicsSymmetry_AndFirstSightingForensics", VerifyR604CrossEntityEscalationAndIntrinsicForensics);
+        run("R605_CrossEpochWatermarkReset_AndHeldModCompThrottleWithoutSnapshotReload", VerifyR605CrossEpochWatermarkAndHeldModCompThrottle);
     }
 
     private static void VerifyR407SingleSerializationAndSendGuard()
@@ -1335,19 +1340,33 @@ internal static class Round4RepairAndKeepCompsChecks
             var lord11Before = lm.lords[0];
             var lord12Before = lm.lords[1];
 
-            // Mutate ONLY Lord 12's ticksInToil (20 -> 45); Lord 11 XML is byte-identical -> Lord 11 instance MUST be preserved!
-            string twoLordsXml2 =
+            // 1) Monotonic ticksInToil-only change (20 -> 45): BOTH Lord instances are preserved in O(1) with ticksInToil updated in place!
+            string twoLordsXmlTickOnly =
                 "<RimCoopSave><lords>" +
                 "<li><loadID>11</loadID><numPawnsEverGained>1</numPawnsEverGained><ticksInToil>10</ticksInToil></li>" +
                 "<li><loadID>12</loadID><numPawnsEverGained>2</numPawnsEverGained><ticksInToil>45</ticksInToil></li>" +
                 "</lords></RimCoopSave>";
+            Check(ThingScribeSerializer.TryRefreshLordManagerInPlace(lm, twoLordsXmlTickOnly, map) && lm.lords.Count == 2,
+                "R5-06: Monotonic tick-only LordManager refresh must succeed");
+            var ltTick = ThingScribeSerializer.LastLordRefreshTiming;
+            Check(ltTick.UsedIncrementalPath && ltTick.KeptUnchangedCount == 2 && ltTick.ChangedOrAddedCount == 0 &&
+                  ReferenceEquals(lm.lords[0], lord11Before) && ReferenceEquals(lm.lords[1], lord12Before) &&
+                  lm.lords[1].ticksInToil == 45,
+                $"R5-06: Tick-only update must preserve BOTH Lord instances in O(1) (kept={ltTick.KeptUnchangedCount}, changed={ltTick.ChangedOrAddedCount})");
+
+            // 2) Structural mutation on Lord 12 (numPawnsEverGained 2 -> 3); Lord 11 structure unchanged -> ONLY Lord 12 deserializes!
+            string twoLordsXml2 =
+                "<RimCoopSave><lords>" +
+                "<li><loadID>11</loadID><numPawnsEverGained>1</numPawnsEverGained><ticksInToil>10</ticksInToil></li>" +
+                "<li><loadID>12</loadID><numPawnsEverGained>3</numPawnsEverGained><ticksInToil>45</ticksInToil></li>" +
+                "</lords></RimCoopSave>";
             Check(ThingScribeSerializer.TryRefreshLordManagerInPlace(lm, twoLordsXml2, map) && lm.lords.Count == 2,
-                "R5-06: Incremental LordManager refresh must succeed");
+                "R5-06: Incremental LordManager structural refresh must succeed");
             var lt = ThingScribeSerializer.LastLordRefreshTiming;
             Check(lt.UsedIncrementalPath && lt.KeptUnchangedCount == 1 && lt.ChangedOrAddedCount == 1 &&
                   ReferenceEquals(lm.lords[0], lord11Before) && !ReferenceEquals(lm.lords[1], lord12Before) &&
-                  lm.lords[1].ticksInToil == 45,
-                $"R5-06: Unchanged Lord 11 must preserve exact instance while Lord 12 updates (kept={lt.KeptUnchangedCount}, changed={lt.ChangedOrAddedCount})");
+                  lm.lords[1].numPawnsEverGained == 3 && lm.lords[1].ticksInToil == 45,
+                $"R5-06: Unchanged Lord 11 must preserve exact instance while structurally changed Lord 12 updates (kept={lt.KeptUnchangedCount}, changed={lt.ChangedOrAddedCount})");
 
             // Zero-change fast path: 0 changed, both instances preserved, and SignalManager has zero duplicate receivers!
             var lord12After = lm.lords[1];
@@ -1363,6 +1382,656 @@ internal static class Round4RepairAndKeepCompsChecks
         finally
         {
             ThingScribeSerializer.ResetSessionState();
+            Current.Game = prevGame;
+        }
+    }
+
+    public sealed class R6UnitGroupLike : IExposable, ILoadReferenceable
+    {
+        public int GroupId;
+        public string Label = string.Empty;
+
+        public void ExposeData()
+        {
+            Scribe_Values.Look(ref GroupId, "groupId", 0);
+            Scribe_Values.Look(ref Label, "label", string.Empty);
+        }
+
+        public string GetUniqueLoadID() => $"UnitGroup_{GroupId}";
+    }
+
+    public sealed class R6UnitGroupMapComp : MapComponent
+    {
+        public List<R6UnitGroupLike> Groups = new();
+        public R6UnitGroupMapComp(Map map) : base(map) { }
+
+        public override void ExposeData()
+        {
+            Scribe_Collections.Look(ref Groups, "groups", LookMode.Deep);
+        }
+    }
+
+    public sealed class R6GroupConsumerExposable : IExposable
+    {
+        public R6UnitGroupLike? Group;
+        public List<R6UnitGroupLike> GroupList = new();
+
+        public void ExposeData()
+        {
+            Scribe_References.Look(ref Group, "group");
+            Scribe_Collections.Look(ref GroupList, "groupList", LookMode.Reference);
+        }
+    }
+
+    public sealed class R6ExposableBookComp : ThingComp, IExposable
+    {
+        public void ExposeData() => PostExposeData();
+    }
+
+    public sealed class R6GrimoireBookLike : Book
+    {
+        public int RecolourCalls;
+        public Graphic? CustomSpineBuilt;
+
+        public override void Notify_ColorChanged()
+        {
+            base.Notify_ColorChanged();
+            RecolourCalls++;
+            CustomSpineBuilt = Bare<Graphic_Single>();
+            typeof(Thing).GetField("graphicInt", All)!.SetValue(this, CustomSpineBuilt);
+            typeof(Book).GetField("verticalGraphic", All)!.SetValue(this, CustomSpineBuilt);
+        }
+    }
+
+    public sealed class R6BookcaseHolderBuilding : Building, IThingHolder
+    {
+        public ThingOwner<Thing> Inner;
+
+        public R6BookcaseHolderBuilding()
+        {
+            Inner = new ThingOwner<Thing>(this);
+        }
+
+        public ThingOwner GetDirectlyHeldThings() => Inner;
+        public void GetChildHolders(List<IThingHolder> outChildren) { }
+    }
+
+    private static void VerifyR601LordsDefaultZeroAndMonotonicTicks()
+    {
+        var prevGame = Current.Game;
+        try
+        {
+            ThingScribeSerializer.ResetSessionState();
+            var map = CreateMap(7601);
+            Current.Game = CreateSingleMapGame(map);
+            var lm = Bare<Verse.AI.Group.LordManager>();
+            lm.map = map;
+            lm.lords = new List<Verse.AI.Group.Lord>();
+
+            // Reject malformed duplicate omitted loadID (two <li>s both defaulting to loadID == 0)
+            string dupOmittedXml = "<RimCoopSave><lords><li><ticksInToil>1</ticksInToil></li><li><ticksInToil>2</ticksInToil></li></lords></RimCoopSave>";
+            Check(!ThingScribeSerializer.TryParseIncomingLordsByLoadId(dupOmittedXml, out _),
+                "R6-01: Duplicate omitted <loadID> (two loadID=0 entries) must be rejected cleanly");
+
+            // Build authoritative Host LordManager with loadID == 0 (which real Scribe omits!), loadID == 1, and loadID == 54
+            var hostLm = Bare<Verse.AI.Group.LordManager>();
+            hostLm.map = map;
+            hostLm.lords = new List<Verse.AI.Group.Lord>();
+            hostLm.stencilDrawers = new List<StencilDrawerForCells>();
+            static Verse.AI.Group.Lord MakeRealLord(Verse.AI.Group.LordManager mgr, int id, int pawnsGained, int ticks, out Verse.AI.Group.Trigger_TicksPassed trigOut)
+            {
+                var l = new Verse.AI.Group.Lord
+                {
+                    lordManager = mgr,
+                    loadID = id,
+                    numPawnsEverGained = pawnsGained,
+                    ticksInToil = ticks
+                };
+                var g = new Verse.AI.Group.StateGraph();
+                var toil = new Verse.AI.Group.LordToil_DefendPoint();
+                g.AddToil(toil);
+                trigOut = new Verse.AI.Group.Trigger_TicksPassed(5000)
+                {
+                    data = new Verse.AI.Group.TriggerData_TicksPassed { ticksPassed = 1200 }
+                };
+                var tr = new Verse.AI.Group.Transition(toil, toil);
+                tr.AddTrigger(trigOut);
+                g.AddTransition(tr);
+                typeof(Verse.AI.Group.Lord).GetField("graph", All)!.SetValue(l, g);
+                typeof(Verse.AI.Group.Lord).GetField("curLordToil", All)!.SetValue(l, toil);
+                return l;
+            }
+
+            var hostL0 = MakeRealLord(hostLm, 0, 4, 3506308, out var hostTrig0);
+            var hostL1 = MakeRealLord(hostLm, 1, 4, 3506308, out _);
+            var hostL54 = MakeRealLord(hostLm, 54, 5, 741726, out _);
+            hostLm.lords.Add(hostL0);
+            hostLm.lords.Add(hostL1);
+            hostLm.lords.Add(hostL54);
+
+            Check(ThingScribeSerializer.TrySerializeExposable(hostLm, out string initialXml) &&
+                  !initialXml.Contains("<loadID>0</loadID>", StringComparison.Ordinal),
+                "R6-01: Real Scribe serialization of Lord with loadID == 0 omits <loadID> tag");
+
+            // Pre-populate Client LordManager identically (as after loading a full snapshot) with empty _lordXmlFingerprints
+            var clientL0 = MakeRealLord(lm, 0, 4, 3506308, out var clientTrig0);
+            var clientL1 = MakeRealLord(lm, 1, 4, 3506308, out _);
+            var clientL54 = MakeRealLord(lm, 54, 5, 741726, out _);
+            lm.lords.Add(clientL0);
+            lm.lords.Add(clientL1);
+            lm.lords.Add(clientL54);
+            lm.stencilDrawers = new List<StencilDrawerForCells>();
+            ThingScribeSerializer.ResetLordRefreshState();
+
+            // Advance monotonic tick counters on Host (+250 ticks on all 3 Lords + TriggerData_TicksPassed on loadID=0)
+            hostL0.ticksInToil = 3506558;
+            hostL0.lastPawnHarmTick = 12345;
+            ((Verse.AI.Group.TriggerData_TicksPassed)hostTrig0.data).ticksPassed = 1450;
+            hostL1.ticksInToil = 3506558;
+            hostL54.ticksInToil = 741976;
+            Check(ThingScribeSerializer.TrySerializeExposable(hostLm, out string nextTickXml),
+                "R6-01: Serialize next-tick Host LordManager");
+
+            Check(ThingScribeSerializer.TryRefreshLordManagerInPlace(lm, nextTickXml, map),
+                "R6-01: First post-snapshot Lords packet with omitted loadID=0 and no stencilDrawers baseline must succeed via full fallback seeding");
+            var snap1 = ThingScribeSerializer.LastLordRefreshTiming;
+            Check(!snap1.UsedIncrementalPath && snap1.UsedFullFallback &&
+                  lm.lords.Count == 3 &&
+                  lm.lords[0].loadID == 0 && lm.lords[1].loadID == 1 && lm.lords[2].loadID == 54 &&
+                  lm.lords[0].ticksInToil == 3506558 && lm.lords[0].lastPawnHarmTick == 12345 &&
+                  lm.lords[2].ticksInToil == 741976,
+                $"R6-01: Expected first packet without stencilDrawers baseline to seed via full fallback while preserving loadID=0 (inc={snap1.UsedIncrementalPath}, full={snap1.UsedFullFallback}, count={lm.lords.Count})");
+
+            var seededL0 = lm.lords[0];
+            var seededL1 = lm.lords[1];
+            var seededL54 = lm.lords[2];
+            // Re-attach the synthetic StateGraph on the freshly deserialized Lords (Lord.lordJob is null in this unit test)
+            // so the second packet exercises TriggerData_TicksPassed in-place update on the live graphs.
+            static Verse.AI.Group.TriggerData_TicksPassed AttachSyntheticGraph(Verse.AI.Group.Lord targetLord, int initialTicksPassed)
+            {
+                var sg = new Verse.AI.Group.StateGraph();
+                var st = new Verse.AI.Group.LordToil_DefendPoint();
+                sg.AddToil(st);
+                var td = new Verse.AI.Group.TriggerData_TicksPassed { ticksPassed = initialTicksPassed };
+                var trig = new Verse.AI.Group.Trigger_TicksPassed(5000) { data = td };
+                var tr = new Verse.AI.Group.Transition(st, st);
+                tr.AddTrigger(trig);
+                sg.AddTransition(tr);
+                typeof(Verse.AI.Group.Lord).GetField("graph", All)!.SetValue(targetLord, sg);
+                typeof(Verse.AI.Group.Lord).GetField("curLordToil", All)!.SetValue(targetLord, st);
+                return td;
+            }
+            var seededTrigData0 = AttachSyntheticGraph(seededL0, 1450);
+            _ = AttachSyntheticGraph(seededL1, 1200);
+            _ = AttachSyntheticGraph(seededL54, 1200);
+
+            // Advance monotonic tick counters a second time with unchanged stencilDrawers
+            hostL0.ticksInToil = 3506808;
+            hostL0.lastPawnHarmTick = 12595;
+            ((Verse.AI.Group.TriggerData_TicksPassed)hostTrig0.data).ticksPassed = 1700;
+            hostL1.ticksInToil = 3506808;
+            hostL54.ticksInToil = 742226;
+            Check(ThingScribeSerializer.TrySerializeExposable(hostLm, out string secondTickXml),
+                "R6-01: Serialize second-tick Host LordManager");
+
+            Check(ThingScribeSerializer.TryRefreshLordManagerInPlace(lm, secondTickXml, map),
+                "R6-01: Second Lords packet with unchanged stencilDrawers and monotonic tick advance must succeed");
+            var snap2 = ThingScribeSerializer.LastLordRefreshTiming;
+            Check(snap2.UsedIncrementalPath && !snap2.UsedFullFallback &&
+                  snap2.KeptUnchangedCount == 3 && snap2.ChangedOrAddedCount == 0 && snap2.RemovedCount == 0 &&
+                  ReferenceEquals(lm.lords[0], seededL0) && ReferenceEquals(lm.lords[1], seededL1) && ReferenceEquals(lm.lords[2], seededL54) &&
+                  seededL0.loadID == 0 && seededL1.loadID == 1 && seededL54.loadID == 54 &&
+                  seededL0.ticksInToil == 3506808 && seededL0.lastPawnHarmTick == 12595 &&
+                  seededTrigData0.ticksPassed == 1700 &&
+                  seededL54.ticksInToil == 742226,
+                $"R6-01: Expected O(1) incremental preservation of all 3 Lords including loadID=0 & TriggerData_TicksPassed on second packet (inc={snap2.UsedIncrementalPath}, kept={snap2.KeptUnchangedCount}, changed={snap2.ChangedOrAddedCount})");
+        }
+        finally
+        {
+            ThingScribeSerializer.ResetSessionState();
+            Current.Game = prevGame;
+        }
+    }
+
+    private static void VerifyR602CrossRefWriteBackAndIncrementalWorldRefs()
+    {
+        var prevGame = Current.Game;
+        try
+        {
+            ThingScribeSerializer.ResetSessionState();
+            var map = CreateMap(7602);
+            var game = CreateSingleMapGame(map);
+            Current.Game = game;
+
+            var group2 = new R6UnitGroupLike { GroupId = 2, Label = "HiveAlpha" };
+            var groupComp = new R6UnitGroupMapComp(map);
+            groupComp.Groups.Add(group2);
+            map.components ??= new List<MapComponent>();
+            map.components.Add(groupComp);
+
+            ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
+            ThingScribeSerializer.ResetLiveCrossReferenceDiagnostics();
+
+            // 1. First load builds Tier-1 once, resolves UnitGroup_2 via Tier-2 ComponentReferences, and writes it back to Tier-1
+            var src = new R6GroupConsumerExposable { Group = group2, GroupList = [group2] };
+            Check(ThingScribeSerializer.TrySerializeExposable(src, out string groupXml), "R6-02: Serialize R6GroupConsumerExposable");
+
+            var dst1 = new R6GroupConsumerExposable();
+            Check(ThingScribeSerializer.TryRefreshExposableInPlace(dst1, groupXml, map) &&
+                  ReferenceEquals(dst1.Group, group2) && dst1.GroupList.Count == 1 && ReferenceEquals(dst1.GroupList[0], group2) &&
+                  ThingScribeSerializer.LiveCrossRefFullRebuildCount == 1,
+                $"R6-02: Initial mod ILoadReferenceable load must resolve UnitGroup_2 with 1 initial cache build (got {ThingScribeSerializer.LiveCrossRefFullRebuildCount})");
+
+            // Advance past 250ms LiveCrossRefCacheTtlMs: because Tier-2 ComponentReferences runs BEFORE Tier-1 rebuild,
+            // subsequent loads (even after owner collection replacement!) hit live owner in <0.02ms with ZERO world cache rebuilds!
+            Thread.Sleep(275);
+            var replacedGroup2 = new R6UnitGroupLike { GroupId = 2, Label = "HiveAlphaRebound" };
+            groupComp.Groups = new List<R6UnitGroupLike> { replacedGroup2 };
+            var dst2 = new R6GroupConsumerExposable();
+            Check(ThingScribeSerializer.TryRefreshExposableInPlace(dst2, groupXml, map) &&
+                  ReferenceEquals(dst2.Group, replacedGroup2) &&
+                  ThingScribeSerializer.LiveCrossRefFullRebuildCount == 1,
+                $"R6-02: Tier-2 pre-rebuild resolution must rebind replaced owner collection AND prevent 250ms world cache rebuild thrashing (rebuilds={ThingScribeSerializer.LiveCrossRefFullRebuildCount})");
+
+            // 2. Negative cache prevents 250ms thrashing on absent IDs, and RegisterLiveCrossRefObject immediately evicts negative entry
+            string missingGroupXml = "<RimCoopSave><group>UnitGroup_999</group></RimCoopSave>";
+            var miss1 = new R6GroupConsumerExposable();
+            Check(ThingScribeSerializer.TryRefreshExposableInPlace(miss1, missingGroupXml, map) &&
+                  miss1.Group == null &&
+                  ThingScribeSerializer.LiveCrossRefFullRebuildCount == 2,
+                "R6-02: First miss after TTL rebuilds once and records negative cache entry");
+            Thread.Sleep(275);
+            var miss2 = new R6GroupConsumerExposable();
+            Check(ThingScribeSerializer.TryRefreshExposableInPlace(miss2, missingGroupXml, map) &&
+                  miss2.Group == null &&
+                  ThingScribeSerializer.LiveCrossRefFullRebuildCount == 2,
+                $"R6-02: Negative cache must suppress repeated >250ms rebuilds for confirmed-absent loadID (rebuilds={ThingScribeSerializer.LiveCrossRefFullRebuildCount})");
+
+            var lateGroup999 = new R6UnitGroupLike { GroupId = 999, Label = "LateSpawned" };
+            groupComp.Groups.Add(lateGroup999);
+            ThingScribeSerializer.RegisterLiveCrossRefObject(lateGroup999);
+            var hit999 = new R6GroupConsumerExposable();
+            Check(ThingScribeSerializer.TryRefreshExposableInPlace(hit999, missingGroupXml, map) &&
+                  ReferenceEquals(hit999.Group, lateGroup999) &&
+                  ThingScribeSerializer.LiveCrossRefFullRebuildCount == 2,
+                "R6-02: RegisterLiveCrossRefObject must evict negative cache entry and resolve in O(1) without rebuild");
+
+            // 3. WorldReferenceBatch incremental Battles & RelationshipRecords preserve live object identities without clearing unmodified archive
+            var world = Bare<RimWorld.Planet.World>();
+            var fm = Bare<FactionManager>();
+            typeof(FactionManager).GetField("allFactions", All)!.SetValue(fm, new List<Faction>());
+            world.factionManager = fm;
+            var wp = Bare<RimWorld.Planet.WorldPawns>();
+            typeof(RimWorld.Planet.WorldPawns).GetField("pawnsAlive", All)!.SetValue(wp, new HashSet<Pawn>());
+            typeof(RimWorld.Planet.WorldPawns).GetField("pawnsMothballed", All)!.SetValue(wp, new HashSet<Pawn>());
+            typeof(RimWorld.Planet.WorldPawns).GetField("pawnsDead", All)!.SetValue(wp, new HashSet<Pawn>());
+            typeof(RimWorld.Planet.WorldPawns).GetField("pawnsForcefullyKeptAsWorldPawns", All)!.SetValue(wp, new HashSet<Pawn>());
+            world.worldPawns = wp;
+            var im = Bare<IdeoManager>();
+            typeof(IdeoManager).GetField("ideos", All)!.SetValue(im, new List<Ideo>());
+            world.ideoManager = im;
+            game.World = world;
+            game.battleLog = Bare<BattleLog>();
+            var liveBattles = new List<Battle>();
+            typeof(BattleLog).GetField("battles", All)!.SetValue(game.battleLog, liveBattles);
+            game.relationshipRecords = Bare<RelationshipRecords>();
+            var liveRelDict = new Dictionary<int, RelationshipRecord>();
+            typeof(RelationshipRecords).GetField("records", All)!.SetValue(game.relationshipRecords, liveRelDict);
+
+            var keptBattle = new Battle();
+            typeof(Battle).GetField("loadID", All)!.SetValue(keptBattle, 10);
+            typeof(Battle).GetField("creationTimestamp", All)!.SetValue(keptBattle, 1000);
+            var mutatedBattle = new Battle();
+            typeof(Battle).GetField("loadID", All)!.SetValue(mutatedBattle, 11);
+            typeof(Battle).GetField("creationTimestamp", All)!.SetValue(mutatedBattle, 2000);
+            var removedBattle = new Battle();
+            typeof(Battle).GetField("loadID", All)!.SetValue(removedBattle, 12);
+            liveBattles.Add(mutatedBattle);
+            liveBattles.Add(keptBattle);
+            liveBattles.Add(removedBattle);
+
+            var keptRel = new RelationshipRecord(1, Gender.Female, "Alice");
+            var updatedRel = new RelationshipRecord(2, Gender.Male, "Bob");
+            var removedRel = new RelationshipRecord(3, Gender.Male, "Old");
+            liveRelDict[1] = keptRel;
+            liveRelDict[2] = updatedRel;
+            liveRelDict[3] = removedRel;
+
+            var deltaSourceBattle = new Battle();
+            typeof(Battle).GetField("loadID", All)!.SetValue(deltaSourceBattle, 11);
+            typeof(Battle).GetField("creationTimestamp", All)!.SetValue(deltaSourceBattle, 2500);
+            typeof(Battle).GetField("battleName", All)!.SetValue(deltaSourceBattle, "SiegeUpdated");
+            var addedSourceBattle = new Battle();
+            typeof(Battle).GetField("loadID", All)!.SetValue(addedSourceBattle, 13);
+            typeof(Battle).GetField("creationTimestamp", All)!.SetValue(addedSourceBattle, 3000);
+
+            var deltaSourceRel = new RelationshipRecord(2, Gender.Male, "Bobby");
+            var addedSourceRel = new RelationshipRecord(4, Gender.Female, " Clara");
+
+            var outBatch = new WorldReferenceBatch();
+            outBatch.BattlesUpsert.Add(deltaSourceBattle);
+            outBatch.BattlesUpsert.Add(addedSourceBattle);
+            outBatch.BattlesRemovedIds.Add("Battle_12");
+            outBatch.RelationsUpsert.Add(deltaSourceRel);
+            outBatch.RelationsUpsert.Add(addedSourceRel);
+            outBatch.RelationsRemovedIds.Add(3);
+
+            Check(ThingScribeSerializer.TrySerializeExposable(outBatch, out string batchXml) &&
+                  batchXml.Contains("<battlesUpsert>", StringComparison.Ordinal) &&
+                  !batchXml.Contains("<battles>", StringComparison.Ordinal) &&
+                  batchXml.Contains("<relationsUpsert>", StringComparison.Ordinal) &&
+                  !batchXml.Contains("<relations>", StringComparison.Ordinal),
+                "R6-02: Incremental WorldReferenceBatch must emit <battlesUpsert>/<relationsUpsert> without full archive tags");
+
+            var inBatch = new WorldReferenceBatch();
+            Check(inBatch.Apply(batchXml, new Dictionary<int, Pawn>()), "R6-02: Incremental WorldReferenceBatch.Apply must succeed");
+            Check(liveBattles.Count == 3 &&
+                  ReferenceEquals(liveBattles.First(b => b.GetUniqueLoadID() == "Battle_10"), keptBattle) &&
+                  ReferenceEquals(liveBattles.First(b => b.GetUniqueLoadID() == "Battle_11"), mutatedBattle) &&
+                  mutatedBattle.CreationTimestamp == 2500 &&
+                  liveBattles.Any(b => b.GetUniqueLoadID() == "Battle_13") &&
+                  !liveBattles.Any(b => b.GetUniqueLoadID() == "Battle_12"),
+                "R6-02: Incremental Battles delta must preserve live Battle object identities, insert new Battle, and remove evicted Battle");
+            Check(liveRelDict.Count == 3 &&
+                  ReferenceEquals(liveRelDict[1], keptRel) &&
+                  ReferenceEquals(liveRelDict[2], updatedRel) &&
+                  updatedRel.Name == "Bobby" &&
+                  liveRelDict.ContainsKey(4) &&
+                  !liveRelDict.ContainsKey(3),
+                "R6-02: Incremental Relations delta must preserve live RelationshipRecord identities in place and apply add/remove");
+        }
+        finally
+        {
+            ThingScribeSerializer.ResetSessionState();
+            Current.Game = prevGame;
+        }
+    }
+
+    private static void VerifyR603PresentationRecoveryAndContainerDirty()
+    {
+        var prevGame = Current.Game;
+        try
+        {
+            var map = CreateMap(7603);
+            var game = CreateSingleMapGame(map);
+            Current.Game = game;
+
+            var bookcaseDef = new ThingDef
+            {
+                defName = "R6_BookcaseDef",
+                thingClass = typeof(R6BookcaseHolderBuilding),
+                category = ThingCategory.Building,
+                drawerType = DrawerType.MapMeshAndRealTime
+            };
+            var bookDef = new ThingDef
+            {
+                defName = "R6_GrimoireBookDef",
+                thingClass = typeof(R6GrimoireBookLike),
+                category = ThingCategory.Item,
+                drawerType = DrawerType.MapMeshOnly
+            };
+
+            var bookcase = new R6BookcaseHolderBuilding { def = bookcaseDef, thingIDNumber = 76030 };
+            typeof(Thing).GetField("mapIndexOrState", All)!.SetValue(bookcase, (sbyte)0);
+            typeof(Thing).GetField("positionInt", All)!.SetValue(bookcase, new IntVec3(6, 0, 6));
+            map.listerThings.Add(bookcase);
+
+            var book = new R6GrimoireBookLike { def = bookDef, thingIDNumber = 76031 };
+            // Poison both Thing.graphicInt and Book.verticalGraphic with BaseContent.BadGraphic (or stale pre-load graphic)
+            var staleOrBad = BaseContent.BadGraphic ?? Bare<Graphic_Single>();
+            typeof(Thing).GetField("graphicInt", All)!.SetValue(book, staleOrBad);
+            typeof(Book).GetField("verticalGraphic", All)!.SetValue(book, staleOrBad);
+            book.holdingOwner = bookcase.Inner;
+            ((List<Thing>)typeof(ThingOwner<Thing>).GetField("innerList", All)!.GetValue(bookcase.Inner)!).Add(book);
+
+            // Verify QueueGraphicRecovery covers Recolour / GraphicColoredFor / off-main-thread & ThingComp.parent, while rejecting Hediff
+            Check(!RimCoop.Mirror.TolerantMirrorScribePatches.QueueGraphicRecovery(game, book, "at Verse.Hediff.ExposeData()"),
+                "R6-03: Non-presentation trace must still be rejected");
+            Check(RimCoop.Mirror.TolerantMirrorScribePatches.QueueGraphicRecovery(
+                    game,
+                    book,
+                    "at Verse.GraphicData.GraphicColoredFor(Thing t)\n   at ManaOdyssey.Grimoires.GrimoireBook.Recolour()"),
+                "R6-03: Off-main-thread Recolour/GraphicColoredFor trace must queue graphic recovery");
+            var compOnBook = new R6ExposableBookComp { parent = book };
+            Check(RimCoop.Mirror.TolerantMirrorScribePatches.QueueGraphicRecovery(
+                    game,
+                    compOnBook,
+                    "at Verse.MaterialPool.MatFrom()"),
+                "R6-03: ThingComp presentation failure must queue parent Thing for recovery");
+
+            Check(RimCoop.Mirror.TolerantMirrorScribePatches.RecoverThingPresentationOnMainThread(book),
+                "R6-03: RecoverThingPresentationOnMainThread must succeed for Book inside Building_Bookcase container");
+            Check(book.RecolourCalls == 1 &&
+                  book.CustomSpineBuilt != null &&
+                  !ReferenceEquals(book.CustomSpineBuilt, staleOrBad) &&
+                  ReferenceEquals(typeof(Thing).GetField("graphicInt", All)!.GetValue(book), book.CustomSpineBuilt) &&
+                  ReferenceEquals(typeof(Book).GetField("verticalGraphic", All)!.GetValue(book), book.CustomSpineBuilt),
+                "R6-03: BadGraphic must be cleared across hierarchy fields and Notify_ColorChanged() must rebuild spine & body Graphic");
+        }
+        finally
+        {
+            Current.Game = prevGame;
+        }
+    }
+
+    private static void VerifyR604CrossEntityEscalationAndIntrinsicForensics()
+    {
+        var prevGame = Current.Game;
+        try
+        {
+            TargetedIntegrityRepairer.Shared.Reset();
+            SectorIntegrityReconciler.Shared.Reset();
+            var map = CreateMap(7604);
+            Current.Game = CreateSingleMapGame(map);
+
+            // 1. Pure non-Pawn Thing stack (0 ThingComps, like RawRice/Propolis) intrinsic stackCount/HitPoints drift
+            var riceDef = new ThingDef
+            {
+                defName = "R6_RawRiceDef",
+                thingClass = typeof(Thing),
+                category = ThingCategory.Item,
+                stackLimit = 75,
+                useHitPoints = true
+            };
+            var hostRice = new Thing { def = riceDef, thingIDNumber = 76041, stackCount = 75, HitPoints = 100 };
+            var clientRice = new Thing { def = riceDef, thingIDNumber = 76041, stackCount = 42, HitPoints = 100 };
+            var hRiceSnap = SectorIntegrityReconciler.CaptureCompFieldForensics(hostRice, 1, 1, map.uniqueID, 10, nonCoreOnly: false);
+            var cRiceSnap = SectorIntegrityReconciler.CaptureCompFieldForensics(clientRice, 1, 1, map.uniqueID, 10, nonCoreOnly: false);
+            var riceDiff = SectorIntegrityReconciler.CompareCompFieldSnapshots(hRiceSnap, cRiceSnap, 1, 1, map.uniqueID, minComparableSeq: 10);
+            Check(riceDiff.IsComparable &&
+                  riceDiff.Cause == FieldDriftCause.PostLoadOverwrite &&
+                  riceDiff.CompKey == "<entity>" &&
+                  riceDiff.FieldPath == "Thing.stackCount" &&
+                  riceDiff.HostValue == "75" && riceDiff.ClientValue == "42",
+                $"R6-04: Pure Thing stackCount drift must pinpoint <entity> Thing.stackCount instead of PendingConfirmation (got {riceDiff})");
+
+            // 2. CompStyleable local fog-of-war everSeenByPlayer asymmetry must NOT produce false-positive forensics diff
+            var hostStyled = SpawnBuilding(map, _focusWallDef!, 76042, new IntVec3(2, 0, 2), out _);
+            var clientStyled = SpawnBuilding(map, _focusWallDef!, 76042, new IntVec3(2, 0, 2), out _);
+            var hStyle = new CompStyleable { parent = hostStyled, props = new CompProperties_Styleable(), everSeenByPlayer = true };
+            var cStyle = new CompStyleable { parent = clientStyled, props = new CompProperties_Styleable(), everSeenByPlayer = false };
+            hostStyled.AllComps.Add(hStyle);
+            clientStyled.AllComps.Add(cStyle);
+            var hStyleSnap = SectorIntegrityReconciler.CaptureCompFieldForensics(hostStyled, 1, 1, map.uniqueID, 10, nonCoreOnly: false);
+            var cStyleSnap = SectorIntegrityReconciler.CaptureCompFieldForensics(clientStyled, 1, 1, map.uniqueID, 10, nonCoreOnly: false);
+            var styleCmp = SectorIntegrityReconciler.CompareCompFieldSnapshots(hStyleSnap, cStyleSnap, 1, 1, map.uniqueID, minComparableSeq: 10);
+            Check(styleCmp.IsComparable && styleCmp.Cause == FieldDriftCause.PendingConfirmation,
+                $"R6-04: CompStyleable.everSeenByPlayer fog-of-war difference must be excluded symmetrically from forensics (got {styleCmp})");
+
+            // 3. CompAssignableToPawn (Bed ownership invariant) must escalate out of RefreshCompInPlace to full entity RefreshInPlace,
+            // AND uncached first-sighting drift (priorAttempts == 0) must immediately send CompFieldForensicsRequest!
+            var assignProps = new CompProperties_AssignableToPawn { maxAssignedPawnsCount = 2, compClass = typeof(CompAssignableToPawn) };
+            var bedLikeDef = GetOrAddDef(
+                "R604_BedLikeAssignableBuilding",
+                typeof(Building),
+                ThingCategory.Building,
+                new List<CompProperties> { assignProps, new R4KeepRefCompProps() });
+
+            var hostBedLike = (ThingWithComps)ThingMaker.MakeThing(bedLikeDef);
+            hostBedLike.thingIDNumber = 76043;
+            hostBedLike.HitPoints = 100;
+            typeof(Thing).GetField("mapIndexOrState", All)!.SetValue(hostBedLike, (sbyte)0);
+            typeof(Thing).GetField("positionInt", All)!.SetValue(hostBedLike, new IntVec3(3, 0, 3));
+            hostBedLike.InitializeComps();
+            map.listerThings.Add(hostBedLike);
+
+            var clientMap = CreateMap(map.uniqueID);
+            var clientBedLike = (ThingWithComps)ThingMaker.MakeThing(bedLikeDef);
+            clientBedLike.thingIDNumber = 76043;
+            clientBedLike.HitPoints = 100;
+            typeof(Thing).GetField("mapIndexOrState", All)!.SetValue(clientBedLike, (sbyte)0);
+            typeof(Thing).GetField("positionInt", All)!.SetValue(clientBedLike, new IntVec3(3, 0, 3));
+            clientBedLike.InitializeComps();
+            clientMap.listerThings.Add(clientBedLike);
+
+            var hAssign = hostBedLike.GetComp<CompAssignableToPawn>()!;
+            var cAssign = clientBedLike.GetComp<CompAssignableToPawn>()!;
+            var assignedListField = typeof(CompAssignableToPawn).GetField("assignedPawns", All)!;
+            var bedOwnerPawn = SpawnPawn(map, 76049, new IntVec3(4, 0, 3));
+            _ = SpawnPawn(clientMap, 76049, new IntVec3(4, 0, 3));
+            ((List<Pawn>)assignedListField.GetValue(hAssign)!).Add(bedOwnerPawn);
+            ((List<Pawn>)assignedListField.GetValue(cAssign)!).Clear();
+
+            Check(TargetedIntegrityRepairer.HasCrossEntityRepairInvariants(hAssign),
+                "R6-04: CompAssignableToPawn must be classified as cross-entity invariant component");
+
+            // Test both ComponentValueDrift (triggers first-sighting forensics + escalation check)
+            // and real EvaluateReportDetailed digest flow
+            var bedReport = new SectorDigestReport(1, 1, map.uniqueID, 0, 25, IsReverify: false, []);
+            var bedDiff = new EntityIntegrityDiff(
+                76043,
+                bedLikeDef.defName,
+                IntegrityMismatchFlags.ComponentValueDrift,
+                hostBedLike,
+                0xAA,
+                0xBB);
+            TargetedRepairBatch? sentBatch = null;
+            int forensicsSent = 0;
+            bool handled = TargetedIntegrityRepairer.Shared.HandleEvaluatedDiffsOnHost(
+                peerId: 1,
+                hostMap: map,
+                report: bedReport,
+                diffs: [bedDiff],
+                hostEpoch: 1,
+                worldRevision: 1,
+                currentStateSeq: 26,
+                nowMs: 10_000,
+                sendToPeer: (_, pt, payload) =>
+                {
+                    if (pt == PacketType.StateIntegritySync)
+                        TargetedIntegrityRepairer.TryDecodeRepairBatch(payload, out sentBatch);
+                    return true;
+                },
+                triggerFullSnapshotFallback: (_, _) => { },
+                clientThingLookup: id => id == 76043 ? clientBedLike : null,
+                sendForensicsToPeer: (_, _) => { forensicsSent++; return true; });
+
+            Check(handled && forensicsSent == 1,
+                $"R6-04: Uncached first-sighting non-structural drift (priorAttempts == 0) must dispatch CompFieldForensicsRequest immediately (sent={forensicsSent})");
+            Check(sentBatch != null && sentBatch.Operations.Count >= 1 &&
+                  sentBatch.Operations.All(op => op.Kind != RepairOpKind.RefreshCompInPlace) &&
+                  sentBatch.Operations.Any(op => op.ThingId == 76043 && op.Kind == RepairOpKind.RefreshInPlace),
+                $"R6-04: CompAssignableToPawn drift must escalate to entity RefreshInPlace instead of isolated RefreshCompInPlace");
+        }
+        finally
+        {
+            TargetedIntegrityRepairer.Shared.Reset();
+            SectorIntegrityReconciler.Shared.Reset();
+            Current.Game = prevGame;
+        }
+    }
+
+    private static void VerifyR605CrossEpochWatermarkAndHeldModCompThrottle()
+    {
+        var prevGame = Current.Game;
+        try
+        {
+            ShortDisconnectReplayService.Shared.ResetAll();
+            MirrorSyncRuntime.ClientApplier.Reset();
+            TargetedIntegrityRepairer.Shared.Reset();
+            SectorIntegrityReconciler.Shared.Reset();
+
+            // 1. Simulate epoch E1 reaching high StateSeq = 30172 (WorldRevision = 1),
+            // followed by Host restarting room on epoch E2 with WorldRevision = 1 and StateSeq = 5.
+            using (var ms1 = new MemoryStream(40))
+            using (var w1 = new BinaryWriter(ms1, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                w1.Write((byte)ReplayResumeWireKind.StateSeqWatermark);
+                w1.Write(1001L); // epoch E1
+                w1.Write(1L);    // worldRevision 1
+                w1.Write(0);     // mapId
+                w1.Write(1);     // topoGen
+                w1.Write(30172L);
+                Check(ShortDisconnectReplayService.Shared.HandlePacketOnClient(
+                    1001L, ms1.ToArray(), _ => true, (_, _) => true, () => { }, _ => { }),
+                    "R6-05: E1 watermark 30172 must apply");
+            }
+            MirrorSyncRuntime.ClientApplier.AdvanceContiguousAppliedFromWatermark(ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq);
+            TargetedIntegrityRepairer.Shared.RecordClientEntitySequence(0, 751073, 30173L);
+            Check(ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq == 30172L &&
+                  MirrorSyncRuntime.ClientApplier.LastContiguousAppliedStateSeq == 30172L,
+                "R6-05: Precondition E1 sequence must reach 30172");
+
+            // Switching to epoch E2 (with identical WorldRevision = 1 and lower StateSeq = 5) must reset client watermarks & entity seqs!
+            using (var ms2 = new MemoryStream(40))
+            using (var w2 = new BinaryWriter(ms2, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                w2.Write((byte)ReplayResumeWireKind.StateSeqWatermark);
+                w2.Write(2002L); // epoch E2
+                w2.Write(1L);    // worldRevision STILL 1!
+                w2.Write(0);
+                w2.Write(1);
+                w2.Write(5L);
+                Check(ShortDisconnectReplayService.Shared.HandlePacketOnClient(
+                    2002L, ms2.ToArray(), _ => true, (_, _) => true, () => { }, _ => { }),
+                    "R6-05: E2 watermark 5 must apply");
+            }
+            MirrorSyncRuntime.ClientApplier.AdvanceContiguousAppliedFromWatermark(ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq);
+            Check(ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq == 5L &&
+                  MirrorSyncRuntime.ClientApplier.LastContiguousAppliedStateSeq == 5L &&
+                  TargetedIntegrityRepairer.Shared.GetClientEntitySequence(0, 751073) == 0L,
+                $"R6-05: Epoch change (WorldRevision=1 -> 1) must reset ClientLastContiguousStateSeq to 5 (got {ShortDisconnectReplayService.Shared.ClientLastContiguousStateSeq}) and clear stale entity sequence (got {TargetedIntegrityRepairer.Shared.GetClientEntitySequence(0, 751073)})");
+
+            // 2. Repeated PawnHoldingDrift (e.g. carried item with continuously ticking mod ThingComp) must repair twice
+            // and then throttle on attempt 3 WITHOUT triggering a 16 MB full-world snapshot fallback!
+            EnsureDefs();
+            var map = CreateMap(9605);
+            Current.Game = CreateSingleMapGame(map);
+            var pawn = (Pawn)ThingMaker.MakeThing(_pawnDef);
+            pawn.thingIDNumber = 751073;
+            typeof(Thing).GetField("mapIndexOrState", All)!.SetValue(pawn, (sbyte)0);
+            typeof(Thing).GetField("positionInt", All)!.SetValue(pawn, new IntVec3(5, 0, 5));
+            map.listerThings.Add(pawn);
+
+            int fallbacks = 0;
+            var holdingDiff = new EntityIntegrityDiff(751073, _pawnDef!.defName, IntegrityMismatchFlags.PawnHoldingDrift, pawn);
+            var rep = new SectorDigestReport(2002L, 1L, map.uniqueID, 0, 10L, false, Array.Empty<EntityIntegrityDigest>());
+            TargetedIntegrityRepairer.Shared.RecordEntityRepairOutcome(1, map.uniqueID, 751073, RepairRetrySkipReason.ReverifyMismatch);
+            TargetedIntegrityRepairer.Shared.RecordEntityRepairOutcome(1, map.uniqueID, 751073, RepairRetrySkipReason.ReverifyMismatch);
+
+            bool ok = TargetedIntegrityRepairer.Shared.HandleEvaluatedDiffsOnHost(
+                peerId: 1,
+                hostMap: map,
+                report: rep with { IsReverify = true },
+                diffs: [holdingDiff],
+                hostEpoch: 2002L,
+                worldRevision: 1L,
+                currentStateSeq: 12L,
+                nowMs: 20_000L,
+                sendToPeer: static (_, _, _) => true,
+                triggerFullSnapshotFallback: (_, _) => fallbacks++);
+
+            Check(ok && fallbacks == 0 &&
+                  TargetedIntegrityRepairer.Shared.SnapshotFallbacksTriggered == 0 &&
+                  TargetedIntegrityRepairer.Shared.IsSuppressedNonStructuralDrift(1, map.uniqueID, 751073, IntegrityMismatchFlags.PawnHoldingDrift, 20_100L, pawn),
+                $"R6-05: Repeated PawnHoldingDrift on spawned Pawn must throttle cleanly without triggering full-world snapshot reload (fallbacks={fallbacks})");
+        }
+        finally
+        {
+            ShortDisconnectReplayService.Shared.ResetAll();
+            MirrorSyncRuntime.ClientApplier.Reset();
+            TargetedIntegrityRepairer.Shared.Reset();
+            SectorIntegrityReconciler.Shared.Reset();
             Current.Game = prevGame;
         }
     }

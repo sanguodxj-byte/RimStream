@@ -494,10 +494,15 @@ public sealed class ClientHandshakeCoordinator
             client.TrySendOn(BoundGeneration, PacketType.Hello, HandshakeCodec.EncodeHello(hello));
         }
 
+        int backlog = client.InboxCount;
+        int minPackets = backlog >= 1024 ? 64 : (backlog >= 256 ? 24 : (backlog >= 64 ? 12 : 4));
+        int effectiveMaxPackets = Math.Max(maxPackets, minPackets * 4);
+        double budgetMs = backlog >= 1024 ? 14.0 : (backlog >= 256 ? 6.0 : 2.5);
+
         int processed = 0;
         long started = Stopwatch.GetTimestamp();
-        while (processed < maxPackets &&
-               (processed == 0 || Stopwatch.GetElapsedTime(started).TotalMilliseconds < 2) &&
+        while (processed < effectiveMaxPackets &&
+               (processed < minPackets || Stopwatch.GetElapsedTime(started).TotalMilliseconds < budgetMs) &&
                client.TryDequeue(out var packet) && packet != null)
         {
             processed++;

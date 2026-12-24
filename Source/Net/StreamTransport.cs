@@ -112,8 +112,10 @@ public sealed class StreamPeer : IDisposable
     public const long DefaultNormalMaxAgeMs = 1500;
 
     public int PeerId { get; }
-    private readonly TcpClient _client;
-    private readonly NetworkStream _stream;
+    public ulong VerifiedSteamId { get; }
+    private readonly TcpClient? _client;
+    private readonly Stream _stream;
+    private readonly Func<bool>? _isConnectedCheck;
     private readonly Queue<QueuedFrame> _highPriorityQueue = new(HighQueueCapacity);
     private readonly Queue<QueuedFrame> _normalQueue = new(NormalQueueSoftLimit);
     private readonly SemaphoreSlim? _sendSignal = new(0);
@@ -152,7 +154,7 @@ public sealed class StreamPeer : IDisposable
     private readonly StatefulFrameCodec _codec = new();
     private int _disposed;
 
-    public bool IsConnected => _disposed == 0 && _client.Connected;
+    public bool IsConnected => _disposed == 0 && (_isConnectedCheck != null ? _isConnectedCheck() : (_client?.Connected ?? true));
 
     public StreamPeerQueueMetrics GetQueueMetrics()
     {
@@ -200,6 +202,32 @@ public sealed class StreamPeer : IDisposable
         _client.SendBufferSize = 1024 * 1024;
         _client.ReceiveBufferSize = 1024 * 1024;
         _stream = client.GetStream();
+        _onPacket = onPacket;
+        _onDisconnected = onDisconnected;
+        _stats = stats;
+
+        if (startLoops)
+        {
+            Task.Run(SendLoopAsync);
+            Task.Run(RecvLoopAsync);
+        }
+    }
+
+    internal StreamPeer(
+        int peerId,
+        Stream stream,
+        Func<bool>? isConnectedCheck,
+        ulong verifiedSteamId,
+        Func<IncomingPacket, CancellationToken, ValueTask> onPacket,
+        Action<int> onDisconnected,
+        NetStats stats,
+        bool startLoops = true)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        PeerId = peerId;
+        VerifiedSteamId = verifiedSteamId;
+        _stream = stream;
+        _isConnectedCheck = isConnectedCheck;
         _onPacket = onPacket;
         _onDisconnected = onDisconnected;
         _stats = stats;
@@ -492,10 +520,10 @@ public sealed class StreamPeer : IDisposable
         }
     }
 
-    private static Task<bool> ReadExactAsync(NetworkStream stream, byte[] buffer, CancellationToken ct) =>
+    private static Task<bool> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct) =>
         ReadExactAsync(stream, buffer, buffer.Length, ct);
 
-    private static async Task<bool> ReadExactAsync(NetworkStream stream, byte[] buffer, int length, CancellationToken ct)
+    private static async Task<bool> ReadExactAsync(Stream stream, byte[] buffer, int length, CancellationToken ct)
     {
         int offset = 0;
         while (offset < length)
@@ -517,7 +545,7 @@ public sealed class StreamPeer : IDisposable
             try { _sendSignal?.Release(); } catch { }
         }
         try { _stream.Dispose(); } catch { }
-        try { _client.Dispose(); } catch { }
+        try { _client?.Dispose(); } catch { }
         try { _cts.Dispose(); } catch { }
         lock (_sendGate)
         {
@@ -624,7 +652,7 @@ internal sealed class HostPacketInbox
 
 public sealed class StreamHostServer : IDisposable
 {
-    private readonly TcpListener _listener;
+    private readonly TcpListener? _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<int, StreamPeer> _peers = new();
     private readonly HostPacketInbox _inbox = new();
@@ -655,6 +683,7 @@ public sealed class StreamHostServer : IDisposable
     private bool _stopped;
 
     public NetStats Stats { get; } = new();
+    public bool IsListeningTcp => _listener != null;
     public int Port { get; }
     public int PeerCount => _peers.Count;
     public event Action<int>? PeerConnected;
@@ -662,17 +691,62 @@ public sealed class StreamHostServer : IDisposable
     public event Action<PeerLifecycleStatus>? PeerReconciliationRequired;
 
     public StreamHostServer(int port)
-        : this(port, IPAddress.Loopback) { }
+        : this(startTcpListener: true, port, IPAddress.Loopback) { }
 
     public StreamHostServer(int port, IPAddress bindAddress)
+        : this(startTcpListener: true, port, bindAddress) { }
+
+    public StreamHostServer(bool startTcpListener, int port = 0, IPAddress? bindAddress = null)
     {
-        ArgumentNullException.ThrowIfNull(bindAddress);
-        _listener = new TcpListener(bindAddress, port);
-        _listener.Start();
-        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        if (startTcpListener)
+        {
+            var addr = bindAddress ?? IPAddress.Loopback;
+            _listener = new TcpListener(addr, port);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        }
         var ct = _cts.Token;
         _ = Task.Run(DispatchLifecycleAsync);
-        _ = Task.Run(() => AcceptLoopAsync(ct));
+        if (_listener != null)
+            _ = Task.Run(() => AcceptLoopAsync(ct));
+    }
+
+    public int AcceptExternalStream(Stream stream, Func<bool>? isConnectedCheck = null, ulong verifiedSteamId = 0)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        lock (_lifecycle)
+        {
+            if (_stopped)
+            {
+                try { stream.Dispose(); } catch { }
+                return 0;
+            }
+            int id = ++_nextPeerId;
+            StreamPeer peer;
+            try
+            {
+                peer = new StreamPeer(id, stream, isConnectedCheck, verifiedSteamId, _inbox.EnqueueAsync, OnPeerClosed, Stats);
+            }
+            catch
+            {
+                try { stream.Dispose(); } catch { }
+                return 0;
+            }
+            _peers[id] = peer;
+            RecordNotice(new PeerNotice(id, true));
+            return id;
+        }
+    }
+
+    public bool TryGetPeerVerifiedSteamId(int peerId, out ulong steamId)
+    {
+        if (_peers.TryGetValue(peerId, out var peer) && peer.VerifiedSteamId != 0)
+        {
+            steamId = peer.VerifiedSteamId;
+            return true;
+        }
+        steamId = 0;
+        return false;
     }
 
     public ICollection<StreamPeer> GetPeersSnapshot() => _peers.Values;
@@ -718,6 +792,7 @@ public sealed class StreamHostServer : IDisposable
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
+        if (_listener == null) return;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -829,7 +904,7 @@ public sealed class StreamHostServer : IDisposable
             CompleteLifecycleIfDrained();
         }
         try { _cts.Cancel(); } catch { }
-        try { _listener.Stop(); } catch { }
+        try { _listener?.Stop(); } catch { }
         foreach (var peer in retiring) peer.Dispose();
         _cts.Dispose();
     }
@@ -841,6 +916,8 @@ public sealed class StreamClientConnection : IDisposable
 
     private readonly string _host;
     private readonly int _port;
+    private readonly Func<CancellationToken, Task<(Stream Stream, Func<bool>? IsConnected, string ConnectedLabel)>>? _customConnector;
+    private readonly string _targetLabel;
     private readonly CancellationTokenSource _cts = new();
     private readonly object _gate = new();
     private readonly Task _connectLoop;
@@ -853,6 +930,8 @@ public sealed class StreamClientConnection : IDisposable
     private string _lastConnectErrorDetail = string.Empty;
 
     public NetStats Stats { get; } = new();
+    public bool IsCustomTransport => _customConnector != null;
+    public string TargetLabel => _targetLabel;
     public int ActiveGeneration { get { lock (_gate) return _active?.Generation ?? 0; } }
     public bool IsConnected => ActiveGeneration != 0;
     public string StatusText { get { lock (_gate) return _status; } }
@@ -863,6 +942,19 @@ public sealed class StreamClientConnection : IDisposable
     {
         _host = host;
         _port = port;
+        _targetLabel = $"{host}:{port}";
+        _connectLoop = Task.Run(() => ConnectLoopAsync(_cts.Token));
+    }
+
+    public StreamClientConnection(
+        string targetLabel,
+        Func<CancellationToken, Task<(Stream Stream, Func<bool>? IsConnected, string ConnectedLabel)>> customConnector)
+    {
+        ArgumentNullException.ThrowIfNull(customConnector);
+        _host = string.Empty;
+        _port = 0;
+        _targetLabel = string.IsNullOrWhiteSpace(targetLabel) ? "Steam" : targetLabel;
+        _customConnector = customConnector;
         _connectLoop = Task.Run(() => ConnectLoopAsync(_cts.Token));
     }
 
@@ -876,13 +968,21 @@ public sealed class StreamClientConnection : IDisposable
                 link.Peer.TryEnqueue(type, payload, dropIfFull);
     }
 
-    public const int MaxClientInboxPackets = 4096;
+    public const int MaxClientInboxPackets = 16384;
     public const int MaxClientInboxBytes = 32 * 1024 * 1024;
     private int _inboxBytes;
     private int _inboxDroppedLowPriority;
     private int _inboxOverflowed;
     private bool _waitingForSpace;
 
+    public int InboxCount
+    {
+        get
+        {
+            lock (_gate)
+                return _active?.Inbox.Count ?? 0;
+        }
+    }
     public int InboxBytes => Volatile.Read(ref _inboxBytes);
     public int InboxDroppedLowPriority => Volatile.Read(ref _inboxDroppedLowPriority);
     public bool InboxOverflowed => Volatile.Read(ref _inboxOverflowed) != 0;
@@ -1017,6 +1117,7 @@ public sealed class StreamClientConnection : IDisposable
         while (!ct.IsCancellationRequested)
         {
             TcpClient? candidate = null;
+            Stream? customStream = null;
             try
             {
                 if (IsConnected)
@@ -1024,7 +1125,40 @@ public sealed class StreamClientConnection : IDisposable
                     await Task.Delay(200, ct).ConfigureAwait(false);
                     continue;
                 }
-                lock (_gate) if (!_disposed) _status = $"Connecting {_host}:{_port}...";
+                lock (_gate) if (!_disposed) _status = $"Connecting {_targetLabel}...";
+
+                if (_customConnector != null)
+                {
+                    var (stream, isConnectedCheck, connectedLabel) = await _customConnector(ct).ConfigureAwait(false);
+                    customStream = stream;
+                    lock (_gate)
+                    {
+                        if (_disposed) return;
+                        int gen = checked(_generation + 1);
+                        var inbox = new ConcurrentQueue<IncomingPacket>();
+                        var peer = new StreamPeer(
+                            gen,
+                            stream,
+                            isConnectedCheck,
+                            verifiedSteamId: 0,
+                            (packet, _) => { Receive(inbox, packet); return ValueTask.CompletedTask; },
+                            OnClosed,
+                            Stats);
+                        _generation = gen;
+                        Interlocked.Exchange(ref _inboxBytes, 0);
+                        Interlocked.Exchange(ref _inboxOverflowed, 0);
+                        Interlocked.Exchange(ref _inboxDroppedLowPriority, 0);
+                        _active = new Link(gen, peer, inbox);
+                        customStream = null;
+                        _lastConnectError = SocketError.Success;
+                        _lastConnectErrorDetail = string.Empty;
+                        _status = string.IsNullOrWhiteSpace(connectedLabel)
+                            ? $"Connected {_targetLabel}"
+                            : $"Connected {connectedLabel}";
+                    }
+                    continue;
+                }
+
                 candidate = new TcpClient();
                 await candidate.ConnectAsync(_host, _port, ct).ConfigureAwait(false);
                 lock (_gate)
@@ -1058,13 +1192,17 @@ public sealed class StreamClientConnection : IDisposable
                     {
                         _lastConnectError = errCode;
                         _lastConnectErrorDetail = ex.Message;
-                        _status = $"Retrying {_host}:{_port}...";
+                        _status = $"Retrying {_targetLabel}...";
                     }
                 }
                 try { await Task.Delay(1500, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             }
-            finally { candidate?.Dispose(); }
+            finally
+            {
+                candidate?.Dispose();
+                customStream?.Dispose();
+            }
         }
     }
 

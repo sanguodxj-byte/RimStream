@@ -1,5 +1,17 @@
 # RimStream Round 3 协同开发分配板：创意工坊全量收口（ARCH-U19 / ARCH-U20 / 工坊 RimTalk）
 
+### 2026-12-24 · 01a29902 · 瞬态效果专项测试
+
+开发中。写窗为 `Source/Commands/RemotePromptBridge.cs` 的只读会话观测点及 `Tests/Universal/InteractionSixChecks.cs` 的回归测试。外部批跑器与测试桥使用独立构建目录。
+
+### 2026-12-24 · 01a29902 · 远程瞄准与施法表现
+
+已完成源码修改并释放写窗。范围为 `Source/Commands/{RemotePromptBridge,RemotePromptProtocol,RemotePromptManager,TargetVisualBridge,ManaTargetPreview}.cs`、`Source/Sync/MirrorSyncPatches.cs`、`Tests/Universal/InteractionSixChecks.cs`。复用通用目标提示，预览与确认独立。客机每 80 ms 最多发送一次当前目标，主机依会话刷新准备特效。取消、断链或 400 ms 没有新数据后停止，确认前再按主机校验后的目标刷新。未新增 Harmony 钩子或工坊 DLL 硬引用。
+
+离线验证使用 `dotnet build Tests/Universal/UniversalChecks.csproj -c Release --disable-build-servers -p:UseSharedCompilation=false -p:OutputPath=D:/rimmod/RimStream/_Work/spell-01a29902/test-bin -v:q -warnaserror`，0 警告、0 错误。隔离输出 RimCoop SHA-256 `A2A9161D57468416331ECDCFC90048E39B079C078F7F3DA657F68F0E1FA44358`。运行该目录的 `UniversalChecks.dll`，默认 574/574、`--contracts` 97/97、`--interaction-six D:/Steam/steamapps/workshop/content/294100/3846855664/Assemblies/AManaOdyssey.dll` 22/22。日志见 `_Work/spell-01a29902/{universal,contracts,native}.log`。原生程序集离线对照验证了过期、瞄准续期、确认移交与两段式起点，不等于真实渲染验收。
+
+待双端复测。按 AGENTS.md 在现用 570 项整合包中部署同一新构建，客机依次快点、长按瞄准、切换目标、取消、两点画线、引导转向和中断。核对主机与客机起手、释放、命中画面，分别记录主机施法任务、扣蓝、冷却与伤害，确认仅执行一次，主机自己的目标选择不受干扰。现有并行联机实例未改动，未部署。
+
 ### 2026-12-23 23:07 +08:00 · 01a29902 · 联机恢复与显示复核
 
 补充写窗：`Tests/Universal/WorldRelayChecks.cs` 的 5 个契约注册名，`Tests/Universal/Program.cs` 的重复自愈套件注册。

@@ -505,7 +505,7 @@ public sealed partial class HostSyncPublisher
 
 	internal static ulong ComputeCoreContainerAndHibernatableSignature(Thing thing)
 	{
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		if (thing.def != null && thing.def.useHitPoints)
 		{
 			Mix(ref reference, (uint)thing.HitPoints);
@@ -554,11 +554,7 @@ public sealed partial class HostSyncPublisher
 		}
 		MixCoreStatefulBuildingAndCompSignature(ref reference, thing);
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 		static void MixHolder(ref ulong hash2, IThingHolder thingHolder3)
 		{
 			ThingOwner thingOwner = null;
@@ -603,6 +599,7 @@ public sealed partial class HostSyncPublisher
 			_coreVisualScanFrameEvaluated = 0;
 			_coreVisualScanFrameTriggered = 0;
 			_dirtyScanFrameElapsedMs = 0.0;
+			_coreVisualScanFrameElapsedMs = 0.0;
 		}
 		int maxDirtyEntities = Math.Max(4, CurrentBudget.DirtyScanMaxEntitiesPerFrame);
 		double maxDirtyBudgetMs = Math.Max(0.5, CurrentBudget.DirtyScanBudgetMs);
@@ -1279,16 +1276,12 @@ public sealed partial class HostSyncPublisher
 				}
 			}
 		}
-		static void Mix(ref ulong reference, ulong v)
-		{
-			reference ^= v;
-			reference *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference, ulong v) => SyncHash.Mix(ref reference, v);
 	}
 
 	internal static ulong ComputeCoreVisualSignature(Thing thing)
 	{
-		ulong reference = 14695981039346656037uL;
+		ulong reference = SyncHash.OffsetBasis;
 		if (thing.def != null && thing.def.useHitPoints)
 		{
 			Mix(ref reference, (uint)thing.HitPoints);
@@ -1324,11 +1317,7 @@ public sealed partial class HostSyncPublisher
 		}
 		MixCoreStatefulBuildingAndCompSignature(ref reference, thing);
 		return reference;
-		static void Mix(ref ulong reference2, ulong v)
-		{
-			reference2 ^= v;
-			reference2 *= 1099511628211uL;
-		}
+		static void Mix(ref ulong reference2, ulong v) => SyncHash.Mix(ref reference2, v);
 	}
 
 	private void ScanCoreVisualThingsForDirtyState(long nowMs)
@@ -1345,8 +1334,9 @@ public sealed partial class HostSyncPublisher
 			_coreVisualScanFrameEvaluated = 0;
 			_coreVisualScanFrameTriggered = 0;
 			_dirtyScanFrameElapsedMs = 0.0;
+			_coreVisualScanFrameElapsedMs = 0.0;
 		}
-		if (_coreVisualScanFrameEvaluated >= 192 || _coreVisualScanFrameTriggered >= 8 || _dirtyScanFrameElapsedMs >= 1.0)
+		if (_coreVisualScanFrameEvaluated >= 256 || _coreVisualScanFrameTriggered >= 16 || _coreVisualScanFrameElapsedMs >= 0.45)
 		{
 			return;
 		}
@@ -1354,7 +1344,7 @@ public sealed partial class HostSyncPublisher
 		int num = 0;
 		try
 		{
-			while (_coreVisualScanFrameEvaluated < 192 && _coreVisualScanFrameTriggered < 8 && num < 384 && _dirtyScanFrameElapsedMs + stopwatch.Elapsed.TotalMilliseconds < 1.0)
+			while (_coreVisualScanFrameEvaluated < 256 && _coreVisualScanFrameTriggered < 16 && num < 512 && _coreVisualScanFrameElapsedMs + stopwatch.Elapsed.TotalMilliseconds < 0.45)
 			{
 				if (_coreVisualScanMapIndex >= list.Count)
 				{
@@ -1413,7 +1403,7 @@ public sealed partial class HostSyncPublisher
 		}
 		finally
 		{
-			_dirtyScanFrameElapsedMs += stopwatch.Elapsed.TotalMilliseconds;
+			_coreVisualScanFrameElapsedMs += stopwatch.Elapsed.TotalMilliseconds;
 		}
 	}
 

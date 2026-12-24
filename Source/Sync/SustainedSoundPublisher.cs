@@ -144,13 +144,14 @@ internal sealed class SustainedSoundPublisher
         if (current.Count > MaxInstances) { current = current.Take(MaxInstances).ToArray(); complete = false; }
         var byId = new Dictionary<int, SustainedSoundSample>();
         if (!complete) foreach (var old in active) byId[old.Id] = old;
+        var seenIds = new HashSet<int>();
         var stops = new List<SustainedSoundSample>();
         foreach (var sample in current)
         {
-            if (!byId.ContainsKey(sample.Id) && !sample.Ended && byId.Count >= MaxInstances)
-            { complete = false; continue; } // Retain frozen live instances; never overflow or infer deletion.
-            if (!byId.TryAdd(sample.Id, sample)) { complete = false; continue; }
-            if (sample.Ended) { stops.Add(sample.AsEnded()); byId.Remove(sample.Id); }
+            if (!seenIds.Add(sample.Id)) { complete = false; continue; }
+            if (sample.Ended) { stops.Add(sample.AsEnded()); byId.Remove(sample.Id); continue; }
+            if (!byId.ContainsKey(sample.Id) && byId.Count >= MaxInstances) { complete = false; continue; }
+            byId[sample.Id] = sample;
         }
         foreach (var old in active)
             if (!byId.ContainsKey(old.Id) && !stops.Any(s => s.Id == old.Id)) stops.Add(old.AsEnded());

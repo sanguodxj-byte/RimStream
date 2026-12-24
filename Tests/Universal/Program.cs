@@ -4100,9 +4100,10 @@ RunTest("Perf13_ClientTransportInbox_BoundsUnpumpedBackpressure", () =>
     var inbox = new System.Collections.Concurrent.ConcurrentQueue<IncomingPacket>();
     var receive = typeof(StreamClientConnection).GetMethod("Receive", All)!;
 
-    // Enqueue 4352 x 8 KiB reliable delta packets -> must cap at 4096 packets (32 MiB) and flag overflow.
-    for (int i = 0; i < 4352; i++)
-        receive.Invoke(client, new object[] { inbox, new IncomingPacket(1, PacketType.ThingRefreshScribe, new byte[8192], 0) });
+    // Enqueue (MaxClientInboxPackets + 256) x 2 KiB reliable delta packets -> must cap at 16384 packets (32 MiB) and flag overflow.
+    int pktSize = StreamClientConnection.MaxClientInboxBytes / StreamClientConnection.MaxClientInboxPackets;
+    for (int i = 0; i < StreamClientConnection.MaxClientInboxPackets + 256; i++)
+        receive.Invoke(client, new object[] { inbox, new IncomingPacket(1, PacketType.ThingRefreshScribe, new byte[pktSize], 0) });
 
     Assert(inbox.Count == StreamClientConnection.MaxClientInboxPackets,
         $"PERF-13: Expected inbox capped at {StreamClientConnection.MaxClientInboxPackets}, got {inbox.Count}");
@@ -5359,8 +5360,10 @@ RimCoop.Tests.ModInputBindingChecks.Run(RunTest);
 RuntimeScopeChecks.Run(RunTest);
 AsyncServiceOwnershipChecks.Run(RunTest);
 T7_07Checks.Run(RunTest);
-Round4RepairAndKeepCompsChecks.Run(RunTest);
 Task7MultiClientFaultChecks.Run(RunTest);
+RimCoop.UniversalTests.R605TargetedFixesChecks.Run(RunTest);
+RimCoop.UniversalTests.SteamRoomServiceChecks.Run(RunTest);
+RimCoop.UniversalTests.LocalizationParityChecks.Run(RunTest);
 Console.WriteLine($"UniversalChecks summary: {passed} passed, {failed} failed.");
 Environment.Exit(failed > 0 ? 1 : 0);
 

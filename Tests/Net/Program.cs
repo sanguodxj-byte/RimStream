@@ -648,6 +648,7 @@ var hostMods = new ModManifest("1.7.5028 rev893", [
 
 passed += ModSetupAlignmentChecks.RunAll();
 passed += SecureRoomAndRelayChecks.RunAll();
+passed += SteamStreamTransportChecks.RunAll();
 passed += Task4PlaceholderMarkerChecks.RunAll();
 
 // 14. T7-10a..10b Dual-queue ordering, single-slot watermark partial failure, fairness, expiry eviction, raw byte caps, and live TCP recovery

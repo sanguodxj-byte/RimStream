@@ -109,6 +109,25 @@ public static class NetStateCatchupDomainPolicy
         ByKind.TryGetValue(kind, out var policy) &&
         policy.Eligibility == NetStateCatchupEligibility.VerifiedNetStateEquivalent;
 
+    /// <summary>Returns whether a substate domain is world-scoped (mapId = -1) in the authoritative policy matrix.</summary>
+    public static bool IsWorldScoped(MapSubstateKind kind) =>
+        ByKind.TryGetValue(kind, out var policy) && policy.IsWorldScoped;
+
+    /// <summary>
+    /// Host publish priority order for pending substates so reference graphs land before dependents:
+    /// WorldPawns (0), Quests/Ideos (1), all other domains (2).
+    /// </summary>
+    public static int GetFlushOrder(MapSubstateKind kind) => kind switch
+    {
+        MapSubstateKind.WorldPawns => 0,
+        MapSubstateKind.Quests or MapSubstateKind.Ideos => 1,
+        _ => 2
+    };
+
+    /// <summary>Returns whether the mirror client deduplicates repeated identical heavy XML payloads for this domain.</summary>
+    public static bool DeduplicatesHeavyPayload(MapSubstateKind kind) =>
+        kind is MapSubstateKind.WorldReferences or MapSubstateKind.Lords or MapSubstateKind.Ideos;
+
     /// <summary>
     /// Evaluates History-Replay vs Net-State-Catchup equivalence for a domain with explicit
     /// HostEpoch, WorldRevision, MapId, TargetWatermark, out-of-order/tail frames, and two-pass

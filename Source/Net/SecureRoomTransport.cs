@@ -268,6 +268,48 @@ public sealed class DuplexMemoryPipe : IDisposable
             return take;
         }
 
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            new(ReadAsyncCore(buffer, cancellationToken));
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsyncCore(buffer.AsMemory(offset, count), cancellationToken);
+
+        private async Task<int> ReadAsyncCore(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (_closed || buffer.Length == 0) return 0;
+            return await Task.Run(() =>
+            {
+                while (!_closed && !cancellationToken.IsCancellationRequested)
+                {
+                    if (_curReadChunk == null || _curReadOffset >= _curReadChunk.Length)
+                    {
+                        try
+                        {
+                            if (!_inbound.TryTake(out _curReadChunk, millisecondsTimeout: 100, cancellationToken))
+                            {
+                                if (_inbound.IsCompleted) return 0;
+                                continue;
+                            }
+                            _curReadOffset = 0;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return 0;
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            return 0;
+                        }
+                    }
+                    int take = Math.Min(buffer.Length, _curReadChunk.Length - _curReadOffset);
+                    _curReadChunk.AsSpan(_curReadOffset, take).CopyTo(buffer.Span);
+                    _curReadOffset += take;
+                    return take;
+                }
+                return 0;
+            }, cancellationToken).ConfigureAwait(false);
+        }
+
         public override void Write(byte[] buffer, int offset, int count) =>
             Write(buffer.AsSpan(offset, count));
 
@@ -283,6 +325,20 @@ public sealed class DuplexMemoryPipe : IDisposable
             {
                 throw new IOException("Relay pipe closed.", ex);
             }
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
         }
 
         protected override void Dispose(bool disposing)

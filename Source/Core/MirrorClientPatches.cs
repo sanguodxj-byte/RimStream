@@ -42,9 +42,6 @@ public static class MirrorClientPatches
     private static int _suppressMirrorSignalDepth;
     [ThreadStatic]
     private static bool _finalizeInitSuppressedSignals;
-    private static System.Reflection.FieldInfo? _giddyUpIsMountedField;
-    private static System.Reflection.MethodInfo? _giddyUpGetExtendedPawnDataMethod;
-    private static System.Reflection.PropertyInfo? _giddyUpMountProperty;
 
     /// <summary>
     /// True while a non-core Mod's GameComponent/MapComponent/WorldComponent Update() is executing
@@ -205,7 +202,6 @@ public static class MirrorClientPatches
         }
         // 9. Keep mirror visual callbacks isolated from damage, destruction, filth and jobs.
         ApplyVisualCompTickSideEffectGuards(harmony);
-        ApplyGiddyUpMirrorNullMountGuard(harmony);
 
         // 10. Wire M2 mirror bootstrap, tolerant asymmetric Scribe guards, M3 sync, & M4 UI/command bridge
         MirrorWorldBootstrap.Initialize();
@@ -276,7 +272,8 @@ public static class MirrorClientPatches
         {
             harmony.Patch(
                 takeDamage,
-                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockTakeDamageDuringVisualCompTick_Prefix)) { priority = Priority.First });
+                prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(BlockTakeDamageDuringVisualCompTick_Prefix)) { priority = Priority.First },
+                postfix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(PublishHostDamageHitPointsIfChanged_Postfix)));
         }
 
         var destroy = AccessTools.Method(typeof(Thing), nameof(Thing.Destroy), new[] { typeof(DestroyMode) });
@@ -405,8 +402,9 @@ public static class MirrorClientPatches
             MirrorSyncRuntime.IsApplyingRemote);
     }
 
-    private static bool BlockTakeDamageDuringVisualCompTick_Prefix(ref DamageWorker.DamageResult __result)
+    private static bool BlockTakeDamageDuringVisualCompTick_Prefix(Thing __instance, ref DamageWorker.DamageResult __result, out int __state)
     {
+        __state = __instance?.HitPoints ?? -1;
         if (!ShouldBlockMirrorDamageOrKill(
                 ClientAnimationDriver.IsRunningMirrorVisualCompTick,
                 IsRunningMirrorModComponentUpdate,
@@ -417,6 +415,15 @@ public static class MirrorClientPatches
 
         __result = new DamageWorker.DamageResult();
         return false;
+    }
+
+    private static void PublishHostDamageHitPointsIfChanged_Postfix(Thing __instance, int __state)
+    {
+        if (__instance == null || __instance is Pawn || __instance.Destroyed || !__instance.Spawned || __instance.Map == null)
+            return;
+        if (__instance.HitPoints == __state || !RimCoopSession.IsHost || MirrorSyncRuntime.IsApplyingRemote)
+            return;
+        MirrorSyncRuntime.HostPublisher.NotifyThingRefreshed(__instance, __instance.Map);
     }
 
     private static bool BlockFilthWithOutDuringVisualCompTick_Prefix(ref bool __result, out Filth? outFilth)
@@ -978,8 +985,36 @@ public static class MirrorClientPatches
         MirrorUpdatePolicy.BindLoadedMirrorGame(__instance);
     }
 
+    private static int _updatesSinceLastOnGui;
+    private const int MinimizedOnGuiStarvationFrameThreshold = 4;
+    private static readonly System.Reflection.FieldInfo? LongEventCurrentField =
+        AccessTools.Field(typeof(LongEventHandler), "currentEvent");
+    private static readonly System.Reflection.FieldInfo? QueuedEventDoAsyncField =
+        LongEventCurrentField?.FieldType is { } qType1 ? AccessTools.Field(qType1, "doAsynchronously") : null;
+    private static readonly System.Reflection.FieldInfo? QueuedEventAlreadyDisplayedField =
+        LongEventCurrentField?.FieldType is { } qType2 ? AccessTools.Field(qType2, "alreadyDisplayed") : null;
+
+    internal static bool TryReleaseMinimizedSynchronousLongEventLatch(int consecutiveUpdatesWithoutOnGui)
+    {
+        if (consecutiveUpdatesWithoutOnGui < MinimizedOnGuiStarvationFrameThreshold)
+            return false;
+        object? current = LongEventCurrentField?.GetValue(null);
+        if (current == null || QueuedEventDoAsyncField == null || QueuedEventAlreadyDisplayedField == null)
+            return false;
+        if (QueuedEventDoAsyncField.GetValue(current) is not false)
+            return false;
+        if (QueuedEventAlreadyDisplayedField.GetValue(current) is not false)
+            return false;
+
+        QueuedEventAlreadyDisplayedField.SetValue(current, true);
+        return true;
+    }
+
     private static void Root_Update_Prefix()
     {
+        if (_updatesSinceLastOnGui < int.MaxValue)
+            _updatesSinceLastOnGui++;
+        TryReleaseMinimizedSynchronousLongEventLatch(_updatesSinceLastOnGui);
         RimCoopMod.TryAutoStartFromCommandLine();
         RimCoopSession.TickNetwork();
         Agent.RimCoopAgentServer.PumpOnMainThread();
@@ -990,6 +1025,7 @@ public static class MirrorClientPatches
 
     private static void Root_OnGUI_Prefix(Root __instance)
     {
+        _updatesSinceLastOnGui = 0;
         if (__instance == null || __instance.uiRoot == null || LongEventHandler.ShouldWaitForEvent)
             return;
         TolerantMirrorScribePatches.NormalizeFactionRandomKeys();
@@ -1056,51 +1092,4 @@ public static class MirrorClientPatches
     private static bool SuppressMirrorSignals_Prefix() =>
         !MirrorWorldBootstrap.IsMirrorWorldLoading &&
         !(_suppressMirrorSignalDepth > 0 && MirrorWorldBootstrap.IsCurrentGameMirror);
-
-    private static void ApplyGiddyUpMirrorNullMountGuard(Harmony harmony)
-    {
-        var statPartType = AccessTools.TypeByName("GiddyUp.StatPart_Riding");
-        var storageType = AccessTools.TypeByName("GiddyUp.ExtendedDataStorage");
-        var storageUtilityType = AccessTools.TypeByName("GiddyUp.StorageUtility");
-        var extendedPawnDataType = AccessTools.TypeByName("GiddyUp.ExtendedPawnData");
-        if (statPartType == null || storageType == null || storageUtilityType == null || extendedPawnDataType == null)
-            return;
-
-        var transformValue = AccessTools.DeclaredMethod(statPartType, "TransformValue", new[] { typeof(StatRequest), typeof(float).MakeByRefType() });
-        var isMountedField = AccessTools.Field(storageType, "isMounted");
-        var getExtendedPawnData = AccessTools.Method(storageUtilityType, "GetExtendedPawnData", new[] { typeof(Pawn) });
-        var mountProperty = AccessTools.Property(extendedPawnDataType, "Mount");
-        if (transformValue == null || isMountedField == null || getExtendedPawnData == null || mountProperty == null)
-            return;
-
-        _giddyUpIsMountedField = isMountedField;
-        _giddyUpGetExtendedPawnDataMethod = getExtendedPawnData;
-        _giddyUpMountProperty = mountProperty;
-
-        harmony.Patch(
-            transformValue,
-            prefix: new HarmonyMethod(typeof(MirrorClientPatches), nameof(GiddyUp_StatPart_Riding_TransformValue_Prefix)) { priority = Priority.First });
-    }
-
-    private static bool GiddyUp_StatPart_Riding_TransformValue_Prefix(StatRequest req)
-    {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror)
-            return true;
-
-        if (req.Thing is not Pawn pawn)
-            return true;
-
-        if (_giddyUpIsMountedField?.GetValue(null) is not HashSet<int> isMounted || !isMounted.Contains(pawn.thingIDNumber))
-            return true;
-
-        object? pawnData = _giddyUpGetExtendedPawnDataMethod?.Invoke(null, new object[] { pawn });
-        object? mount = pawnData != null ? _giddyUpMountProperty?.GetValue(pawnData) : null;
-        if (mount != null)
-            return true;
-
-        Log.WarningOnce(
-            $"[RimCoop.Mirror] Skipped GiddyUp.StatPart_Riding.TransformValue for pawn '{pawn.LabelShortCap}' ({pawn.thingIDNumber}) because ExtendedDataStorage.isMounted contained its ID while Mount was null.",
-            7841399);
-        return false;
-    }
 }

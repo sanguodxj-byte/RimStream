@@ -36,6 +36,9 @@ public sealed class RemotePromptManager
         public int SliderMin;
         public int SliderMax;
         public Action<int, int, int>? TargetConfirm;
+        public Action<int, int, int>? TargetPreview;
+        public RemoteMapTargetConfirm PreviewPoint;
+        public long PreviewUntil;
         public Action? MessageBoxButtonA;
         public Action? MessageBoxButtonB;
         public Action? MessageBoxCancel;
@@ -45,6 +48,9 @@ public sealed class RemotePromptManager
     private readonly long _sessionTtlMs;
     private readonly Dictionary<long, PromptEntry> _sessions = new();
     private readonly Dictionary<int, Queue<long>> _peerQueues = new();
+    private readonly Dictionary<int, long> _activePreviews = new();
+    internal const int PreviewIntervalMs = 80;
+    internal const int PreviewLifetimeMs = 400;
 
     private long _activeHostEpoch;
     private long _nextSessionId;
@@ -64,6 +70,7 @@ public sealed class RemotePromptManager
     {
         if (hostEpoch <= 0) throw new ArgumentOutOfRangeException(nameof(hostEpoch));
         _activeHostEpoch = hostEpoch;
+        _activePreviews.Clear();
         _sessions.Clear();
         _peerQueues.Clear();
     }
@@ -71,12 +78,14 @@ public sealed class RemotePromptManager
     public void ClearHostEpoch()
     {
         _activeHostEpoch = 0;
+        _activePreviews.Clear();
         _sessions.Clear();
         _peerQueues.Clear();
     }
 
     public void OnPeerDisconnected(int peerId)
     {
+        _activePreviews.Remove(peerId);
         if (!_peerQueues.TryGetValue(peerId, out var q)) return;
         while (q.Count > 0)
         {
@@ -256,6 +265,54 @@ public sealed class RemotePromptManager
         };
         TrackEntry(entry);
         return sessionId;
+    }
+
+    // Only the host can attach a visual callback. A preview never consumes or
+    // extends a prompt, and can never dispatch a confirmation.
+    internal void AttachMapPreview(long sessionId, Action<int, int, int> preview)
+    {
+        if (!_sessions.TryGetValue(sessionId, out var entry) || entry.Kind != PromptSessionKind.MapTarget) return;
+        // A client can only have one map targeter. Late samples from an old
+        // targeter must not steal the effect from a newer session.
+        foreach (long id in _peerQueues[entry.PeerId])
+            if (id < sessionId && _sessions.TryGetValue(id, out var previous))
+                previous.TargetPreview = null;
+        entry.TargetPreview = preview;
+        _activePreviews.Remove(entry.PeerId);
+    }
+
+    internal bool UpdateMapPreview(int peerId, in RemoteMapTargetConfirm point, long nowMs)
+    {
+        if (point.HostEpoch != _activeHostEpoch ||
+            !_sessions.TryGetValue(point.PromptSessionId, out var entry) ||
+            entry.PeerId != peerId || entry.TargetPreview == null || nowMs - entry.CreatedAtMs > _sessionTtlMs) return false;
+        if (point is { CellX: -1, CellZ: -1, TargetThingId: -1 })
+        {
+            _activePreviews.Remove(peerId);
+            entry.TargetPreview = null;
+            return true;
+        }
+        if (point.CellX < 0 || point.CellZ < 0 || point.TargetThingId < -1) return false;
+        entry.PreviewPoint = point;
+        entry.PreviewUntil = nowMs + PreviewLifetimeMs;
+        _activePreviews[peerId] = entry.SessionId;
+        return true;
+    }
+
+    internal void PumpMapPreviews(long nowMs)
+    {
+        if (_activePreviews.Count == 0) return;
+        foreach (var (peer, id) in _activePreviews)
+        {
+            if (!_sessions.TryGetValue(id, out var entry) || entry.TargetPreview == null ||
+                nowMs >= entry.PreviewUntil || nowMs - entry.CreatedAtMs > _sessionTtlMs)
+            {
+                _activePreviews.Remove(peer);
+                continue;
+            }
+            var point = entry.PreviewPoint;
+            entry.TargetPreview(point.CellX, point.CellZ, point.TargetThingId);
+        }
     }
 
     public bool TryConsumeMapTarget(

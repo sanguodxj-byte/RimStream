@@ -162,16 +162,11 @@ public static class ComponentScalarDeltaSync
         }
     }
 
-    public static ScalarFieldKind? ClassifyFieldType(Type fieldType)
-    {
-        if (fieldType == typeof(int)) return ScalarFieldKind.Int32;
-        if (fieldType == typeof(float)) return ScalarFieldKind.Single;
-        if (fieldType == typeof(bool)) return ScalarFieldKind.Boolean;
-        if (fieldType.IsEnum && Enum.GetUnderlyingType(fieldType) == typeof(int)) return ScalarFieldKind.EnumInt32;
-        if (fieldType == typeof(IntRange)) return ScalarFieldKind.IntRange;
-        if (fieldType == typeof(FloatRange)) return ScalarFieldKind.FloatRange;
-        return null;
-    }
+    public static ScalarFieldKind? ClassifyFieldType(Type fieldType) =>
+        CompSchemaRegistry.ClassifyScalarFieldType(fieldType);
+
+    internal static (FieldInfo Field, ScalarFieldKind Kind)[] GetSchemaScalarFields(Type compType) =>
+        CompSchemaRegistry.Get(compType).ScalarFields;
 
     public static void ResetTrackingForTest()
     {
