@@ -458,6 +458,7 @@ public sealed class PeerViewportScheduler
         {
             var p = changedPoses[i];
             bool isPriority = forceBaseline ||
+                              distantCadenceMs <= 0L ||
                               p.ThingId == sample.SelectedThingId ||
                               (p.Flags & (PawnPoseFlags.Drafted | PawnPoseFlags.Downed | PawnPoseFlags.Dead)) != 0 ||
                               (combatPawnIds != null && combatPawnIds.Contains(p.ThingId)) ||
@@ -523,6 +524,7 @@ public sealed class PeerViewportScheduler
             if (kv.Key.MapId != mapId) continue;
             var p = kv.Value;
             bool isPriority = !hasFresh || forceBaseline ||
+                              distantCadenceMs <= 0L ||
                               p.ThingId == viewportSample!.Value.SelectedThingId ||
                               (p.Flags & (PawnPoseFlags.Drafted | PawnPoseFlags.Downed | PawnPoseFlags.Dead)) != 0 ||
                               (combatPawnIds != null && combatPawnIds.Contains(p.ThingId)) ||

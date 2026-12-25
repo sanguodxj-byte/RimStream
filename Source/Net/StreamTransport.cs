@@ -8,6 +8,22 @@ using System.Threading.Channels;
 
 namespace RimCoop.Net;
 
+/// <summary>
+/// High-resolution monotonic clock anchored to <see cref="Environment.TickCount64"/> at startup
+/// using <see cref="Stopwatch.GetTimestamp"/> so RTT, immediate flushes, and frame timestamps are
+/// immune to Windows' 15.625 ms TickCount64 timer quantization.
+/// </summary>
+public static class NetClock
+{
+    private static readonly long OriginTimestamp = Stopwatch.GetTimestamp();
+    private static readonly long BaseTickCount64 = Environment.TickCount64;
+
+    public static long NowMs => BaseTickCount64 + (long)Stopwatch.GetElapsedTime(OriginTimestamp).TotalMilliseconds;
+    public static long Timestamp => Stopwatch.GetTimestamp();
+    public static double ElapsedMs(long startTimestamp, long endTimestamp) =>
+        Stopwatch.GetElapsedTime(startTimestamp, endTimestamp).TotalMilliseconds;
+}
+
 public sealed record IncomingPacket(int PeerId, PacketType Type, byte[] Payload, int WireBytes);
 
 public sealed class NetStats
@@ -308,7 +324,7 @@ public sealed class StreamPeer : IDisposable
     }
 
     public bool TryEnqueue(PacketType type, ReadOnlySpan<byte> rawPayload, bool dropIfFull = false)
-        => TryEnqueueAt(type, rawPayload, Environment.TickCount64, dropIfFull);
+        => TryEnqueueAt(type, rawPayload, NetClock.NowMs, dropIfFull);
 
     internal bool TryEnqueueAt(PacketType type, ReadOnlySpan<byte> rawPayload, long nowMs, bool dropIfFull = false)
     {
@@ -479,7 +495,7 @@ public sealed class StreamPeer : IDisposable
         {
             while (!_cts.IsCancellationRequested)
             {
-                while (TryDequeueNextFrame(Environment.TickCount64, out var item))
+                while (TryDequeueNextFrame(NetClock.NowMs, out var item))
                 {
                     int rawLen = item.Payload.Length;
                     int wireBytes = 0;
@@ -1011,7 +1027,7 @@ public sealed class StreamHostServer : IDisposable
 
 public sealed class StreamClientConnection : IDisposable
 {
-    internal readonly record struct ReceivedControlPacket(IncomingPacket Packet, long ReceivedAtMs);
+    internal readonly record struct ReceivedControlPacket(IncomingPacket Packet, long ReceivedAtMs, long ReceivedTimestamp = 0);
     private sealed record Link(
         int Generation,
         StreamPeer Peer,
@@ -1103,7 +1119,14 @@ public sealed class StreamClientConnection : IDisposable
     private int _inboxBytes;
     private int _inboxDroppedLowPriority;
     private int _inboxOverflowed;
+    private long _lastInteractiveSocketRecvTimestamp;
+    private int _lastInteractiveSocketRecvType;
+    private long _lastPawnPoseSocketRecvTimestamp;
     private bool _waitingForSpace;
+
+    internal long LastInteractiveSocketReceiveTimestamp => Volatile.Read(ref _lastInteractiveSocketRecvTimestamp);
+    internal PacketType LastInteractiveSocketReceiveType => (PacketType)Volatile.Read(ref _lastInteractiveSocketRecvType);
+    internal long LastPawnPoseSocketReceiveTimestamp => Volatile.Read(ref _lastPawnPoseSocketRecvTimestamp);
 
     public int InboxCount
     {
@@ -1132,6 +1155,17 @@ public sealed class StreamClientConnection : IDisposable
                 if (_waitingForSpace) Monitor.PulseAll(_gate);
                 return true;
             }
+            packet = null;
+            return false;
+        }
+    }
+
+    internal bool TryPeek(out IncomingPacket? packet)
+    {
+        lock (_gate)
+        {
+            if (!InboxOverflowed && _active != null && _active.Inbox.TryPeek(out packet))
+                return true;
             packet = null;
             return false;
         }
@@ -1169,7 +1203,8 @@ public sealed class StreamClientConnection : IDisposable
 
             if (packet.Type is PacketType.Ping or PacketType.Pong && _active != null)
             {
-                long receivedAtMs = Environment.TickCount64;
+                long receivedTs = NetClock.Timestamp;
+                long receivedAtMs = NetClock.NowMs;
                 if (packet.Type == PacketType.Ping &&
                     _active.Peer.IsKeepaliveAuthenticated &&
                     HandshakeCodec.TryDecodePingPong(packet.Payload, out var ping))
@@ -1177,8 +1212,18 @@ public sealed class StreamClientConnection : IDisposable
                     _active.Peer.TryEnqueue(PacketType.Pong, HandshakeCodec.EncodePingPong(ping), dropIfFull: false);
                     return;
                 }
-                _active.ControlInbox.Enqueue(new ReceivedControlPacket(packet, receivedAtMs));
+                _active.ControlInbox.Enqueue(new ReceivedControlPacket(packet, receivedAtMs, receivedTs));
                 return;
+            }
+
+            if (PacketDescriptor.IsInteractiveOrControl(packet.Type))
+            {
+                Volatile.Write(ref _lastInteractiveSocketRecvType, (int)packet.Type);
+                Volatile.Write(ref _lastInteractiveSocketRecvTimestamp, NetClock.Timestamp);
+            }
+            else if (packet.Type == PacketType.PawnPoseBatch)
+            {
+                Volatile.Write(ref _lastPawnPoseSocketRecvTimestamp, NetClock.Timestamp);
             }
 
             int size = packet.Payload.Length;

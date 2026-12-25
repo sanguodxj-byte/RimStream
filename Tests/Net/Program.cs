@@ -978,11 +978,22 @@ passed += Task4PlaceholderMarkerChecks.RunAll();
 
     Assert(SpinUntil(() => receivedInteractive == 5 && receivedSubstates == 20, () =>
     {
-        long now = Environment.TickCount64;
+        long now = NetClock.NowMs;
         liveHost.Pump(liveServer, now);
         liveClient.Pump(liveConn, now);
     }, timeoutMs: 4000) && payloadVerified,
         $"R629 live chained-LZ4 dictionary remained byte-accurate across interleaved interactive preemption (prompts={receivedInteractive}, substates={receivedSubstates})");
+
+    // R630: Hardware Stopwatch (NetClock) sub-millisecond Ping <-> Pong wire RTT without 15.625ms TickCount64 quantization
+    double prevPrecise = liveClient.LastRttPreciseMs;
+    Assert(liveClient.SendPingNow(liveConn, NetClock.NowMs), "R630 SendPingNow on authenticated live loopback");
+    Assert(SpinUntil(() => liveClient.LastRttPreciseMs > 0.0 && liveClient.LastRttPreciseMs != prevPrecise, () =>
+    {
+        long now = NetClock.NowMs;
+        liveHost.Pump(liveServer, now);
+        liveClient.Pump(liveConn, now);
+    }, timeoutMs: 2000) && liveClient.LastRttPreciseMs < 10.0,
+        $"R630 hardware QPC LastRttPreciseMs stays single-digit/sub-ms on localhost ({liveClient.LastRttPreciseMs:F3} ms)");
 }
 
 Console.WriteLine($"ALL {passed} M1 NET CHECKS PASSED.");

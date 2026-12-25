@@ -1165,6 +1165,7 @@ public static class MirrorClientPatches
         TryReleaseMinimizedSynchronousLongEventLatch(_updatesSinceLastOnGui);
         RimCoopMod.TryAutoStartFromCommandLine();
         RimCoopSession.TickNetwork();
+        Agent.AgentTestHarness.OnMainThreadAfterNetworkPump();
         long agentPumpStarted = Stopwatch.GetTimestamp();
         Agent.RimCoopAgentServer.PumpOnMainThread();
         double agentPumpMs = Stopwatch.GetElapsedTime(agentPumpStarted).TotalMilliseconds;

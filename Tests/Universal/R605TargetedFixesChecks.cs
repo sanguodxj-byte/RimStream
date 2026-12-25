@@ -48,6 +48,7 @@ internal static class R605TargetedFixesChecks
         run("R629_HistoryStatsBackgroundThrottle_And_FrameHitchMonitorAgentRpcAttribution", HistoryStatsBackgroundThrottleAndFrameHitchMonitorAgentRpcAttribution);
         run("R629_PlaytestLatencyAndLogFixes_InteractiveLaneConnectDebounceLazyCacheBaselineOrphanWithholdAndZones", PlaytestLatencyAndLogFixesInteractiveLaneConnectDebounceLazyCacheBaselineOrphanWithholdAndZones);
         run("R630_AsymmetricClientTypeClassification_ExtraCompForensics_And_HeavyQuestDedup", AsymmetricClientTypeClassificationExtraCompForensicsAndHeavyQuestDedup);
+        run("R630_ImmediateCommandFlush_NotSuppressedByPeriodicPoseAndCoalescesSub2MsBursts", ImmediateCommandFlushNotSuppressedByPeriodicPoseAndCoalescesSub2MsBursts);
     }
 
     private static void Require(bool condition, string message)
@@ -2134,5 +2135,116 @@ internal static class R605TargetedFixesChecks
         Require(ThingScribeSerializer.TryRefreshZoneManagerInPlace(zm, zmXml2, map) &&
                 clientZ1.ExposeLoadCalls == 1 && clientZ1.cells.Count == 1,
             "Locally mutated client zone must invalidate live signature and restore authoritative Host zone XML.");
+    }
+
+    private static void ImmediateCommandFlushNotSuppressedByPeriodicPoseAndCoalescesSub2MsBursts()
+    {
+        const System.Reflection.BindingFlags All = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        var prevGame = Current.Game;
+        var prevState = Current.ProgramState;
+        var prevRole = RimCoopSession.Role;
+        var prevServer = RimCoopSession.HostServer;
+        var prevHandshake = typeof(RimCoopSession).GetField("_hostHandshake", All)!.GetValue(null);
+        var prevReadyPeers = (HashSet<int>)typeof(RimCoop.Mirror.MirrorWorldBootstrap).GetField("SnapshotStartedPeers", All)!.GetValue(null)!;
+        bool hadPeer1 = prevReadyPeers.Contains(1);
+        try
+        {
+            var game = Bare<Game>();
+            var tm = Bare<TickManager>();
+            typeof(TickManager).GetField("ticksGameInt", All)!.SetValue(tm, 100);
+            game.tickManager = tm;
+            var map = Bare<Map>();
+            map.uniqueID = 630;
+            game.World = Bare<World>();
+            map.listerThings = new ListerThings(ListerThingsUse.Global);
+            map.mapPawns = new MapPawns(map);
+            typeof(Game).GetField("maps", All)!.SetValue(game, new List<Map> { map });
+            Current.Game = game;
+            Current.ProgramState = ProgramState.Playing;
+
+            var server = Bare<StreamHostServer>();
+            var peers = new System.Collections.Concurrent.ConcurrentDictionary<int, StreamPeer>();
+            typeof(StreamHostServer).GetField("_peers", All)!.SetValue(server, peers);
+            var handshake = new HostHandshakeCoordinator(Guid.NewGuid(), 630L, new ModManifest("1.7", [new ModEntry("test", "test", new string('1', 64))]));
+            var authDict = (Dictionary<int, AuthenticatedPeer>)typeof(HostHandshakeCoordinator).GetField("_authenticated", All)!.GetValue(handshake)!;
+            var sp = Bare<StreamPeer>();
+            var interactiveQ = new Queue<StreamPeer.QueuedFrame>();
+            var highQ = new Queue<StreamPeer.QueuedFrame>();
+            var normalQ = new Queue<StreamPeer.QueuedFrame>();
+            typeof(StreamPeer).GetField("_interactiveQueue", All)!.SetValue(sp, interactiveQ);
+            typeof(StreamPeer).GetField("_highPriorityQueue", All)!.SetValue(sp, highQ);
+            typeof(StreamPeer).GetField("_normalQueue", All)!.SetValue(sp, normalQ);
+            typeof(StreamPeer).GetField("_sendGate", All)!.SetValue(sp, new object());
+            typeof(StreamPeer).GetField("_codec", All)!.SetValue(sp, new StatefulFrameCodec());
+            typeof(StreamPeer).GetField("_stats", All)!.SetValue(sp, new NetStats());
+            peers[1] = sp;
+            authDict[1] = new AuthenticatedPeer(1, Guid.NewGuid(), "r630-peer", 0);
+            prevReadyPeers.Add(1);
+
+            typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, RimCoopRole.Host);
+            typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, server);
+            typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, handshake);
+
+            var pawn = Bare<FakePerf08Pawn>();
+            pawn.def = new ThingDef { defName = "R630PerfPawn", thingClass = typeof(FakePerf08Pawn), category = ThingCategory.Pawn };
+            pawn.thingIDNumber = 63001;
+            pawn.PosX = 10f;
+            pawn.health = Bare<Pawn_HealthTracker>();
+            typeof(Thing).GetField("mapIndexOrState", All)!.SetValue(pawn, (sbyte)0);
+            typeof(Thing).GetField("positionInt", All)!.SetValue(pawn, new IntVec3(10, 0, 10));
+            ((List<Pawn>)typeof(MapPawns).GetField("pawnsSpawned", All)!.GetValue(map.mapPawns)!).Add(pawn);
+
+            var pub = new HostSyncPublisher();
+            // 1. Periodic 33ms background pose flush at t=5000ms (normal droppable queue)
+            pub.FlushFrame(5000);
+            Require(pub.PosesBatchesSent == 1 && normalQ.Count(f => f.Type == PacketType.PawnPoseBatch) == 1 && highQ.Count(f => f.Type == PacketType.PawnPoseBatch) == 0,
+                $"Expected periodic FlushFrame(5000) to emit 1 normal-queue PawnPoseBatch, got sent={pub.PosesBatchesSent}, normal={normalQ.Count}, high={highQ.Count}.");
+
+            // 2. 10ms later on the SAME tick (e.g. paused or mid-tick player command), explicit RequestImmediateFlushAt(5010)
+            // must NOT be suppressed by the t=5000ms periodic flush and must route via reliable high-priority queue!
+            pawn.PosX = 11.5f;
+            for (int i = 0; i < 16; i++)
+            {
+                pawn.PosX = 11.5f + i * 0.01f;
+                pub.RequestImmediateFlushAt(5010);
+            }
+            Require(pub.PosesBatchesSent == 2 && highQ.Count(f => f.Type == PacketType.PawnPoseBatch) == 1,
+                $"Expected explicit RequestImmediateFlushAt(5010) 10ms after periodic flush to emit exactly 1 coalesced high-priority PawnPoseBatch (PERF-11 preserved), got sent={pub.PosesBatchesSent}, highPoses={highQ.Count(f => f.Type == PacketType.PawnPoseBatch)}.");
+
+            // 3. Another explicit player command >= 2ms later on the same paused tick must also flush immediately
+            pawn.PosX = 14.0f;
+            pub.RequestImmediateFlushAt(5012);
+            Require(pub.PosesBatchesSent == 3 && highQ.Count(f => f.Type == PacketType.PawnPoseBatch) == 2,
+                $"Expected explicit RequestImmediateFlushAt(5012) >= 2ms later while paused to flush PawnPoseBatch immediately, got sent={pub.PosesBatchesSent}.");
+
+            // 4. Viewport scheduler distantCadenceMs <= 0 (command-triggered immediate flush) must never defer off-camera Undrafted poses
+            PeerViewportSample? vp = new PeerViewportSample(1, 630, 220f, 220f, -1, 5012);
+            var vpScheduler = typeof(HostSyncPublisher).GetField("_viewportScheduler", All)!.GetValue(pub)!;
+            var filterMethod = vpScheduler.GetType().GetMethod("FilterPosesForPeer", All)!;
+            var samplePose = SyncWireCodec.TryDecodePawnPoseBatch(highQ.Last(f => f.Type == PacketType.PawnPoseBatch).Payload, out var decodedBatch)
+                ? (decodedBatch!.Poses[0] with { Flags = PawnPoseFlags.None })
+                : default;
+            var changed = new List<PawnPoseEntry> { samplePose };
+            var dest = new List<PawnPoseEntry>();
+            object?[] args1 = [1, 630, changed, vp, null, 5010L, 250L, dest, null, 5000L];
+            filterMethod.Invoke(vpScheduler, args1);
+            Require(dest.Count == 1, "Initial distant pose send must succeed.");
+            // 5ms later with periodic 250ms cadence -> deferred (dest.Count == 0); with command-flush 0ms cadence -> immediate (dest.Count == 1)!
+            object?[] argsPeriodic = [1, 630, changed, vp, null, 5015L, 250L, dest, null, 5000L];
+            filterMethod.Invoke(vpScheduler, argsPeriodic);
+            Require(dest.Count == 0, "Periodic 250ms cadence must defer off-camera undrafted pose 5ms later.");
+            object?[] argsImmediate = [1, 630, changed, vp, null, 5015L, 0L, dest, null, 5000L];
+            filterMethod.Invoke(vpScheduler, argsImmediate);
+            Require(dest.Count == 1, "Immediate command flush (distantCadenceMs=0) must bypass distant pose deferral immediately.");
+        }
+        finally
+        {
+            if (!hadPeer1) prevReadyPeers.Remove(1);
+            Current.Game = prevGame;
+            Current.ProgramState = prevState;
+            typeof(RimCoopSession).GetProperty("Role", All)!.SetValue(null, prevRole);
+            typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
+            typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
+        }
     }
 }

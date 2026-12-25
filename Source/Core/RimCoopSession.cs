@@ -76,7 +76,10 @@ public static class RimCoopSession
     public static ClientHandshakePhase ClientHandshakePhase => _clientHandshake?.Phase ?? ClientHandshakePhase.Disconnected;
     public static RejectPayload? LastReject => _clientHandshake?.LastReject;
     public static long ClientRttMs => _clientHandshake?.LastRttMs ?? 0;
+    public static double ClientRttPreciseMs => _clientHandshake?.LastRttPreciseMs ?? 0.0;
     public static long ClientMainThreadLagMs => _clientHandshake?.LastMainThreadLagMs ?? 0;
+    internal static bool SendImmediateClientPing() =>
+        ClientConnection is { } conn && _clientHandshake is { } hs && hs.SendPingNow(conn, NetClock.NowMs);
     internal static string CurrentWelcomeManifestHash => _clientHandshake?.CurrentWelcome?.ManifestHash ?? string.Empty;
     internal static Guid CurrentClientResumeKey => _clientHandshake?.ResumeKey ?? _preservedClientResumeKey;
     internal static int TestSimulatedClientRttMs => Volatile.Read(ref _testSimulatedClientOutboundDelayMs) * 2;
@@ -369,7 +372,7 @@ public static class RimCoopSession
             if (!SteamRoomService.IsSteamAvailable)
                 throw new InvalidOperationException("Steam is not running or not signed in.");
 
-            long nowMs = Environment.TickCount64;
+            long nowMs = NetClock.NowMs;
             if (ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
                 return;
 
@@ -431,7 +434,7 @@ public static class RimCoopSession
         {
             string trimmedHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim();
             string targetEndpoint = $"{trimmedHost}:{port}";
-            long nowMs = Environment.TickCount64;
+            long nowMs = NetClock.NowMs;
             if (ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
                 return;
 
@@ -559,7 +562,7 @@ public static class RimCoopSession
         SteamRoomService.Pump();
         Mirror.TolerantMirrorScribePatches.PumpGraphicRecovery();
 
-        long nowMs = Environment.TickCount64;
+        long nowMs = NetClock.NowMs;
 
         long pumpStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using var lookup = Role == RimCoopRole.Off ? null : EntityLookup.BeginBatch();

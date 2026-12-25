@@ -122,6 +122,8 @@ public sealed partial class HostSyncPublisher
 		RimCoopSession.TrySendToPeer(peer.PeerId, PacketType.ThingRefreshScribe, SyncWireCodec.EncodeThingScribe(msg2), dropIfFull: true);
 	}
 
+	private bool _immediatePoseReliable;
+
 	private void FlushPawnPoses(IReadOnlyList<AuthenticatedPeer> peers, long epoch)
 	{
 		int hostTick = Current.Game.tickManager?.TicksGame ?? 0;
@@ -132,7 +134,7 @@ public sealed partial class HostSyncPublisher
 		}
 		PruneDisconnectedPeerMissedPoses(peers);
 		_congestedPeersAcrossMapsScratch.Clear();
-		long flushNowMs = Environment.TickCount64;
+		long flushNowMs = NetClock.NowMs;
 		var flushPresences = CoopPresenceManager.Presences;
 		List<PawnPoseEntry> list = new List<PawnPoseEntry>(64);
 		foreach (Map item in maps)
@@ -203,6 +205,7 @@ public sealed partial class HostSyncPublisher
 			pres.LastSeenMs);
 			}
 
+			long effectiveDistantPoseIntervalMs = _immediatePoseReliable ? 0L : CurrentBudget.DistantPoseIntervalMs;
 			_viewportScheduler.FilterPosesForPeer(
 			peerId,
 			item.uniqueID,
@@ -210,7 +213,7 @@ public sealed partial class HostSyncPublisher
 			vpSample,
 			_combatPawnIdsScratch,
 			nowMs,
-			CurrentBudget.DistantPoseIntervalMs,
+			effectiveDistantPoseIntervalMs,
 			_peerPoseFilterScratch,
 			out _,
 			CoopPresenceManager.PresenceTtlMs);
@@ -220,7 +223,7 @@ public sealed partial class HostSyncPublisher
 			vpSample,
 			_combatPawnIdsScratch,
 			nowMs,
-			CurrentBudget.DistantPoseIntervalMs,
+			effectiveDistantPoseIntervalMs,
 			_peerPoseFilterScratch,
 			CoopPresenceManager.PresenceTtlMs);
 
@@ -239,7 +242,7 @@ public sealed partial class HostSyncPublisher
 			 payloadToSend = SyncWireCodec.EncodePawnPoseBatch(new PawnPoseBatchMessage(epoch, item.uniqueID, hostTick, _peerPoseFilterScratch));
 						}
 
-			if (RimCoopSession.TrySendToPeer(peerId, PacketType.PawnPoseBatch, payloadToSend, dropIfFull: true))
+			if (RimCoopSession.TrySendToPeer(peerId, PacketType.PawnPoseBatch, payloadToSend, dropIfFull: !_immediatePoseReliable))
 			{
 			PoseSendSucceeded++;
 			 flag = true;
@@ -284,7 +287,7 @@ public sealed partial class HostSyncPublisher
 			   vpSample,
 			    null,
 			     flushNowMs,
-						CurrentBudget.DistantPoseIntervalMs,
+						_immediatePoseReliable ? 0L : CurrentBudget.DistantPoseIntervalMs,
 						_peerPoseFilterScratch,
 						CoopPresenceManager.PresenceTtlMs);
 					if (_peerPoseFilterScratch.Count == 0)
@@ -292,7 +295,7 @@ public sealed partial class HostSyncPublisher
 						continue;
 					}
 					byte[] payloadToSend = SyncWireCodec.EncodePawnPoseBatch(new PawnPoseBatchMessage(epoch, item.uniqueID, hostTick, _peerPoseFilterScratch));
-					if (RimCoopSession.TrySendToPeer(peerId, PacketType.PawnPoseBatch, payloadToSend, dropIfFull: true))
+					if (RimCoopSession.TrySendToPeer(peerId, PacketType.PawnPoseBatch, payloadToSend, dropIfFull: !_immediatePoseReliable))
 					{
 						PoseSendSucceeded++;
 						PosesBatchesSent++;

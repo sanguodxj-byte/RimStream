@@ -424,6 +424,7 @@ public sealed class ClientHandshakeCoordinator
     private readonly long _pingIntervalMs;
     private uint _pingSeq;
     private long _lastPingSentMs;
+    private readonly (uint Seq, long SentTimestamp)[] _pingSentTimestamps = new (uint, long)[16];
 
     public Guid ResumeKey => _resumeKey;
     public ClientHandshakePhase Phase { get; private set; } = ClientHandshakePhase.Connecting;
@@ -431,6 +432,7 @@ public sealed class ClientHandshakeCoordinator
     public WelcomePayload? CurrentWelcome { get; private set; }
     public RejectPayload? LastReject { get; private set; }
     public long LastRttMs { get; private set; }
+    public double LastRttPreciseMs { get; private set; }
     public long LastMainThreadLagMs { get; private set; }
 
     public bool IsAuthenticated => Phase == ClientHandshakePhase.Authenticated && CurrentWelcome != null;
@@ -516,12 +518,31 @@ public sealed class ClientHandshakeCoordinator
             {
                 if (HandshakeCodec.TryDecodePingPong(ctrl.Packet.Payload, out var pong))
                 {
-                    bool sameClock = ctrl.ReceivedAtMs >= pong.TimestampMs &&
-                                     nowMs >= ctrl.ReceivedAtMs &&
-                                     nowMs - ctrl.ReceivedAtMs < 10_000;
-                    long rtt = sameClock ? (ctrl.ReceivedAtMs - pong.TimestampMs) : (nowMs - pong.TimestampMs);
-                    if (rtt >= 0 && rtt < 60_000) LastRttMs = rtt;
-                    LastMainThreadLagMs = sameClock ? Math.Max(0, nowMs - ctrl.ReceivedAtMs) : 0;
+                    var slot = _pingSentTimestamps[pong.Sequence & 15];
+                    if (slot.Seq == pong.Sequence && slot.SentTimestamp > 0 && ctrl.ReceivedTimestamp >= slot.SentTimestamp)
+                    {
+                        double preciseRtt = NetClock.ElapsedMs(slot.SentTimestamp, ctrl.ReceivedTimestamp);
+                        if (preciseRtt >= 0.0 && preciseRtt < 60_000.0)
+                        {
+                            LastRttPreciseMs = preciseRtt;
+                            LastRttMs = (long)Math.Round(preciseRtt);
+                        }
+                        double lagMs = NetClock.ElapsedMs(ctrl.ReceivedTimestamp, NetClock.Timestamp);
+                        LastMainThreadLagMs = lagMs > 0.0 ? (long)Math.Round(lagMs) : 0L;
+                    }
+                    else
+                    {
+                        bool sameClock = ctrl.ReceivedAtMs >= pong.TimestampMs &&
+                                         nowMs >= ctrl.ReceivedAtMs &&
+                                         nowMs - ctrl.ReceivedAtMs < 10_000;
+                        long rtt = sameClock ? (ctrl.ReceivedAtMs - pong.TimestampMs) : (nowMs - pong.TimestampMs);
+                        if (rtt >= 0 && rtt < 60_000)
+                        {
+                            LastRttMs = rtt;
+                            LastRttPreciseMs = rtt;
+                        }
+                        LastMainThreadLagMs = sameClock ? Math.Max(0, nowMs - ctrl.ReceivedAtMs) : 0;
+                    }
                 }
                 continue;
             }
@@ -532,19 +553,29 @@ public sealed class ClientHandshakeCoordinator
         int minPackets = backlog >= 1024 ? 64 : (backlog >= 256 ? 24 : (backlog >= 64 ? 12 : 4));
         int effectiveMaxPackets = Math.Max(maxPackets, minPackets * 4);
         double budgetMs = backlog >= 1024 ? 14.0 : (backlog >= 256 ? 6.0 : 2.5);
-        // R627: Always guarantee >= 1 packet of forward progress per frame, while preventing minPackets
-        // from piling multiple heavy MapSubstateScribe / RepairBatch packets onto an already-stalled frame.
+        // R627 / R630: Always guarantee >= 1 packet of forward progress per frame and block additional
+        // heavy MapSubstateScribe / RepairBatch packets once budgetMs or hardFrameCapMs is reached, while
+        // allowing lightweight (< 4 KiB) tail frames (e.g. PawnPoseBatch, IntentResult, CommandReceipt)
+        // to drain in the same frame in strict FIFO stream order without waiting an extra 16.7 ms VSync frame.
         double hardFrameCapMs = backlog >= 1024 ? 16.0 : (backlog >= 256 ? 10.0 : 5.0);
+        double lightTailCapMs = hardFrameCapMs + 3.0;
+        static bool IsHeavyBulkClientPacket(IncomingPacket pkt) =>
+            pkt.Type is PacketType.MapSubstateScribe or PacketType.MapSubstateChunk or PacketType.StateIntegritySync or PacketType.WorldSnapshotChunk ||
+            (pkt.Payload != null && pkt.Payload.Length >= 4096);
 
         int processed = 0;
         long started = Stopwatch.GetTimestamp();
         while (processed < effectiveMaxPackets)
         {
             double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            if (processed > 0 && elapsedMs >= hardFrameCapMs)
+            if (processed > 0 && elapsedMs >= lightTailCapMs)
                 break;
-            if (processed >= minPackets && elapsedMs >= budgetMs)
-                break;
+            if ((processed > 0 && elapsedMs >= hardFrameCapMs) ||
+                (processed >= minPackets && elapsedMs >= budgetMs))
+            {
+                if (!client.TryPeek(out var nextPkt) || nextPkt == null || IsHeavyBulkClientPacket(nextPkt))
+                    break;
+            }
             if (!client.TryDequeue(out var packet) || packet == null)
                 break;
             processed++;
@@ -558,12 +589,20 @@ public sealed class ClientHandshakeCoordinator
 
         if (Phase == ClientHandshakePhase.Authenticated && nowMs - _lastPingSentMs >= _pingIntervalMs)
         {
-            _lastPingSentMs = nowMs;
-            uint seq = ++_pingSeq;
-            client.TrySendOn(BoundGeneration, PacketType.Ping, HandshakeCodec.EncodePingPong(new PingPongPayload(seq, nowMs)), dropIfFull: false);
+            SendPingNow(client, nowMs);
         }
 
         return processed;
+    }
+
+    internal bool SendPingNow(StreamClientConnection client, long nowMs)
+    {
+        if (Phase != ClientHandshakePhase.Authenticated || BoundGeneration == 0)
+            return false;
+        _lastPingSentMs = nowMs;
+        uint seq = ++_pingSeq;
+        _pingSentTimestamps[seq & 15] = (seq, NetClock.Timestamp);
+        return client.TrySendOn(BoundGeneration, PacketType.Ping, HandshakeCodec.EncodePingPong(new PingPongPayload(seq, nowMs)), dropIfFull: false);
     }
 
     private void HandlePacket(StreamClientConnection client, IncomingPacket packet, long nowMs)

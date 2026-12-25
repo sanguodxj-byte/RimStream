@@ -78,7 +78,7 @@ public static class MirrorSyncRuntime
         try
         {
             EnsureWired();
-            long nowMs = Environment.TickCount64;
+            long nowMs = NetClock.NowMs;
             if (RimCoopSession.IsHost)
             {
                 if (Current.ProgramState == ProgramState.Playing)

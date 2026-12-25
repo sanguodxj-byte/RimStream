@@ -145,7 +145,10 @@ public static class CommandSessionBridge
                         RimCoopSession.HostServer?.DisconnectPeer(id);
                 });
             if (packet.Type == PacketType.ClientCommand)
+            {
                 MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+                Task3Session.FlushHostIntentResults();
+            }
             return;
         }
         if (packet.Type == PacketType.TradeExecuteRequest)
@@ -181,6 +184,7 @@ public static class CommandSessionBridge
                 UniversalIntentRouter.Shared.BindHostEpoch(epoch);
             UniversalIntentRouter.Shared.HandleHostPacket(peer.PeerId, packet.Type, packet.Payload);
             MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+            Task3Session.FlushHostIntentResults();
             return;
         }
 

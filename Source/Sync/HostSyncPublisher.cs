@@ -1079,20 +1079,28 @@ public sealed partial class HostSyncPublisher
 
 	public void RequestImmediateFlush()
 	{
-		RequestImmediateFlushAt(Environment.TickCount64);
+	RequestImmediateFlushAt(NetClock.NowMs);
 	}
 
 	internal void RequestImmediateFlushAt(long nowMs)
 	{
-	if (ShouldPublish)
-	{
-	_lastReferenceSigPollMs = 0L;
-	if ((Current.Game?.tickManager?.TicksGame).GetValueOrDefault() != _lastImmediatePoseHostTick || nowMs - _lastImmediatePoseFlushMs >= CurrentPoseIntervalMs)
-	{
-	 _forcePoseFlush = true;
-	}
-	 FlushFrame(nowMs, drainLifecycle: false);
-	 }
+	 if (ShouldPublish)
+	 {
+	  _lastReferenceSigPollMs = 0L;
+	  int curTick = (Current.Game?.tickManager?.TicksGame).GetValueOrDefault();
+	  // Coalesce multiple RequestImmediateFlush calls within the same <= 1ms frame slice (PERF-11),
+	 // while never letting periodic 33ms background pose flushes suppress an explicit player-command pose/substate flush.
+	  if (_lastImmediatePoseFlushMs == 0L ||
+	     curTick != _lastImmediatePoseHostTick ||
+	     nowMs - _lastImmediatePoseFlushMs >= 2L)
+	 {
+					_forcePoseFlush = true;
+					_lastImmediatePoseFlushMs = nowMs;
+					_lastImmediatePoseHostTick = curTick;
+					_lastCoreSubstatePollMs = 0L;
+				}
+				FlushFrame(nowMs, drainLifecycle: false);
+			}
 		}
 
 	private const int MaxLifecycleDespawnsPerWorldEvent = 64;
@@ -1237,6 +1245,26 @@ public sealed partial class HostSyncPublisher
 		if (PublishReferences(_publishPeersScratch, hostEpoch, nowMs, drainLifecycle))
 		{
 		FlushThingSpawns(_publishPeersScratch, hostEpoch, drainLifecycle ? _pendingSpawns.Count : 16);
+		if (_publishPeersScratch.Count > 0)
+		{
+		CurrentPoseIntervalMs = CurrentBudget.PoseIntervalMs;
+		if (_forcePoseFlush || nowMs - _lastPoseFlushMs >= CurrentPoseIntervalMs)
+		 {
+		  _immediatePoseReliable = _forcePoseFlush;
+		  _forcePoseFlush = false;
+		 _lastPoseFlushMs = nowMs;
+		  long timestamp4 = Stopwatch.GetTimestamp();
+		  try
+		  {
+		  FlushPawnPoses(_publishPeersScratch, hostEpoch);
+		 }
+		 finally
+		  {
+		   _immediatePoseReliable = false;
+		  }
+		  LastPoseMs = Stopwatch.GetElapsedTime(timestamp4).TotalMilliseconds;
+		 }
+		}
 		if (!drainLifecycle)
 		{
 		 ScanModThingsForDirtyState(nowMs);
@@ -1266,21 +1294,10 @@ public sealed partial class HostSyncPublisher
 		FlushDesignationDeltas(_publishPeersScratch, hostEpoch);
 		if (_publishPeersScratch.Count > 0)
 		{
-		CurrentPoseIntervalMs = CurrentBudget.PoseIntervalMs;
-		if (_forcePoseFlush || nowMs - _lastPoseFlushMs >= CurrentPoseIntervalMs)
-		{
-		 _forcePoseFlush = false;
-		 _lastPoseFlushMs = nowMs;
-		 _lastImmediatePoseFlushMs = nowMs;
-		_lastImmediatePoseHostTick = Current.Game.tickManager?.TicksGame ?? 0;
-		 long timestamp4 = Stopwatch.GetTimestamp();
-		  FlushPawnPoses(_publishPeersScratch, hostEpoch);
-						LastPoseMs = Stopwatch.GetElapsedTime(timestamp4).TotalMilliseconds;
-					}
-					if (!drainLifecycle)
-					{
-						PollWorkProgressBars(nowMs);
-					}
+		if (!drainLifecycle)
+						{
+							PollWorkProgressBars(nowMs);
+						}
 					FlushVisualEvents(_publishPeersScratch, hostEpoch);
 					if (!drainLifecycle)
 					{

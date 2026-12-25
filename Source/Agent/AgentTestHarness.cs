@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using RimCoop.Commands;
 using RimCoop.Core;
 using RimCoop.Mirror;
+using RimCoop.Net;
 using RimCoop.Sync;
 using RimCoop.UI;
 using RimWorld;
@@ -65,8 +66,9 @@ internal static class AgentTestHarness
             "notify_host_refresh" => NotifyHostRefresh(args),
             "gas_probe" => HandleGasProbe(args),
             "map_vfx_probe" => HandleMapVfxProbe(args),
+            "latency_probe" => HandleLatencyProbe(args),
             _ => AgentHttpMcpServer.ErrorJson(
-                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe | map_vfx_probe.")
+                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe | map_vfx_probe | latency_probe.")
         };
     }
 
@@ -1269,6 +1271,235 @@ internal static class AgentTestHarness
             ["spawnedMotes"] = spawnedMotes,
             ["spawnedProjectiles"] = spawnedProjectiles,
             ["channels"] = channelsArr
+        };
+    }
+
+    private sealed class ActiveLatencyProbe
+    {
+        public int PawnId;
+        public int MapId;
+        public bool ExpectedDrafted;
+        public long SentTimestamp;
+        public long PrevSocketTimestamp;
+        public long PrevPoseSocketTimestamp;
+        public double LocalDispatchElapsedMs;
+        public bool OptimisticPredictionArmed;
+        public string TriggeredLabel = string.Empty;
+        public int ClientFramesElapsed;
+        public double? SocketInteractiveReplyMs;
+        public string SocketReplyPacketType = string.Empty;
+        public double? SocketAuthoritativePoseReplyMs;
+        public double? IntentResolvedMainThreadMs;
+        public double? StateConvergedMainThreadMs;
+        public bool Completed;
+        public bool TimedOut;
+    }
+
+    private static ActiveLatencyProbe? _activeLatencyProbe;
+
+    internal static void OnMainThreadAfterNetworkPump()
+    {
+        var probe = _activeLatencyProbe;
+        if (probe == null || probe.Completed)
+            return;
+
+        long nowTs = NetClock.Timestamp;
+        probe.ClientFramesElapsed++;
+
+        var conn = RimCoopSession.ClientConnection;
+        if (conn != null && probe.SocketInteractiveReplyMs == null)
+        {
+            long sockTs = conn.LastInteractiveSocketReceiveTimestamp;
+            if (sockTs > probe.PrevSocketTimestamp && sockTs >= probe.SentTimestamp)
+            {
+                probe.SocketInteractiveReplyMs = NetClock.ElapsedMs(probe.SentTimestamp, sockTs);
+                probe.SocketReplyPacketType = conn.LastInteractiveSocketReceiveType.ToString();
+            }
+        }
+
+        if (probe.IntentResolvedMainThreadMs == null && PredictionLedger.Shared.Count == 0)
+        {
+            probe.IntentResolvedMainThreadMs = NetClock.ElapsedMs(probe.SentTimestamp, nowTs);
+        }
+
+        if (probe.StateConvergedMainThreadMs == null)
+        {
+            var map = EntityLookup.FindMap(probe.MapId);
+            if (map != null && EntityLookup.FindThingOnMap(map, probe.PawnId) is Pawn pawn &&
+                pawn.drafter != null && pawn.drafter.Drafted == probe.ExpectedDrafted)
+            {
+                probe.StateConvergedMainThreadMs = NetClock.ElapsedMs(probe.SentTimestamp, nowTs);
+                if (conn != null)
+                {
+                    long poseTs = conn.LastPawnPoseSocketReceiveTimestamp;
+                    if (poseTs > probe.PrevPoseSocketTimestamp && poseTs >= probe.SentTimestamp)
+                    {
+                        probe.SocketAuthoritativePoseReplyMs = NetClock.ElapsedMs(probe.SentTimestamp, poseTs);
+                    }
+                }
+            }
+        }
+
+        if (probe.StateConvergedMainThreadMs != null)
+        {
+            if (probe.SocketInteractiveReplyMs == null && conn != null)
+            {
+                long sockTs = conn.LastInteractiveSocketReceiveTimestamp;
+                if (sockTs > probe.PrevSocketTimestamp && sockTs >= probe.SentTimestamp)
+                {
+                    probe.SocketInteractiveReplyMs = NetClock.ElapsedMs(probe.SentTimestamp, sockTs);
+                    probe.SocketReplyPacketType = conn.LastInteractiveSocketReceiveType.ToString();
+                }
+            }
+            probe.Completed = true;
+            return;
+        }
+
+        if (NetClock.ElapsedMs(probe.SentTimestamp, nowTs) >= 3_000.0)
+        {
+            probe.TimedOut = true;
+            probe.Completed = true;
+        }
+    }
+
+    private static JsonObject HandleLatencyProbe(JsonObject args)
+    {
+        string mode = AgentPerception.ReadString(args, "mode", "collect").Trim().ToLowerInvariant();
+        if (mode == "ping")
+        {
+            double beforeMs = RimCoopSession.ClientRttPreciseMs;
+            bool sent = RimCoopSession.SendImmediateClientPing();
+            return new JsonObject
+            {
+                ["ok"] = sent,
+                ["mode"] = "ping",
+                ["sent"] = sent,
+                ["prevWireRttPreciseMs"] = Math.Round(beforeMs, 4),
+                ["wireRttPreciseMs"] = Math.Round(RimCoopSession.ClientRttPreciseMs, 4),
+                ["wireRttRoundedMs"] = RimCoopSession.ClientRttMs
+            };
+        }
+
+        if (mode == "arm_draft_toggle")
+        {
+            if (!RimCoopSession.IsMirrorClient || RimCoopSession.ClientConnection == null || !MirrorWorldBootstrap.IsMirrorWorldReady)
+                return AgentHttpMcpServer.ErrorJson("latency_probe arm_draft_toggle requires a ready Mirror Client.");
+
+            var map = AgentPerception.ResolveMap(args);
+            if (map == null)
+                return AgentHttpMcpServer.ErrorJson("No active map.");
+
+            int pawnId = AgentPerception.ReadEntityId(args, "pawnId", "thingId");
+            if (EntityLookup.FindThingOnMap(map, pawnId) is not Pawn pawn || pawn.drafter == null)
+                return AgentHttpMcpServer.ErrorJson($"Colonist Pawn {pawnId} with drafter not found on map.");
+
+            Command_Toggle? draftCmd = null;
+            foreach (var g in pawn.GetGizmos())
+            {
+                if (g is not Command_Toggle ct || ct.Disabled)
+                    continue;
+                if (ct.hotKey == KeyBindingDefOf.Command_ColonistDraft)
+                {
+                    draftCmd = ct;
+                    break;
+                }
+                string lbl = (ct.defaultLabel ?? ct.Label ?? string.Empty).Trim();
+                string dsc = (ct.defaultDesc ?? ct.Desc ?? string.Empty).Trim();
+                if (lbl is "征召" or "解散" or "Draft" or "Undraft" ||
+                    dsc.Contains("切换征召", StringComparison.OrdinalIgnoreCase) ||
+                    dsc.Contains("Draft", StringComparison.OrdinalIgnoreCase))
+                {
+                    draftCmd = ct;
+                    break;
+                }
+            }
+
+            if (draftCmd == null)
+                return AgentHttpMcpServer.ErrorJson($"Enabled Draft Command_Toggle not found on Pawn {pawnId}.");
+
+            AgentPerception.EnsureActiveCurrentMap(map);
+            Find.Selector?.ClearSelection();
+            Find.Selector?.Select(pawn, playSound: false, forceDesignatorDeselect: false);
+
+            bool beforeDrafted = pawn.drafter.Drafted;
+            bool expectedDrafted = !beforeDrafted;
+            var conn = RimCoopSession.ClientConnection;
+            long prevSocketTs = conn.LastInteractiveSocketReceiveTimestamp;
+            long prevPoseSocketTs = conn.LastPawnPoseSocketReceiveTimestamp;
+            RimCoopSession.SendImmediateClientPing();
+
+            long sentTs = NetClock.Timestamp;
+            draftCmd.ProcessInput(new UnityEngine.Event { type = UnityEngine.EventType.MouseDown, button = 0 });
+            double localDispatchMs = NetClock.ElapsedMs(sentTs, NetClock.Timestamp);
+            bool optimisticArmed = PredictionLedger.Shared.Count > 0;
+
+            var probe = new ActiveLatencyProbe
+            {
+                PawnId = pawn.thingIDNumber,
+                MapId = map.uniqueID,
+                ExpectedDrafted = expectedDrafted,
+                SentTimestamp = sentTs,
+                PrevSocketTimestamp = prevSocketTs,
+                PrevPoseSocketTimestamp = prevPoseSocketTs,
+                LocalDispatchElapsedMs = localDispatchMs,
+                OptimisticPredictionArmed = optimisticArmed,
+                TriggeredLabel = (draftCmd.defaultLabel ?? draftCmd.Label ?? string.Empty).Trim()
+            };
+            _activeLatencyProbe = probe;
+
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["mode"] = "arm_draft_toggle",
+                ["pawnId"] = probe.PawnId,
+                ["beforeDrafted"] = beforeDrafted,
+                ["expectedDrafted"] = expectedDrafted,
+                ["triggeredLabel"] = probe.TriggeredLabel,
+                ["localDispatchElapsedMs"] = Math.Round(localDispatchMs, 4),
+                ["optimisticPredictionArmed"] = optimisticArmed
+            };
+        }
+
+        var cur = _activeLatencyProbe;
+        if (cur == null)
+        {
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["mode"] = "collect",
+                ["armed"] = false,
+                ["wireRttPreciseMs"] = Math.Round(RimCoopSession.ClientRttPreciseMs, 4),
+                ["wireRttRoundedMs"] = RimCoopSession.ClientRttMs
+            };
+        }
+
+        bool? actualDrafted = null;
+        var curMap = EntityLookup.FindMap(cur.MapId);
+        if (curMap != null && EntityLookup.FindThingOnMap(curMap, cur.PawnId) is Pawn curPawn && curPawn.drafter != null)
+            actualDrafted = curPawn.drafter.Drafted;
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["mode"] = "collect",
+            ["armed"] = true,
+            ["completed"] = cur.Completed,
+            ["timedOut"] = cur.TimedOut,
+            ["pawnId"] = cur.PawnId,
+            ["triggeredLabel"] = cur.TriggeredLabel,
+            ["expectedDrafted"] = cur.ExpectedDrafted,
+            ["actualDrafted"] = actualDrafted,
+            ["simulatedRttMs"] = RimCoopSession.TestSimulatedClientRttMs,
+            ["wireRttPreciseMs"] = Math.Round(RimCoopSession.ClientRttPreciseMs, 4),
+            ["wireRttRoundedMs"] = RimCoopSession.ClientRttMs,
+            ["localDispatchElapsedMs"] = Math.Round(cur.LocalDispatchElapsedMs, 4),
+            ["optimisticPredictionArmed"] = cur.OptimisticPredictionArmed,
+            ["socketInteractiveReplyMs"] = cur.SocketInteractiveReplyMs is double sMs ? Math.Round(sMs, 4) : null,
+            ["socketReplyPacketType"] = cur.SocketReplyPacketType,
+            ["socketAuthoritativePoseReplyMs"] = cur.SocketAuthoritativePoseReplyMs is double pMs ? Math.Round(pMs, 4) : null,
+            ["intentResolvedMainThreadMs"] = cur.IntentResolvedMainThreadMs is double iMs ? Math.Round(iMs, 4) : null,
+            ["stateConvergedMainThreadMs"] = cur.StateConvergedMainThreadMs is double cMs ? Math.Round(cMs, 4) : null,
+            ["clientFramesElapsed"] = cur.ClientFramesElapsed
         };
     }
 }
