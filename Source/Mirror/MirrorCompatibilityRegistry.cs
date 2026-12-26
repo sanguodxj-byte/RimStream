@@ -488,11 +488,24 @@ public static class MirrorCompatibilityRegistry
                 }
             }
 
-            if (ClientMissingMods.Count > 0 || ClientVersionMismatchMods.Count > 0 ||
-                catalog.Entries.Count > 0 || catalog.OmittedDefNames.Count > 0 ||
-                (catalog.AffectedDefExtensions?.Count ?? 0) > 0)
+            bool hasCatalogAsymmetry =
+                ClientMissingMods.Count > 0 ||
+                ClientVersionMismatchMods.Count > 0 ||
+                catalog.Entries.Count > 0 ||
+                catalog.OmittedDefNames.Count > 0 ||
+                (catalog.OmittedRecords?.Count ?? 0) > 0 ||
+                (catalog.HostClassAncestry?.Count ?? 0) > 0 ||
+                (catalog.AffectedDefExtensions?.Count ?? 0) > 0 ||
+                catalog.Truncation != CatalogTruncationFlags.None;
+            if (hasCatalogAsymmetry)
             {
                 _clientAsymmetricSession = true;
+            }
+            else if (catalog.IsFullSnapshotCatalog)
+            {
+                // Host and Client run identical mod packages with zero missing/degraded/omitted Defs
+                // (e.g., handshake differed only in runtime-mutated DefsHash between Main Menu and Playing).
+                _clientAsymmetricSession = false;
             }
 
             for (int i = 0; i < catalog.Entries.Count; i++)

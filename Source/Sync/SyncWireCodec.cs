@@ -579,33 +579,30 @@ public static class SyncWireCodec
     {
         msg = null;
         if (data.Length < 14) return false;
-        try
-        {
-            using var ms = new MemoryStream(data.ToArray(), writable: false);
-            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
-            long epoch = r.ReadInt64();
-            int mapId = r.ReadInt32();
-            ushort count = r.ReadUInt16();
-            if (epoch <= 0 || count > MaxGridDeltasPerBatch) return false;
+        int off = 0;
+        if (!TryReadSpanInt64(data, ref off, out long epoch) ||
+            !TryReadSpanInt32(data, ref off, out int mapId) ||
+            !TryReadSpanUInt16(data, ref off, out ushort count))
+            return false;
+        if (epoch <= 0 || count > MaxGridDeltasPerBatch) return false;
 
-            var list = new List<GridDeltaEntry>(count);
-            for (int i = 0; i < count; i++)
-            {
-                short x = r.ReadInt16();
-                short z = r.ReadInt16();
-                byte kindByte = r.ReadByte();
-                if (!Enum.IsDefined(typeof(GridDeltaKind), kindByte)) return false;
-                if (!TryReadString(r, MaxDefNameBytes, out string defName)) return false;
-                float fVal = r.ReadSingle();
-                bool bVal = r.ReadBoolean();
-                if (float.IsNaN(fVal) || float.IsInfinity(fVal)) return false;
-                list.Add(new GridDeltaEntry(x, z, (GridDeltaKind)kindByte, defName, fVal, bVal));
-            }
-            if (ms.Position != ms.Length) return false;
-            msg = new GridDeltaBatchMessage(epoch, mapId, list);
-            return true;
+        var list = new List<GridDeltaEntry>(count);
+        for (int i = 0; i < count; i++)
+        {
+            if (!TryReadSpanInt16(data, ref off, out short x) ||
+                !TryReadSpanInt16(data, ref off, out short z) ||
+                !TryReadSpanByte(data, ref off, out byte kindByte) ||
+                !Enum.IsDefined(typeof(GridDeltaKind), kindByte) ||
+                !TryReadSpanString(data, ref off, MaxDefNameBytes, out string defName) ||
+                !TryReadSpanSingle(data, ref off, out float fVal) ||
+                !TryReadSpanBool(data, ref off, out bool bVal))
+                return false;
+            if (float.IsNaN(fVal) || float.IsInfinity(fVal)) return false;
+            list.Add(new GridDeltaEntry(x, z, (GridDeltaKind)kindByte, defName, fVal, bVal));
         }
-        catch { return false; }
+        if (off != data.Length) return false;
+        msg = new GridDeltaBatchMessage(epoch, mapId, list);
+        return true;
     }
 
     public static byte[] EncodeDesignationDeltaBatch(DesignationDeltaBatchMessage msg)
@@ -634,31 +631,29 @@ public static class SyncWireCodec
     {
         msg = null;
         if (data.Length < 14) return false;
-        try
-        {
-            using var ms = new MemoryStream(data.ToArray(), writable: false);
-            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
-            long epoch = r.ReadInt64();
-            int mapId = r.ReadInt32();
-            ushort count = r.ReadUInt16();
-            if (epoch <= 0 || count > MaxDesignationsPerBatch) return false;
+        int off = 0;
+        if (!TryReadSpanInt64(data, ref off, out long epoch) ||
+            !TryReadSpanInt32(data, ref off, out int mapId) ||
+            !TryReadSpanUInt16(data, ref off, out ushort count))
+            return false;
+        if (epoch <= 0 || count > MaxDesignationsPerBatch) return false;
 
-            var list = new List<DesignationDeltaEntry>(count);
-            for (int i = 0; i < count; i++)
-            {
-                bool isAdd = r.ReadBoolean();
-                if (!TryReadString(r, MaxDefNameBytes, out string defName) || string.IsNullOrEmpty(defName)) return false;
-                short x = r.ReadInt16();
-                short z = r.ReadInt16();
-                int targetId = r.ReadInt32();
-                if (!TryReadString(r, MaxDefNameBytes, out string colorDefName)) return false;
-                list.Add(new DesignationDeltaEntry(isAdd, defName, x, z, targetId, colorDefName));
-            }
-            if (ms.Position != ms.Length) return false;
-            msg = new DesignationDeltaBatchMessage(epoch, mapId, list);
-            return true;
+        var list = new List<DesignationDeltaEntry>(count);
+        for (int i = 0; i < count; i++)
+        {
+            if (!TryReadSpanBool(data, ref off, out bool isAdd) ||
+                !TryReadSpanString(data, ref off, MaxDefNameBytes, out string defName) ||
+                string.IsNullOrEmpty(defName) ||
+                !TryReadSpanInt16(data, ref off, out short x) ||
+                !TryReadSpanInt16(data, ref off, out short z) ||
+                !TryReadSpanInt32(data, ref off, out int targetId) ||
+                !TryReadSpanString(data, ref off, MaxDefNameBytes, out string colorDefName))
+                return false;
+            list.Add(new DesignationDeltaEntry(isAdd, defName, x, z, targetId, colorDefName));
         }
-        catch { return false; }
+        if (off != data.Length) return false;
+        msg = new DesignationDeltaBatchMessage(epoch, mapId, list);
+        return true;
     }
 
     public static string PackProjectileLaunch(string defName, float destX, float destZ, string? serializedXml = null)
@@ -752,45 +747,56 @@ public static class SyncWireCodec
     {
         msg = null;
         if (data.Length < 14) return false;
-        try
-        {
-            using var ms = new MemoryStream(data.ToArray(), writable: false);
-            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
-            long epoch = r.ReadInt64();
-            int mapId = r.ReadInt32();
-            ushort count = r.ReadUInt16();
-            if (epoch <= 0 || count > MaxVisualEventsPerBatch) return false;
+        int off = 0;
+        if (!TryReadSpanInt64(data, ref off, out long epoch) ||
+            !TryReadSpanInt32(data, ref off, out int mapId) ||
+            !TryReadSpanUInt16(data, ref off, out ushort count))
+            return false;
+        if (epoch <= 0 || count > MaxVisualEventsPerBatch) return false;
 
-            var list = new List<VisualEventEntry>(count);
-            for (int i = 0; i < count; i++)
+        var list = new List<VisualEventEntry>(count);
+        for (int i = 0; i < count; i++)
+        {
+            if (!TryReadSpanByte(data, ref off, out byte kindByte) ||
+                !Enum.IsDefined(typeof(VisualEventKind), kindByte))
+                return false;
+            var kind = (VisualEventKind)kindByte;
+            int maxBytes = kind == VisualEventKind.ProjectileLaunch ? MaxProjectileLaunchPayloadBytes : MaxMessageTextBytes;
+            if (!TryReadSpanString(data, ref off, maxBytes, out string defOrText) || string.IsNullOrEmpty(defOrText) ||
+                !TryReadSpanSingle(data, ref off, out float px) ||
+                !TryReadSpanSingle(data, ref off, out float pz) ||
+                !TryReadSpanSingle(data, ref off, out float scale) ||
+                !TryReadSpanByte(data, ref off, out byte msgType))
+                return false;
+            if (!float.IsFinite(px) || !float.IsFinite(pz) || !float.IsFinite(scale)) return false;
+            var entry = new VisualEventEntry(kind, defOrText, px, pz, scale, msgType);
+            if (entry.Kind is VisualEventKind.Particle or VisualEventKind.FloatingText)
             {
-                byte kindByte = r.ReadByte();
-                if (!Enum.IsDefined(typeof(VisualEventKind), kindByte)) return false;
-                var kind = (VisualEventKind)kindByte;
-                int maxBytes = kind == VisualEventKind.ProjectileLaunch ? MaxProjectileLaunchPayloadBytes : MaxMessageTextBytes;
-                if (!TryReadString(r, maxBytes, out string defOrText) || string.IsNullOrEmpty(defOrText)) return false;
-                float px = r.ReadSingle();
-                float pz = r.ReadSingle();
-                float scale = r.ReadSingle();
-                byte msgType = r.ReadByte();
-                if (!float.IsFinite(px) || !float.IsFinite(pz) || !float.IsFinite(scale)) return false;
-                var entry = new VisualEventEntry((VisualEventKind)kindByte, defOrText, px, pz, scale, msgType);
-                if (entry.Kind is VisualEventKind.Particle or VisualEventKind.FloatingText)
+                if (!TryReadSpanBool(data, ref off, out bool hasColor))
+                    return false;
+                uint? rgba = null;
+                if (hasColor)
                 {
-                    uint? rgba = r.ReadBoolean() ? r.ReadUInt32() : null;
-                    var style = new ParticleStyle(rgba, r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
-                    if (!(scale >= -1 && scale <= 4096 && Math.Abs(style.Rotation) <= 100000 &&
-                        Math.Abs(style.Spin) <= 100000 && Math.Abs(style.Angle) <= 100000 && Math.Abs(style.Speed) <= 10000))
+                    if (!TryReadSpanUInt32(data, ref off, out uint rawColor))
                         return false;
-                    entry = entry with { Style = style };
+                    rgba = rawColor;
                 }
-                list.Add(entry);
+                if (!TryReadSpanSingle(data, ref off, out float rot) ||
+                    !TryReadSpanSingle(data, ref off, out float spin) ||
+                    !TryReadSpanSingle(data, ref off, out float angle) ||
+                    !TryReadSpanSingle(data, ref off, out float speed))
+                    return false;
+                var style = new ParticleStyle(rgba, rot, spin, angle, speed);
+                if (!(scale >= -1 && scale <= 4096 && Math.Abs(style.Rotation) <= 100000 &&
+                    Math.Abs(style.Spin) <= 100000 && Math.Abs(style.Angle) <= 100000 && Math.Abs(style.Speed) <= 10000))
+                    return false;
+                entry = entry with { Style = style };
             }
-            if (ms.Position != ms.Length) return false;
-            msg = new VisualEventBatchMessage(epoch, mapId, list);
-            return true;
+            list.Add(entry);
         }
-        catch { return false; }
+        if (off != data.Length) return false;
+        msg = new VisualEventBatchMessage(epoch, mapId, list);
+        return true;
     }
 
     public static byte[] EncodeInspectRefreshRequest(InspectRefreshRequestMessage msg)
@@ -933,91 +939,91 @@ public static class SyncWireCodec
     {
         msg = null;
         if (data.Length < 16) return false;
-        try
+        int off = 0;
+        if (!TryReadSpanInt64(data, ref off, out long epoch) ||
+            !TryReadSpanInt32(data, ref off, out int mapId) ||
+            !TryReadSpanInt32(data, ref off, out int pawnId))
+            return false;
+        if (epoch <= 0 || pawnId < 0) return false;
+        if (!TryReadSpanString(data, ref off, MaxMessageTextBytes, out string jobReport)) return false;
+        if (!TryReadSpanUInt16(data, ref off, out ushort needCount)) return false;
+        if (needCount == ushort.MaxValue)
         {
-            using var ms = new MemoryStream(data.ToArray(), writable: false);
-            using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
-            long epoch = r.ReadInt64();
-            int mapId = r.ReadInt32();
-            int pawnId = r.ReadInt32();
-            if (epoch <= 0 || pawnId < 0) return false;
-            if (!TryReadString(r, MaxMessageTextBytes, out string jobReport)) return false;
-            ushort needCount = r.ReadUInt16();
-            if (needCount == ushort.MaxValue)
+            if (!TryReadSpanInt32(data, ref off, out int carrier) ||
+                carrier < -1 || carrier == pawnId || jobReport.Length != 0 ||
+                !TryReadSpanLongString(data, ref off, MaxXmlBytes, out string health) || health.Length == 0)
+                return false;
+            string patientImmunity = string.Empty;
+            if (off < data.Length)
             {
-                int carrier = r.ReadInt32();
-                if (carrier < -1 || carrier == pawnId || jobReport.Length != 0 ||
-                    !TryReadLongString(r, MaxXmlBytes, out string health) || health.Length == 0) return false;
-                string patientImmunity = string.Empty;
-                if (ms.Position < ms.Length)
-                {
-                    if (!TryReadLongString(r, MaxXmlBytes, out patientImmunity)) return false;
-                }
-                if (ms.Position != ms.Length) return false;
-                msg = new PawnInspectSyncMessage(epoch, mapId, pawnId, "", Array.Empty<PawnNeedEntry>(),
-                    health, "", "", HealthOnlyCarrierId: carrier, ImmunityXml: patientImmunity);
-                return true;
+                if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out patientImmunity)) return false;
             }
-            if (needCount > 64) return false;
-            var needs = new List<PawnNeedEntry>(needCount);
-            for (int i = 0; i < needCount; i++)
-            {
-                if (!TryReadString(r, MaxDefNameBytes, out string defName)) return false;
-                float level = r.ReadSingle();
-                if (float.IsNaN(level) || float.IsInfinity(level)) return false;
-                needs.Add(new PawnNeedEntry(defName, level));
-            }
-            if (!TryReadLongString(r, MaxXmlBytes, out string hediffXml)) return false;
-            if (!TryReadLongString(r, MaxXmlBytes, out string equipXml)) return false;
-            if (!TryReadLongString(r, MaxXmlBytes, out string apparelXml)) return false;
-
-            string abilitiesXml = string.Empty;
-            string entropyXml = string.Empty;
-            IReadOnlyList<PawnCustomCompEntry>? customComps = null;
-            string skillsXml = string.Empty;
-            string memoriesXml = string.Empty;
-            string immunityXml = string.Empty;
-            if (ms.Position < ms.Length)
-            {
-                if (!TryReadLongString(r, MaxXmlBytes, out abilitiesXml)) return false;
-                if (!TryReadLongString(r, MaxXmlBytes, out entropyXml)) return false;
-                if (ms.Length - ms.Position < 2) return false;
-                ushort compCount = r.ReadUInt16();
-                if (compCount > MaxPawnCustomComps) return false;
-                if (compCount > 0)
-                {
-                    var list = new List<PawnCustomCompEntry>(compCount);
-                    for (int i = 0; i < compCount; i++)
-                    {
-                        ushort compIdx = r.ReadUInt16();
-                        if (!TryReadString(r, MaxMessageTextBytes, out string compType) || string.IsNullOrEmpty(compType))
-                            return false;
-                        if (!TryReadLongString(r, MaxXmlBytes, out string compXml))
-                            return false;
-                        list.Add(new PawnCustomCompEntry(compIdx, compType, compXml));
-                    }
-                    customComps = list;
-                }
-                if (ms.Position < ms.Length)
-                {
-                    if (!TryReadLongString(r, MaxXmlBytes, out skillsXml)) return false;
-                    if (!TryReadLongString(r, MaxXmlBytes, out memoriesXml)) return false;
-                    if (ms.Position < ms.Length)
-                    {
-                        if (!TryReadLongString(r, MaxXmlBytes, out immunityXml)) return false;
-                    }
-                }
-            }
-
-            if (ms.Position != ms.Length) return false;
-            msg = new PawnInspectSyncMessage(
-                epoch, mapId, pawnId, jobReport, needs, hediffXml, equipXml, apparelXml,
-                abilitiesXml, entropyXml, customComps,
-                SkillsXml: skillsXml, MemoriesXml: memoriesXml, ImmunityXml: immunityXml);
+            if (off != data.Length) return false;
+            msg = new PawnInspectSyncMessage(epoch, mapId, pawnId, "", Array.Empty<PawnNeedEntry>(),
+                health, "", "", HealthOnlyCarrierId: carrier, ImmunityXml: patientImmunity);
             return true;
         }
-        catch { return false; }
+        if (needCount > 64) return false;
+        var needs = new List<PawnNeedEntry>(needCount);
+        for (int i = 0; i < needCount; i++)
+        {
+            if (!TryReadSpanString(data, ref off, MaxDefNameBytes, out string defName) ||
+                !TryReadSpanSingle(data, ref off, out float level))
+                return false;
+            if (float.IsNaN(level) || float.IsInfinity(level)) return false;
+            needs.Add(new PawnNeedEntry(defName, level));
+        }
+        if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out string hediffXml)) return false;
+        if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out string equipXml)) return false;
+        if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out string apparelXml)) return false;
+
+        string abilitiesXml = string.Empty;
+        string entropyXml = string.Empty;
+        IReadOnlyList<PawnCustomCompEntry>? customComps = null;
+        string skillsXml = string.Empty;
+        string memoriesXml = string.Empty;
+        string immunityXml = string.Empty;
+        if (off < data.Length)
+        {
+            if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out abilitiesXml)) return false;
+            if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out entropyXml)) return false;
+            if (!TryReadSpanUInt16(data, ref off, out ushort compCount) || compCount > MaxPawnCustomComps)
+                return false;
+            if (compCount > 0)
+            {
+                var list = new List<PawnCustomCompEntry>(compCount);
+                for (int i = 0; i < compCount; i++)
+                {
+                    if (!TryReadSpanUInt16(data, ref off, out ushort compIdx) ||
+                        !TryReadSpanString(data, ref off, MaxMessageTextBytes, out string compType) ||
+                        string.IsNullOrEmpty(compType) ||
+                        !TryReadSpanLongString(data, ref off, MaxXmlBytes, out string compXml))
+                        return false;
+                    list.Add(new PawnCustomCompEntry(compIdx, compType, compXml));
+                }
+                customComps = list;
+            }
+            if (off < data.Length)
+            {
+                if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out skillsXml)) return false;
+                if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out memoriesXml)) return false;
+                if (off < data.Length)
+                {
+                    if (!TryReadSpanLongString(data, ref off, MaxXmlBytes, out immunityXml)) return false;
+                }
+            }
+        }
+
+        if (off != data.Length) return false;
+        msg = new PawnInspectSyncMessage(
+            epoch, mapId, pawnId, jobReport, needs, hediffXml, equipXml, apparelXml,
+            abilitiesXml, entropyXml, customComps,
+            SkillsXml: skillsXml, MemoriesXml: memoriesXml, ImmunityXml: immunityXml);
+        return true;
     }
+
+    [ThreadStatic] private static StringBuilder? _modComponentsPackBuffer;
+    private const int MaxReusableModComponentsPackBufferCapacity = 8 * 1024 * 1024;
 
     public static string PackModComponentsXml(IReadOnlyList<ModComponentStateEntry> entries)
     {
@@ -1025,68 +1031,236 @@ public static class SyncWireCodec
         if (entries.Count == 0 || entries.Count > MaxModComponentsPerBundle)
             throw new ArgumentOutOfRangeException(nameof(entries));
 
-        var sb = new StringBuilder(512);
-        using var xw = XmlWriter.Create(sb, new XmlWriterSettings
+        var sb = _modComponentsPackBuffer ?? new StringBuilder(512);
+        _modComponentsPackBuffer = null;
+        sb.Clear();
+        try
         {
-            Indent = false,
-            OmitXmlDeclaration = true,
-            NewLineHandling = NewLineHandling.None
-        });
-        xw.WriteStartElement("RimCoopModComponents");
-        for (int i = 0; i < entries.Count; i++)
-        {
-            var e = entries[i];
-            if (e.Scope > 3 || string.IsNullOrWhiteSpace(e.TypeFullName) || string.IsNullOrWhiteSpace(e.Xml))
-                throw new ArgumentException("Invalid ModComponentStateEntry.", nameof(entries));
-            xw.WriteStartElement("Component");
-            xw.WriteAttributeString("scope", e.Scope.ToString(CultureInfo.InvariantCulture));
-            xw.WriteAttributeString("type", e.TypeFullName);
-            xw.WriteString(e.Xml);
-            xw.WriteEndElement();
+            using (var xw = XmlWriter.Create(sb, new XmlWriterSettings
+            {
+                Indent = false,
+                OmitXmlDeclaration = true,
+                NewLineHandling = NewLineHandling.None
+            }))
+            {
+                xw.WriteStartElement("RimCoopModComponents");
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var e = entries[i];
+                    if (e.Scope > 3 || string.IsNullOrWhiteSpace(e.TypeFullName) || string.IsNullOrWhiteSpace(e.Xml))
+                        throw new ArgumentException("Invalid ModComponentStateEntry.", nameof(entries));
+                    xw.WriteStartElement("Component");
+                    xw.WriteAttributeString("scope", e.Scope.ToString(CultureInfo.InvariantCulture));
+                    xw.WriteAttributeString("type", e.TypeFullName);
+                    xw.WriteString(e.Xml);
+                    xw.WriteEndElement();
+                }
+                xw.WriteEndElement();
+                xw.Flush();
+            }
+            return sb.ToString();
         }
-        xw.WriteEndElement();
-        xw.Flush();
-        return sb.ToString();
+        finally
+        {
+            if (sb.Capacity <= MaxReusableModComponentsPackBufferCapacity)
+                _modComponentsPackBuffer = sb;
+        }
     }
 
     public static bool TryUnpackModComponentsXml(string payload, out List<ModComponentStateEntry> entries)
     {
-        entries = new List<ModComponentStateEntry>();
+        var list = new List<ModComponentStateEntry>();
+        entries = list;
         if (string.IsNullOrWhiteSpace(payload) || Encoding.UTF8.GetByteCount(payload) > MaxSubstateBytes)
             return false;
 
+        bool Fail()
+        {
+            list.Clear();
+            return false;
+        }
+
         try
         {
-            var doc = new XmlDocument { XmlResolver = null };
             using var sr = new StringReader(payload);
-            using var xr = XmlReader.Create(sr, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
-            doc.Load(xr);
-            var root = doc.DocumentElement;
-            if (root == null || !string.Equals(root.Name, "RimCoopModComponents", StringComparison.Ordinal))
-                return false;
-
-            foreach (XmlNode node in root.ChildNodes)
+            using var xr = XmlReader.Create(sr, new XmlReaderSettings
             {
-                if (node is not XmlElement el || !string.Equals(el.Name, "Component", StringComparison.Ordinal))
-                    return false;
-                if (!byte.TryParse(el.GetAttribute("scope"), NumberStyles.Integer, CultureInfo.InvariantCulture, out byte scope) || scope > 3)
-                    return false;
-                string typeName = el.GetAttribute("type");
-                string xml = el.InnerText;
-                if (string.IsNullOrWhiteSpace(typeName) || string.IsNullOrWhiteSpace(xml))
-                    return false;
-                if (entries.Count >= MaxModComponentsPerBundle)
-                    return false;
-                entries.Add(new ModComponentStateEntry(scope, typeName, xml));
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                IgnoreComments = false,
+                IgnoreProcessingInstructions = false,
+                IgnoreWhitespace = false
+            });
+
+            bool foundRoot = false;
+            while (xr.Read())
+            {
+                if (xr.NodeType is XmlNodeType.XmlDeclaration or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace or XmlNodeType.Comment or XmlNodeType.ProcessingInstruction)
+                    continue;
+                if (xr.NodeType == XmlNodeType.Element)
+                {
+                    foundRoot = true;
+                    break;
+                }
+                return Fail();
             }
 
-            return entries.Count > 0;
+            if (!foundRoot || !string.Equals(xr.Name, "RimCoopModComponents", StringComparison.Ordinal) || xr.IsEmptyElement)
+                return Fail();
+
+            if (!xr.Read())
+                return Fail();
+
+            while (true)
+            {
+                if (xr.NodeType == XmlNodeType.EndElement)
+                {
+                    if (!string.Equals(xr.Name, "RimCoopModComponents", StringComparison.Ordinal))
+                        return Fail();
+                    break;
+                }
+                if (xr.NodeType != XmlNodeType.Element || !string.Equals(xr.Name, "Component", StringComparison.Ordinal))
+                    return Fail();
+                if (!byte.TryParse(xr.GetAttribute("scope"), NumberStyles.Integer, CultureInfo.InvariantCulture, out byte scope) || scope > 3)
+                    return Fail();
+                string? typeName = xr.GetAttribute("type");
+                if (string.IsNullOrWhiteSpace(typeName) || xr.IsEmptyElement)
+                    return Fail();
+
+                string xml = xr.ReadElementContentAsString();
+                if (string.IsNullOrWhiteSpace(xml) || list.Count >= MaxModComponentsPerBundle)
+                    return Fail();
+
+                list.Add(new ModComponentStateEntry(scope, typeName, xml));
+            }
+
+            while (xr.Read())
+            {
+                if (xr.NodeType is XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace or XmlNodeType.Comment or XmlNodeType.ProcessingInstruction)
+                    continue;
+                return Fail();
+            }
+
+            return list.Count > 0;
         }
         catch
         {
-            entries.Clear();
+            return Fail();
+        }
+    }
+
+    private static bool TryReadSpanByte(ReadOnlySpan<byte> data, ref int off, out byte value)
+    {
+        if ((uint)off >= (uint)data.Length)
+        {
+            value = 0;
             return false;
         }
+        value = data[off++];
+        return true;
+    }
+
+    private static bool TryReadSpanBool(ReadOnlySpan<byte> data, ref int off, out bool value)
+    {
+        if (!TryReadSpanByte(data, ref off, out byte b))
+        {
+            value = false;
+            return false;
+        }
+        value = b != 0;
+        return true;
+    }
+
+    private static bool TryReadSpanInt16(ReadOnlySpan<byte> data, ref int off, out short value)
+    {
+        if (data.Length - off < 2)
+        {
+            value = 0;
+            return false;
+        }
+        value = BinaryPrimitives.ReadInt16LittleEndian(data.Slice(off, 2));
+        off += 2;
+        return true;
+    }
+
+    private static bool TryReadSpanUInt16(ReadOnlySpan<byte> data, ref int off, out ushort value)
+    {
+        if (data.Length - off < 2)
+        {
+            value = 0;
+            return false;
+        }
+        value = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(off, 2));
+        off += 2;
+        return true;
+    }
+
+    private static bool TryReadSpanInt32(ReadOnlySpan<byte> data, ref int off, out int value)
+    {
+        if (data.Length - off < 4)
+        {
+            value = 0;
+            return false;
+        }
+        value = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(off, 4));
+        off += 4;
+        return true;
+    }
+
+    private static bool TryReadSpanUInt32(ReadOnlySpan<byte> data, ref int off, out uint value)
+    {
+        if (data.Length - off < 4)
+        {
+            value = 0;
+            return false;
+        }
+        value = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(off, 4));
+        off += 4;
+        return true;
+    }
+
+    private static bool TryReadSpanInt64(ReadOnlySpan<byte> data, ref int off, out long value)
+    {
+        if (data.Length - off < 8)
+        {
+            value = 0;
+            return false;
+        }
+        value = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(off, 8));
+        off += 8;
+        return true;
+    }
+
+    private static bool TryReadSpanSingle(ReadOnlySpan<byte> data, ref int off, out float value)
+    {
+        if (data.Length - off < 4)
+        {
+            value = 0f;
+            return false;
+        }
+        value = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(off, 4));
+        off += 4;
+        return true;
+    }
+
+    private static bool TryReadSpanString(ReadOnlySpan<byte> data, ref int off, int maxBytes, out string value)
+    {
+        value = string.Empty;
+        if (!TryReadSpanUInt16(data, ref off, out ushort len) || len > maxBytes || data.Length - off < len)
+            return false;
+        value = len == 0 ? string.Empty : Encoding.UTF8.GetString(data.Slice(off, len));
+        off += len;
+        return true;
+    }
+
+    private static bool TryReadSpanLongString(ReadOnlySpan<byte> data, ref int off, int maxBytes, out string value)
+    {
+        value = string.Empty;
+        if (!TryReadSpanInt32(data, ref off, out int len) || len < 0 || len > maxBytes || data.Length - off < len)
+            return false;
+        value = len == 0 ? string.Empty : Encoding.UTF8.GetString(data.Slice(off, len));
+        off += len;
+        return true;
     }
 
     private static void WriteLongString(BinaryWriter w, string value, int maxBytes)

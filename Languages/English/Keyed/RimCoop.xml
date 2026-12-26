@@ -65,6 +65,7 @@
   <RimCoop_RejectServerBusy>Room is full</RimCoop_RejectServerBusy>
   <RimCoop_RejectHostStopping>Host closed the room</RimCoop_RejectHostStopping>
   <RimCoop_RejectDefDatabaseMismatch>Mod settings or definitions mismatch</RimCoop_RejectDefDatabaseMismatch>
+  <RimCoop_RejectInvalidPassword>Room is locked or password is incorrect</RimCoop_RejectInvalidPassword>
   <RimCoop_MissingModPlaceholder>Missing mod (placeholder)</RimCoop_MissingModPlaceholder>
   <RimCoop_CompatMissingMods>Missing {0} host mod(s) (shown as placeholders)</RimCoop_CompatMissingMods>
   <RimCoop_CompatMissingModNamed>Missing mod: {0} (read-only placeholder)</RimCoop_CompatMissingModNamed>
@@ -126,6 +127,9 @@
   <RimCoop_TabPingMeasuring>-- ms</RimCoop_TabPingMeasuring>
   <RimCoop_TabPingMs>{0} ms</RimCoop_TabPingMs>
   <RimCoop_TabHoldHint>Hold {0} to view · Release to close</RimCoop_TabHoldHint>
+  <RimCoop_PresenceSelectedBadge>Selected: {0}</RimCoop_PresenceSelectedBadge>
+  <RimCoop_PresenceMapBadge>Map: {0}</RimCoop_PresenceMapBadge>
+  <RimCoop_PresenceMapAndSelectedBadge>Map: {0} · Selected: {1}</RimCoop_PresenceMapAndSelectedBadge>
   <RimCoop_SelectionTooLarge>Selection too large. Select a smaller area and try again.</RimCoop_SelectionTooLarge>
   <RimCoop_SendFailed>Could not send the order. Check the connection and try again.</RimCoop_SendFailed>
   <RimCoop_TradeWaiting>Waiting for the host to confirm the trade.</RimCoop_TradeWaiting>
@@ -306,11 +310,17 @@
   <RimCoop_DialogTipVersionMismatch>Version mismatch: {0}</RimCoop_DialogTipVersionMismatch>
   <RimCoop_DialogTipCompatStats>Rejected writes: {0}, Catalog retries: {1}, Recoveries: {2} ({3})</RimCoop_DialogTipCompatStats>
   <RimCoop_TimePolicyLabel>Time policy:</RimCoop_TimePolicyLabel>
+  <RimCoop_TimePolicyTip>Controls how pausing, resuming speed, loading, and disconnect waits work in multiplayer. Hover each option for details.</RimCoop_TimePolicyTip>
   <RimCoop_TimePolicyFree>Free</RimCoop_TimePolicyFree>
+  <RimCoop_TimePolicyFreeTip>Free: Any player with control permission can pause or change game speed freely at any time.</RimCoop_TimePolicyFreeTip>
   <RimCoop_TimePolicyPausePriority>Pause-1st</RimCoop_TimePolicyPausePriority>
+  <RimCoop_TimePolicyPausePriorityTip>Pause-1st: Keeps the colony paused while any player holds pause or an event forces pause, then restores the previous speed.</RimCoop_TimePolicyPausePriorityTip>
   <RimCoop_TimePolicyCoop>Co-op</RimCoop_TimePolicyCoop>
+  <RimCoop_TimePolicyCoopTip>Co-op: Includes Pause-1st rules, plus automatic pause while designated teammates load in or reconnect after disconnecting.</RimCoop_TimePolicyCoopTip>
   <RimCoop_TimePolicyWaitDesignated>Wait designated</RimCoop_TimePolicyWaitDesignated>
+  <RimCoop_TimePolicyWaitDesignatedTip>When enabled, keeps the colony paused until teammates marked with Wait* finish world sync.</RimCoop_TimePolicyWaitDesignatedTip>
   <RimCoop_TimePolicyDcWaitLabel>DC wait:</RimCoop_TimePolicyDcWaitLabel>
+  <RimCoop_TimePolicyDcWaitTip>Maximum time to hold pause while waiting for a disconnected teammate to reconnect (click to cycle; 0s disables wait).</RimCoop_TimePolicyDcWaitTip>
   <RimCoop_TimePolicyTimeoutSec>{0}s</RimCoop_TimePolicyTimeoutSec>
   <RimCoop_TimePolicyReleaseWaits>Release Waits</RimCoop_TimePolicyReleaseWaits>
   <RimCoop_PeerWaitSkip>Skip</RimCoop_PeerWaitSkip>
@@ -365,6 +375,7 @@
   <RimCoop_SteamNoRooms>No rooms found.</RimCoop_SteamNoRooms>
   <RimCoop_SteamRoomsHeader>Available Rooms ({0})</RimCoop_SteamRoomsHeader>
   <RimCoop_SteamRoomRow>{0} · {1}/{2} · {3} mods</RimCoop_SteamRoomRow>
+  <RimCoop_SteamRoomRowLocked>{0} [Locked] · {1}/{2} · {3} mods</RimCoop_SteamRoomRowLocked>
   <RimCoop_SteamRoomRowIncompatible>{0} · {1}/{2} · Version mismatch</RimCoop_SteamRoomRowIncompatible>
   <RimCoop_SteamHostingLine>Steam room open | Players: {0}</RimCoop_SteamHostingLine>
   <RimCoop_SteamLobbyCreating>Creating Steam room...</RimCoop_SteamLobbyCreating>
@@ -376,7 +387,15 @@
   <RimCoop_BtnDirectJoin>Direct Join</RimCoop_BtnDirectJoin>
   <RimCoop_TabJoinRoom>Join Room</RimCoop_TabJoinRoom>
   <RimCoop_TabCreateRoom>Host Room</RimCoop_TabCreateRoom>
-  <RimCoop_TabAdvancedDirect>Direct IP</RimCoop_TabAdvancedDirect>
+  <RimCoop_TabAdvancedDirect>Direct</RimCoop_TabAdvancedDirect>
+  <RimCoop_RoomPassword>Password</RimCoop_RoomPassword>
+  <RimCoop_RoomPasswordHostHint>Leave empty for open room</RimCoop_RoomPasswordHostHint>
+  <RimCoop_RoomPasswordJoinHint>Leave empty if unlocked</RimCoop_RoomPasswordJoinHint>
+  <RimCoop_RoomPasswordDirectHint>Optional lock for hosting or password to join</RimCoop_RoomPasswordDirectHint>
+  <RimCoop_RoomLockedBadge>Locked</RimCoop_RoomLockedBadge>
+  <RimCoop_BtnApplyPassword>Apply</RimCoop_BtnApplyPassword>
+  <RimCoop_PasswordUpdatedMsg>Room password updated.</RimCoop_PasswordUpdatedMsg>
+  <RimCoop_PasswordClearedMsg>Room password lock removed.</RimCoop_PasswordClearedMsg>
   <RimCoop_SteamOnlineBadge>Steam Online</RimCoop_SteamOnlineBadge>
   <RimCoop_SteamOfflineBadge>Steam Offline</RimCoop_SteamOfflineBadge>
   <RimCoop_SteamOfflineDirectHint>Steam is offline. Switched to direct IP / port.</RimCoop_SteamOfflineDirectHint>
@@ -389,4 +408,11 @@
   <RimCoop_HostRoomSettingsHide>Hide Settings</RimCoop_HostRoomSettingsHide>
   <RimCoop_TrafficCompactHost>Up {0} KB/s · Down {1} KB/s · {2} pkt/s</RimCoop_TrafficCompactHost>
   <RimCoop_TrafficCompactClient>Down {0} KB/s · Up {1} KB/s · Ping {2} ms</RimCoop_TrafficCompactClient>
+  <RimCoop_HostSyncStartedMsg>Syncing world to {0}...</RimCoop_HostSyncStartedMsg>
+  <RimCoop_HostSyncMultiStartedMsg>Syncing world to {0} players...</RimCoop_HostSyncMultiStartedMsg>
+  <RimCoop_HostSyncCompletedMsg>{0} finished world sync.</RimCoop_HostSyncCompletedMsg>
+  <RimCoop_HostSyncingBanner>Syncing world to players: {0}%</RimCoop_HostSyncingBanner>
+  <RimCoop_HostWaitingPeerLoadBanner>World data sent, waiting for players to load...</RimCoop_HostWaitingPeerLoadBanner>
+  <RimCoop_AutoPauseDuringSync>Auto-pause while syncing</RimCoop_AutoPauseDuringSync>
+  <RimCoop_AutoPauseDuringSyncTip>Automatically pauses the game while syncing the world or a new map to players and restores the previous speed afterward. Manual pauses and unpauses are respected.</RimCoop_AutoPauseDuringSyncTip>
 </LanguageData>

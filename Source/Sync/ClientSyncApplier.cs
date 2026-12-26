@@ -268,6 +268,8 @@ public sealed partial class ClientSyncApplier
         typeof(Pawn_IdeoTracker).GetField("previousIdeos", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? PawnBabyIdeoExposureField =
         typeof(Pawn_IdeoTracker).GetField("babyIdeoExposure", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PreceptRoleMultiChosenPawnsCacheField =
+        typeof(Precept_RoleMulti).GetField("chosenPawnsCache", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? CompStyleableSourcePreceptField =
         typeof(CompStyleable).GetField("sourcePrecept", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? DialogBillConfigBillField =
@@ -539,6 +541,20 @@ public sealed partial class ClientSyncApplier
         _inspectSuppressUntilMs.Remove(thingId);
         if (_deferredSuppressedRefreshes.Remove(thingId, out var deferred))
             TryApplyDeferredRefresh(deferred.Msg, deferred.CapturedTarget, deferred.Patient);
+    }
+
+    public void DiscardDeferredRefreshAndClearSuppression(int thingId)
+    {
+        if (thingId < 0) return;
+        _inspectSuppressUntilMs.Remove(thingId);
+        if (_deferredSuppressedRefreshes.Remove(thingId, out var deferred))
+        {
+            RefreshesDeferredDiscarded++;
+            ResolveDeferredEntitySeq(
+                deferred.Msg.MapId,
+                deferred.Msg.ThingId,
+                new ClientApplyResult(ClientApplyOutcome.AlreadyAtTarget, deferred.Msg.MapId, deferred.Msg.ThingId, "supersededByAuthoritativeAction"));
+        }
     }
 
     internal bool IsInspectSuppressed(int thingId, long nowMs)
@@ -989,11 +1005,14 @@ public sealed partial class ClientSyncApplier
         var tm = Current.Game?.tickManager;
         if (tm == null) return;
         int prevTick = tm.TicksGame;
-        tm.DebugSetTicksGame(msg.TicksGame);
-        CurTimeSpeedField?.SetValue(tm, (TimeSpeed)msg.TimeSpeed);
-        Shader.SetGlobalFloat(ShaderPropertyIDs.GameSeconds, msg.TicksGame.TicksToSeconds());
-        RefreshMirrorTileTemperatures(prevTick, msg.TicksGame);
-        AdvanceMirrorWeatherAges(prevTick, msg.TicksGame);
+        var speed = (TimeSpeed)msg.TimeSpeed;
+        int targetTick = Commands.UniversalDirectMotionRelay.ResolveMonotonicTickSyncTarget(prevTick, msg.TicksGame, speed);
+        if (targetTick != prevTick)
+            tm.DebugSetTicksGame(targetTick);
+        CurTimeSpeedField?.SetValue(tm, speed);
+        Shader.SetGlobalFloat(ShaderPropertyIDs.GameSeconds, targetTick.TicksToSeconds());
+        RefreshMirrorTileTemperatures(prevTick, targetTick);
+        AdvanceMirrorWeatherAges(prevTick, targetTick);
     }
 
     /// <summary>

@@ -53,7 +53,6 @@
       <li>brrainz.rangefinder</li>
       <li>dubwise.dubsmintmenus</li>
       <li>andromeda.nicehealthtab</li>
-      <li>ariandel.ariandellibrary</li>
       <li>oels.nanamedoors</li>
       <li>brrainz.achtung</li>
       <li>mlie.yayoscombat3</li>
@@ -88,15 +87,16 @@
       <li>neronix17.toolbox</li>
       <li>neronix17.outland.core</li>
       <li>sarg.alphamemes</li>
-      <li>rebuild.cotr.doorsandcorners</li>
       <li>oskarpotocki.vfe.medieval2</li>
       <li>vanillaexpanded.outposts</li>
       <li>tw.tangs.retexture.structure</li>
       <li>dankpyon.medieval.overhaul</li>
+      <li>rebuild.cotr.doorsandcorners</li>
       <li>dankpyon.medieval.overhaul.house.roxmont</li>
       <li>sierra.rf.medievaloverhaul</li>
       <li>ancot.ancotlibrary</li>
       <li>ancot.milirarace</li>
+      <li>ariandel.ariandellibrary</li>
       <li>ancot.miliraracegenepatch</li>
       <li>eeg.medievaloverhaul.qolfixes</li>
       <li>ancot.kiirorace</li>
@@ -149,8 +149,6 @@
       <li>zal.betterinfestations</li>
       <li>sanguodxj.autosortplus</li>
       <li>mingyue.universalraceandxenofix</li>
-      <li>dtrndg.haranimate</li>
-      <li>dtrndg.milirabodypartanimate</li>
       <li>zal.musicmanager</li>
       <li>peppsen.pmusic</li>
       <li>gwinnbleidd.mothballedanddeadpawns</li>
@@ -275,6 +273,8 @@
       <li>likeafox.haulexplicitly</li>
       <li>dawnsglow.qualcolor</li>
       <li>ray1203.simplecamerasetting</li>
+      <li>ferny.resourcedeliveryhelper</li>
+      <li>ferny.perspectiveshift</li>
       <li>sarg.smartspeed</li>
       <li>telardo.dragselect</li>
       <li>rabiosus.drawfromcenter</li>
@@ -296,7 +296,6 @@
       <li>ancot.yuranfacialanimation</li>
       <li>talos.dragonianfacialanimation</li>
       <li>zuoyao.universalappareltweaker</li>
-      <li>aota.kiiro.ear.tail.animation.plus</li>
       <li>bonible.medievalmeleesounds</li>
       <li>okagrim.aettextgrav</li>
       <li>rh.kiiroraceretexture</li>
@@ -310,7 +309,6 @@
       <li>botchjob.medievalfantasyrareresources</li>
       <li>botchjob.medievalfantasythemedrelicquests</li>
       <li>grasstypefire.medieval.backstoriespatch</li>
-      <li>local.mo.zhpack</li>
       <li>bloodysanny.medieval.isekai.guild</li>
       <li>waterbear.moelotlname</li>
       <li>rwzh.chinesepack.vcef</li>
@@ -331,6 +329,7 @@
       <li>haecriver.injuredcarry</li>
       <li>ferny.replacelib</li>
       <li>joeownage.overlap.remover</li>
+      <li>local.mo.zhpack</li>
       <li>jabba.mocomponentrep</li>
       <li>warlocksforge.fishtraps</li>
       <li>ddjy.medievalgeneassembler</li>
@@ -541,6 +540,34 @@
       <li>bodlosh.weaponstats.zh.hc</li>
       <li>oninotamasi.mlie.stufflist.zh</li>
       <li>hecatessg.avilmask.nonunopinata.cn</li>
+      <li>sideria.bodyphysics</li>
+      <li>rwzh.chinesepack.hugslib</li>
+      <li>dubwise.dubsperformanceanalyzer.steam.ru</li>
+      <li>rimworld.zh.ferny.storagestatsindescription</li>
+      <li>rwzh.chinesepack.vanillafactionsexpandedcore</li>
+      <li>candle.minesightzh</li>
+      <li>candle.nicehealthtabzh</li>
+      <li>zh.syrchalis.processor.framework</li>
+      <li>rwzh.chinesepack.vwe</li>
+      <li>rwzh.chinesepack.vappe</li>
+      <li>zh.ray1203.simplecamerasetting</li>
+      <li>ferny.perspectiveshift.zh</li>
+      <li>rwzh.chinesepack.snapout</li>
+      <li>lemontea.simplesidearms</li>
+      <li>candle.qualitybuilderzh</li>
+      <li>qualcolor.zh</li>
+      <li>zh.rabiosus.autoblink</li>
+      <li>qulee.injuredcarryzh</li>
+      <li>rimworld.zh.inglix.widermarriagespot</li>
+      <li>rimworld.zh.rabiosus.drawfromcenter</li>
+      <li>rimworld.zh.spacemoth.showknowntechprints</li>
+      <li>neronix17.outland.chs</li>
+      <li>zh.progressioneducation</li>
+      <li>erifessor.nanamewalls.zhcn</li>
+      <li>laiguai.medievaloverhaul.qolfixes.zh</li>
+      <li>zh.mzmgow.mewn.medievalsigns</li>
+      <li>leo.propsdecor.zh</li>
+      <li>chinesetranslation.bazoka81</li>
       <li>rimiris.rimiris.beta</li>
     </modIds>
     <modSteamIds>
@@ -594,7 +621,6 @@
       <li>1332119637</li>
       <li>1446523594</li>
       <li>3328729902</li>
-      <li>3665997350</li>
       <li>3293767424</li>
       <li>730936602</li>
       <li>2854006492</li>
@@ -629,15 +655,16 @@
       <li>1660622094</li>
       <li>2755501685</li>
       <li>2661356814</li>
-      <li>3262718980</li>
       <li>3444347874</li>
       <li>2688941031</li>
       <li>3168625192</li>
       <li>3219596926</li>
+      <li>3262718980</li>
       <li>3526042587</li>
       <li>2836791007</li>
       <li>2988801276</li>
       <li>3256974620</li>
+      <li>3665997350</li>
       <li>3257000248</li>
       <li>3796380591</li>
       <li>2988200143</li>
@@ -690,8 +717,6 @@
       <li>3285516766</li>
       <li>3858871139</li>
       <li>3748310957</li>
-      <li>3761190956</li>
-      <li>3762460912</li>
       <li>3220120457</li>
       <li>725130005</li>
       <li>2982026860</li>
@@ -816,6 +841,8 @@
       <li>3556245703</li>
       <li>3513846773</li>
       <li>3232415388</li>
+      <li>3696859196</li>
+      <li>3686618980</li>
       <li>1504723424</li>
       <li>2599942235</li>
       <li>3553713342</li>
@@ -837,7 +864,6 @@
       <li>2876425160</li>
       <li>3518304838</li>
       <li>3643491142</li>
-      <li>3761021694</li>
       <li>2962064646</li>
       <li>3548185907</li>
       <li>3680312022</li>
@@ -851,7 +877,6 @@
       <li>2942661554</li>
       <li>3035624471</li>
       <li>3170653412</li>
-      <li>3838767641</li>
       <li>3719979966</li>
       <li>3559882650</li>
       <li>2035866747</li>
@@ -872,6 +897,7 @@
       <li>2413690575</li>
       <li>3417393194</li>
       <li>3455187565</li>
+      <li>3838767641</li>
       <li>3246144126</li>
       <li>2594468074</li>
       <li>3171518917</li>
@@ -1082,6 +1108,34 @@
       <li>2706071296</li>
       <li>2801602253</li>
       <li>3232296662</li>
+      <li>3850963449</li>
+      <li>1798770746</li>
+      <li>2892458261</li>
+      <li>3847789506</li>
+      <li>2024971883</li>
+      <li>3838724849</li>
+      <li>3837995720</li>
+      <li>2969948866</li>
+      <li>2459440010</li>
+      <li>2035864722</li>
+      <li>3238081374</li>
+      <li>3686684861</li>
+      <li>2214380294</li>
+      <li>3369013698</li>
+      <li>3837972374</li>
+      <li>2891521968</li>
+      <li>3495269221</li>
+      <li>3750354429</li>
+      <li>3847789971</li>
+      <li>3847790971</li>
+      <li>3847792375</li>
+      <li>3733266908</li>
+      <li>3857777290</li>
+      <li>3818386184</li>
+      <li>3798964250</li>
+      <li>3490493515</li>
+      <li>3596289299</li>
+      <li>2539148798</li>
       <li>3796735623</li>
     </modSteamIds>
     <modNames>
@@ -1093,7 +1147,7 @@
       <li>Ludeon.RimWorld.Biotech</li>
       <li>Ludeon.RimWorld.Anomaly</li>
       <li>Ludeon.RimWorld.Odyssey</li>
-      <li>Rimworld Multiplayer</li>
+      <li>RimWorld Multiplayer</li>
       <li>World Tech Level</li>
       <li>World Tech Level_zh</li>
       <li>Interaction Bubbles</li>
@@ -1135,7 +1189,6 @@
       <li>Range Finder</li>
       <li>Dubs Mint Menus</li>
       <li>Nice Health Tab</li>
-      <li>Ariandel Library</li>
       <li>NANAME Doors</li>
       <li>Achtung!</li>
       <li>Yayo's Combat 3 (Continued)</li>
@@ -1170,15 +1223,16 @@
       <li>Tabula Rasa</li>
       <li>Outland - Core</li>
       <li>Alpha Memes</li>
-      <li>ReBuild: Doors and Corners</li>
       <li>Vanilla Factions Expanded - Medieval 2</li>
       <li>Vanilla Outposts Expanded</li>
       <li>[TW1.7]堂丸贴图重置~建筑 TangW's~Retexture~Building</li>
       <li>Medieval Overhaul</li>
+      <li>ReBuild: Doors and Corners</li>
       <li>Medieval Overhaul: House Roxmont</li>
       <li>RimFantasy - Medieval Overhaul Edition</li>
       <li>Ancot Library</li>
       <li>Milira Race</li>
+      <li>Ariandel Library</li>
       <li>Milira Race Gene Patch</li>
       <li>Medieval Overhaul: QoL &amp; Fixes</li>
       <li>Kiiro Race</li>
@@ -1231,8 +1285,6 @@
       <li>Better Infestations (Continued)</li>
       <li>AutoSortPlus</li>
       <li>[HAR]Universal Race and Xeno Fix - 通用种族异种基因修复</li>
-      <li>HAR BodyPart Animate FrameWork</li>
-      <li>[DG] Milira BodyPart Animation</li>
       <li>Music Manager (Continued)</li>
       <li>P-Music</li>
       <li>Better GC: Mothballed and World Pawns</li>
@@ -1357,6 +1409,8 @@
       <li>Haul Explicitly Reborn</li>
       <li>Quality Colors (Continued)</li>
       <li>SimpleCameraSetting</li>
+      <li>Resource Delivery Helper</li>
+      <li>Perspective Shift</li>
       <li>Smart Speed</li>
       <li>DragSelect</li>
       <li>Draw From Center</li>
@@ -1378,7 +1432,6 @@
       <li>Yuran Facial Animation</li>
       <li>Gloomy Dragonian Facial Animation</li>
       <li>Universal Apparel Tweaker</li>
-      <li>Kiiro Ear and Tail Animation+</li>
       <li>Medieval Melee Sounds</li>
       <li>[Odyssey] Gravship Aethric Retextured</li>
       <li>Kiiro Race贴图重绘</li>
@@ -1392,7 +1445,6 @@
       <li>Medieval Fantasy Themed Rare Resources</li>
       <li>Medieval Fantasy Themed Relic Quests</li>
       <li>Medieval Backstories Patch</li>
-      <li>Medieval Overhaul 整合汉化包</li>
       <li>Medieval Isekai Guild</li>
       <li>MoeLotlNameExpansion</li>
       <li>Vanilla Fishing Expanded zh-pack</li>
@@ -1413,6 +1465,7 @@
       <li>Injured Carry</li>
       <li>ReplaceLib</li>
       <li>Medieval Overlap Remover</li>
+      <li>Medieval Overhaul 整合汉化包</li>
       <li>Medieval Overhaul - Component Replacement Patch - (Continued)</li>
       <li>Fish Traps</li>
       <li>Medieval Gene Assembler</li>
@@ -1457,7 +1510,7 @@
       <li>[1.7]边缘仙路-雾鬓风鬟 RimImmortal-Hairstyle</li>
       <li>Diplomatic Marriage +</li>
       <li>Dusk Wood Biome</li>
-      <li>[TW1.6]堂丸贴图重置~服饰 Tang's~Retexture~Apparel</li>
+      <li>[TW1.7]堂丸贴图重置~服饰 Tang's~Retexture~Apparel</li>
       <li>Ponpeco Accessories</li>
       <li>Variety Hair (Continued)</li>
       <li>Kiri Senko's Hairstyles</li>
@@ -1558,7 +1611,7 @@
       <li>RimHUD_zh</li>
       <li>Nice Health Tab-zh</li>
       <li>Compact Hediffs_zh</li>
-      <li>Damage Indicators [1.6]_zh</li>
+      <li>Damage Indicators [1.7]_zh</li>
       <li>Dubs Mint Menus zh-pack</li>
       <li>Dubs Mint Minimap zh-pack</li>
       <li>Nice Bill Tab zh-pack</li>
@@ -1623,6 +1676,34 @@
       <li>WeaponStats_zh</li>
       <li>Stuff List繁簡漢化</li>
       <li>Non uno Pinata (don't drop items)简体中文汉化</li>
+      <li>Body Soft Physics</li>
+      <li>HugsLib zh-pack</li>
+      <li>Dubs Performance Analyzer ru zh pl</li>
+      <li>Storage Stats in Description 简体中文</li>
+      <li>Vanilla Expanded Framework zh-pack</li>
+      <li>Mine Sight 简体中文汉化</li>
+      <li>Nice Health Tab 简体中文汉化</li>
+      <li>[SYR] Processor Framework_zh</li>
+      <li>Vanilla Weapons Expanded zh-pack</li>
+      <li>Vanilla Apparel Expanded zh-pack</li>
+      <li>SimpleCameraSetting-汉化</li>
+      <li>Perspective Shift 简繁汉化</li>
+      <li>Snap Out! zh-pack</li>
+      <li>Simple sidearms 简繁中文汉化</li>
+      <li>QualityBuilder 简体中文汉化</li>
+      <li>Quality Colors zh 简体中文汉化</li>
+      <li>AutoBlink 自动传送框架 简体汉化包</li>
+      <li>Injured Carry简中汉化</li>
+      <li>Wider Marriage Spot 简体中文</li>
+      <li>Draw From Center 简体中文</li>
+      <li>Show Known Techprints 简体中文</li>
+      <li>Outland（外域）系列 - 简繁汉化</li>
+      <li>Progression: Education 简体中文汉化</li>
+      <li>Hull Style: NANAME Walls - 简体中文汉化</li>
+      <li>Medieval Overhaul: QoL &amp; Fixes - 简&amp;繁汉化包</li>
+      <li>Medieval Signs_zh</li>
+      <li>Miniature Props and Decor汉化</li>
+      <li>Tabletop Decorations&amp;Wall Decorations&amp;Lava Lamps_zh</li>
       <li>RimIris Beta</li>
     </modNames>
   </meta>
@@ -1678,7 +1759,6 @@
       <li>brrainz.rangefinder</li>
       <li>dubwise.dubsmintmenus</li>
       <li>andromeda.nicehealthtab</li>
-      <li>ariandel.ariandellibrary</li>
       <li>oels.nanamedoors</li>
       <li>brrainz.achtung</li>
       <li>mlie.yayoscombat3</li>
@@ -1713,15 +1793,16 @@
       <li>neronix17.toolbox</li>
       <li>neronix17.outland.core</li>
       <li>sarg.alphamemes</li>
-      <li>rebuild.cotr.doorsandcorners</li>
       <li>oskarpotocki.vfe.medieval2</li>
       <li>vanillaexpanded.outposts</li>
       <li>tw.tangs.retexture.structure</li>
       <li>dankpyon.medieval.overhaul</li>
+      <li>rebuild.cotr.doorsandcorners</li>
       <li>dankpyon.medieval.overhaul.house.roxmont</li>
       <li>sierra.rf.medievaloverhaul</li>
       <li>ancot.ancotlibrary</li>
       <li>ancot.milirarace</li>
+      <li>ariandel.ariandellibrary</li>
       <li>ancot.miliraracegenepatch</li>
       <li>eeg.medievaloverhaul.qolfixes</li>
       <li>ancot.kiirorace</li>
@@ -1774,8 +1855,6 @@
       <li>zal.betterinfestations</li>
       <li>sanguodxj.autosortplus</li>
       <li>mingyue.universalraceandxenofix</li>
-      <li>dtrndg.haranimate</li>
-      <li>dtrndg.milirabodypartanimate</li>
       <li>zal.musicmanager</li>
       <li>peppsen.pmusic</li>
       <li>gwinnbleidd.mothballedanddeadpawns</li>
@@ -1921,7 +2000,6 @@
       <li>ancot.yuranfacialanimation</li>
       <li>talos.dragonianfacialanimation</li>
       <li>zuoyao.universalappareltweaker</li>
-      <li>aota.kiiro.ear.tail.animation.plus</li>
       <li>bonible.medievalmeleesounds</li>
       <li>okagrim.aettextgrav</li>
       <li>rh.kiiroraceretexture</li>
@@ -1935,7 +2013,6 @@
       <li>botchjob.medievalfantasyrareresources</li>
       <li>botchjob.medievalfantasythemedrelicquests</li>
       <li>grasstypefire.medieval.backstoriespatch</li>
-      <li>local.mo.zhpack</li>
       <li>bloodysanny.medieval.isekai.guild</li>
       <li>waterbear.moelotlname</li>
       <li>rwzh.chinesepack.vcef</li>
@@ -1956,6 +2033,7 @@
       <li>haecriver.injuredcarry</li>
       <li>ferny.replacelib</li>
       <li>joeownage.overlap.remover</li>
+      <li>local.mo.zhpack</li>
       <li>jabba.mocomponentrep</li>
       <li>warlocksforge.fishtraps</li>
       <li>ddjy.medievalgeneassembler</li>
@@ -2166,6 +2244,33 @@
       <li>bodlosh.weaponstats.zh.hc</li>
       <li>oninotamasi.mlie.stufflist.zh</li>
       <li>hecatessg.avilmask.nonunopinata.cn</li>
+      <li>sideria.bodyphysics</li>
+      <li>rwzh.chinesepack.hugslib</li>
+      <li>dubwise.dubsperformanceanalyzer.steam.ru</li>
+      <li>rimworld.zh.ferny.storagestatsindescription</li>
+      <li>rwzh.chinesepack.vanillafactionsexpandedcore</li>
+      <li>candle.minesightzh</li>
+      <li>candle.nicehealthtabzh</li>
+      <li>zh.syrchalis.processor.framework</li>
+      <li>rwzh.chinesepack.vwe</li>
+      <li>rwzh.chinesepack.vappe</li>
+      <li>zh.ray1203.simplecamerasetting</li>
+      <li>rwzh.chinesepack.snapout</li>
+      <li>lemontea.simplesidearms</li>
+      <li>candle.qualitybuilderzh</li>
+      <li>qualcolor.zh</li>
+      <li>zh.rabiosus.autoblink</li>
+      <li>qulee.injuredcarryzh</li>
+      <li>rimworld.zh.inglix.widermarriagespot</li>
+      <li>rimworld.zh.rabiosus.drawfromcenter</li>
+      <li>rimworld.zh.spacemoth.showknowntechprints</li>
+      <li>neronix17.outland.chs</li>
+      <li>zh.progressioneducation</li>
+      <li>erifessor.nanamewalls.zhcn</li>
+      <li>laiguai.medievaloverhaul.qolfixes.zh</li>
+      <li>zh.mzmgow.mewn.medievalsigns</li>
+      <li>leo.propsdecor.zh</li>
+      <li>chinesetranslation.bazoka81</li>
       <li>rimiris.rimiris.beta</li>
     </ids>
     <names>
@@ -2177,7 +2282,7 @@
       <li>Ludeon.RimWorld.Biotech</li>
       <li>Ludeon.RimWorld.Anomaly</li>
       <li>Ludeon.RimWorld.Odyssey</li>
-      <li>Rimworld Multiplayer</li>
+      <li>RimWorld Multiplayer</li>
       <li>World Tech Level</li>
       <li>World Tech Level_zh</li>
       <li>Interaction Bubbles</li>
@@ -2219,7 +2324,6 @@
       <li>Range Finder</li>
       <li>Dubs Mint Menus</li>
       <li>Nice Health Tab</li>
-      <li>Ariandel Library</li>
       <li>NANAME Doors</li>
       <li>Achtung!</li>
       <li>Yayo's Combat 3 (Continued)</li>
@@ -2254,15 +2358,16 @@
       <li>Tabula Rasa</li>
       <li>Outland - Core</li>
       <li>Alpha Memes</li>
-      <li>ReBuild: Doors and Corners</li>
       <li>Vanilla Factions Expanded - Medieval 2</li>
       <li>Vanilla Outposts Expanded</li>
       <li>[TW1.7]堂丸贴图重置~建筑 TangW's~Retexture~Building</li>
       <li>Medieval Overhaul</li>
+      <li>ReBuild: Doors and Corners</li>
       <li>Medieval Overhaul: House Roxmont</li>
       <li>RimFantasy - Medieval Overhaul Edition</li>
       <li>Ancot Library</li>
       <li>Milira Race</li>
+      <li>Ariandel Library</li>
       <li>Milira Race Gene Patch</li>
       <li>Medieval Overhaul: QoL &amp; Fixes</li>
       <li>Kiiro Race</li>
@@ -2315,8 +2420,6 @@
       <li>Better Infestations (Continued)</li>
       <li>AutoSortPlus</li>
       <li>[HAR]Universal Race and Xeno Fix - 通用种族异种基因修复</li>
-      <li>HAR BodyPart Animate FrameWork</li>
-      <li>[DG] Milira BodyPart Animation</li>
       <li>Music Manager (Continued)</li>
       <li>P-Music</li>
       <li>Better GC: Mothballed and World Pawns</li>
@@ -2462,7 +2565,6 @@
       <li>Yuran Facial Animation</li>
       <li>Gloomy Dragonian Facial Animation</li>
       <li>Universal Apparel Tweaker</li>
-      <li>Kiiro Ear and Tail Animation+</li>
       <li>Medieval Melee Sounds</li>
       <li>[Odyssey] Gravship Aethric Retextured</li>
       <li>Kiiro Race贴图重绘</li>
@@ -2476,7 +2578,6 @@
       <li>Medieval Fantasy Themed Rare Resources</li>
       <li>Medieval Fantasy Themed Relic Quests</li>
       <li>Medieval Backstories Patch</li>
-      <li>Medieval Overhaul 整合汉化包</li>
       <li>Medieval Isekai Guild</li>
       <li>MoeLotlNameExpansion</li>
       <li>Vanilla Fishing Expanded zh-pack</li>
@@ -2497,6 +2598,7 @@
       <li>Injured Carry</li>
       <li>ReplaceLib</li>
       <li>Medieval Overlap Remover</li>
+      <li>Medieval Overhaul 整合汉化包</li>
       <li>Medieval Overhaul - Component Replacement Patch - (Continued)</li>
       <li>Fish Traps</li>
       <li>Medieval Gene Assembler</li>
@@ -2541,7 +2643,7 @@
       <li>[1.7]边缘仙路-雾鬓风鬟 RimImmortal-Hairstyle</li>
       <li>Diplomatic Marriage +</li>
       <li>Dusk Wood Biome</li>
-      <li>[TW1.6]堂丸贴图重置~服饰 Tang's~Retexture~Apparel</li>
+      <li>[TW1.7]堂丸贴图重置~服饰 Tang's~Retexture~Apparel</li>
       <li>Ponpeco Accessories</li>
       <li>Variety Hair (Continued)</li>
       <li>Kiri Senko's Hairstyles</li>
@@ -2642,7 +2744,7 @@
       <li>RimHUD_zh</li>
       <li>Nice Health Tab-zh</li>
       <li>Compact Hediffs_zh</li>
-      <li>Damage Indicators [1.6]_zh</li>
+      <li>Damage Indicators [1.7]_zh</li>
       <li>Dubs Mint Menus zh-pack</li>
       <li>Dubs Mint Minimap zh-pack</li>
       <li>Nice Bill Tab zh-pack</li>
@@ -2707,6 +2809,33 @@
       <li>WeaponStats_zh</li>
       <li>Stuff List繁簡漢化</li>
       <li>Non uno Pinata (don't drop items)简体中文汉化</li>
+      <li>Body Soft Physics</li>
+      <li>HugsLib zh-pack</li>
+      <li>Dubs Performance Analyzer ru zh pl</li>
+      <li>Storage Stats in Description 简体中文</li>
+      <li>Vanilla Expanded Framework zh-pack</li>
+      <li>Mine Sight 简体中文汉化</li>
+      <li>Nice Health Tab 简体中文汉化</li>
+      <li>[SYR] Processor Framework_zh</li>
+      <li>Vanilla Weapons Expanded zh-pack</li>
+      <li>Vanilla Apparel Expanded zh-pack</li>
+      <li>SimpleCameraSetting-汉化</li>
+      <li>Snap Out! zh-pack</li>
+      <li>Simple sidearms 简繁中文汉化</li>
+      <li>QualityBuilder 简体中文汉化</li>
+      <li>Quality Colors zh 简体中文汉化</li>
+      <li>AutoBlink 自动传送框架 简体汉化包</li>
+      <li>Injured Carry简中汉化</li>
+      <li>Wider Marriage Spot 简体中文</li>
+      <li>Draw From Center 简体中文</li>
+      <li>Show Known Techprints 简体中文</li>
+      <li>Outland（外域）系列 - 简繁汉化</li>
+      <li>Progression: Education 简体中文汉化</li>
+      <li>Hull Style: NANAME Walls - 简体中文汉化</li>
+      <li>Medieval Overhaul: QoL &amp; Fixes - 简&amp;繁汉化包</li>
+      <li>Medieval Signs_zh</li>
+      <li>Miniature Props and Decor汉化</li>
+      <li>Tabletop Decorations&amp;Wall Decorations&amp;Lava Lamps_zh</li>
       <li>RimIris Beta</li>
     </names>
   </modList>

@@ -268,6 +268,11 @@ public static partial class ColonyStateSync
 
         WindowLifecycleHub.EnsurePatched(harmony);
         WindowLifecycleHub.RegisterRemovePostfix("ColonyState.DialogBillConfig", WindowStack_TryRemove_Postfix);
+        WindowLifecycleHub.RegisterAddPostfix("ColonyState.BillDropdown", WindowStack_Add_BillDropdown_Postfix);
+        DropdownOptionCapture.Register(
+            "ColonyStateSync.BillStackDropdown",
+            BeginBillDropdownOptionCapture,
+            EndBillDropdownOptionCapture);
 
         // ---- Item 8: StorageSettings (Zones, Storage Buildings, ThingComps & Turret gun comps) ----
         var setStoragePrio = AccessTools.PropertySetter(typeof(StorageSettings), nameof(StorageSettings.Priority));
@@ -473,6 +478,12 @@ public static partial class ColonyStateSync
 
         // ---- Item 29: Royalty Psycasts, Farskip, Permits & Shuttle Launch (via UniversalActionRelay) ----
         RoyaltyAndAbilityRelaySync.ApplyAll(harmony);
+
+        // ---- R637: Generalized Direct-Control / WASD / Atomic Container / Multi-Peer Possession Funnels ----
+        PeerPossessionRegistry.ApplyAll(harmony);
+        UniversalDirectMotionRelay.ApplyAll(harmony);
+        UniversalDirectCombatAndJobRelay.ApplyAll(harmony);
+        UniversalContainerMutationRelay.ApplyAll(harmony);
 
         // ---- Item 20–22: Soft-Reflection Heavy Mod Compat Bridges (via UniversalActionRelay) ----
         ModCompatRelayBridge.ApplyAll(harmony);
@@ -1084,6 +1095,145 @@ public static partial class ColonyStateSync
         }
     }
 
+    internal static IBillGiver? ResolveBillsTabGiver(InspectTabBase? tab)
+    {
+        if (tab is ITab_Bills billsTab)
+            return ITabBillsSelTableProp?.GetValue(billsTab) as IBillGiver ?? Find.Selector?.SingleSelectedThing as IBillGiver;
+        return Find.Selector?.SingleSelectedThing as IBillGiver;
+    }
+
+    internal static BillDropdownTarget? SetActiveBillDropdownGiver(IBillGiver? giver)
+    {
+        var prev = _activeBillDropdownTarget;
+        if (giver is Thing { Spawned: true, Map: not null } giverThing && giver.BillStack != null)
+            _activeBillDropdownTarget = new BillDropdownTarget(giverThing.Map.uniqueID, giverThing.thingIDNumber);
+        else
+            _activeBillDropdownTarget = null;
+        return prev;
+    }
+
+    internal static void RestoreActiveBillDropdownTarget(BillDropdownTarget? prev) =>
+        _activeBillDropdownTarget = prev;
+
+    internal static BillDropdownTarget? TryGetMenuBillDropdownTarget(FloatMenu? menu)
+    {
+        var opts = DropdownOptionCapture.Options(menu);
+        if (opts == null) return null;
+        for (int i = 0; i < opts.Count; i++)
+        {
+            if (BillDropdownTargetsByOption.TryGet(opts[i], out var found))
+                return found;
+        }
+        return null;
+    }
+
+    internal static void TagBillDropdownMenu(FloatMenu? menu, BillDropdownTarget? explicitTarget = null)
+    {
+        var target = explicitTarget ?? _activeBillDropdownTarget;
+        if (menu == null || target == null) return;
+        BillDropdownTargetsByOption.Tag(menu, target);
+    }
+
+    private static void WindowStack_Add_BillDropdown_Postfix(Window __0)
+    {
+        if (__0 is FloatMenu menu && _activeBillDropdownTarget != null)
+            BillDropdownTargetsByOption.Tag(menu, _activeBillDropdownTarget);
+    }
+
+    internal static object? BeginBillDropdownOptionCapture(FloatMenuOption? option)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || option == null || option.Disabled)
+            return null;
+        if (!BillDropdownTargetsByOption.TryGet(option, out var target))
+            return null;
+
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        bool isHost = CanBroadcastFromHost;
+        if (!isClient && !isHost && UniversalConfigDialogRelay.TestEmitOverride == null)
+            return null;
+
+        var map = FindMap(target.MapId);
+        if (map == null || FindThingOnMap(map, target.GiverThingId) is not IBillGiver giver || giver.BillStack == null)
+            return null;
+
+        string beforeXml = string.Empty;
+        if (isClient || (UniversalConfigDialogRelay.TestEmitOverride != null && !isHost))
+            ThingScribeSerializer.TrySerializeExposable(giver.BillStack, out beforeXml);
+
+        var prevTarget = _activeBillDropdownTarget;
+        _activeBillDropdownTarget = target;
+        return new BillDropdownCaptureState(
+            new BillTabBeforeState(giver, ComputeBillStackSignature(giver.BillStack), beforeXml),
+            prevTarget);
+    }
+
+    internal static void EndBillDropdownOptionCapture(object? stateObj)
+    {
+        if (stateObj is not BillDropdownCaptureState captured)
+            return;
+        _activeBillDropdownTarget = captured.PreviousActiveTarget;
+        EndBillsTabCapture(captured.Before);
+    }
+
+    private sealed record BillDropdownCaptureState(
+        BillTabBeforeState Before,
+        BillDropdownTarget? PreviousActiveTarget);
+
+    internal readonly record struct BillDialogGuiScopeState(
+        BillDropdownTarget? PrevTarget,
+        bool HasCapture,
+        BillTabBeforeState BeforeState);
+
+    internal static BillDialogGuiScopeState BeginBillWindowGuiScope(Window? window)
+    {
+        if (MirrorSyncRuntime.IsApplyingRemote || window == null)
+            return new BillDialogGuiScopeState(_activeBillDropdownTarget, false, default);
+
+        if (window is FloatMenu fm)
+        {
+            var menuTarget = TryGetMenuBillDropdownTarget(fm);
+            if (menuTarget != null)
+            {
+                var prevMenuTarget = _activeBillDropdownTarget;
+                _activeBillDropdownTarget = menuTarget;
+                return new BillDialogGuiScopeState(prevMenuTarget, false, default);
+            }
+            return new BillDialogGuiScopeState(_activeBillDropdownTarget, false, default);
+        }
+
+        if (window is not Dialog_BillConfig billDlg)
+            return new BillDialogGuiScopeState(_activeBillDropdownTarget, false, default);
+
+        var bill = DialogBillConfigBillField?.GetValue(billDlg) as Bill;
+        var giver = bill?.billStack?.billGiver;
+        var prev = SetActiveBillDropdownGiver(giver);
+
+        bool isClient = MirrorWorldBootstrap.IsCurrentGameMirror;
+        bool isHost = CanBroadcastFromHost;
+        var ev = Event.current;
+        if ((isClient || isHost) &&
+            giver?.BillStack != null &&
+            ev != null &&
+            (ev.type == EventType.MouseDown || ev.type == EventType.MouseUp ||
+             ev.type == EventType.KeyDown || ev.type == EventType.KeyUp || ev.type == EventType.Used))
+        {
+            string beforeXml = string.Empty;
+            if (isClient)
+                ThingScribeSerializer.TrySerializeExposable(giver.BillStack, out beforeXml);
+            var before = new BillTabBeforeState(giver, ComputeBillStackSignature(giver.BillStack), beforeXml);
+            return new BillDialogGuiScopeState(prev, true, before);
+        }
+
+        return new BillDialogGuiScopeState(prev, false, default);
+    }
+
+    internal static void EndBillWindowGuiScope(in BillDialogGuiScopeState scope)
+    {
+        _activeBillDropdownTarget = scope.PrevTarget;
+        if (scope.HasCapture)
+            EndBillsTabCapture(scope.BeforeState);
+    }
+
     internal static bool TryBeginBillsTabCapture(InspectTabBase tab, out BillTabBeforeState state)
     {
         state = default;
@@ -1092,9 +1242,7 @@ public static partial class ColonyStateSync
         var ev = Event.current;
         if (ev == null || (ev.type != EventType.MouseDown && ev.type != EventType.MouseUp && ev.type != EventType.KeyDown && ev.type != EventType.KeyUp && ev.type != EventType.Used))
             return false;
-        IBillGiver? giver = tab is ITab_Bills billsTab
-            ? ITabBillsSelTableProp?.GetValue(billsTab) as IBillGiver
-            : Find.Selector?.SingleSelectedThing as IBillGiver;
+        IBillGiver? giver = ResolveBillsTabGiver(tab);
         if (giver?.BillStack == null)
             return false;
         string beforeXml = string.Empty;
@@ -1115,6 +1263,13 @@ public static partial class ColonyStateSync
         }
     }
 
+    private static readonly FieldInfo? BillProductionStoreGroupField =
+        typeof(Bill_Production).GetField("storeGroup", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? BillProductionIncludeGroupField =
+        typeof(Bill_Production).GetField("includeGroup", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? BillProductionCustomNameField =
+        typeof(Bill_Production).GetField("playerCustomName", BindingFlags.Instance | BindingFlags.NonPublic);
+
     internal static ulong ComputeBillStackSignature(BillStack stack)
     {
         ulong h = SyncHash.OffsetBasis;
@@ -1132,6 +1287,29 @@ public static partial class ColonyStateSync
             Mix(ref h, (ulong)(uint)b.allowedSkillRange.min);
             Mix(ref h, (ulong)(uint)b.allowedSkillRange.max);
             Mix(ref h, (ulong)(uint)BitConverter.SingleToInt32Bits(b.ingredientSearchRadius));
+            Mix(ref h, (ulong)(uint)(b.PawnRestriction?.thingIDNumber ?? -1));
+            Mix(ref h, (b.SlavesOnly ? 64UL : 0UL) | (b.MechsOnly ? 128UL : 0UL) | (b.NonMechsOnly ? 256UL : 0UL));
+            if (b.ingredientFilter is { } filter)
+            {
+                Mix(ref h, (ulong)(uint)filter.AllowedDefCount);
+                var fHp = filter.AllowedHitPointsPercents;
+                Mix(ref h, (ulong)(uint)BitConverter.SingleToInt32Bits(fHp.min));
+                Mix(ref h, (ulong)(uint)BitConverter.SingleToInt32Bits(fHp.max));
+                var fQual = filter.AllowedQualityLevels;
+                Mix(ref h, (ulong)(uint)fQual.min);
+                Mix(ref h, (ulong)(uint)fQual.max);
+                ulong xorDefs = 0;
+                ulong sumDefs = 0;
+                foreach (var td in filter.AllowedThingDefs)
+                {
+                    if (td == null) continue;
+                    ulong sh = td.shortHash != 0 ? td.shortHash : SyncPerfTuning.ComputeFnv1a64(td.defName ?? string.Empty);
+                    xorDefs ^= sh;
+                    sumDefs = unchecked(sumDefs + sh * 1099511628211UL);
+                }
+                Mix(ref h, xorDefs);
+                Mix(ref h, sumDefs);
+            }
             if (b is Bill_Production bp)
             {
                 Mix(ref h, bp.paused ? 4UL : 0UL);
@@ -1141,8 +1319,16 @@ public static partial class ColonyStateSync
                 Mix(ref h, (ulong)(uint)bp.unpauseWhenYouHave);
                 Mix(ref h, bp.includeEquipped ? 16UL : 0UL);
                 Mix(ref h, bp.includeTainted ? 32UL : 0UL);
+                Mix(ref h, bp.limitToAllowedStuff ? 512UL : 0UL);
+                Mix(ref h, (ulong)(uint)BitConverter.SingleToInt32Bits(bp.hpRange.min));
+                Mix(ref h, (ulong)(uint)BitConverter.SingleToInt32Bits(bp.hpRange.max));
+                Mix(ref h, (ulong)(uint)bp.qualityRange.min);
+                Mix(ref h, (ulong)(uint)bp.qualityRange.max);
                 SyncHash.MixStringChars(ref h, bp.repeatMode?.defName);
                 SyncHash.MixStringChars(ref h, bp.GetStoreMode()?.defName);
+                SyncHash.MixStringChars(ref h, ResolveSlotGroupUniqueId(BillProductionStoreGroupField?.GetValue(bp)));
+                SyncHash.MixStringChars(ref h, ResolveSlotGroupUniqueId(BillProductionIncludeGroupField?.GetValue(bp)));
+                SyncHash.MixStringChars(ref h, BillProductionCustomNameField?.GetValue(bp) as string);
             }
             else if (b is Bill_Medical bm)
             {
@@ -1151,6 +1337,17 @@ public static partial class ColonyStateSync
             }
         }
         return h;
+
+        static string? ResolveSlotGroupUniqueId(object? slotGroupObj)
+        {
+            if (slotGroupObj == null)
+                return null;
+            if (slotGroupObj is ILoadReferenceable directLr)
+                return directLr.GetUniqueLoadID();
+            if (slotGroupObj is SlotGroup sg && sg.parent is ILoadReferenceable parentLr)
+                return parentLr.GetUniqueLoadID();
+            return slotGroupObj.ToString();
+        }
     }
 
     private static bool ApparelTracker_TryDrop_Prefix(
@@ -1487,6 +1684,7 @@ public static partial class ColonyStateSync
                 NotifyClientSendFailed();
                 return false;
             }
+            MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(giverThing.thingIDNumber, 1500);
             return true;
         }
         BillStack_Mutated_Postfix(stack);

@@ -672,6 +672,48 @@ public static class MirrorInteractionGuard
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorCompatibilityRegistry.IsClientCompatibilityActive)
             return true;
 
+        if (mapId < 0)
+        {
+            if (targetThingId >= 0)
+            {
+                var targetWo = EntityLookup.FindUniqueWorldObject(targetThingId);
+                var targetWoDec = EvaluateClientWorldObject(targetWo);
+                if (!targetWoDec.CanMutate)
+                {
+                    NotifyBlockedOnce(targetWoDec.LocalizedReason);
+                    return false;
+                }
+            }
+            if (effectivePawnIds.Length == 0)
+                return true;
+
+            var validWorldActors = new List<int>(effectivePawnIds.Length);
+            int skippedWorldActors = 0;
+            string firstWorldReason = string.Empty;
+            for (int i = 0; i < effectivePawnIds.Length; i++)
+            {
+                var actorWo = EntityLookup.FindUniqueWorldObject(effectivePawnIds[i]);
+                var actorDec = EvaluateClientWorldObject(actorWo);
+                if (!actorDec.CanMutate)
+                {
+                    skippedWorldActors++;
+                    if (firstWorldReason.Length == 0) firstWorldReason = actorDec.LocalizedReason;
+                }
+                else
+                {
+                    validWorldActors.Add(effectivePawnIds[i]);
+                }
+            }
+            if (skippedWorldActors == 0) return true;
+            if (validWorldActors.Count == 0)
+            {
+                NotifyBlockedOnce(firstWorldReason);
+                return false;
+            }
+            effectivePawnIds = validWorldActors.ToArray();
+            return true;
+        }
+
         var map = EntityLookup.FindMap(mapId);
         if (map == null) return true;
 

@@ -52,6 +52,10 @@ public static partial class ColonyStateSync
     [ThreadStatic] private static bool _suppressBillStackMutation;
     [ThreadStatic] private static (Xenogerm Xenogerm, Pawn Target)? _activeXenogermConfirm;
     [ThreadStatic] private static Pawn? _activeVisitorTabPawn;
+    [ThreadStatic] private static BillDropdownTarget? _activeBillDropdownTarget;
+
+    internal sealed record BillDropdownTarget(int MapId, int GiverThingId);
+    private static readonly DropdownOptionTagTable<BillDropdownTarget> BillDropdownTargetsByOption = new();
 
     private static bool _patched;
     private static int _broadcastCounter;

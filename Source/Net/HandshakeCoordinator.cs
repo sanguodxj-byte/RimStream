@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Security.Cryptography;
 
 namespace RimCoop.Net;
 
@@ -12,8 +13,29 @@ public sealed class AuthenticatedPeer
     public long AuthenticatedAtMs { get; }
     public long LastSeenMs { get; internal set; }
     public long LastRttMs { get; internal set; }
+    public double LastRttPreciseMs { get; internal set; }
+    internal long LastPingSentMs { get; set; }
+    private readonly (uint Seq, long SentTimestamp)[] _pingSentTimestamps = new (uint, long)[16];
     public ModManifest? Manifest { get; }
     public ModCompatibilityReport Compatibility { get; }
+
+    internal void RecordPingSent(uint seq, long nowMs, long sentTimestamp)
+    {
+        LastPingSentMs = nowMs;
+        _pingSentTimestamps[seq & 15] = (seq, sentTimestamp);
+    }
+
+    internal bool TryGetPingSentTimestamp(uint seq, out long sentTimestamp)
+    {
+        var slot = _pingSentTimestamps[seq & 15];
+        if (slot.Seq == seq && slot.SentTimestamp > 0)
+        {
+            sentTimestamp = slot.SentTimestamp;
+            return true;
+        }
+        sentTimestamp = 0;
+        return false;
+    }
 
     public AuthenticatedPeer(
         int peerId,
@@ -59,6 +81,7 @@ public sealed class HostHandshakeCoordinator
 {
     public const int DefaultMaxPeers = 16;
     public const long DefaultHandshakeTimeoutMs = 10_000;
+    public const long DefaultPingIntervalMs = 1_000;
 
     private readonly Dictionary<int, long> _pendingSinceMs = new();
     private readonly Dictionary<int, AuthenticatedPeer> _authenticated = new();
@@ -68,6 +91,9 @@ public sealed class HostHandshakeCoordinator
     private readonly Dictionary<Guid, byte> _approvedResumeKeys = new();
     private readonly Queue<Guid> _approvalOrder = new();
     private const int MaxRememberedApprovals = 256;
+    private readonly long _pingIntervalMs;
+    private uint _pingSeq;
+    private string _requiredPasswordHash = string.Empty;
 
     public Guid ServerId { get; }
     public long HostEpoch { get; private set; }
@@ -82,8 +108,10 @@ public sealed class HostHandshakeCoordinator
     public long HandshakeTimeoutMs { get; }
 
     public int AuthenticatedCount => _authenticated.Count;
+    public bool HasRoomPassword => !string.IsNullOrEmpty(_requiredPasswordHash);
 
     public event Action<AuthenticatedPeer>? PeerAuthenticated;
+    public event Action<AuthenticatedPeer>? PeerFirstRttMeasured;
     public event Action<int, RejectPayload>? PeerRejected;
     public event Action<int>? PeerDisconnected;
     public event Action<AuthenticatedPeer, IncomingPacket>? PacketReceived;
@@ -93,7 +121,9 @@ public sealed class HostHandshakeCoordinator
         long hostEpoch,
         ModManifest hostManifest,
         int maxPeers = DefaultMaxPeers,
-        long handshakeTimeoutMs = DefaultHandshakeTimeoutMs)
+        long handshakeTimeoutMs = DefaultHandshakeTimeoutMs,
+        long pingIntervalMs = DefaultPingIntervalMs,
+        string? roomPassword = null)
     {
         if (serverId == Guid.Empty) throw new ArgumentException("ServerId must be non-empty.", nameof(serverId));
         if (hostEpoch <= 0) throw new ArgumentOutOfRangeException(nameof(hostEpoch));
@@ -104,6 +134,30 @@ public sealed class HostHandshakeCoordinator
         HostManifest = hostManifest;
         MaxPeers = Math.Max(1, maxPeers);
         HandshakeTimeoutMs = Math.Max(500, handshakeTimeoutMs);
+        _pingIntervalMs = Math.Max(250, pingIntervalMs);
+        _requiredPasswordHash = HandshakeCodec.ComputePasswordHashHex(roomPassword);
+    }
+
+    public void SetRoomPassword(string? roomPassword)
+    {
+        _requiredPasswordHash = HandshakeCodec.ComputePasswordHashHex(roomPassword);
+    }
+
+    public static bool VerifyPasswordHash(string requiredHashHex, string providedHashHex)
+    {
+        if (string.IsNullOrEmpty(requiredHashHex))
+            return true;
+        if (string.IsNullOrEmpty(providedHashHex) ||
+            requiredHashHex.Length != 64 ||
+            providedHashHex.Length != 64 ||
+            !requiredHashHex.All(char.IsAsciiHexDigit) ||
+            !providedHashHex.All(char.IsAsciiHexDigit))
+        {
+            return false;
+        }
+        byte[] expected = Convert.FromHexString(requiredHashHex);
+        byte[] actual = Convert.FromHexString(providedHashHex);
+        return CryptographicOperations.FixedTimeEquals(expected, actual);
     }
 
     public bool TryGetAuthenticatedPeer(int peerId, out AuthenticatedPeer? peer)
@@ -213,6 +267,29 @@ public sealed class HostHandshakeCoordinator
                 touchedPeer.LastSeenMs = nowMs;
         }
 
+        while (server.TryDequeueReceivedPong(out var hpong))
+        {
+            if (!_authenticated.TryGetValue(hpong.PeerId, out var authedPeer) ||
+                !HandshakeCodec.TryDecodePingPong(hpong.Payload, out var pong))
+            {
+                continue;
+            }
+
+            if (authedPeer.TryGetPingSentTimestamp(pong.Sequence, out long sentTs) &&
+                hpong.ReceivedTimestamp >= sentTs)
+            {
+                ApplyPeerPongSample(authedPeer, nowMs, NetClock.ElapsedMs(sentTs, hpong.ReceivedTimestamp));
+            }
+            else
+            {
+                bool sameClock = hpong.ReceivedAtMs >= pong.TimestampMs &&
+                                 nowMs >= hpong.ReceivedAtMs &&
+                                 nowMs - hpong.ReceivedAtMs < 10_000;
+                long rtt = sameClock ? (hpong.ReceivedAtMs - pong.TimestampMs) : (nowMs - pong.TimestampMs);
+                ApplyPeerPongSample(authedPeer, nowMs, rtt);
+            }
+        }
+
         int inboxCount = server.InboxStats.Count;
         double budgetMs = inboxCount >= 32 ? 6.0 : (inboxCount >= 8 ? 4.0 : 3.0);
         int processed = 0;
@@ -225,8 +302,37 @@ public sealed class HostHandshakeCoordinator
             HandlePacket(server, packet, nowMs);
         }
 
+        foreach (var authedPeer in _authenticated.Values)
+        {
+            if (authedPeer.LastPingSentMs == 0 || nowMs - authedPeer.LastPingSentMs >= _pingIntervalMs)
+                SendPingToPeer(server, authedPeer, nowMs);
+        }
+
         CheckHandshakeTimeouts(server, nowMs);
         return processed;
+    }
+
+    private bool SendPingToPeer(StreamHostServer server, AuthenticatedPeer peer, long nowMs)
+    {
+        uint seq = ++_pingSeq;
+        peer.RecordPingSent(seq, nowMs, NetClock.Timestamp);
+        return server.TrySendToPeer(
+            peer.PeerId,
+            PacketType.Ping,
+            HandshakeCodec.EncodePingPong(new PingPongPayload(seq, nowMs)),
+            dropIfFull: false);
+    }
+
+    private void ApplyPeerPongSample(AuthenticatedPeer peer, long nowMs, double preciseRttMs)
+    {
+        peer.LastSeenMs = nowMs;
+        if (preciseRttMs < 0.0 || preciseRttMs >= 60_000.0)
+            return;
+        bool wasUnmeasured = peer.LastRttMs <= 0;
+        peer.LastRttPreciseMs = preciseRttMs;
+        peer.LastRttMs = Math.Max(1L, (long)Math.Round(preciseRttMs));
+        if (wasUnmeasured)
+            PeerFirstRttMeasured?.Invoke(peer);
     }
 
     private void SyncOnlinePeers(StreamHostServer server, long nowMs)
@@ -299,9 +405,7 @@ public sealed class HostHandshakeCoordinator
             if (_authenticated.TryGetValue(packet.PeerId, out var authedPeer) &&
                 HandshakeCodec.TryDecodePingPong(packet.Payload, out var pong))
             {
-                authedPeer.LastSeenMs = nowMs;
-                long rtt = nowMs - pong.TimestampMs;
-                if (rtt >= 0 && rtt < 60_000) authedPeer.LastRttMs = rtt;
+                ApplyPeerPongSample(authedPeer, nowMs, nowMs - pong.TimestampMs);
             }
             return;
         }
@@ -338,6 +442,15 @@ public sealed class HostHandshakeCoordinator
         {
             RejectAndDisconnect(server, packet.PeerId, RejectReason.MalformedHandshake,
                 "Malformed Hello handshake payload.");
+            return;
+        }
+
+        if (!VerifyPasswordHash(_requiredPasswordHash, hello.RoomPasswordHash))
+        {
+            RejectAndDisconnect(server, packet.PeerId, RejectReason.InvalidPassword,
+                string.IsNullOrEmpty(hello.RoomPasswordHash)
+                    ? "Room requires a password."
+                    : "Incorrect room password.");
             return;
         }
 
@@ -380,6 +493,7 @@ public sealed class HostHandshakeCoordinator
             compatibility);
         _authenticated.Add(packet.PeerId, peer);
         server.SetPeerKeepaliveAuthenticated(packet.PeerId, true);
+        SendPingToPeer(server, peer, nowMs);
         PeerAuthenticated?.Invoke(peer);
     }
 
@@ -421,6 +535,7 @@ public sealed class ClientHandshakeCoordinator
     private readonly string _playerName;
     private readonly Guid _clientNonce;
     private readonly Guid _resumeKey;
+    private readonly string _roomPasswordHash;
     private readonly long _pingIntervalMs;
     private uint _pingSeq;
     private long _lastPingSentMs;
@@ -452,13 +567,15 @@ public sealed class ClientHandshakeCoordinator
         string playerName = "",
         Guid? clientNonce = null,
         long pingIntervalMs = DefaultPingIntervalMs,
-        Guid? resumeKey = null)
+        Guid? resumeKey = null,
+        string? roomPassword = null)
     {
         ArgumentNullException.ThrowIfNull(localManifest);
         _localManifest = localManifest;
         _playerName = playerName ?? string.Empty;
         _clientNonce = clientNonce is { } g && g != Guid.Empty ? g : Guid.NewGuid();
         _resumeKey = resumeKey is { } rk && rk != Guid.Empty ? rk : Guid.NewGuid();
+        _roomPasswordHash = HandshakeCodec.ComputePasswordHashHex(roomPassword);
         _pingIntervalMs = Math.Max(250, pingIntervalMs);
     }
 
@@ -479,6 +596,9 @@ public sealed class ClientHandshakeCoordinator
                 int oldGen = BoundGeneration;
                 BoundGeneration = 0;
                 CurrentWelcome = null;
+                LastRttMs = 0;
+                LastRttPreciseMs = 0.0;
+                LastMainThreadLagMs = 0;
                 Phase = ClientHandshakePhase.Connecting;
                 Disconnected?.Invoke(oldGen);
             }
@@ -496,6 +616,8 @@ public sealed class ClientHandshakeCoordinator
             BoundGeneration = activeGen;
             CurrentWelcome = null;
             LastReject = null;
+            LastRttMs = 0;
+            LastRttPreciseMs = 0.0;
             LastMainThreadLagMs = 0;
             Phase = ClientHandshakePhase.WaitingWelcome;
             _lastPingSentMs = nowMs;
@@ -505,7 +627,8 @@ public sealed class ClientHandshakeCoordinator
                 _clientNonce,
                 _playerName,
                 _localManifest,
-                _resumeKey);
+                _resumeKey,
+                _roomPasswordHash);
             client.TrySendOn(BoundGeneration, PacketType.Hello, HandshakeCodec.EncodeHello(hello));
         }
 
@@ -525,7 +648,7 @@ public sealed class ClientHandshakeCoordinator
                         if (preciseRtt >= 0.0 && preciseRtt < 60_000.0)
                         {
                             LastRttPreciseMs = preciseRtt;
-                            LastRttMs = (long)Math.Round(preciseRtt);
+                            LastRttMs = Math.Max(1L, (long)Math.Round(preciseRtt));
                         }
                         double lagMs = NetClock.ElapsedMs(ctrl.ReceivedTimestamp, NetClock.Timestamp);
                         LastMainThreadLagMs = lagMs > 0.0 ? (long)Math.Round(lagMs) : 0L;
@@ -538,7 +661,7 @@ public sealed class ClientHandshakeCoordinator
                         long rtt = sameClock ? (ctrl.ReceivedAtMs - pong.TimestampMs) : (nowMs - pong.TimestampMs);
                         if (rtt >= 0 && rtt < 60_000)
                         {
-                            LastRttMs = rtt;
+                            LastRttMs = Math.Max(1L, rtt);
                             LastRttPreciseMs = rtt;
                         }
                         LastMainThreadLagMs = sameClock ? Math.Max(0, nowMs - ctrl.ReceivedAtMs) : 0;
@@ -560,8 +683,9 @@ public sealed class ClientHandshakeCoordinator
         double hardFrameCapMs = backlog >= 1024 ? 16.0 : (backlog >= 256 ? 10.0 : 5.0);
         double lightTailCapMs = hardFrameCapMs + 3.0;
         static bool IsHeavyBulkClientPacket(IncomingPacket pkt) =>
-            pkt.Type is PacketType.MapSubstateScribe or PacketType.MapSubstateChunk or PacketType.StateIntegritySync or PacketType.WorldSnapshotChunk ||
-            (pkt.Payload != null && pkt.Payload.Length >= 4096);
+            pkt.Type is not (PacketType.WorldSnapshotBegin or PacketType.WorldSnapshotChunk or PacketType.WorldSnapshotEnd) &&
+            (pkt.Type is PacketType.MapSubstateScribe or PacketType.MapSubstateChunk or PacketType.StateIntegritySync ||
+             (pkt.Payload != null && pkt.Payload.Length >= 4096));
 
         int processed = 0;
         long started = Stopwatch.GetTimestamp();
@@ -629,6 +753,7 @@ public sealed class ClientHandshakeCoordinator
                 Phase = ClientHandshakePhase.Authenticated;
                 _lastPingSentMs = nowMs;
                 client.SetKeepaliveAuthenticated(BoundGeneration, true);
+                SendPingNow(client, nowMs);
                 Authenticated?.Invoke(welcome);
                 return;
 
@@ -655,7 +780,11 @@ public sealed class ClientHandshakeCoordinator
                 if (HandshakeCodec.TryDecodePingPong(packet.Payload, out var pong))
                 {
                     long rtt = nowMs - pong.TimestampMs;
-                    if (rtt >= 0 && rtt < 60_000) LastRttMs = rtt;
+                    if (rtt >= 0 && rtt < 60_000)
+                    {
+                        LastRttMs = Math.Max(1L, rtt);
+                        LastRttPreciseMs = rtt;
+                    }
                 }
                 return;
 

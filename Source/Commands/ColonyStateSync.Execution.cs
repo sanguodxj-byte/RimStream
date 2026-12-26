@@ -323,7 +323,10 @@ public static partial class ColonyStateSync
                 if (!refreshed)
                     return false;
                 if (!isHost)
+                {
+                    MirrorSyncRuntime.ClientApplier.DiscardDeferredRefreshAndClearSuppression(thing.thingIDNumber);
                     MirrorPartialStateGuard.CaptureConfirmedClientBaseline(map.uniqueID, holderKind, thing.thingIDNumber, MirrorDataDomain.Bills, giver.BillStack);
+                }
                 ClientSyncApplier.ReconcileOpenBillDialogs(giver);
                 if (isHost)
                 {

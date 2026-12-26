@@ -67,7 +67,7 @@ public sealed class Window_RimCoopCompanion : Window
 
             // 1. Service Status & Connection Strip
             var topBox = new Rect(inRect.x, inRect.y + 34f, inRect.width, 94f);
-            Widgets.DrawBoxSolidWithOutline(topBox, new Color(0.08f, 0.10f, 0.14f, 0.72f), new Color(0.36f, 0.54f, 0.78f, 0.65f), 1);
+            Widgets.DrawBoxSolidWithOutline(topBox, Dialog_Multiplayer.CardBg, Dialog_Multiplayer.CardOutline, 1);
             DrawServiceHeader(topBox.ContractedBy(8f), s);
 
             // 2. Two-Column Body: Left = 12 AgentPolicy Category Toggles, Right = Colonist Delegation
@@ -81,15 +81,15 @@ public sealed class Window_RimCoopCompanion : Window
             var leftBox = new Rect(inRect.x, bodyY, leftW, bodyH);
             var rightBox = new Rect(leftBox.xMax + colGap, bodyY, rightW, bodyH);
 
-            Widgets.DrawBoxSolidWithOutline(leftBox, new Color(0.07f, 0.09f, 0.12f, 0.65f), new Color(0.32f, 0.42f, 0.56f, 0.55f), 1);
-            Widgets.DrawBoxSolidWithOutline(rightBox, new Color(0.07f, 0.09f, 0.12f, 0.65f), new Color(0.32f, 0.42f, 0.56f, 0.55f), 1);
+            Widgets.DrawBoxSolidWithOutline(leftBox, Dialog_Multiplayer.CardBg, Dialog_Multiplayer.CardOutline, 1);
+            Widgets.DrawBoxSolidWithOutline(rightBox, Dialog_Multiplayer.CardBg, Dialog_Multiplayer.CardOutline, 1);
 
             DrawPolicyCategoriesPane(leftBox.ContractedBy(8f), s);
             DrawPawnDelegationPane(rightBox.ContractedBy(8f));
 
             // 3. Footer: Recent AI Companion Event Feed
             var footerBox = new Rect(inRect.x, bodyY + bodyH + 8f, inRect.width, footerH);
-            Widgets.DrawBoxSolidWithOutline(footerBox, new Color(0.06f, 0.08f, 0.11f, 0.68f), new Color(0.30f, 0.40f, 0.54f, 0.55f), 1);
+            Widgets.DrawBoxSolidWithOutline(footerBox, Dialog_Multiplayer.InsetBg, Dialog_Multiplayer.CardOutline, 1);
             DrawRecentEventsFooter(footerBox.ContractedBy(6f));
         }
         finally

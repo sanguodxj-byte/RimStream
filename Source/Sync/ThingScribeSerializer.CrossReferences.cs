@@ -82,12 +82,20 @@ public static partial class ThingScribeSerializer
     }
 
     internal const long LiveCrossRefCacheTtlMs = 250;
-    internal const long NegativeCrossRefCacheTtlMs = 15000;
+    internal const long NegativeCrossRefCacheTtlMs = 120000;
     private const int MaxNegativeCrossRefCacheEntries = 4096;
+    private const int MaxPooledDomainKeyLists = 256;
     private static readonly Dictionary<string, ILoadReferenceable> CachedLiveByLoadId = new(StringComparer.Ordinal);
     private static readonly Dictionary<int, ILoadReferenceable> CachedLiveByThingId = new();
     private static readonly Dictionary<object, List<(string LoadId, int? ThingId)>> CachedLiveDomainKeys = new(ReferenceEqualityComparer.Instance);
+    private static readonly Stack<List<(string LoadId, int? ThingId)>> DomainKeyListPool = new();
     private static readonly Dictionary<string, long> CachedUnresolvableLoadIds = new(StringComparer.Ordinal);
+    private static readonly FieldInfo? WorldPawnsAliveSetField =
+        typeof(WorldPawns).GetField("pawnsAlive", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? WorldPawnsMothballedSetField =
+        typeof(WorldPawns).GetField("pawnsMothballed", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? WorldPawnsDeadSetField =
+        typeof(WorldPawns).GetField("pawnsDead", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly HashSet<string> ReusableWantedLoadIds = new(StringComparer.Ordinal);
     private static System.WeakReference<Game>? _cachedLiveGameRef;
     private static System.WeakReference<Map>? _cachedLiveMapRef;
@@ -640,6 +648,17 @@ public static partial class ThingScribeSerializer
         return sanitizedTotal;
     }
 
+    private static void ClearAndRecycleDomainKeyLists()
+    {
+        foreach (var list in CachedLiveDomainKeys.Values)
+        {
+            list.Clear();
+            if (list.Capacity <= 16384 && DomainKeyListPool.Count < MaxPooledDomainKeyLists)
+                DomainKeyListPool.Push(list);
+        }
+        CachedLiveDomainKeys.Clear();
+    }
+
     /// <summary>
     /// PLAY-03: Clears the cached live cross-reference snapshot (called on Game.FinalizeInit or test reset).
     /// </summary>
@@ -652,7 +671,7 @@ public static partial class ThingScribeSerializer
         _cachedLiveMapRef = null;
         CachedLiveByLoadId.Clear();
         CachedLiveByThingId.Clear();
-        CachedLiveDomainKeys.Clear();
+        ClearAndRecycleDomainKeyLists();
         CachedUnresolvableLoadIds.Clear();
     }
 
@@ -1491,11 +1510,31 @@ public static partial class ThingScribeSerializer
 
     internal static bool ShouldInvalidateLiveCrossRefCacheAfterRefresh(IExposable? target)
     {
-        return target is ZoneManager or AreaManager or StorageGroupManager or WorldObjectsHolder or WorldPawns
+        if (target is QuestSnapshot or ZoneManager or AreaManager or StorageGroupManager or WorldObjectsHolder or WorldPawns
             or QuestManager or LetterStack or Verse.AI.Group.LordManager or FactionManager or IdeoManager
             or TransportShipManager or PassingShipManager
             or OutfitDatabase or FoodRestrictionDatabase or DrugPolicyDatabase or ReadingPolicyDatabase
-            or Pawn_EquipmentTracker or Pawn_ApparelTracker or Pawn_GeneTracker;
+            or Pawn_EquipmentTracker or Pawn_ApparelTracker or Pawn_GeneTracker)
+        {
+            return true;
+        }
+
+        return (target is GameComponent or WorldComponent or MapComponent) &&
+               IsNonCoreModType(target.GetType());
+    }
+
+    internal static void ClearNegativeCrossReferenceCache()
+    {
+        CachedUnresolvableLoadIds.Clear();
+    }
+
+    internal static void CacheComponentSelfIfReferenceable(
+        IExposable? comp,
+        List<(string LoadId, int? ThingId)>? domainKeys,
+        bool overwriteExisting)
+    {
+        if (comp is ILoadReferenceable compLr)
+            TryCacheLiveObject(compLr, domainKeys, overwriteExisting);
     }
 
     private static void CachePawnGenes(
@@ -1666,10 +1705,44 @@ public static partial class ThingScribeSerializer
     {
         if (!CachedLiveDomainKeys.TryGetValue(domain, out var list))
         {
-            list = new List<(string LoadId, int? ThingId)>();
+            list = DomainKeyListPool.Count > 0
+                ? DomainKeyListPool.Pop()
+                : new List<(string LoadId, int? ThingId)>();
             CachedLiveDomainKeys[domain] = list;
         }
         return list;
+    }
+
+    private static bool TryIndexWorldPawnsFromSets(
+        WorldPawns wp,
+        HashSet<IThingHolder> visitedHolders,
+        List<IThingHolder> tmpChildren,
+        Queue<IThingHolder> holderQueue,
+        List<(string LoadId, int? ThingId)> keys,
+        bool overwriteExisting)
+    {
+        var alive = WorldPawnsAliveSetField?.GetValue(wp) as HashSet<Pawn>;
+        var mothballed = WorldPawnsMothballedSetField?.GetValue(wp) as HashSet<Pawn>;
+        var dead = WorldPawnsDeadSetField?.GetValue(wp) as HashSet<Pawn>;
+        if (alive == null && mothballed == null && dead == null)
+            return false;
+
+        void IndexSet(HashSet<Pawn>? set)
+        {
+            if (set == null) return;
+            foreach (var p in set)
+            {
+                if (p == null) continue;
+                TryCacheLiveObject(p, keys, overwriteExisting);
+                if (p is IThingHolder h)
+                    CacheLiveHolderTree(h, visitedHolders, tmpChildren, holderQueue, keys, overwriteExisting);
+            }
+        }
+
+        IndexSet(alive);
+        IndexSet(mothballed);
+        IndexSet(dead);
+        return true;
     }
 
     private static void TryCacheLiveObject(
@@ -1822,6 +1895,26 @@ public static partial class ThingScribeSerializer
         if (!ShouldInvalidateLiveCrossRefCacheAfterRefresh(target))
             return false;
 
+        if (target is QuestSnapshot qs)
+        {
+            if (qs.IncludesPawns && Current.Game.World?.worldPawns != null &&
+                !TryRefreshLiveCrossRefDomainInPlace(Current.Game.World.worldPawns))
+            {
+                return false;
+            }
+            if (Current.Game.transportShipManager != null &&
+                !TryRefreshLiveCrossRefDomainInPlace(Current.Game.transportShipManager))
+            {
+                return false;
+            }
+            if (Current.Game.questManager != null &&
+                !TryRefreshLiveCrossRefDomainInPlace(Current.Game.questManager))
+            {
+                return false;
+            }
+            return true;
+        }
+
         if (CachedLiveDomainKeys.TryGetValue(target, out var prevKeys))
         {
             for (int i = 0; i < prevKeys.Count; i++)
@@ -1854,12 +1947,16 @@ public static partial class ThingScribeSerializer
 
         switch (target)
         {
-            case WorldPawns wp when wp.AllPawnsAliveOrDead != null:
-                foreach (var p in wp.AllPawnsAliveOrDead)
+            case WorldPawns wp:
+                if (!TryIndexWorldPawnsFromSets(wp, visitedHolders, tmpChildren, holderQueue, prevKeys, overwriteExisting: true) &&
+                    wp.AllPawnsAliveOrDead != null)
                 {
-                    TryCacheLiveObject(p, prevKeys, overwriteExisting: true);
-                    if (p is IThingHolder h)
-                        CacheLiveHolderTree(h, visitedHolders, tmpChildren, holderQueue, prevKeys, overwriteExisting: true);
+                    foreach (var p in wp.AllPawnsAliveOrDead)
+                    {
+                        TryCacheLiveObject(p, prevKeys, overwriteExisting: true);
+                        if (p is IThingHolder h)
+                            CacheLiveHolderTree(h, visitedHolders, tmpChildren, holderQueue, prevKeys, overwriteExisting: true);
+                    }
                 }
                 break;
 
@@ -1957,6 +2054,11 @@ public static partial class ThingScribeSerializer
                     TryCacheLiveObject(s, prevKeys, overwriteExisting: true);
                 break;
 
+            case GameComponent or WorldComponent or MapComponent:
+                CacheComponentSelfIfReferenceable(target, prevKeys, overwriteExisting: true);
+                ClearNegativeCrossReferenceCache();
+                break;
+
             default:
                 return false;
         }
@@ -2015,7 +2117,7 @@ public static partial class ThingScribeSerializer
         LiveCrossRefFullRebuildCount++;
         CachedLiveByLoadId.Clear();
         CachedLiveByThingId.Clear();
-        CachedLiveDomainKeys.Clear();
+        ClearAndRecycleDomainKeyLists();
         CachedUnresolvableLoadIds.Clear();
         _cachedLiveGameRef = Current.Game != null ? new System.WeakReference<Game>(Current.Game) : null;
         var liveMapsForBind = Current.Game?.Maps;
@@ -2070,15 +2172,18 @@ public static partial class ThingScribeSerializer
             if (maps != null)
                 foreach (var m in maps) TryCache(m);
 
-            var worldPawns = Current.Game.World?.worldPawns?.AllPawnsAliveOrDead;
-            if (worldPawns != null)
+            if (Current.Game.World?.worldPawns is { } wpManager)
             {
-                var keys = GetOrCreateDomainKeyList(Current.Game.World!.worldPawns!);
-                foreach (var wp in worldPawns)
+                var keys = GetOrCreateDomainKeyList(wpManager);
+                if (!TryIndexWorldPawnsFromSets(wpManager, visitedHolders, tmpChildren, holderQueue, keys, overwriteExisting: false) &&
+                    wpManager.AllPawnsAliveOrDead is { } worldPawns)
                 {
-                    TryCacheLiveObject(wp, keys, overwriteExisting: false);
-                    if (wp is IThingHolder wpHolder)
-                        CacheLiveHolderTree(wpHolder, visitedHolders, tmpChildren, holderQueue, keys, overwriteExisting: false);
+                    foreach (var wp in worldPawns)
+                    {
+                        TryCacheLiveObject(wp, keys, overwriteExisting: false);
+                        if (wp is IThingHolder wpHolder)
+                            CacheLiveHolderTree(wpHolder, visitedHolders, tmpChildren, holderQueue, keys, overwriteExisting: false);
+                    }
                 }
             }
 
@@ -2173,18 +2278,39 @@ public static partial class ThingScribeSerializer
 
             var gameComps = Current.Game.components;
             if (gameComps != null)
-                foreach (var gc in gameComps) if (gc is ILoadReferenceable lr) TryCache(lr);
+            {
+                foreach (var gc in gameComps)
+                {
+                    if (gc == null) continue;
+                    var keys = IsNonCoreModType(gc.GetType()) ? GetOrCreateDomainKeyList(gc) : null;
+                    CacheComponentSelfIfReferenceable(gc, keys, overwriteExisting: false);
+                }
+            }
 
             var worldComps = Current.Game.World?.components;
             if (worldComps != null)
-                foreach (var wc in worldComps) if (wc is ILoadReferenceable lr) TryCache(lr);
+            {
+                foreach (var wc in worldComps)
+                {
+                    if (wc == null) continue;
+                    var keys = IsNonCoreModType(wc.GetType()) ? GetOrCreateDomainKeyList(wc) : null;
+                    CacheComponentSelfIfReferenceable(wc, keys, overwriteExisting: false);
+                }
+            }
         }
 
         void CacheSingleMap(Map map)
         {
             var mapComps = map.components;
             if (mapComps != null)
-                foreach (var mc in mapComps) if (mc is ILoadReferenceable lr) TryCache(lr);
+            {
+                foreach (var mc in mapComps)
+                {
+                    if (mc == null) continue;
+                    var keys = IsNonCoreModType(mc.GetType()) ? GetOrCreateDomainKeyList(mc) : null;
+                    CacheComponentSelfIfReferenceable(mc, keys, overwriteExisting: false);
+                }
+            }
 
             var areas = map.areaManager?.AllAreas;
             if (areas != null)
@@ -2272,6 +2398,232 @@ public static partial class ThingScribeSerializer
 
     internal static void RefreshReferenceCache() =>
         RebuildLiveCrossReferenceCache(null, Environment.TickCount64);
+
+    private static bool TryExtractPrefixedIntId(string loadId, string prefix, out int id)
+    {
+        id = -1;
+        return loadId.StartsWith(prefix, StringComparison.Ordinal) &&
+               loadId.Length > prefix.Length &&
+               int.TryParse(
+                   loadId.AsSpan(prefix.Length),
+                   System.Globalization.NumberStyles.Integer,
+                   System.Globalization.CultureInfo.InvariantCulture,
+                   out id);
+    }
+
+    private static bool TryResolveMissingCoreWantedDirectly(
+        string wantedId,
+        Map? targetMap,
+        HashSet<int>? reservedThingIds,
+        out ILoadReferenceable? resolved,
+        out bool isExhaustiveFlatDomain)
+    {
+        resolved = null;
+        isExhaustiveFlatDomain = false;
+        var game = Current.Game;
+        if (game == null || string.IsNullOrEmpty(wantedId))
+            return false;
+
+        if (wantedId.StartsWith("LogEntry_", StringComparison.Ordinal))
+        {
+            isExhaustiveFlatDomain = true;
+            if (!TryExtractPrefixedIntId(wantedId, "LogEntry_", out int logId))
+                return false;
+            var playEntries = game.playLog?.AllEntries;
+            if (playEntries != null)
+            {
+                for (int i = 0; i < playEntries.Count; i++)
+                {
+                    var e = playEntries[i];
+                    if (e != null && e.LogID == logId && string.Equals(e.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                    {
+                        resolved = e;
+                        return true;
+                    }
+                }
+            }
+            var battles = game.battleLog?.Battles;
+            if (battles != null)
+            {
+                for (int b = 0; b < battles.Count; b++)
+                {
+                    var entries = battles[b]?.Entries;
+                    if (entries == null) continue;
+                    for (int e = 0; e < entries.Count; e++)
+                    {
+                        var entry = entries[e];
+                        if (entry != null && entry.LogID == logId && string.Equals(entry.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                        {
+                            resolved = entry;
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (wantedId.StartsWith("Battle_", StringComparison.Ordinal))
+        {
+            isExhaustiveFlatDomain = true;
+            var battles = game.battleLog?.Battles;
+            if (battles != null)
+            {
+                for (int b = 0; b < battles.Count; b++)
+                {
+                    var battle = battles[b];
+                    if (battle != null && string.Equals(battle.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                    {
+                        resolved = battle;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (wantedId.StartsWith("RelationshipRecord_", StringComparison.Ordinal))
+        {
+            isExhaustiveFlatDomain = true;
+            if (TryExtractPrefixedIntId(wantedId, "RelationshipRecord_", out int relId) &&
+                game.relationshipRecords?.Records is { } records &&
+                records.TryGetValue(relId, out var rec) &&
+                rec != null &&
+                string.Equals(rec.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+            {
+                resolved = rec;
+                return true;
+            }
+            return false;
+        }
+
+        if (wantedId.StartsWith("Quest_", StringComparison.Ordinal))
+        {
+            isExhaustiveFlatDomain = true;
+            if (!TryExtractPrefixedIntId(wantedId, "Quest_", out int questId))
+                return false;
+            var quests = game.questManager?.QuestsListForReading;
+            if (quests != null)
+            {
+                for (int i = 0; i < quests.Count; i++)
+                {
+                    var q = quests[i];
+                    if (q != null && q.id == questId && string.Equals(q.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                    {
+                        resolved = q;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (wantedId.StartsWith("Letter_", StringComparison.Ordinal))
+        {
+            isExhaustiveFlatDomain = true;
+            if (!TryExtractPrefixedIntId(wantedId, "Letter_", out int letterId))
+                return false;
+            var letters = game.letterStack?.LettersListForReading;
+            if (letters != null)
+            {
+                for (int i = 0; i < letters.Count; i++)
+                {
+                    var l = letters[i];
+                    if (l != null && l.ID == letterId && string.Equals(l.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                    {
+                        resolved = l;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (wantedId.StartsWith("Map_", StringComparison.Ordinal))
+        {
+            isExhaustiveFlatDomain = true;
+            var maps = game.Maps;
+            if (maps != null)
+            {
+                for (int i = 0; i < maps.Count; i++)
+                {
+                    var m = maps[i];
+                    if (m != null && string.Equals(m.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                    {
+                        resolved = m;
+                        return true;
+                    }
+                }
+            }
+            if (targetMap != null && string.Equals(targetMap.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+            {
+                resolved = targetMap;
+                return true;
+            }
+            return false;
+        }
+
+        if (wantedId.StartsWith("Thing_", StringComparison.Ordinal) &&
+            TryExtractThingIdNumber(wantedId, out int tid) &&
+            (reservedThingIds == null || !reservedThingIds.Contains(tid)))
+        {
+            Pawn? recent = null;
+            lock (RecentlyDespawnedLock)
+            {
+                RecentlyDespawnedPawns.TryGetValue(wantedId, out recent);
+            }
+            if (recent != null && !recent.Discarded && string.Equals(recent.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+            {
+                resolved = recent;
+                return true;
+            }
+
+            var maps = game.Maps;
+            if (maps != null)
+            {
+                for (int m = 0; m < maps.Count; m++)
+                {
+                    var map = maps[m];
+                    if (map == null || ReferenceEquals(map, targetMap))
+                        continue;
+                    if (TryFindLiveMapThingForCrossRef(map, tid, wantedId) is { } foundOnOtherMap)
+                    {
+                        resolved = foundOnOtherMap;
+                        return true;
+                    }
+                }
+            }
+
+            if (game.World?.worldPawns is { } wp)
+            {
+                Pawn? SearchWpSet(HashSet<Pawn>? set)
+                {
+                    if (set == null) return null;
+                    foreach (var p in set)
+                    {
+                        if (p != null && p.thingIDNumber == tid && string.Equals(p.GetUniqueLoadID(), wantedId, StringComparison.Ordinal))
+                            return p;
+                    }
+                    return null;
+                }
+
+                var alive = WorldPawnsAliveSetField?.GetValue(wp) as HashSet<Pawn>;
+                var mothballed = WorldPawnsMothballedSetField?.GetValue(wp) as HashSet<Pawn>;
+                var dead = WorldPawnsDeadSetField?.GetValue(wp) as HashSet<Pawn>;
+                if (alive != null || mothballed != null || dead != null)
+                {
+                    var wpFound = SearchWpSet(alive) ?? SearchWpSet(mothballed) ?? SearchWpSet(dead);
+                    if (wpFound != null)
+                    {
+                        resolved = wpFound;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
 
     private static Thing? TryFindLiveMapThingForCrossRef(Map? targetMap, int tid, string wantedId)
     {
@@ -2468,22 +2820,36 @@ public static partial class ThingScribeSerializer
                     {
                         if (entry.Key == null || entry.Value == null)
                             continue;
-                        Type keyType = entry.Key.GetType();
-                        if (!keyType.IsGenericType)
-                            continue;
-                        Type[] gArgs = keyType.GetGenericArguments();
-                        if (gArgs.Length != 1 || !IsNonCoreModType(gArgs[0]) ||
-                            IdListRecordTargetLoadIdsField.GetValue(entry.Value) is not List<string> targetIds)
+                        if (IdListRecordTargetLoadIdsField.GetValue(entry.Value) is not List<string> targetIds ||
+                            targetIds.Count == 0)
                             continue;
 
-                        Type elemType = gArgs[0];
+                        Type keyType = entry.Key.GetType();
+                        Type elemType = typeof(ILoadReferenceable);
+                        bool hasExplicitType = false;
+                        if (keyType.IsGenericType)
+                        {
+                            Type[] gArgs = keyType.GetGenericArguments();
+                            if (gArgs.Length == 1)
+                            {
+                                if (!IsNonCoreModType(gArgs[0]))
+                                    continue;
+                                elemType = gArgs[0];
+                                hasExplicitType = true;
+                            }
+                        }
+
                         for (int i = 0; i < targetIds.Count; i++)
                         {
                             string id = targetIds[i];
-                            if (string.IsNullOrEmpty(id) || !ReusableWantedLoadIds.Contains(id) ||
+                            if (string.IsNullOrEmpty(id) || id == "null" ||
+                                !ReusableWantedLoadIds.Contains(id) ||
                                 (reservedLoadIds != null && reservedLoadIds.Contains(id)) ||
                                 byLoadId.ContainsKey(id) ||
                                 IsNegativelyCached(id))
+                                continue;
+
+                            if (!hasExplicitType && IsKnownCoreLoadIdPrefix(id))
                                 continue;
 
                             TrySeed(ComponentReferences.Resolve(live, targetMap, elemType, id));
@@ -2491,6 +2857,28 @@ public static partial class ThingScribeSerializer
                     }
                 }
             }
+
+            static bool IsKnownCoreLoadIdPrefix(string id) =>
+                id.StartsWith("Thing_", StringComparison.Ordinal) ||
+                id.StartsWith("Map_", StringComparison.Ordinal) ||
+                id.StartsWith("WorldObject_", StringComparison.Ordinal) ||
+                id.StartsWith("Faction_", StringComparison.Ordinal) ||
+                id.StartsWith("Ideo_", StringComparison.Ordinal) ||
+                id.StartsWith("Precept_", StringComparison.Ordinal) ||
+                id.StartsWith("Lord_", StringComparison.Ordinal) ||
+                id.StartsWith("Zone_", StringComparison.Ordinal) ||
+                id.StartsWith("Area_", StringComparison.Ordinal) ||
+                id.StartsWith("Plan_", StringComparison.Ordinal) ||
+                id.StartsWith("StorageGroup_", StringComparison.Ordinal) ||
+                id.StartsWith("Bill_", StringComparison.Ordinal) ||
+                id.StartsWith("Gene_", StringComparison.Ordinal) ||
+                id.StartsWith("Hediff_", StringComparison.Ordinal) ||
+                id.StartsWith("Quest_", StringComparison.Ordinal) ||
+                id.StartsWith("Battle_", StringComparison.Ordinal) ||
+                id.StartsWith("LogEntry_", StringComparison.Ordinal) ||
+                id.StartsWith("Letter_", StringComparison.Ordinal) ||
+                id.StartsWith("PassingShip_", StringComparison.Ordinal) ||
+                id.StartsWith("TransportShip_", StringComparison.Ordinal);
 
             bool HasUnresolvedNonNegativeWanted()
             {
@@ -2505,10 +2893,38 @@ public static partial class ThingScribeSerializer
                 return false;
             }
 
+            void ResolveCoreWantedDirectly()
+            {
+                foreach (string wantedId in ReusableWantedLoadIds)
+                {
+                    if ((reservedLoadIds != null && reservedLoadIds.Contains(wantedId)) ||
+                        byLoadId.ContainsKey(wantedId) ||
+                        IsNegativelyCached(wantedId))
+                        continue;
+
+                    if (TryResolveMissingCoreWantedDirectly(wantedId, targetMap, reservedThingIds, out ILoadReferenceable? directObj, out bool exhaustiveFlat))
+                    {
+                        TrySeed(directObj);
+                        TryCacheLiveObject(directObj, domainKeys: null, overwriteExisting: true);
+                    }
+                    else if (exhaustiveFlat)
+                    {
+                        if (CachedUnresolvableLoadIds.Count >= MaxNegativeCrossRefCacheEntries)
+                            CachedUnresolvableLoadIds.Clear();
+                        CachedUnresolvableLoadIds[wantedId] = nowMs;
+                    }
+                }
+            }
+
             bool anyMissing = SeedWantedFromCache();
             if (anyMissing)
             {
                 ResolveNonCoreWanted();
+                anyMissing = HasUnresolvedNonNegativeWanted();
+            }
+            if (anyMissing)
+            {
+                ResolveCoreWantedDirectly();
                 anyMissing = HasUnresolvedNonNegativeWanted();
             }
 

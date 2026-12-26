@@ -1327,13 +1327,14 @@ public static class UniversalWindowSideEffectRelay
 
     private static void Window_InnerWindowOnGUI_Prefix(
         Window __instance,
-        out (Window? PrevWin, Window? ExpectedActive, bool PrevCaptured, Window? LiveFlushTarget, bool ShouldLiveFlush) __state)
+        out (Window? PrevWin, Window? ExpectedActive, bool PrevCaptured, Window? LiveFlushTarget, bool ShouldLiveFlush, ColonyStateSync.BillDialogGuiScopeState BillScope) __state)
     {
         Window? prevWin = _activeModWindow;
         bool prevCaptured = _capturedActionThisGuiFrame;
         Window? expectedActive = null;
         Window? liveFlushTarget = null;
         bool shouldLiveFlush = false;
+        var billScope = ColonyStateSync.BeginBillWindowGuiScope(__instance);
 
         if (__instance != null && !MirrorSyncRuntime.IsApplyingRemote)
         {
@@ -1364,15 +1365,16 @@ public static class UniversalWindowSideEffectRelay
 
         _activeModWindow = expectedActive;
         _capturedActionThisGuiFrame = false;
-        __state = (prevWin, expectedActive, prevCaptured, liveFlushTarget, shouldLiveFlush);
+        __state = (prevWin, expectedActive, prevCaptured, liveFlushTarget, shouldLiveFlush, billScope);
     }
 
     private static void Window_InnerWindowOnGUI_Finalizer(
         Window __instance,
-        (Window? PrevWin, Window? ExpectedActive, bool PrevCaptured, Window? LiveFlushTarget, bool ShouldLiveFlush) __state)
+        (Window? PrevWin, Window? ExpectedActive, bool PrevCaptured, Window? LiveFlushTarget, bool ShouldLiveFlush, ColonyStateSync.BillDialogGuiScopeState BillScope) __state)
     {
         try
         {
+            ColonyStateSync.EndBillWindowGuiScope(__state.BillScope);
             if (_activeModWindow != null &&
                 __state.ExpectedActive != null &&
                 ReferenceEquals(_activeModWindow, __state.ExpectedActive) &&

@@ -312,18 +312,27 @@ internal static class SnapshotPawnCollections
         }
 
         List<FieldInfo>? list = null;
-        foreach (var field in owner.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+        for (Type? cur = owner;
+             cur != null &&
+             cur != typeof(GameComponent) &&
+             cur != typeof(WorldComponent) &&
+             cur != typeof(MapComponent) &&
+             cur != typeof(object);
+             cur = cur.BaseType)
         {
-            var type = field.FieldType;
-            bool isSet = type == typeof(HashSet<Pawn>);
-            bool isPrimDict = !isSet && type.IsGenericType &&
-                              type.GetGenericTypeDefinition() == typeof(Dictionary<,>) &&
-                              type.GenericTypeArguments[0] == typeof(Pawn) &&
-                              type.GenericTypeArguments[1].IsPrimitive;
-            if (!isSet && !isPrimDict)
-                continue;
-            list ??= new List<FieldInfo>(2);
-            list.Add(field);
+            foreach (var field in cur.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                var type = field.FieldType;
+                bool isSet = type == typeof(HashSet<Pawn>);
+                bool isPrimDict = !isSet && type.IsGenericType &&
+                                  type.GetGenericTypeDefinition() == typeof(Dictionary<,>) &&
+                                  type.GenericTypeArguments[0] == typeof(Pawn) &&
+                                  type.GenericTypeArguments[1].IsPrimitive;
+                if (!isSet && !isPrimDict)
+                    continue;
+                list ??= new List<FieldInfo>(2);
+                list.Add(field);
+            }
         }
 
         var result = list != null ? list.ToArray() : Array.Empty<FieldInfo>();
@@ -334,16 +343,49 @@ internal static class SnapshotPawnCollections
         return result;
     }
 
+    private static XmlElement? FindPawnCollectionElement(XmlElement component, string rawFieldName)
+    {
+        if (component[rawFieldName] is { } direct)
+            return direct;
+
+        string candidate = rawFieldName;
+        if (candidate.Length > 2 && candidate[0] == '<')
+        {
+            int close = candidate.IndexOf('>');
+            if (close > 1)
+                candidate = candidate.Substring(1, close - 1);
+        }
+        else if (candidate.Length > 1 && candidate[0] == '_')
+        {
+            candidate = candidate.Substring(1);
+        }
+
+        if (!ReferenceEquals(candidate, rawFieldName) && candidate.Length > 0)
+        {
+            if (component[candidate] is { } stripped)
+                return stripped;
+            if (char.IsUpper(candidate[0]))
+            {
+                string camel = char.ToLowerInvariant(candidate[0]) + candidate.Substring(1);
+                if (component[camel] is { } camelEl)
+                    return camelEl;
+            }
+        }
+        return null;
+    }
+
     private static int PruneRows(Type owner, XmlElement component, Func<string, bool> missing)
     {
         int removed = 0;
         var fields = GetPawnCollectionFields(owner);
+        var visitedNodes = fields.Length > 1 ? new HashSet<XmlElement>(ReferenceEqualityComparer.Instance) : null;
         for (int i = 0; i < fields.Length; i++)
         {
             var field = fields[i];
             var type = field.FieldType;
             bool set = type == typeof(HashSet<Pawn>);
-            if (component[field.Name] is not { } node) continue;
+            if (FindPawnCollectionElement(component, field.Name) is not { } node) continue;
+            if (visitedNodes != null && !visitedNodes.Add(node)) continue;
             var keys = set ? node : node["keys"];
             var values = set ? null : node["values"];
             if (keys == null || !keys.HasChildNodes ||

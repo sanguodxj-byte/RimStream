@@ -1282,6 +1282,10 @@ public static partial class ThingScribeSerializer
                 {
                     RefreshOutfitStandVisualCache(refreshedStand);
                 }
+                else if (spawnedMap != null && existing is Building_Storage refreshedStorage && refreshedStorage.Spawned)
+                {
+                    TryReinitializeSpawnedStorageBuildingAfterInPlaceRefresh(refreshedStorage, spawnedMap);
+                }
                 if (spawnedMap != null && existing is ThingWithComps twcAfter)
                 {
                     if (twcAfter.GetComp<CompGenepackContainer>() is { } refreshedGpContainer)
@@ -3874,6 +3878,82 @@ public static partial class ThingScribeSerializer
 
         job = ok && loaded?.def != null ? loaded : null;
         return job != null;
+    }
+
+    private sealed record StorageInPlaceReinitAccess(
+        MethodInfo? InitializeStoredThingsMethod,
+        PropertyInfo? ContentsPackedProp,
+        PropertyInfo? OccupiedRectProp,
+        PropertyInfo? BottomLeftCellProp);
+
+    private static readonly Dictionary<Type, StorageInPlaceReinitAccess> StorageReinitAccessCache = new();
+    private static readonly object StorageReinitAccessLock = new();
+
+    /// <summary>
+    /// Non-core storage frameworks (e.g. <c>AdaptiveStorage.ThingClass</c>) re-run <c>PostInitialize()</c>
+    /// inside <c>ExposeData()</c> during <see cref="LoadSaveMode.LoadingVars"/>, replacing their internal item
+    /// collection and custom renderer with fresh empty instances that normally rely on <c>SpawnSetup()</c> to
+    /// call <c>InitializeStoredThings()</c>. During an in-place <see cref="TryRefreshThingInPlace"/> on an
+    /// already-spawned storage building (when <c>ContentsPacked == false</c>), <c>SpawnSetup</c> is not called,
+    /// which would otherwise leave the container visually empty on Mirror Clients upon selection/inspect refresh.
+    /// </summary>
+    internal static bool TryReinitializeSpawnedStorageBuildingAfterInPlaceRefresh(Building_Storage? storage, Map? spawnedMap)
+    {
+        if (storage == null || spawnedMap == null || !storage.Spawned)
+            return false;
+
+        var type = storage.GetType();
+        if (!IsNonCoreModType(type))
+            return false;
+
+        StorageInPlaceReinitAccess access;
+        lock (StorageReinitAccessLock)
+        {
+            if (!StorageReinitAccessCache.TryGetValue(type, out access!))
+            {
+                const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                var initMethod = type.GetMethod("InitializeStoredThings", Flags, null, Type.EmptyTypes, null);
+                var packedProp = type.GetProperty("ContentsPacked", Flags);
+                var occProp = type.GetProperty("OccupiedRect", Flags);
+                var blProp = type.GetProperty("BottomLeftCell", Flags);
+                access = new StorageInPlaceReinitAccess(initMethod, packedProp, occProp, blProp);
+                StorageReinitAccessCache[type] = access;
+            }
+        }
+
+        if (access.InitializeStoredThingsMethod == null)
+            return false;
+
+        try
+        {
+            if (access.ContentsPackedProp != null && access.ContentsPackedProp.GetValue(storage) is true)
+                return false;
+
+            CellRect occ = GenAdj.OccupiedRect(storage);
+            if (access.OccupiedRectProp?.CanWrite == true && access.OccupiedRectProp.PropertyType == typeof(CellRect))
+                access.OccupiedRectProp.SetValue(storage, occ);
+            if (access.BottomLeftCellProp?.CanWrite == true && access.BottomLeftCellProp.PropertyType == typeof(IntVec3))
+                access.BottomLeftCellProp.SetValue(storage, occ.Min);
+
+            access.InitializeStoredThingsMethod.Invoke(storage, null);
+
+            if (spawnedMap.mapDrawer != null)
+            {
+                foreach (IntVec3 cell in occ)
+                {
+                    if (!cell.InBounds(spawnedMap)) continue;
+                    spawnedMap.mapDrawer.MapMeshDirty(cell, MapMeshFlagDefOf.Things);
+                    if (MapMeshFlagDefOf.Buildings != null)
+                        spawnedMap.mapDrawer.MapMeshDirty(cell, MapMeshFlagDefOf.Buildings);
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SyncFaultTracker.RecordRecoverable(SyncFaultCategory.OptionalReflection, "ThingScribeSerializer.StorageReinit", ex);
+            return false;
+        }
     }
 
     /// <summary>

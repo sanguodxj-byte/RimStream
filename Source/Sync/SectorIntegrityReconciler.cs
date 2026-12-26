@@ -413,6 +413,281 @@ public sealed class SectorIntegrityReconciler
         new(StringComparer.Ordinal);
 
     private static readonly ConcurrentDictionary<Type, Dictionary<string, FastScalarExposableBinding>> FastScalarExposableBindingsCache = new();
+    private static readonly ConcurrentDictionary<Type, (FieldInfo[] Fields, bool IsCovered)> ModComponentFastDigestFieldsCache = new();
+    private static readonly ConcurrentDictionary<Type, bool> ModComponentLocalUiTagsCache = new();
+
+    internal static bool MayComponentExposeLocalUiXmlTags(Type? compType)
+    {
+        if (compType == null || compType.IsValueType)
+            return true;
+        return ModComponentLocalUiTagsCache.GetOrAdd(compType, ComputeMayComponentExposeLocalUiXmlTags);
+    }
+
+    private static bool ComputeMayComponentExposeLocalUiXmlTags(Type rootType)
+    {
+        for (Type? cur = rootType;
+             cur != null &&
+             cur != typeof(GameComponent) &&
+             cur != typeof(WorldComponent) &&
+             cur != typeof(MapComponent) &&
+             cur != typeof(object);
+             cur = cur.BaseType)
+        {
+            var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                string fn = fields[i].Name;
+                if (LocalUiScribeFilter.IsLocalUiFieldName(fn))
+                    return true;
+                if (fn.Length > 1 && fn[0] == '_' && LocalUiScribeFilter.IsLocalUiFieldName(fn.AsSpan(1)))
+                    return true;
+                if (fn.Length > 2 && fn[0] == '<')
+                {
+                    int close = fn.IndexOf('>');
+                    if (close > 1 && LocalUiScribeFilter.IsLocalUiFieldName(fn.AsSpan(1, close - 1)))
+                        return true;
+                }
+            }
+        }
+
+        var visited = new HashSet<MethodBase>();
+        for (Type? cur = rootType;
+             cur != null &&
+             cur != typeof(GameComponent) &&
+             cur != typeof(WorldComponent) &&
+             cur != typeof(MapComponent) &&
+             cur != typeof(object);
+             cur = cur.BaseType)
+        {
+            var method = cur.GetMethod(
+                "ExposeData",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+            if (method == null)
+                continue;
+            if (ScanMethodForLocalUiXmlTags(rootType, method, visited, depth: 0))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ScanMethodForLocalUiXmlTags(Type rootType, MethodBase method, HashSet<MethodBase> visited, int depth)
+    {
+        if (depth > 3)
+            return true;
+        if (!visited.Add(method))
+            return false;
+
+        byte[]? il;
+        try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+        catch { return true; }
+        if (il == null || il.Length == 0)
+            return false;
+        if (!TryDecodeIlWithOperands(il, out var ops))
+            return true;
+
+        for (int i = 0; i < ops.Count; i++)
+        {
+            var ins = ops[i];
+            var op = ins.OpCode;
+            if (op == OpCodes.Ldstr)
+            {
+                string? str;
+                try { str = method.Module.ResolveString(ins.IntOperand); }
+                catch { return true; }
+                if (LocalUiScribeFilter.IsLocalUiFieldName(str))
+                    return true;
+                continue;
+            }
+            if (op == OpCodes.Calli)
+                return true;
+            if (op == OpCodes.Call || op == OpCodes.Callvirt)
+            {
+                if (!TryResolveIlMember(method, ins.IntOperand, out var mem) ||
+                    mem is not MethodBase callee ||
+                    callee.DeclaringType is not { } cDecl)
+                {
+                    return true;
+                }
+                if (cDecl == typeof(GameComponent) ||
+                    cDecl == typeof(WorldComponent) ||
+                    cDecl == typeof(MapComponent) ||
+                    cDecl == typeof(object))
+                {
+                    continue;
+                }
+                if (callee.Name == "ExposeData" && callee.GetParameters().Length == 0 && cDecl.IsAssignableFrom(rootType))
+                    continue;
+
+                bool isSafeSystemOrScribe =
+                    cDecl == typeof(Scribe) ||
+                    cDecl.Name is "Scribe_Values" or "Scribe_Defs" or "Scribe_References" or "Scribe_Deep" or "Scribe_Collections" or
+                                  "ScribeSaver" or "ScribeLoader" or "DataExposeUtility" or "Log" or "BackCompatibility" or "GenText" ||
+                    cDecl.Namespace?.StartsWith("System", StringComparison.Ordinal) == true ||
+                    cDecl.Namespace?.StartsWith("UnityEngine", StringComparison.Ordinal) == true;
+                if (isSafeSystemOrScribe)
+                    continue;
+
+                if (cDecl.IsAssignableFrom(rootType) ||
+                    (cDecl.DeclaringType != null && cDecl.DeclaringType.IsAssignableFrom(rootType)))
+                {
+                    if (callee.IsAbstract || (callee.IsVirtual && !callee.IsFinal && cDecl != rootType))
+                        return true;
+                    if (ScanMethodForLocalUiXmlTags(rootType, callee, visited, depth + 1))
+                        return true;
+                    continue;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool TryComputeFastModComponentDigest(IExposable? comp, out ulong digest)
+    {
+        digest = FnvOffset;
+        if (comp == null)
+            return false;
+        Type ct = comp.GetType();
+        if (ct.IsValueType)
+            return false;
+        var (fields, covered) = ModComponentFastDigestFieldsCache.GetOrAdd(ct, BuildModComponentFastDigestFields);
+        if (!covered)
+            return false;
+        MixString(ref digest, ct.FullName ?? ct.Name);
+        for (int i = 0; i < fields.Length; i++)
+        {
+            var fi = fields[i];
+            object? val;
+            try { val = fi.GetValue(comp); }
+            catch { return false; }
+            if (!TryMixExactFieldValueForDirtyScan(fi.Name, val, ref digest))
+                return false;
+        }
+        return true;
+    }
+
+    private static (FieldInfo[] Fields, bool IsCovered) BuildModComponentFastDigestFields(Type rootType)
+    {
+        var seenTokens = new HashSet<(Module Module, int Token)>();
+        var fields = new List<FieldInfo>();
+
+        for (Type? cur = rootType;
+             cur != null &&
+             cur != typeof(GameComponent) &&
+             cur != typeof(WorldComponent) &&
+             cur != typeof(MapComponent) &&
+             cur != typeof(object);
+             cur = cur.BaseType)
+        {
+            var method = cur.GetMethod(
+                "ExposeData",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+            if (method == null)
+                continue;
+
+            byte[]? il;
+            try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+            catch { return (Array.Empty<FieldInfo>(), false); }
+            if (il == null || il.Length == 0)
+                continue;
+            if (!TryDecodeIlWithOperands(il, out var ops))
+                return (Array.Empty<FieldInfo>(), false);
+
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var ins = ops[i];
+                var op = ins.OpCode;
+                if (op == OpCodes.Nop)
+                    continue;
+
+                if (op == OpCodes.Stfld || op == OpCodes.Stsfld || op == OpCodes.Ldsflda ||
+                    op == OpCodes.Ldloca || op == OpCodes.Ldloca_S || op == OpCodes.Calli ||
+                    op == OpCodes.Ldftn || op == OpCodes.Ldvirtftn)
+                {
+                    return (Array.Empty<FieldInfo>(), false);
+                }
+
+                if (op == OpCodes.Ldfld || op == OpCodes.Ldflda)
+                {
+                    if (!TryResolveIlMember(method, ins.IntOperand, out var fMem) ||
+                        fMem is not FieldInfo { IsStatic: false, DeclaringType: { } fDecl } fi ||
+                        !fDecl.IsAssignableFrom(rootType) ||
+                        !IsProvablyFastDigestableType(fi.FieldType))
+                    {
+                        return (Array.Empty<FieldInfo>(), false);
+                    }
+                    if (seenTokens.Add((fi.Module, fi.MetadataToken)))
+                        fields.Add(fi);
+                    continue;
+                }
+
+                if (op == OpCodes.Ldsfld)
+                {
+                    if (!TryResolveIlMember(method, ins.IntOperand, out var sfMem) ||
+                        sfMem is not FieldInfo { IsStatic: true } sf)
+                    {
+                        return (Array.Empty<FieldInfo>(), false);
+                    }
+                    bool safeStatic =
+                        (sf.DeclaringType == typeof(Scribe) && sf.Name == nameof(Scribe.mode)) ||
+                        (sf.DeclaringType == typeof(string) && sf.Name == nameof(string.Empty)) ||
+                        sf.IsLiteral;
+                    if (!safeStatic)
+                        return (Array.Empty<FieldInfo>(), false);
+                    continue;
+                }
+
+                if (op == OpCodes.Newobj)
+                {
+                    if (!TryResolveIlMember(method, ins.IntOperand, out var ctorMem) ||
+                        ctorMem is not ConstructorInfo { DeclaringType: { } ctorDecl } ||
+                        (ctorDecl != typeof(IntRange) && ctorDecl != typeof(FloatRange) &&
+                         ctorDecl != typeof(Color) && ctorDecl != typeof(Vector2) && ctorDecl != typeof(Vector3)))
+                    {
+                        return (Array.Empty<FieldInfo>(), false);
+                    }
+                    continue;
+                }
+
+                if (op == OpCodes.Call || op == OpCodes.Callvirt)
+                {
+                    if (!TryResolveIlMember(method, ins.IntOperand, out var callMem) ||
+                        callMem is not MethodBase callee ||
+                        callee.DeclaringType is not { } cDecl)
+                    {
+                        return (Array.Empty<FieldInfo>(), false);
+                    }
+                    bool isSafeBaseExpose =
+                        callee.Name == "ExposeData" &&
+                        callee.GetParameters().Length == 0 &&
+                        cDecl.IsAssignableFrom(cur);
+                    bool isSafeScribeLook =
+                        cDecl.Name is "Scribe_Values" or "Scribe_Defs" or "Scribe_References" &&
+                        callee.Name == "Look";
+                    bool isSafeScribeMode =
+                        cDecl == typeof(Scribe) && callee.Name == "get_mode";
+                    if (!isSafeBaseExpose && !isSafeScribeLook && !isSafeScribeMode)
+                        return (Array.Empty<FieldInfo>(), false);
+                    continue;
+                }
+            }
+        }
+
+        fields.Sort(static (a, b) =>
+        {
+            int c = string.CompareOrdinal(a.DeclaringType?.FullName, b.DeclaringType?.FullName);
+            return c != 0 ? c : string.CompareOrdinal(a.Name, b.Name);
+        });
+        return (fields.Count == 0 ? Array.Empty<FieldInfo>() : fields.ToArray(), true);
+    }
+
+    internal const int MaxFastScalarDiffXmlChars = 262_144;
 
     /// <summary>
     /// R629: Universally applies a top-level <see cref="ThingScribeSerializer.TryBuildSnapshotDiff"/> delta directly
@@ -423,7 +698,7 @@ public sealed class SectorIntegrityReconciler
     /// </summary>
     internal static bool TryApplyScalarOnlyExposableDiff(IExposable? target, string diffXml)
     {
-        if (target == null || string.IsNullOrWhiteSpace(diffXml))
+        if (target == null || string.IsNullOrWhiteSpace(diffXml) || diffXml.Length > MaxFastScalarDiffXmlChars)
             return false;
 
         Type rootType = target.GetType();

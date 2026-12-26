@@ -2,310 +2,41 @@
   "schemaVersion": 1,
   "profileName": "sandaguojiang_rimmp_strict",
   "baseSnapshot": "sandaguojiang_570_frozen",
-  "baseModsConfigSha256": "91027AA38E02B18E674EDF7F01515CC0326709B7A3C7DB2EA01EDF887ED950FE",
   "multiplayerEngine": "Rimworld Multiplayer (General1337, Workshop 3825809806, packageId=rimworld.multiplayer)",
   "gameVersion": "1.7.5028 rev893",
-  "totalMods": 539,
-  "modsConfigSha256": "A12B14E99B24ABCBC78E62B47679E1A2064615D18F658F62A55AF02AF40FF58A",
-  "rmlSha256": "6773B5F48BC6F5B6503EDFDCB8388C185903C1F97456DF4860B5B088D4E5126F",
+  "totalMods": 566,
+  "modsConfigSha256": "FABE712C8BFBCFDA62056D2CE346CCF03520551F47C5BD4F7AD981ED4B04A5EE",
+  "rmlSha256": "564B430FCE728A9A5113D1EC85B74D2AFB4AA97C4820E25B51047B7092E364FD",
   "counts": {
     "official": 6,
-    "workshop": 533,
+    "workshop": 560,
     "local": 0
   },
   "validation": {
-    "total": 539,
+    "total": 566,
     "official": 6,
-    "workshop": 533,
+    "workshop": 560,
     "local": 0,
     "duplicates": 0,
-    "missingDeps": 1,
+    "missingDeps": 0,
     "depsLoadedAfterConsumer": 0,
     "incompats": 0,
-    "orderViolations": 1,
-    "invariants": []
+    "orderViolations": 0,
+    "invariants": [
+      "PASS: brrainz.harmony at [000]",
+      "PASS: Core + 5 DLC at top",
+      "PASS: Core + 5 DLC before rimworld.multiplayer",
+      "PASS: tw.tangs.retexture.structure immediately before dankpyon.medieval.overhaul",
+      "PASS: dankpyon.medieval.overhaul before rebuild.cotr.doorsandcorners",
+      "PASS: ancot.milirarace before ariandel.ariandellibrary",
+      "PASS: joeownage.overlap.remover before local.mo.zhpack",
+      "PASS: VEF before pigeaca.reefkin (Ocean Overhaul)",
+      "PASS: pigeaca.reefkin before trailing zh supplement",
+      "PASS: sanguo.rimstream.zhsupplement at [N-2]",
+      "PASS: rimiris.rimiris.beta at [N-1]",
+      "PASS: AutoSortPlus Red=0, Orange=0, MissingDeps=0, BrokenEdges=0, Cycles=0"
+    ]
   },
-  "added": [
-    {
-      "packageId": "rimworld.multiplayer",
-      "name": "Rimworld Multiplayer",
-      "source": "Workshop",
-      "workshopId": "3825809806",
-      "supportedVersions": [
-        "1.7"
-      ],
-      "aboutSha256": "",
-      "dllCount": null,
-      "note": "General1337 Rimworld Multiplayer (0.59, Workshop 3825809806); local Workshop download absent so aboutSha256/dllCount left unset until subscribed."
-    }
-  ],
-  "switchedToWorkshop": [
-    {
-      "packageId": "sanguodxj.autosortplus",
-      "name": "AutoSortPlus",
-      "workshopId": "3858871139",
-      "fromSource": "Local",
-      "toSource": "Workshop"
-    }
-  ],
-  "removed": [
-    {
-      "oldIndex": 25,
-      "packageId": "brrainz.rimbridgeserver",
-      "name": "RimBridgeServer",
-      "workshopId": "0",
-      "source": "Local",
-      "reason": "Local QA bridge mod (not on Workshop, not shareable via .rml)"
-    },
-    {
-      "oldIndex": 26,
-      "packageId": "sanguodxj.rimcoop",
-      "name": "RimCoop",
-      "workshopId": "0",
-      "source": "Local",
-      "reason": "Mutually exclusive multiplayer engine (replaced by rimworld.multiplayer 3825809806)"
-    },
-    {
-      "oldIndex": 40,
-      "packageId": "oark.oberoniaaurea.framework",
-      "name": "[OA]Oberonia Aurea Framework",
-      "workshopId": "3713589764",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 56,
-      "packageId": "solaris.ratkinracemod",
-      "name": "NewRatkinPlus",
-      "workshopId": "1578693166",
-      "source": "Workshop",
-      "reason": "Marked Broken by General1337/RimworldMP-Compatibility (NewRatkinPlus 1578693166)"
-    },
-    {
-      "oldIndex": 57,
-      "packageId": "oark.ratkinfaction.geneexpand",
-      "name": "[OA]Ratkin Gene Expand",
-      "workshopId": "3300291918",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 58,
-      "packageId": "fxz.ratkinanomaly.update",
-      "name": "Ratkin Anomaly+",
-      "workshopId": "3293914637",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 59,
-      "packageId": "coahuilite.squeakyratkin",
-      "name": "Squeaky Ratkin",
-      "workshopId": "3758115669",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 60,
-      "packageId": "oark.ratkinfaction.scenarioexpand.snowstorm",
-      "name": "[OA]Ratkin Scenario: Snowstorm Orphan",
-      "workshopId": "3381392312",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 67,
-      "packageId": "oark.ratkinfaction.oberoniaaurea",
-      "name": "[OA]Ratkin Faction: Oberonia aurea",
-      "workshopId": "3159926804",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 110,
-      "packageId": "fxz.ratkin.facialanimation",
-      "name": "Hyacinth's Ratkin Facial Animation",
-      "workshopId": "2852881266",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 121,
-      "packageId": "amegakull.amertknmid",
-      "name": "Ratkin Medievalization",
-      "workshopId": "3740036627",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 122,
-      "packageId": "bbb.ratkinweapon.morefailure",
-      "name": "Ratkin Weapons+",
-      "workshopId": "2779404660",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 123,
-      "packageId": "fxz.ratkinfaction",
-      "name": "Ratkin Faction+",
-      "workshopId": "3036302713",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 124,
-      "packageId": "rkk.ratknights.core",
-      "name": "Ratkin Knights+",
-      "workshopId": "3394862242",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 125,
-      "packageId": "xiayuan2004.ratkinmedievalsteelpatch",
-      "name": "Ratkin Medieval Steel Patch",
-      "workshopId": "3834120526",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 126,
-      "packageId": "rka.ratkinalchemy",
-      "name": "Ratkin Alchemy+",
-      "workshopId": "3811315616",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 141,
-      "packageId": "ww.oberoniaaurea.steppedflowercake",
-      "name": "[OA]Stepped Flower Cake",
-      "workshopId": "3379736801",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 142,
-      "packageId": "rku.ratkinunderground",
-      "name": "Ratkin Underground+",
-      "workshopId": "3613814532",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 146,
-      "packageId": "nightocean.squirrelgenes",
-      "name": "松鼠基因",
-      "workshopId": "3733696954",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 192,
-      "packageId": "oark.ratkinknightorderfurniture",
-      "name": "[OA]Ratkin : Knight Order(Furniture)",
-      "workshopId": "3492088220",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 193,
-      "packageId": "momanacha.ratkinapparelexpanded1.6fix",
-      "name": "Ratkin Apparel Expanded (1.6 fix)",
-      "workshopId": "3715792524",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 194,
-      "packageId": "dtrndg.rkbodypartanimate",
-      "name": "[DG] Ratkin BodyPart Animation",
-      "workshopId": "3761197692",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 263,
-      "packageId": "momanacha.rkhairexpanded",
-      "name": "Ratkin Hairstyle Expanded",
-      "workshopId": "3329107474",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 264,
-      "packageId": "rpowder.ratkinhairplus",
-      "name": "Ratkin Hair Plus",
-      "workshopId": "3523307344",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 319,
-      "packageId": "corvenik.ratkinlayerfix",
-      "name": "Ratkin Apparel Layer Fix",
-      "workshopId": "3430848970",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 388,
-      "packageId": "darkkai.ratkinextensionframework",
-      "name": "Ratkin Auxiliary Framework",
-      "workshopId": "2928149707",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 389,
-      "packageId": "darkkai.ratkinbackstoryexpanded",
-      "name": "Ratkin BackStory Expanded",
-      "workshopId": "3015200738",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 390,
-      "packageId": "momanacha.ratkintextureupgrade",
-      "name": "Ratkin Texture Upgrade",
-      "workshopId": "3383002343",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 391,
-      "packageId": "yg.ratkinhd17",
-      "name": "Ratkin Texture Upgrade Version 1.7 Patch",
-      "workshopId": "3840993159",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 429,
-      "packageId": "novsole.showmeyoureyes.ratkin",
-      "name": "Show Me Your Eyes",
-      "workshopId": "3272366171",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 455,
-      "packageId": "zh.new.solaris.ratkinracemod",
-      "name": "NewRatkinPlus_zh",
-      "workshopId": "2898638732",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    },
-    {
-      "oldIndex": 456,
-      "packageId": "thewwworld.ratkinnameplus",
-      "name": "鼠族名称扩展RatkinNamePlus",
-      "workshopId": "3116965370",
-      "source": "Workshop",
-      "reason": "Ratkin family hard/exclusive dependent or companion pack removed with NewRatkinPlus"
-    }
-  ],
   "mods": [
     {
       "index": 0,
@@ -334,7 +65,7 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "E247F84BD09570A20A7C31D1E2B7274DBA2962E46FC770111C7DAC4F289E5999",
+      "aboutSha256": "0EC4BAA45B17C295F0358878390E64F9C1714AE04D75160D114FA1BE60617A52",
       "dllCount": 2
     },
     {
@@ -408,17 +139,16 @@
       "dllCount": 0
     },
     {
+      "index": 8,
       "packageId": "rimworld.multiplayer",
-      "name": "Rimworld Multiplayer",
+      "name": "RimWorld Multiplayer",
       "source": "Workshop",
       "workshopId": "3825809806",
       "supportedVersions": [
         "1.7"
       ],
-      "aboutSha256": "",
-      "dllCount": null,
-      "note": "General1337 Rimworld Multiplayer (0.59, Workshop 3825809806); local Workshop download absent so aboutSha256/dllCount left unset until subscribed.",
-      "index": 8
+      "aboutSha256": "722921D62C7CB9F4B86F9A0C8921DE0DE424D9493179474CA1EE4E3C7552DDE2",
+      "dllCount": 25
     },
     {
       "index": 9,
@@ -811,10 +541,11 @@
       "source": "Workshop",
       "workshopId": "3584936871",
       "supportedVersions": [
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "4ECC5ABD59909F96138E35F7F29FAC7495774A56A5BB6424C218B2585FEBDDB5",
-      "dllCount": 36
+      "aboutSha256": "8174A6293344FF7A655CCB1689E4A3ACFBD2D6C97175752DEFB839491A931CA9",
+      "dllCount": 37
     },
     {
       "index": 35,
@@ -907,8 +638,8 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "EEB3A827CB52F70565F65A20C4B6B571C449DFA7BC81106A956FA7826B21016E",
-      "dllCount": 14
+      "aboutSha256": "91F23BB29AD3F03613F497F9C3D07092B24633984C601DC59899F8C6204F5A94",
+      "dllCount": 15
     },
     {
       "index": 41,
@@ -1055,19 +786,6 @@
     },
     {
       "index": 50,
-      "packageId": "ariandel.ariandellibrary",
-      "name": "Ariandel Library",
-      "source": "Workshop",
-      "workshopId": "3665997350",
-      "supportedVersions": [
-        "1.6",
-        "1.7"
-      ],
-      "aboutSha256": "260968218FF2211F65CD6F5DA929FC4F42FA67E66A3B797B2D44C93D2D203D99",
-      "dllCount": 12
-    },
-    {
-      "index": 51,
       "packageId": "oels.nanamedoors",
       "name": "NANAME Doors",
       "source": "Workshop",
@@ -1082,7 +800,7 @@
       "dllCount": 4
     },
     {
-      "index": 52,
+      "index": 51,
       "packageId": "brrainz.achtung",
       "name": "Achtung!",
       "source": "Workshop",
@@ -1101,7 +819,7 @@
       "dllCount": 24
     },
     {
-      "index": 53,
+      "index": 52,
       "packageId": "mlie.yayoscombat3",
       "name": "Yayo's Combat 3 (Continued)",
       "source": "Workshop",
@@ -1119,7 +837,7 @@
       "dllCount": 9
     },
     {
-      "index": 54,
+      "index": 53,
       "packageId": "aoba.framework",
       "name": "Fortified Features Framework",
       "source": "Workshop",
@@ -1133,7 +851,7 @@
       "dllCount": 7
     },
     {
-      "index": 55,
+      "index": 54,
       "packageId": "jellycreative.amanaodyssey",
       "name": "MANA ODYSSEY",
       "source": "Workshop",
@@ -1146,7 +864,7 @@
       "dllCount": 3
     },
     {
-      "index": 56,
+      "index": 55,
       "packageId": "oels.nanamefloors",
       "name": "NANAME Floors",
       "source": "Workshop",
@@ -1161,7 +879,7 @@
       "dllCount": 4
     },
     {
-      "index": 57,
+      "index": 56,
       "packageId": "mrbeverage.neatedges",
       "name": "Neat Edges",
       "source": "Workshop",
@@ -1174,7 +892,7 @@
       "dllCount": 1
     },
     {
-      "index": 58,
+      "index": 57,
       "packageId": "sbz.neatstorage",
       "name": "[sbz] Neat Storage",
       "source": "Workshop",
@@ -1188,7 +906,7 @@
       "dllCount": 0
     },
     {
-      "index": 59,
+      "index": 58,
       "packageId": "sbz.bookcase",
       "name": "[sbz] Bookcase",
       "source": "Workshop",
@@ -1201,7 +919,7 @@
       "dllCount": 1
     },
     {
-      "index": 60,
+      "index": 59,
       "packageId": "pb3n.simplewarrants",
       "name": "Simple Warrants",
       "source": "Workshop",
@@ -1217,7 +935,7 @@
       "dllCount": 4
     },
     {
-      "index": 61,
+      "index": 60,
       "packageId": "sandy.rpgstyleinventory.avilmask.revamped",
       "name": "RPG Style Inventory Revamped",
       "source": "Workshop",
@@ -1234,7 +952,7 @@
       "dllCount": 12
     },
     {
-      "index": 62,
+      "index": 61,
       "packageId": "trigger.universalblueprints",
       "name": "Universal Blueprints",
       "source": "Workshop",
@@ -1247,7 +965,7 @@
       "dllCount": 5
     },
     {
-      "index": 63,
+      "index": 62,
       "packageId": "mlie.cutplantsbeforebuilding",
       "name": "Cut plants before building (Continued)",
       "source": "Workshop",
@@ -1266,7 +984,7 @@
       "dllCount": 12
     },
     {
-      "index": 64,
+      "index": 63,
       "packageId": "vanillaexpanded.vanillatraitsexpanded",
       "name": "Vanilla Traits Expanded",
       "source": "Workshop",
@@ -1280,7 +998,7 @@
       "dllCount": 9
     },
     {
-      "index": 65,
+      "index": 64,
       "packageId": "syrchalis.processor.framework",
       "name": "[SYR] Processor Framework - Legacy Edition",
       "source": "Workshop",
@@ -1292,7 +1010,7 @@
       "dllCount": 1
     },
     {
-      "index": 66,
+      "index": 65,
       "packageId": "vanillaexpanded.vcef",
       "name": "Vanilla Fishing Expanded",
       "source": "Workshop",
@@ -1306,7 +1024,7 @@
       "dllCount": 3
     },
     {
-      "index": 67,
+      "index": 66,
       "packageId": "vanillaexpanded.vfearchitect",
       "name": "Vanilla Furniture Expanded - Architect",
       "source": "Workshop",
@@ -1320,7 +1038,7 @@
       "dllCount": 4
     },
     {
-      "index": 68,
+      "index": 67,
       "packageId": "dubwise.dubsbadhygiene",
       "name": "Dubs Bad Hygiene",
       "source": "Workshop",
@@ -1339,7 +1057,7 @@
       "dllCount": 28
     },
     {
-      "index": 69,
+      "index": 68,
       "packageId": "fuu.bloodanimations",
       "name": "Blood Animations",
       "source": "Workshop",
@@ -1354,7 +1072,7 @@
       "dllCount": 4
     },
     {
-      "index": 70,
+      "index": 69,
       "packageId": "rooandgloomy.dragonianracemod",
       "name": "Gloomy Dragonian race",
       "source": "Workshop",
@@ -1369,7 +1087,7 @@
       "dllCount": 4
     },
     {
-      "index": 71,
+      "index": 70,
       "packageId": "lat.rimstro",
       "name": "Rimstro",
       "source": "Workshop",
@@ -1386,7 +1104,7 @@
       "dllCount": 3
     },
     {
-      "index": 72,
+      "index": 71,
       "packageId": "adaptive.primitivestorage",
       "name": "Adaptive Primitive Storage",
       "source": "Workshop",
@@ -1399,7 +1117,7 @@
       "dllCount": 0
     },
     {
-      "index": 73,
+      "index": 72,
       "packageId": "vanillaexpanded.vpsycastse",
       "name": "Vanilla Psycasts Expanded",
       "source": "Workshop",
@@ -1413,7 +1131,7 @@
       "dllCount": 3
     },
     {
-      "index": 74,
+      "index": 73,
       "packageId": "oskarpotocki.vfe.insectoid2",
       "name": "Vanilla Factions Expanded - Insectoids 2",
       "source": "Workshop",
@@ -1427,7 +1145,7 @@
       "dllCount": 3
     },
     {
-      "index": 75,
+      "index": 74,
       "packageId": "vanillaexpanded.vplantse",
       "name": "Vanilla Plants Expanded",
       "source": "Workshop",
@@ -1441,7 +1159,7 @@
       "dllCount": 2
     },
     {
-      "index": 76,
+      "index": 75,
       "packageId": "vanillaexpanded.vcooke",
       "name": "Vanilla Cooking Expanded",
       "source": "Workshop",
@@ -1455,7 +1173,7 @@
       "dllCount": 2
     },
     {
-      "index": 77,
+      "index": 76,
       "packageId": "aoba.fortress.neolithic",
       "name": "Fortifications - Neolithic",
       "source": "Workshop",
@@ -1472,7 +1190,7 @@
       "dllCount": 0
     },
     {
-      "index": 78,
+      "index": 77,
       "packageId": "vanillaexpanded.vcookesushi",
       "name": "Vanilla Cooking Expanded - Sushi",
       "source": "Workshop",
@@ -1485,7 +1203,7 @@
       "dllCount": 3
     },
     {
-      "index": 79,
+      "index": 78,
       "packageId": "gloomy.furniture.unified17",
       "name": "Gloomy Furniture 1.7",
       "source": "Workshop",
@@ -1497,7 +1215,7 @@
       "dllCount": 4
     },
     {
-      "index": 80,
+      "index": 79,
       "packageId": "vanillaexpanded.vfeart",
       "name": "Vanilla Furniture Expanded - Art",
       "source": "Workshop",
@@ -1511,7 +1229,7 @@
       "dllCount": 0
     },
     {
-      "index": 81,
+      "index": 80,
       "packageId": "vanillaexpanded.vcefaddon",
       "name": "Vanilla Fishing Expanded - Fishing Treasures AddOn",
       "source": "Workshop",
@@ -1525,7 +1243,7 @@
       "dllCount": 0
     },
     {
-      "index": 82,
+      "index": 81,
       "packageId": "neronix17.toolbox",
       "name": "Tabula Rasa",
       "source": "Workshop",
@@ -1541,7 +1259,7 @@
       "dllCount": 15
     },
     {
-      "index": 83,
+      "index": 82,
       "packageId": "neronix17.outland.core",
       "name": "Outland - Core",
       "source": "Workshop",
@@ -1557,7 +1275,7 @@
       "dllCount": 50
     },
     {
-      "index": 84,
+      "index": 83,
       "packageId": "sarg.alphamemes",
       "name": "Alpha Memes",
       "source": "Workshop",
@@ -1570,21 +1288,7 @@
       "dllCount": 2
     },
     {
-      "index": 85,
-      "packageId": "rebuild.cotr.doorsandcorners",
-      "name": "ReBuild: Doors and Corners",
-      "source": "Workshop",
-      "workshopId": "3262718980",
-      "supportedVersions": [
-        "1.5",
-        "1.6",
-        "1.7"
-      ],
-      "aboutSha256": "E58EA65F8DA7EF6E3F8AA963B0139FA2D624EAC1836E0246AD34D5B63B3DD5E4",
-      "dllCount": 4
-    },
-    {
-      "index": 86,
+      "index": 84,
       "packageId": "oskarpotocki.vfe.medieval2",
       "name": "Vanilla Factions Expanded - Medieval 2",
       "source": "Workshop",
@@ -1598,7 +1302,7 @@
       "dllCount": 2
     },
     {
-      "index": 87,
+      "index": 85,
       "packageId": "vanillaexpanded.outposts",
       "name": "Vanilla Outposts Expanded",
       "source": "Workshop",
@@ -1612,7 +1316,7 @@
       "dllCount": 5
     },
     {
-      "index": 88,
+      "index": 86,
       "packageId": "tw.tangs.retexture.structure",
       "name": "[TW1.7]堂丸贴图重置~建筑 TangW's~Retexture~Building",
       "source": "Workshop",
@@ -1626,7 +1330,7 @@
       "dllCount": 0
     },
     {
-      "index": 89,
+      "index": 87,
       "packageId": "dankpyon.medieval.overhaul",
       "name": "Medieval Overhaul",
       "source": "Workshop",
@@ -1641,7 +1345,21 @@
       "dllCount": 35
     },
     {
-      "index": 90,
+      "index": 88,
+      "packageId": "rebuild.cotr.doorsandcorners",
+      "name": "ReBuild: Doors and Corners",
+      "source": "Workshop",
+      "workshopId": "3262718980",
+      "supportedVersions": [
+        "1.5",
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "D9896A4D00854A5B6966D1833B046B2E152915664BE4F679366E64B3CB202DC9",
+      "dllCount": 4
+    },
+    {
+      "index": 89,
       "packageId": "dankpyon.medieval.overhaul.house.roxmont",
       "name": "Medieval Overhaul: House Roxmont",
       "source": "Workshop",
@@ -1654,7 +1372,7 @@
       "dllCount": 0
     },
     {
-      "index": 91,
+      "index": 90,
       "packageId": "sierra.rf.medievaloverhaul",
       "name": "RimFantasy - Medieval Overhaul Edition",
       "source": "Workshop",
@@ -1669,7 +1387,7 @@
       "dllCount": 5
     },
     {
-      "index": 92,
+      "index": 91,
       "packageId": "ancot.ancotlibrary",
       "name": "Ancot Library",
       "source": "Workshop",
@@ -1684,7 +1402,7 @@
       "dllCount": 5
     },
     {
-      "index": 93,
+      "index": 92,
       "packageId": "ancot.milirarace",
       "name": "Milira Race",
       "source": "Workshop",
@@ -1696,6 +1414,19 @@
       ],
       "aboutSha256": "87EF81D553476894F7CE8B6427F887E28F52AC0FFBD70C9C45BCCD5E3349517E",
       "dllCount": 6
+    },
+    {
+      "index": 93,
+      "packageId": "ariandel.ariandellibrary",
+      "name": "Ariandel Library",
+      "source": "Workshop",
+      "workshopId": "3665997350",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "260968218FF2211F65CD6F5DA929FC4F42FA67E66A3B797B2D44C93D2D203D99",
+      "dllCount": 12
     },
     {
       "index": 94,
@@ -1857,10 +1588,11 @@
         "1.3",
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "4D990B2694C2929F9195B69D1AD5430EC2ABE2BA84EDEA754F454826AD501963",
-      "dllCount": 7
+      "aboutSha256": "724F7F673C9D040B567D3A938578514330C8EA1796CFE24360F26AE0C96C9655",
+      "dllCount": 8
     },
     {
       "index": 106,
@@ -1940,7 +1672,7 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "48C27698F79E3AA786E4E9587E801FEE2768406FDA75ADE018FFD9F5CE28A11A",
+      "aboutSha256": "D5F9EEDCED8E331356181429DE63586F6CFDC401E1948AB570FEF88205D7A510",
       "dllCount": 2
     },
     {
@@ -2390,7 +2122,7 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "86459C33DB5C79FD8D574BD5656AAFF8BB84FCFC1BB90A529CB399191ABB0016",
+      "aboutSha256": "E7ECB38AA14A2F479ADF8971D5C37105A48EE7F23F82DAA7FF90B4BFE1B820E5",
       "dllCount": 9
     },
     {
@@ -2435,8 +2167,7 @@
         "1.7"
       ],
       "aboutSha256": "3A6488DB4FE94BDE40C5CCADA419606424254CDAA20AFD31FB6076B6FFDFC9DB",
-      "dllCount": 2,
-      "url": "https://steamcommunity.com/sharedfiles/filedetails/?id=3858871139"
+      "dllCount": 2
     },
     {
       "index": 145,
@@ -2453,32 +2184,6 @@
     },
     {
       "index": 146,
-      "packageId": "dtrndg.haranimate",
-      "name": "HAR BodyPart Animate FrameWork",
-      "source": "Workshop",
-      "workshopId": "3761190956",
-      "supportedVersions": [
-        "1.6",
-        "1.7"
-      ],
-      "aboutSha256": "E821DEF57A09D4BDA56528396B950DFEAC7E58A59CA5469811C5627ACAC5AE2B",
-      "dllCount": 1
-    },
-    {
-      "index": 147,
-      "packageId": "dtrndg.milirabodypartanimate",
-      "name": "[DG] Milira BodyPart Animation",
-      "source": "Workshop",
-      "workshopId": "3762460912",
-      "supportedVersions": [
-        "1.6",
-        "1.7"
-      ],
-      "aboutSha256": "F21602535BD6B4FA29DE0C52C42C646B41C9CFB3C7153C69A07EE07E52AD2D7A",
-      "dllCount": 1
-    },
-    {
-      "index": 148,
       "packageId": "zal.musicmanager",
       "name": "Music Manager (Continued)",
       "source": "Workshop",
@@ -2492,7 +2197,7 @@
       "dllCount": 3
     },
     {
-      "index": 149,
+      "index": 147,
       "packageId": "peppsen.pmusic",
       "name": "P-Music",
       "source": "Workshop",
@@ -2511,7 +2216,7 @@
       "dllCount": 0
     },
     {
-      "index": 150,
+      "index": 148,
       "packageId": "gwinnbleidd.mothballedanddeadpawns",
       "name": "Better GC: Mothballed and World Pawns",
       "source": "Workshop",
@@ -2525,7 +2230,7 @@
       "dllCount": 3
     },
     {
-      "index": 151,
+      "index": 149,
       "packageId": "hopeseekr.betterrimworlds.savegameshrinker",
       "name": "Savegame Shrinker",
       "source": "Workshop",
@@ -2542,7 +2247,7 @@
       "dllCount": 6
     },
     {
-      "index": 152,
+      "index": 150,
       "packageId": "owlchemist.midsaversaver",
       "name": "Mid-saver Saver",
       "source": "Workshop",
@@ -2557,7 +2262,7 @@
       "dllCount": 5
     },
     {
-      "index": 153,
+      "index": 151,
       "packageId": "yuki.fpsandtps",
       "name": "FPS And TPS",
       "source": "Workshop",
@@ -2573,7 +2278,7 @@
       "dllCount": 15
     },
     {
-      "index": 154,
+      "index": 152,
       "packageId": "mingtuwuxiang.gothicdecorative",
       "name": "[MUS]哥特式吸血鬼家具 Gothicstyle Vampire Furniture",
       "source": "Workshop",
@@ -2589,7 +2294,7 @@
       "dllCount": 0
     },
     {
-      "index": 155,
+      "index": 153,
       "packageId": "nm93.p.musgvf",
       "name": "Royalty Patch for [MUS]Gothicstyle Vampire Furniture",
       "source": "Workshop",
@@ -2603,7 +2308,7 @@
       "dllCount": 0
     },
     {
-      "index": 156,
+      "index": 154,
       "packageId": "accurex.medievalempireoverhaul",
       "name": "Medieval Overhaul: Royalty",
       "source": "Workshop",
@@ -2619,7 +2324,7 @@
       "dllCount": 1
     },
     {
-      "index": 157,
+      "index": 155,
       "packageId": "accurex.medievaloverhaul.stuff",
       "name": "Medieval Overhaul: Toggleable Stuff",
       "source": "Workshop",
@@ -2634,7 +2339,7 @@
       "dllCount": 1
     },
     {
-      "index": 158,
+      "index": 156,
       "packageId": "sierra.rf.housedoyle",
       "name": "RimFantasy - House Doyle",
       "source": "Workshop",
@@ -2649,7 +2354,7 @@
       "dllCount": 0
     },
     {
-      "index": 159,
+      "index": 157,
       "packageId": "automatic.bionicicons",
       "name": "Bionic icons",
       "source": "Workshop",
@@ -2667,7 +2372,7 @@
       "dllCount": 7
     },
     {
-      "index": 160,
+      "index": 158,
       "packageId": "botchjob.medievalfantasyquestrewards",
       "name": "Medieval Fantasy Themed Quest Rewards",
       "source": "Workshop",
@@ -2682,7 +2387,7 @@
       "dllCount": 0
     },
     {
-      "index": 161,
+      "index": 159,
       "packageId": "joedaly.medmeds.mo",
       "name": "Medieval Medicines Medieval Overhaul Edition",
       "source": "Workshop",
@@ -2697,7 +2402,7 @@
       "dllCount": 0
     },
     {
-      "index": 162,
+      "index": 160,
       "packageId": "tinda.medieval.tailor.continued",
       "name": "Medieval Tailor Continued",
       "source": "Workshop",
@@ -2711,7 +2416,7 @@
       "dllCount": 0
     },
     {
-      "index": 163,
+      "index": 161,
       "packageId": "joedaly.hoodedhelms",
       "name": "Hooded Helms addon for Medieval Overhaul",
       "source": "Workshop",
@@ -2727,7 +2432,7 @@
       "dllCount": 0
     },
     {
-      "index": 164,
+      "index": 162,
       "packageId": "mewn.medievalsigns",
       "name": "Medieval Signs",
       "source": "Workshop",
@@ -2741,7 +2446,7 @@
       "dllCount": 0
     },
     {
-      "index": 165,
+      "index": 163,
       "packageId": "joedaly.neutro.medieval",
       "name": "Farmable Neutroamine - Medieval",
       "source": "Workshop",
@@ -2757,7 +2462,7 @@
       "dllCount": 0
     },
     {
-      "index": 166,
+      "index": 164,
       "packageId": "phant0m5.modeepveinmines",
       "name": "Medieval Overhaul Deep Vein Mining",
       "source": "Workshop",
@@ -2772,7 +2477,7 @@
       "dllCount": 0
     },
     {
-      "index": 167,
+      "index": 165,
       "packageId": "seti.medieval.hunts",
       "name": "Medieval Adventures: Hunts",
       "source": "Workshop",
@@ -2785,7 +2490,7 @@
       "dllCount": 0
     },
     {
-      "index": 168,
+      "index": 166,
       "packageId": "seti.medieval.implants",
       "name": "Medieval Adventures: Implants",
       "source": "Workshop",
@@ -2799,7 +2504,7 @@
       "dllCount": 0
     },
     {
-      "index": 169,
+      "index": 167,
       "packageId": "van.dacrypts",
       "name": "Dark Ages : Crypts and Tombs",
       "source": "Workshop",
@@ -2814,7 +2519,7 @@
       "dllCount": 5
     },
     {
-      "index": 170,
+      "index": 168,
       "packageId": "aoba.fortress.medieval",
       "name": "Fortifications - Medieval",
       "source": "Workshop",
@@ -2830,7 +2535,7 @@
       "dllCount": 2
     },
     {
-      "index": 171,
+      "index": 169,
       "packageId": "local.jellycreative.isekai.zh",
       "name": "异世界RPG等级（ISEKAI RPG LEVELING） - 简体/繁体中文汉化",
       "source": "Workshop",
@@ -2842,7 +2547,7 @@
       "dllCount": 1
     },
     {
-      "index": 172,
+      "index": 170,
       "packageId": "poupun.guildfactionaddon.zh",
       "name": "GUILD FACTION ADD-ON - Isekai RPG Leveling zh-pack",
       "source": "Workshop",
@@ -2859,7 +2564,7 @@
       "dllCount": 1
     },
     {
-      "index": 173,
+      "index": 171,
       "packageId": "local.jellycreative.manaodyssey.zh",
       "name": "魔力奥德赛（MANA ODYSSEY） - 简体/繁体中文汉化",
       "source": "Workshop",
@@ -2871,7 +2576,7 @@
       "dllCount": 1
     },
     {
-      "index": 174,
+      "index": 172,
       "packageId": "vanillaexpanded.vhe",
       "name": "Vanilla Hair Expanded",
       "source": "Workshop",
@@ -2885,7 +2590,7 @@
       "dllCount": 2
     },
     {
-      "index": 175,
+      "index": 173,
       "packageId": "ab.hatweaker",
       "name": "AB's Head Apparel Tweaker",
       "source": "Workshop",
@@ -2900,7 +2605,7 @@
       "dllCount": 6
     },
     {
-      "index": 176,
+      "index": 174,
       "packageId": "hentailoliteam.axolotl.fa",
       "name": "MoeLotl Facial Animation",
       "source": "Workshop",
@@ -2913,7 +2618,7 @@
       "dllCount": 0
     },
     {
-      "index": 177,
+      "index": 175,
       "packageId": "tawm.ml",
       "name": "TAWM's MoeLotl",
       "source": "Workshop",
@@ -2927,7 +2632,7 @@
       "dllCount": 0
     },
     {
-      "index": 178,
+      "index": 176,
       "packageId": "sinol.axolotlapparel",
       "name": "SomeMoelotlApparel",
       "source": "Workshop",
@@ -2939,7 +2644,7 @@
       "dllCount": 0
     },
     {
-      "index": 179,
+      "index": 177,
       "packageId": "vorsel.moelotl.settlementtradefactionfix",
       "name": "MoeLotl Settlement Trade Faction Fix",
       "source": "Workshop",
@@ -2952,7 +2657,7 @@
       "dllCount": 1
     },
     {
-      "index": 180,
+      "index": 178,
       "packageId": "ancot.kiirofacialanimation",
       "name": "Kiiro Race Facial Animation",
       "source": "Workshop",
@@ -2966,7 +2671,7 @@
       "dllCount": 0
     },
     {
-      "index": 181,
+      "index": 179,
       "packageId": "zuoyao.kiirosiamese",
       "name": "Kiiro Race - Siamese Xenotype (绮罗暹罗异种)",
       "source": "Workshop",
@@ -2979,7 +2684,7 @@
       "dllCount": 2
     },
     {
-      "index": 182,
+      "index": 180,
       "packageId": "zuoyao.kiiroragdoll",
       "name": "Kiiro Race - Ragdoll Xenotype (绮罗布偶异种)",
       "source": "Workshop",
@@ -2992,7 +2697,7 @@
       "dllCount": 1
     },
     {
-      "index": 183,
+      "index": 181,
       "packageId": "alive.kiiroyeclothes",
       "name": "绮罗服装扩展",
       "source": "Workshop",
@@ -3006,7 +2711,7 @@
       "dllCount": 0
     },
     {
-      "index": 184,
+      "index": 182,
       "packageId": "pikajo.kiirocatmintfoodexpend",
       "name": "Kiiro Catmint Food Expanded",
       "source": "Workshop",
@@ -3018,7 +2723,7 @@
       "dllCount": 1
     },
     {
-      "index": 185,
+      "index": 183,
       "packageId": "gerrymon.medievaldbh",
       "name": "Gerrymon's Medieval DBH Retexture",
       "source": "Workshop",
@@ -3032,7 +2737,7 @@
       "dllCount": 0
     },
     {
-      "index": 186,
+      "index": 184,
       "packageId": "og.recruit.guest",
       "name": "[Og] Recruit Guest",
       "source": "Workshop",
@@ -3045,7 +2750,7 @@
       "dllCount": 2
     },
     {
-      "index": 187,
+      "index": 185,
       "packageId": "vanillaexpanded.vcookebakery",
       "name": "Vanilla Cooking Expanded - Bakery",
       "source": "Workshop",
@@ -3058,7 +2763,7 @@
       "dllCount": 1
     },
     {
-      "index": 188,
+      "index": 186,
       "packageId": "vanillaexpanded.vbrewe",
       "name": "Vanilla Brewing Expanded",
       "source": "Workshop",
@@ -3072,7 +2777,7 @@
       "dllCount": 3
     },
     {
-      "index": 189,
+      "index": 187,
       "packageId": "vanillaexpanded.vbrewecandt",
       "name": "Vanilla Brewing Expanded - Coffees and Teas",
       "source": "Workshop",
@@ -3086,7 +2791,7 @@
       "dllCount": 0
     },
     {
-      "index": 190,
+      "index": 188,
       "packageId": "neachi.rimtalkdialoguepatch",
       "name": "RimTalk Dialogue Patch",
       "source": "Workshop",
@@ -3099,7 +2804,7 @@
       "dllCount": 2
     },
     {
-      "index": 191,
+      "index": 189,
       "packageId": "cn.speakup.ttyet",
       "name": "SpeakUp畅所欲言 中文版",
       "source": "Workshop",
@@ -3116,7 +2821,7 @@
       "dllCount": 6
     },
     {
-      "index": 192,
+      "index": 190,
       "packageId": "mingtuwuxiang.fishingdecorative",
       "name": "[MUS]捕鱼装饰 FishingDecorative",
       "source": "Workshop",
@@ -3133,7 +2838,7 @@
       "dllCount": 0
     },
     {
-      "index": 193,
+      "index": 191,
       "packageId": "baolei.elegantinteriors",
       "name": "雅居 · Elegant Interiors",
       "source": "Workshop",
@@ -3146,7 +2851,7 @@
       "dllCount": 12
     },
     {
-      "index": 194,
+      "index": 192,
       "packageId": "vanillaexpanded.vfecore",
       "name": "Vanilla Furniture Expanded",
       "source": "Workshop",
@@ -3160,7 +2865,7 @@
       "dllCount": 2
     },
     {
-      "index": 195,
+      "index": 193,
       "packageId": "vanillaexpanded.vfefarming",
       "name": "Vanilla Furniture Expanded - Farming",
       "source": "Workshop",
@@ -3174,7 +2879,7 @@
       "dllCount": 2
     },
     {
-      "index": 196,
+      "index": 194,
       "packageId": "vanillaexpanded.vfepropsanddecor",
       "name": "Vanilla Furniture Expanded - Props and Decor",
       "source": "Workshop",
@@ -3188,7 +2893,7 @@
       "dllCount": 2
     },
     {
-      "index": 197,
+      "index": 195,
       "packageId": "ponpeco.pfkidsroom",
       "name": "Ponpeco Furnitures : Kids' Room",
       "source": "Workshop",
@@ -3200,7 +2905,7 @@
       "dllCount": 0
     },
     {
-      "index": 198,
+      "index": 196,
       "packageId": "ucp.walldecorations",
       "name": "Wall Decorations",
       "source": "Workshop",
@@ -3217,7 +2922,7 @@
       "dllCount": 0
     },
     {
-      "index": 199,
+      "index": 197,
       "packageId": "ucp.tabletopdecorations",
       "name": "Tabletop Decorations",
       "source": "Workshop",
@@ -3234,7 +2939,7 @@
       "dllCount": 0
     },
     {
-      "index": 200,
+      "index": 198,
       "packageId": "kcb.pottingdeco",
       "name": "[KCB] Plant Pot Deco",
       "source": "Workshop",
@@ -3247,7 +2952,7 @@
       "dllCount": 0
     },
     {
-      "index": 201,
+      "index": 199,
       "packageId": "gmmp.fences",
       "name": "Gerrymon's Misc Props: Fences",
       "source": "Workshop",
@@ -3260,7 +2965,7 @@
       "dllCount": 0
     },
     {
-      "index": 202,
+      "index": 200,
       "packageId": "leo.propsdecor",
       "name": "Miniature Props and Decor",
       "source": "Workshop",
@@ -3275,7 +2980,7 @@
       "dllCount": 0
     },
     {
-      "index": 203,
+      "index": 201,
       "packageId": "mlie.spidercampsdecorativeplants",
       "name": "Spidercamp's Decorative Plants (Continued)",
       "source": "Workshop",
@@ -3294,7 +2999,7 @@
       "dllCount": 0
     },
     {
-      "index": 204,
+      "index": 202,
       "packageId": "lby.fishpond",
       "name": "[HLS] 鱼塘",
       "source": "Workshop",
@@ -3308,7 +3013,7 @@
       "dllCount": 1
     },
     {
-      "index": 205,
+      "index": 203,
       "packageId": "dubwise.dubspaintshop",
       "name": "Dub's Paint Shop",
       "source": "Workshop",
@@ -3327,7 +3032,7 @@
       "dllCount": 16
     },
     {
-      "index": 206,
+      "index": 204,
       "packageId": "mlie.cobblestonefloors",
       "name": "Cobblestone Floors (Continued)",
       "source": "Workshop",
@@ -3345,7 +3050,7 @@
       "dllCount": 3
     },
     {
-      "index": 207,
+      "index": 205,
       "packageId": "mlie.refinedfloors",
       "name": "Refined floors (Continued)",
       "source": "Workshop",
@@ -3357,7 +3062,7 @@
       "dllCount": 0
     },
     {
-      "index": 208,
+      "index": 206,
       "packageId": "mlie.sdbridges",
       "name": "[sd] Bridges (Continued)",
       "source": "Workshop",
@@ -3376,7 +3081,7 @@
       "dllCount": 12
     },
     {
-      "index": 209,
+      "index": 207,
       "packageId": "rw.mod.simplestairs",
       "name": "SimpleStairs (Fork)",
       "source": "Workshop",
@@ -3390,7 +3095,7 @@
       "dllCount": 0
     },
     {
-      "index": 210,
+      "index": 208,
       "packageId": "gura.babynocry",
       "name": "宝宝不哭",
       "source": "Workshop",
@@ -3403,7 +3108,7 @@
       "dllCount": 3
     },
     {
-      "index": 211,
+      "index": 209,
       "packageId": "ponpeco.kidsclothes",
       "name": "Ponpeco Kids' Clothes",
       "source": "Workshop",
@@ -3415,7 +3120,7 @@
       "dllCount": 0
     },
     {
-      "index": 212,
+      "index": 210,
       "packageId": "shirohane.readingatleisure",
       "name": "[SH]Reading At Leisure",
       "source": "Workshop",
@@ -3428,7 +3133,7 @@
       "dllCount": 1
     },
     {
-      "index": 213,
+      "index": 211,
       "packageId": "kikohi.jewelry",
       "name": "Jewelry",
       "source": "Workshop",
@@ -3442,7 +3147,7 @@
       "dllCount": 2
     },
     {
-      "index": 214,
+      "index": 212,
       "packageId": "mlie.lessstupidromanceattempt",
       "name": "Less Stupid Romance Attempt (Continued)",
       "source": "Workshop",
@@ -3461,7 +3166,7 @@
       "dllCount": 8
     },
     {
-      "index": 215,
+      "index": 213,
       "packageId": "com.aquin.romanceagefix",
       "name": "RomanceAgeFix",
       "source": "Workshop",
@@ -3475,7 +3180,7 @@
       "dllCount": 3
     },
     {
-      "index": 216,
+      "index": 214,
       "packageId": "lke.ideology.colovepartnerrelations",
       "name": "Co-Love Relations",
       "source": "Workshop",
@@ -3490,7 +3195,7 @@
       "dllCount": 10
     },
     {
-      "index": 217,
+      "index": 215,
       "packageId": "vanillaexpanded.vanillafoodvarietyexpanded",
       "name": "Vanilla Food Variety Expanded",
       "source": "Workshop",
@@ -3504,7 +3209,7 @@
       "dllCount": 2
     },
     {
-      "index": 218,
+      "index": 216,
       "packageId": "vanillaexpanded.vanillaaspirationsexpanded",
       "name": "Vanilla Aspirations Expanded",
       "source": "Workshop",
@@ -3518,7 +3223,7 @@
       "dllCount": 5
     },
     {
-      "index": 219,
+      "index": 217,
       "packageId": "vanillaexpanded.vanillabackstoriesexpanded",
       "name": "Vanilla Backstories Expanded",
       "source": "Workshop",
@@ -3532,7 +3237,7 @@
       "dllCount": 0
     },
     {
-      "index": 220,
+      "index": 218,
       "packageId": "sarg.alpharandom",
       "name": "Alpha Random",
       "source": "Workshop",
@@ -3545,7 +3250,7 @@
       "dllCount": 1
     },
     {
-      "index": 221,
+      "index": 219,
       "packageId": "carnysenpai.traitraritycolors",
       "name": "Trait Rarity Colors",
       "source": "Workshop",
@@ -3563,7 +3268,7 @@
       "dllCount": 7
     },
     {
-      "index": 222,
+      "index": 220,
       "packageId": "superniquito.traiticons",
       "name": "Trait and Backstory Icons",
       "source": "Workshop",
@@ -3579,7 +3284,7 @@
       "dllCount": 5
     },
     {
-      "index": 223,
+      "index": 221,
       "packageId": "zhuma.xenotypesummary",
       "name": "Xenotype Summary",
       "source": "Workshop",
@@ -3592,7 +3297,7 @@
       "dllCount": 1
     },
     {
-      "index": 224,
+      "index": 222,
       "packageId": "arkymn.hidegenelabel",
       "name": "Hide Gene Label",
       "source": "Workshop",
@@ -3606,7 +3311,7 @@
       "dllCount": 6
     },
     {
-      "index": 225,
+      "index": 223,
       "packageId": "neronix17.outland.morefloors",
       "name": "Outland - More Floors",
       "source": "Workshop",
@@ -3621,7 +3326,7 @@
       "dllCount": 0
     },
     {
-      "index": 226,
+      "index": 224,
       "packageId": "telkir.tmods.morefloors",
       "name": "[T] MoreFloors",
       "source": "Workshop",
@@ -3640,7 +3345,7 @@
       "dllCount": 0
     },
     {
-      "index": 227,
+      "index": 225,
       "packageId": "pphhyy.guldennew",
       "name": "Gulden Biome (Continued)",
       "source": "Workshop",
@@ -3654,7 +3359,7 @@
       "dllCount": 4
     },
     {
-      "index": 228,
+      "index": 226,
       "packageId": "frozensnowfox.betterexplorationloot",
       "name": "[FSF] Better Exploration Loot",
       "source": "Workshop",
@@ -3667,7 +3372,7 @@
       "dllCount": 0
     },
     {
-      "index": 229,
+      "index": 227,
       "packageId": "visiblewealth.1trickpwnyta",
       "name": "Visible Wealth",
       "source": "Workshop",
@@ -3680,7 +3385,7 @@
       "dllCount": 2
     },
     {
-      "index": 230,
+      "index": 228,
       "packageId": "miracurkjc.rigormortis.compat17",
       "name": "MoeLotl: Rigor Mortis — 1.7临时兼容补丁",
       "source": "Workshop",
@@ -3693,7 +3398,7 @@
       "dllCount": 3
     },
     {
-      "index": 231,
+      "index": 229,
       "packageId": "vanillaexpanded.vwe",
       "name": "Vanilla Weapons Expanded",
       "source": "Workshop",
@@ -3707,7 +3412,7 @@
       "dllCount": 0
     },
     {
-      "index": 232,
+      "index": 230,
       "packageId": "vanillaexpanded.vappe",
       "name": "Vanilla Apparel Expanded",
       "source": "Workshop",
@@ -3721,7 +3426,7 @@
       "dllCount": 0
     },
     {
-      "index": 233,
+      "index": 231,
       "packageId": "rabiosus.autoblink",
       "name": "AutoBlink",
       "source": "Workshop",
@@ -3735,7 +3440,7 @@
       "dllCount": 3
     },
     {
-      "index": 234,
+      "index": 232,
       "packageId": "jintuzilamian.hairstyle.afuwomenshairstyles",
       "name": "AFU女士发型_Women's hairstyles",
       "source": "Workshop",
@@ -3750,7 +3455,7 @@
       "dllCount": 0
     },
     {
-      "index": 235,
+      "index": 233,
       "packageId": "jintuzilamian.hairstyle.afumenshairstyles",
       "name": "AFU男士发型_Men's hairstyles",
       "source": "Workshop",
@@ -3765,7 +3470,7 @@
       "dllCount": 0
     },
     {
-      "index": 236,
+      "index": 234,
       "packageId": "gloomylynx.kotobike",
       "name": "Gloomy Hair",
       "source": "Workshop",
@@ -3778,7 +3483,7 @@
       "dllCount": 0
     },
     {
-      "index": 237,
+      "index": 235,
       "packageId": "klr.gloomyhairmk2forked",
       "name": "Gloomy Hair mk2 FORKED",
       "source": "Workshop",
@@ -3793,7 +3498,7 @@
       "dllCount": 0
     },
     {
-      "index": 238,
+      "index": 236,
       "packageId": "ponpeco.pphair",
       "name": "Ponpeco Hair",
       "source": "Workshop",
@@ -3805,7 +3510,7 @@
       "dllCount": 0
     },
     {
-      "index": 239,
+      "index": 237,
       "packageId": "reel.hair",
       "name": "Reel's Galactic Hairs",
       "source": "Workshop",
@@ -3824,7 +3529,7 @@
       "dllCount": 0
     },
     {
-      "index": 240,
+      "index": 238,
       "packageId": "reel.hair2",
       "name": "Reel's Frieren Hairs",
       "source": "Workshop",
@@ -3839,7 +3544,7 @@
       "dllCount": 0
     },
     {
-      "index": 241,
+      "index": 239,
       "packageId": "kirabadartist.limbushairstyles",
       "name": "Kira's Vanilla-friendly Limbus Hairstyles",
       "source": "Workshop",
@@ -3852,7 +3557,7 @@
       "dllCount": 0
     },
     {
-      "index": 242,
+      "index": 240,
       "packageId": "rooboid.royalhairhd",
       "name": "Roo's HD Royalty Hairstyles",
       "source": "Workshop",
@@ -3868,7 +3573,7 @@
       "dllCount": 0
     },
     {
-      "index": 243,
+      "index": 241,
       "packageId": "luxsolace.hairs",
       "name": "Lux's Hairstyles",
       "source": "Workshop",
@@ -3881,7 +3586,7 @@
       "dllCount": 0
     },
     {
-      "index": 244,
+      "index": 242,
       "packageId": "howl.hairstyles",
       "name": "Howl's Hairs",
       "source": "Workshop",
@@ -3896,7 +3601,7 @@
       "dllCount": 0
     },
     {
-      "index": 245,
+      "index": 243,
       "packageId": "sufferay.hair",
       "name": "House Phillorn Hairstyles",
       "source": "Workshop",
@@ -3911,7 +3616,7 @@
       "dllCount": 0
     },
     {
-      "index": 246,
+      "index": 244,
       "packageId": "loopus.primhairs",
       "name": "Prim's Hair",
       "source": "Workshop",
@@ -3926,7 +3631,7 @@
       "dllCount": 0
     },
     {
-      "index": 247,
+      "index": 245,
       "packageId": "loopus.endfieldhairs",
       "name": "Endfield Hairs and Apparel",
       "source": "Workshop",
@@ -3941,7 +3646,7 @@
       "dllCount": 0
     },
     {
-      "index": 248,
+      "index": 246,
       "packageId": "fly.vallhalla.hairs",
       "name": "VA-11 Hall-A Hair Pack",
       "source": "Workshop",
@@ -3955,7 +3660,7 @@
       "dllCount": 2
     },
     {
-      "index": 249,
+      "index": 247,
       "packageId": "antfrank.btr.hairs",
       "name": "Bocchi the Rock! Hairstyles",
       "source": "Workshop",
@@ -3972,7 +3677,7 @@
       "dllCount": 0
     },
     {
-      "index": 250,
+      "index": 248,
       "packageId": "adaptive.simplestorage",
       "name": "Adaptive Simple Storage",
       "source": "Workshop",
@@ -3986,7 +3691,7 @@
       "dllCount": 0
     },
     {
-      "index": 251,
+      "index": 249,
       "packageId": "adaptive.ideology.storage",
       "name": "Adaptive Ideology Storage",
       "source": "Workshop",
@@ -4000,7 +3705,7 @@
       "dllCount": 0
     },
     {
-      "index": 252,
+      "index": 250,
       "packageId": "ordpus.showstorageonbuilding",
       "name": "Show Storage On Building",
       "source": "Workshop",
@@ -4010,13 +3715,14 @@
         "1.3",
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "F9D605B3ECDA49874F30AF37C610172D53AC6EF372665B0BCDE6CD68F6FDBC06",
-      "dllCount": 8
+      "aboutSha256": "8228276B0A6053F47B1FE28F758DB1A2232D331D8F31182BC532139256720EA5",
+      "dllCount": 9
     },
     {
-      "index": 253,
+      "index": 251,
       "packageId": "nb.charactereditor.chinese",
       "name": "Character Editor 中文化",
       "source": "Workshop",
@@ -4031,7 +3737,7 @@
       "dllCount": 1
     },
     {
-      "index": 254,
+      "index": 252,
       "packageId": "birby.isekaicepatch",
       "name": "Isekai RPG Leveling - Character Editor Support",
       "source": "Workshop",
@@ -4044,7 +3750,7 @@
       "dllCount": 2
     },
     {
-      "index": 255,
+      "index": 253,
       "packageId": "local.birby.isekaicepatch.zh",
       "name": "角色编辑器支持（ISEKAI RPG LEVELING） - 简体/繁体中文汉化",
       "source": "Workshop",
@@ -4056,7 +3762,7 @@
       "dllCount": 1
     },
     {
-      "index": 256,
+      "index": 254,
       "packageId": "local.manaodyssey.ce",
       "name": "MANA ODYSSEY - Character Editor Support",
       "source": "Workshop",
@@ -4068,7 +3774,7 @@
       "dllCount": 1
     },
     {
-      "index": 257,
+      "index": 255,
       "packageId": "petetimessix.compacthediffs",
       "name": "Compact Hediffs",
       "source": "Workshop",
@@ -4085,7 +3791,7 @@
       "dllCount": 6
     },
     {
-      "index": 258,
+      "index": 256,
       "packageId": "dubwise.dubsmintminimap",
       "name": "Dubs Mint Minimap",
       "source": "Workshop",
@@ -4104,7 +3810,7 @@
       "dllCount": 16
     },
     {
-      "index": 259,
+      "index": 257,
       "packageId": "hicon.nicebilltabexpansion",
       "name": "Nice Bill Tab - Expansion",
       "source": "Workshop",
@@ -4117,7 +3823,7 @@
       "dllCount": 2
     },
     {
-      "index": 260,
+      "index": 258,
       "packageId": "andromeda.niceplantsmenu",
       "name": "Nice Plants Menu",
       "source": "Workshop",
@@ -4130,7 +3836,7 @@
       "dllCount": 3
     },
     {
-      "index": 261,
+      "index": 259,
       "packageId": "veterano.mythicages.megafaunabestiary",
       "name": "Mythic Ages: Megafauna Bestiary",
       "source": "Workshop",
@@ -4143,7 +3849,7 @@
       "dllCount": 1
     },
     {
-      "index": 262,
+      "index": 260,
       "packageId": "van.foodfamine",
       "name": "Famine Food",
       "source": "Workshop",
@@ -4155,7 +3861,7 @@
       "dllCount": 0
     },
     {
-      "index": 263,
+      "index": 261,
       "packageId": "ferny.progressioneducation",
       "name": "Progression: Education",
       "source": "Workshop",
@@ -4168,7 +3874,7 @@
       "dllCount": 3
     },
     {
-      "index": 264,
+      "index": 262,
       "packageId": "squishyjellyfish.nicescheduletab",
       "name": "Sleek Work Schedule Tab",
       "source": "Workshop",
@@ -4181,7 +3887,7 @@
       "dllCount": 2
     },
     {
-      "index": 265,
+      "index": 263,
       "packageId": "zeracronius.dynamictradeinterface",
       "name": "Dynamic Trade Interface",
       "source": "Workshop",
@@ -4196,7 +3902,7 @@
       "dllCount": 4
     },
     {
-      "index": 266,
+      "index": 264,
       "packageId": "robtrg.hotelsandrecreation",
       "name": "Hotels and Recreation",
       "source": "Workshop",
@@ -4205,11 +3911,11 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "3756CC0A69FB89BAFE3613D6E445EC12F9DB809712ABA9EE5D52561F9587AA01",
-      "dllCount": 36
+      "aboutSha256": "413188AD9D7EFAB1B49B5EB469FFD6DF492EA56BB13A66B60999B44F3894CE2A",
+      "dllCount": 38
     },
     {
-      "index": 267,
+      "index": 265,
       "packageId": "robtrg.hotelsandrecreation.cn",
       "name": "Hotels and Recreation 简体中文汉化",
       "source": "Workshop",
@@ -4218,11 +3924,11 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "71FB96BCDD7E9DEC3807DEDA5D0B98216C4EC7231F6E1078E0F683891821BF78",
+      "aboutSha256": "C7CEC600FD303DF97F13D91ED83D42D42BFAA9932E91DAC40D9BD4378CEF36A8",
       "dllCount": 0
     },
     {
-      "index": 268,
+      "index": 266,
       "packageId": "dynamictradeinterface.zh",
       "name": "Dynamic Trade Interface_zh",
       "source": "Workshop",
@@ -4237,7 +3943,7 @@
       "dllCount": 1
     },
     {
-      "index": 269,
+      "index": 267,
       "packageId": "likeafox.haulexplicitly",
       "name": "Haul Explicitly Reborn",
       "source": "Workshop",
@@ -4250,7 +3956,7 @@
       "dllCount": 4
     },
     {
-      "index": 270,
+      "index": 268,
       "packageId": "dawnsglow.qualcolor",
       "name": "Quality Colors (Continued)",
       "source": "Workshop",
@@ -4267,7 +3973,7 @@
       "dllCount": 8
     },
     {
-      "index": 271,
+      "index": 269,
       "packageId": "ray1203.simplecamerasetting",
       "name": "SimpleCameraSetting",
       "source": "Workshop",
@@ -4279,6 +3985,32 @@
       ],
       "aboutSha256": "22DD149787994443E2D70C35C7D0E7ECF723174D53698F050A333BAAB55B06E2",
       "dllCount": 4
+    },
+    {
+      "packageId": "ferny.resourcedeliveryhelper",
+      "name": "Resource Delivery Helper",
+      "source": "Workshop",
+      "workshopId": "3696859196",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "E23D1EB717CD68A33184598612A35BA42E435EE7645D24C25F298C7E9A6B1DE6",
+      "dllCount": 3,
+      "index": 270
+    },
+    {
+      "packageId": "ferny.perspectiveshift",
+      "name": "Perspective Shift",
+      "source": "Workshop",
+      "workshopId": "3686618980",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "406B284638E5F7372D8B982CFD7227E163DF0D86459D7642849F6C6450BE042B",
+      "dllCount": 4,
+      "index": 271
     },
     {
       "index": 272,
@@ -4544,7 +4276,7 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "65BD558FF933D5AB80DA8E25A7B3D1D34772E24B1AD3D0D15EFCA6833CB8FAF2",
+      "aboutSha256": "CC25F56093C84E5E313DCF26896228D87D7334207C7FADF3355FBF5FB888841D",
       "dllCount": 9
     },
     {
@@ -4573,7 +4305,7 @@
         "1.7"
       ],
       "aboutSha256": "D819CDB68867D905B9D4AA581AFAD06407CD69704717A7AF202C2E19868B2EAA",
-      "dllCount": 0
+      "dllCount": 1
     },
     {
       "index": 292,
@@ -4590,19 +4322,6 @@
     },
     {
       "index": 293,
-      "packageId": "aota.kiiro.ear.tail.animation.plus",
-      "name": "Kiiro Ear and Tail Animation+",
-      "source": "Workshop",
-      "workshopId": "3761021694",
-      "supportedVersions": [
-        "1.6",
-        "1.7"
-      ],
-      "aboutSha256": "A2398B78B1E94DCE6BA2B7C7FB790998D09802782A41377BAFAEE7E727B59DC5",
-      "dllCount": 1
-    },
-    {
-      "index": 294,
       "packageId": "bonible.medievalmeleesounds",
       "name": "Medieval Melee Sounds",
       "source": "Workshop",
@@ -4616,7 +4335,7 @@
       "dllCount": 0
     },
     {
-      "index": 295,
+      "index": 294,
       "packageId": "okagrim.aettextgrav",
       "name": "[Odyssey] Gravship Aethric Retextured",
       "source": "Workshop",
@@ -4628,7 +4347,7 @@
       "dllCount": 0
     },
     {
-      "index": 296,
+      "index": 295,
       "packageId": "rh.kiiroraceretexture",
       "name": "Kiiro Race贴图重绘",
       "source": "Workshop",
@@ -4641,7 +4360,7 @@
       "dllCount": 0
     },
     {
-      "index": 297,
+      "index": 296,
       "packageId": "tiagocc0.juststonetile",
       "name": "JustStoneTile",
       "source": "Workshop",
@@ -4657,7 +4376,7 @@
       "dllCount": 0
     },
     {
-      "index": 298,
+      "index": 297,
       "packageId": "jakie.hdstorytellers",
       "name": "HD Storytellers",
       "source": "Workshop",
@@ -4670,7 +4389,7 @@
       "dllCount": 0
     },
     {
-      "index": 299,
+      "index": 298,
       "packageId": "tw.tangs.retexture.resource",
       "name": "[TW1.7]堂丸贴图重置~原材料 TangW's~Retexture~Resource",
       "source": "Workshop",
@@ -4684,7 +4403,7 @@
       "dllCount": 0
     },
     {
-      "index": 300,
+      "index": 299,
       "packageId": "tw.tangs.retexture.face.scar",
       "name": "[TW1.7]堂丸贴图重置~脸型 TangW's~Retexture~Face",
       "source": "Workshop",
@@ -4698,7 +4417,7 @@
       "dllCount": 0
     },
     {
-      "index": 301,
+      "index": 300,
       "packageId": "tw.tangs.retexture.manufactured",
       "name": "[TW1.7]堂丸贴图重置~制成品 TangW's~Retexture~Manufactured",
       "source": "Workshop",
@@ -4712,7 +4431,7 @@
       "dllCount": 0
     },
     {
-      "index": 302,
+      "index": 301,
       "packageId": "tw.tangs.retexture.body",
       "name": "[TW1.7]堂丸贴图重置~体型 TangW's~Retexture~Body",
       "source": "Workshop",
@@ -4726,7 +4445,7 @@
       "dllCount": 0
     },
     {
-      "index": 303,
+      "index": 302,
       "packageId": "tw.tangs.retexture.snowman",
       "name": "[TW1.7]雪人贴图重置 Retexture~Snow man",
       "source": "Workshop",
@@ -4743,7 +4462,7 @@
       "dllCount": 0
     },
     {
-      "index": 304,
+      "index": 303,
       "packageId": "botchjob.medievalfantasyrareresources",
       "name": "Medieval Fantasy Themed Rare Resources",
       "source": "Workshop",
@@ -4758,7 +4477,7 @@
       "dllCount": 0
     },
     {
-      "index": 305,
+      "index": 304,
       "packageId": "botchjob.medievalfantasythemedrelicquests",
       "name": "Medieval Fantasy Themed Relic Quests",
       "source": "Workshop",
@@ -4773,7 +4492,7 @@
       "dllCount": 0
     },
     {
-      "index": 306,
+      "index": 305,
       "packageId": "grasstypefire.medieval.backstoriespatch",
       "name": "Medieval Backstories Patch",
       "source": "Workshop",
@@ -4788,20 +4507,7 @@
       "dllCount": 0
     },
     {
-      "index": 307,
-      "packageId": "local.mo.zhpack",
-      "name": "Medieval Overhaul 整合汉化包",
-      "source": "Workshop",
-      "workshopId": "3838767641",
-      "supportedVersions": [
-        "1.6",
-        "1.7"
-      ],
-      "aboutSha256": "C26CA4AED0D13DFD98A130747885C03D49DF7B6A253ED5186AFD67AC528A68CA",
-      "dllCount": 0
-    },
-    {
-      "index": 308,
+      "index": 306,
       "packageId": "bloodysanny.medieval.isekai.guild",
       "name": "Medieval Isekai Guild",
       "source": "Workshop",
@@ -4813,7 +4519,7 @@
       "dllCount": 0
     },
     {
-      "index": 309,
+      "index": 307,
       "packageId": "waterbear.moelotlname",
       "name": "MoeLotlNameExpansion",
       "source": "Workshop",
@@ -4825,7 +4531,7 @@
       "dllCount": 0
     },
     {
-      "index": 310,
+      "index": 308,
       "packageId": "rwzh.chinesepack.vcef",
       "name": "Vanilla Fishing Expanded zh-pack",
       "source": "Workshop",
@@ -4842,7 +4548,7 @@
       "dllCount": 0
     },
     {
-      "index": 311,
+      "index": 309,
       "packageId": "shavius.vce.zh",
       "name": "Vanilla Cooking Expanded zh pack",
       "source": "Workshop",
@@ -4860,7 +4566,7 @@
       "dllCount": 0
     },
     {
-      "index": 312,
+      "index": 310,
       "packageId": "ponpeco.pfkschooldesk",
       "name": "Ponpeco Furnitures : School Desk",
       "source": "Workshop",
@@ -4874,7 +4580,7 @@
       "dllCount": 0
     },
     {
-      "index": 313,
+      "index": 311,
       "packageId": "hawkwood.floorsarealmostworthless",
       "name": "Floors Are (Absolutely) Worthless",
       "source": "Workshop",
@@ -4889,7 +4595,7 @@
       "dllCount": 0
     },
     {
-      "index": 314,
+      "index": 312,
       "packageId": "zylle.childrensdrawings",
       "name": "Childrens Drawings",
       "source": "Workshop",
@@ -4904,7 +4610,7 @@
       "dllCount": 0
     },
     {
-      "index": 315,
+      "index": 313,
       "packageId": "yukikaze.childapparelfix",
       "name": "部分种族儿童穿衣修复",
       "source": "Workshop",
@@ -4917,7 +4623,7 @@
       "dllCount": 0
     },
     {
-      "index": 316,
+      "index": 314,
       "packageId": "tw.tangs.retexture.weapons",
       "name": "[TW1.7]堂丸贴图重置~武器 TangW's~Retexture~Weapons",
       "source": "Workshop",
@@ -4931,7 +4637,7 @@
       "dllCount": 0
     },
     {
-      "index": 317,
+      "index": 315,
       "packageId": "tw.tangs.retexture.foods",
       "name": "[TW1.7]堂丸贴图重置~食物 TangW's~Retexture~Foods",
       "source": "Workshop",
@@ -4945,7 +4651,7 @@
       "dllCount": 0
     },
     {
-      "index": 318,
+      "index": 316,
       "packageId": "tw.tangs.retexture.plants",
       "name": "[TW1.7]堂丸贴图重置~植物 TangW's~Retexture~Plants",
       "source": "Workshop",
@@ -4959,7 +4665,7 @@
       "dllCount": 0
     },
     {
-      "index": 319,
+      "index": 317,
       "packageId": "hourai.vanillahairsretex.1.6",
       "name": "Vanilla Hairs and Beards Retextured",
       "source": "Workshop",
@@ -4972,7 +4678,7 @@
       "dllCount": 0
     },
     {
-      "index": 320,
+      "index": 318,
       "packageId": "frozensnowfox.nodefaultshelfstorage",
       "name": "[FSF] No Default Shelf Storage",
       "source": "Workshop",
@@ -4991,7 +4697,7 @@
       "dllCount": 0
     },
     {
-      "index": 321,
+      "index": 319,
       "packageId": "vanillaexpanded.vee",
       "name": "Vanilla Events Expanded",
       "source": "Workshop",
@@ -5005,7 +4711,7 @@
       "dllCount": 4
     },
     {
-      "index": 322,
+      "index": 320,
       "packageId": "vanillaexpanded.vanillasocialinteractionsexpanded",
       "name": "Vanilla Social Interactions Expanded",
       "source": "Workshop",
@@ -5019,7 +4725,7 @@
       "dllCount": 3
     },
     {
-      "index": 323,
+      "index": 321,
       "packageId": "albion.goexplore",
       "name": "Go Explore!",
       "source": "Workshop",
@@ -5038,7 +4744,7 @@
       "dllCount": 9
     },
     {
-      "index": 324,
+      "index": 322,
       "packageId": "radio14.prisonermanagementpanel",
       "name": "PrisonerManagementPanel(囚犯管理面板)",
       "source": "Workshop",
@@ -5052,7 +4758,7 @@
       "dllCount": 3
     },
     {
-      "index": 325,
+      "index": 323,
       "packageId": "haecriver.injuredcarry",
       "name": "Injured Carry",
       "source": "Workshop",
@@ -5069,7 +4775,7 @@
       "dllCount": 6
     },
     {
-      "index": 326,
+      "index": 324,
       "packageId": "ferny.replacelib",
       "name": "ReplaceLib",
       "source": "Workshop",
@@ -5083,7 +4789,7 @@
       "dllCount": 3
     },
     {
-      "index": 327,
+      "index": 325,
       "packageId": "joeownage.overlap.remover",
       "name": "Medieval Overlap Remover",
       "source": "Workshop",
@@ -5097,7 +4803,20 @@
       "dllCount": 0
     },
     {
-      "index": 328,
+      "index": 326,
+      "packageId": "local.mo.zhpack",
+      "name": "Medieval Overhaul 整合汉化包",
+      "source": "Workshop",
+      "workshopId": "3838767641",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "9AAFF474D53C1B228506315C21C440B53BEA7B57954EE9D13CBCC1AF74FB6D24",
+      "dllCount": 0
+    },
+    {
+      "index": 327,
       "packageId": "jabba.mocomponentrep",
       "name": "Medieval Overhaul - Component Replacement Patch - (Continued)",
       "source": "Workshop",
@@ -5112,7 +4831,7 @@
       "dllCount": 1
     },
     {
-      "index": 329,
+      "index": 328,
       "packageId": "warlocksforge.fishtraps",
       "name": "Fish Traps",
       "source": "Workshop",
@@ -5128,7 +4847,7 @@
       "dllCount": 6
     },
     {
-      "index": 330,
+      "index": 329,
       "packageId": "ddjy.medievalgeneassembler",
       "name": "Medieval Gene Assembler",
       "source": "Workshop",
@@ -5143,7 +4862,7 @@
       "dllCount": 9
     },
     {
-      "index": 331,
+      "index": 330,
       "packageId": "neronix17.outland.genetics",
       "name": "Outland - Genetics",
       "source": "Workshop",
@@ -5158,7 +4877,7 @@
       "dllCount": 18
     },
     {
-      "index": 332,
+      "index": 331,
       "packageId": "telardo.bettergenegraphicsframework",
       "name": "Better Gene Graphics Framework",
       "source": "Workshop",
@@ -5173,7 +4892,7 @@
       "dllCount": 4
     },
     {
-      "index": 333,
+      "index": 332,
       "packageId": "mlie.lootboxes",
       "name": "Loot Boxes (Continued)",
       "source": "Workshop",
@@ -5192,7 +4911,7 @@
       "dllCount": 12
     },
     {
-      "index": 334,
+      "index": 333,
       "packageId": "duz.misctraits",
       "name": "Misc Traits",
       "source": "Workshop",
@@ -5207,7 +4926,7 @@
       "dllCount": 0
     },
     {
-      "index": 335,
+      "index": 334,
       "packageId": "soulfulpumpkin.tabletoptroveunofficial",
       "name": "Tabletop Trove - Additional Joy Objects and Decor (Unofficial 1.7)",
       "source": "Workshop",
@@ -5224,7 +4943,7 @@
       "dllCount": 0
     },
     {
-      "index": 336,
+      "index": 335,
       "packageId": "petetimessix.simplesidearms",
       "name": "Simple sidearms（1.7 Continue）",
       "source": "Workshop",
@@ -5242,7 +4961,7 @@
       "dllCount": 7
     },
     {
-      "index": 337,
+      "index": 336,
       "packageId": "neronix17.outland.furnitureanddecor",
       "name": "Outland - Furniture & Decor",
       "source": "Workshop",
@@ -5257,7 +4976,7 @@
       "dllCount": 0
     },
     {
-      "index": 338,
+      "index": 337,
       "packageId": "sarg.alphapropsparks",
       "name": "Alpha Props - Parks and Gardens",
       "source": "Workshop",
@@ -5271,7 +4990,7 @@
       "dllCount": 0
     },
     {
-      "index": 339,
+      "index": 338,
       "packageId": "eeg.architecture",
       "name": "Architecture of the Rim (incl. corners)",
       "source": "Workshop",
@@ -5285,7 +5004,7 @@
       "dllCount": 1
     },
     {
-      "index": 340,
+      "index": 339,
       "packageId": "det.epochspottery",
       "name": "Epochs - Pottery",
       "source": "Workshop",
@@ -5300,7 +5019,7 @@
       "dllCount": 0
     },
     {
-      "index": 341,
+      "index": 340,
       "packageId": "det.epochsincense",
       "name": "Epochs - Incense",
       "source": "Workshop",
@@ -5315,7 +5034,7 @@
       "dllCount": 0
     },
     {
-      "index": 342,
+      "index": 341,
       "packageId": "det.epochspyrinth",
       "name": "Epochs - Pyrinth",
       "source": "Workshop",
@@ -5329,7 +5048,7 @@
       "dllCount": 0
     },
     {
-      "index": 343,
+      "index": 342,
       "packageId": "det.epochstallow",
       "name": "Epochs - Tallow",
       "source": "Workshop",
@@ -5343,7 +5062,7 @@
       "dllCount": 0
     },
     {
-      "index": 344,
+      "index": 343,
       "packageId": "pineapple.glowbugjars",
       "name": "Glowbug Jars",
       "source": "Workshop",
@@ -5356,7 +5075,7 @@
       "dllCount": 2
     },
     {
-      "index": 345,
+      "index": 344,
       "packageId": "zylle.morevanillabiomes",
       "name": "More Vanilla Biomes",
       "source": "Workshop",
@@ -5375,7 +5094,7 @@
       "dllCount": 7
     },
     {
-      "index": 346,
+      "index": 345,
       "packageId": "m00nl1ght.geologicallandforms.biometransitions",
       "name": "Biome Transitions",
       "source": "Workshop",
@@ -5391,7 +5110,7 @@
       "dllCount": 0
     },
     {
-      "index": 347,
+      "index": 346,
       "packageId": "ri.rimimmortal.farmcraft",
       "name": "[1.7]边缘仙路-炊耕百味 RimImmortal-Farmcraft",
       "source": "Workshop",
@@ -5404,7 +5123,7 @@
       "dllCount": 2
     },
     {
-      "index": 348,
+      "index": 347,
       "packageId": "ih.clean.textures",
       "name": "Clean Textures",
       "source": "Workshop",
@@ -5419,21 +5138,20 @@
       "dllCount": 0
     },
     {
-      "index": 349,
+      "index": 348,
       "packageId": "vk.starrail.f.hair",
       "name": "[VK]Star Rail Hair/F",
       "source": "Workshop",
       "workshopId": "3473753709",
       "supportedVersions": [
-        "1.5",
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "6BB136D9170EE15B72DB08AED3B28847E1A37D48C6B0A25A712D3D2C3A785153",
+      "aboutSha256": "966164AA0FD2A5A40D939B703D160A8CD1398F2FA079E0614E8F12BEA6E3CB47",
       "dllCount": 0
     },
     {
-      "index": 350,
+      "index": 349,
       "packageId": "vk.starrail.m.hair",
       "name": "[VK]Star Rail Hair/M",
       "source": "Workshop",
@@ -5447,7 +5165,7 @@
       "dllCount": 0
     },
     {
-      "index": 351,
+      "index": 350,
       "packageId": "vk.twst.hair",
       "name": "[VK]Twst Hair",
       "source": "Workshop",
@@ -5460,7 +5178,7 @@
       "dllCount": 0
     },
     {
-      "index": 352,
+      "index": 351,
       "packageId": "unagi.hairs.b.zibunyou",
       "name": "UNAGI Vanilla Hairs うなぎのバニラ髪",
       "source": "Workshop",
@@ -5475,7 +5193,7 @@
       "dllCount": 0
     },
     {
-      "index": 353,
+      "index": 352,
       "packageId": "baizhishuijing.allowtool",
       "name": "Allow Tool (1.7 Rebuild)",
       "source": "Workshop",
@@ -5483,11 +5201,11 @@
       "supportedVersions": [
         "1.7"
       ],
-      "aboutSha256": "6027D8ED0C8EA01088B62B4B531AF634CEFAF81FCFFA1B58442CCBA87C0B474E",
+      "aboutSha256": "2BE4F5B40B0029ECD69102D1CDDAA5D3205BA5875681F3B12425C8E91A014956",
       "dllCount": 1
     },
     {
-      "index": 354,
+      "index": 353,
       "packageId": "thevillageguy.nodropcenterdropraids.1",
       "name": "No Center Drop Raids",
       "source": "Workshop",
@@ -5503,7 +5221,7 @@
       "dllCount": 0
     },
     {
-      "index": 355,
+      "index": 354,
       "packageId": "vanillaexpanded.ideo.relicsandartifacts",
       "name": "Vanilla Ideology Expanded - Relics and Artifacts",
       "source": "Workshop",
@@ -5517,7 +5235,7 @@
       "dllCount": 0
     },
     {
-      "index": 356,
+      "index": 355,
       "packageId": "frozensnowfox.filthvanisheswithrainandtime",
       "name": "[FSF] Filth Vanishes With Rain And Time",
       "source": "Workshop",
@@ -5536,7 +5254,7 @@
       "dllCount": 0
     },
     {
-      "index": 357,
+      "index": 356,
       "packageId": "caesarv6.damageindicators",
       "name": "Damage Indicators [1.7]",
       "source": "Workshop",
@@ -5554,7 +5272,7 @@
       "dllCount": 2
     },
     {
-      "index": 358,
+      "index": 357,
       "packageId": "qw.coloredroomstats",
       "name": "[QW]房间统计数据染色",
       "source": "Workshop",
@@ -5573,7 +5291,7 @@
       "dllCount": 0
     },
     {
-      "index": 359,
+      "index": 358,
       "packageId": "jintuzilamian.gene.xenocosmetic",
       "name": "AFU Cosmetic Gene Expanded",
       "source": "Workshop",
@@ -5587,7 +5305,7 @@
       "dllCount": 0
     },
     {
-      "index": 360,
+      "index": 359,
       "packageId": "chougou.kiiromedievalexpansion",
       "name": "Kiiro Medieval Expansion",
       "source": "Workshop",
@@ -5599,7 +5317,7 @@
       "dllCount": 0
     },
     {
-      "index": 361,
+      "index": 360,
       "packageId": "rimworld.trait.expanded",
       "name": "耀星的特性拓展【ShiningStars Trait Expanded】",
       "source": "Workshop",
@@ -5612,7 +5330,7 @@
       "dllCount": 0
     },
     {
-      "index": 362,
+      "index": 361,
       "packageId": "sanity.moelotlseries.meleeanimation",
       "name": "MoeLotl-FactionExpand-MeleeAnimationPatch",
       "source": "Workshop",
@@ -5626,7 +5344,7 @@
       "dllCount": 0
     },
     {
-      "index": 363,
+      "index": 362,
       "packageId": "shuimohexian.medievalanomalytweak",
       "name": "Medieval Anomaly Tweak",
       "source": "Workshop",
@@ -5639,20 +5357,20 @@
       "dllCount": 0
     },
     {
-      "index": 364,
+      "index": 363,
       "packageId": "harkon.biotechaddon.medievaldeathrestcoffin",
       "name": "[HRK] Medieval deathrest coffin",
       "source": "Workshop",
       "workshopId": "2881104575",
       "supportedVersions": [
-        "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "EA8AB24A230F6C15F80C9B330FDAB45340876E473C67CFA4BF77EDA7AF05279B",
+      "aboutSha256": "704A620FC9A0433F8695A604562E574D98BD53B37FAF2CB9FA70C9E6E9EDAEC4",
       "dllCount": 0
     },
     {
-      "index": 365,
+      "index": 364,
       "packageId": "xxk.coffinbedcanbedeathrest",
       "name": "哥特式吸血鬼家具--死眠棺材床 Gothicstyle Vampire Furniture--CoffinBedCanBeDeathRest",
       "source": "Workshop",
@@ -5665,7 +5383,7 @@
       "dllCount": 0
     },
     {
-      "index": 366,
+      "index": 365,
       "packageId": "zal.gloomyextrakitchen",
       "name": "Gloomy Extra - Kitchen (Continued)",
       "source": "Workshop",
@@ -5679,7 +5397,7 @@
       "dllCount": 0
     },
     {
-      "index": 367,
+      "index": 366,
       "packageId": "darknote.bunkbeds",
       "name": "Bunk Beds",
       "source": "Workshop",
@@ -5693,7 +5411,7 @@
       "dllCount": 3
     },
     {
-      "index": 368,
+      "index": 367,
       "packageId": "ri.rimimmortal.furniture",
       "name": "[1.7]边缘仙路-雕梁画栋 RimImmortal-Furniture",
       "source": "Workshop",
@@ -5707,7 +5425,7 @@
       "dllCount": 3
     },
     {
-      "index": 369,
+      "index": 368,
       "packageId": "ri.rimimmortals.hairstyle",
       "name": "[1.7]边缘仙路-雾鬓风鬟 RimImmortal-Hairstyle",
       "source": "Workshop",
@@ -5721,7 +5439,7 @@
       "dllCount": 0
     },
     {
-      "index": 370,
+      "index": 369,
       "packageId": "ionfrigate12345.diplomaticmarriageplus",
       "name": "Diplomatic Marriage +",
       "source": "Workshop",
@@ -5734,7 +5452,7 @@
       "dllCount": 2
     },
     {
-      "index": 371,
+      "index": 370,
       "packageId": "okagrim.duskwood",
       "name": "Dusk Wood Biome",
       "source": "Workshop",
@@ -5746,21 +5464,22 @@
       "dllCount": 1
     },
     {
-      "index": 372,
+      "index": 371,
       "packageId": "tw.tangs.retexture.apparel",
-      "name": "[TW1.6]堂丸贴图重置~服饰 Tang's~Retexture~Apparel",
+      "name": "[TW1.7]堂丸贴图重置~服饰 Tang's~Retexture~Apparel",
       "source": "Workshop",
       "workshopId": "3255510656",
       "supportedVersions": [
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "21B93BFA2092A1015F4D6C2A8B5C1190D024D3897216A67C3CF2E7FFCDE0A05F",
+      "aboutSha256": "1CD42930834D7EB0CB8548E440894E4144652B994E60D9EF41649D6038433BB4",
       "dllCount": 0
     },
     {
-      "index": 373,
+      "index": 372,
       "packageId": "ponpeco.ponpecoaccessories",
       "name": "Ponpeco Accessories",
       "source": "Workshop",
@@ -5772,7 +5491,7 @@
       "dllCount": 0
     },
     {
-      "index": 374,
+      "index": 373,
       "packageId": "zal.varietyhair",
       "name": "Variety Hair (Continued)",
       "source": "Workshop",
@@ -5786,7 +5505,7 @@
       "dllCount": 0
     },
     {
-      "index": 375,
+      "index": 374,
       "packageId": "kirisenko.textures.kirihairstyles",
       "name": "Kiri Senko's Hairstyles",
       "source": "Workshop",
@@ -5799,7 +5518,7 @@
       "dllCount": 0
     },
     {
-      "index": 376,
+      "index": 375,
       "packageId": "kongkim.medievalwalls",
       "name": "Medieval Walls",
       "source": "Workshop",
@@ -5816,7 +5535,7 @@
       "dllCount": 0
     },
     {
-      "index": 377,
+      "index": 376,
       "packageId": "mlie.decorativecliffs",
       "name": "Decorative Cliffs (Continued)",
       "source": "Workshop",
@@ -5834,7 +5553,7 @@
       "dllCount": 0
     },
     {
-      "index": 378,
+      "index": 377,
       "packageId": "animal.bedsnew",
       "name": "More animal beds",
       "source": "Workshop",
@@ -5849,7 +5568,7 @@
       "dllCount": 1
     },
     {
-      "index": 379,
+      "index": 378,
       "packageId": "sicafe.chair.overhaul",
       "name": "Graphic Chair Overhaul 2",
       "source": "Workshop",
@@ -5865,7 +5584,7 @@
       "dllCount": 7
     },
     {
-      "index": 380,
+      "index": 379,
       "packageId": "unagi.funiture.build.window",
       "name": "UNAGI Decorative Furniture",
       "source": "Workshop",
@@ -5879,7 +5598,7 @@
       "dllCount": 0
     },
     {
-      "index": 381,
+      "index": 380,
       "packageId": "unagi.apparel.b.zibunyou",
       "name": "UNAGI Vanilla Apparel うなぎのバニラ服",
       "source": "Workshop",
@@ -5894,7 +5613,7 @@
       "dllCount": 0
     },
     {
-      "index": 382,
+      "index": 381,
       "packageId": "balistafreak.standalonehotspring",
       "name": "Standalone Hot Spring",
       "source": "Workshop",
@@ -5911,7 +5630,7 @@
       "dllCount": 73
     },
     {
-      "index": 383,
+      "index": 382,
       "packageId": "xeva.hsretexture.11",
       "name": "Standalone Hot Spring Retexture",
       "source": "Workshop",
@@ -5929,7 +5648,7 @@
       "dllCount": 0
     },
     {
-      "index": 384,
+      "index": 383,
       "packageId": "stokes.simplehoodcape",
       "name": "Simple Cape and Hood Retexture",
       "source": "Workshop",
@@ -5941,7 +5660,7 @@
       "dllCount": 0
     },
     {
-      "index": 385,
+      "index": 384,
       "packageId": "sirvan.hemogentexture",
       "name": "Van's Retexture : Hemogen Vials",
       "source": "Workshop",
@@ -5955,7 +5674,7 @@
       "dllCount": 0
     },
     {
-      "index": 386,
+      "index": 385,
       "packageId": "sirvan.organretexture",
       "name": "Van's Retexture : Organ jars",
       "source": "Workshop",
@@ -5971,7 +5690,7 @@
       "dllCount": 0
     },
     {
-      "index": 387,
+      "index": 386,
       "packageId": "serek.fantasyquestrewardsretextured",
       "name": "Fantasy Quest Rewards Retexture",
       "source": "Workshop",
@@ -5984,7 +5703,7 @@
       "dllCount": 0
     },
     {
-      "index": 388,
+      "index": 387,
       "packageId": "sm.medievalrepair",
       "name": "Medieval Repair",
       "source": "Workshop",
@@ -5998,7 +5717,7 @@
       "dllCount": 0
     },
     {
-      "index": 389,
+      "index": 388,
       "packageId": "arquebus.thrumboplushie",
       "name": "Thrumbo Plushie",
       "source": "Workshop",
@@ -6012,7 +5731,7 @@
       "dllCount": 0
     },
     {
-      "index": 390,
+      "index": 389,
       "packageId": "meltup.beautifuloutdoors",
       "name": "Beautiful Outdoors",
       "source": "Workshop",
@@ -6029,7 +5748,7 @@
       "dllCount": 0
     },
     {
-      "index": 391,
+      "index": 390,
       "packageId": "dracoix.doormat.r12a",
       "name": "Door Mat",
       "source": "Workshop",
@@ -6047,7 +5766,7 @@
       "dllCount": 9
     },
     {
-      "index": 392,
+      "index": 391,
       "packageId": "inglix.widermarriagespot",
       "name": "Wider Marriage Spot",
       "source": "Workshop",
@@ -6060,7 +5779,7 @@
       "dllCount": 3
     },
     {
-      "index": 393,
+      "index": 392,
       "packageId": "aoba.tent",
       "name": "Camping Tent",
       "source": "Workshop",
@@ -6078,7 +5797,7 @@
       "dllCount": 12
     },
     {
-      "index": 394,
+      "index": 393,
       "packageId": "sirvan.tentsretexture",
       "name": "Van's Retexture : Camping tents",
       "source": "Workshop",
@@ -6094,7 +5813,7 @@
       "dllCount": 0
     },
     {
-      "index": 395,
+      "index": 394,
       "packageId": "hazn.huntingtraps",
       "name": "Hunting Traps",
       "source": "Workshop",
@@ -6108,7 +5827,7 @@
       "dllCount": 3
     },
     {
-      "index": 396,
+      "index": 395,
       "packageId": "kearril.fishingspotsandanglerkits",
       "name": "Fishing Spots and Angler Kits",
       "source": "Workshop",
@@ -6120,7 +5839,7 @@
       "dllCount": 1
     },
     {
-      "index": 397,
+      "index": 396,
       "packageId": "badoaks.campfirestews",
       "name": "Campfire Stews",
       "source": "Workshop",
@@ -6133,7 +5852,7 @@
       "dllCount": 3
     },
     {
-      "index": 398,
+      "index": 397,
       "packageId": "vanillaexpanded.ideo.iconsandsymbols",
       "name": "Vanilla Ideology Expanded - Icons and Symbols",
       "source": "Workshop",
@@ -6147,7 +5866,7 @@
       "dllCount": 0
     },
     {
-      "index": 399,
+      "index": 398,
       "packageId": "mlie.vanillaoutpostsexpandedexpandedranch",
       "name": "Vanilla Outposts Expanded Expanded: Ranch (Continued)",
       "source": "Workshop",
@@ -6163,7 +5882,7 @@
       "dllCount": 5
     },
     {
-      "index": 400,
+      "index": 399,
       "packageId": "thumb.goremod",
       "name": "Gore Upon Dismemberment",
       "source": "Workshop",
@@ -6177,7 +5896,7 @@
       "dllCount": 3
     },
     {
-      "index": 401,
+      "index": 400,
       "packageId": "pulllll.kiironameexpansion",
       "name": "绮罗名称拓展KiiroNameExpansion",
       "source": "Workshop",
@@ -6195,7 +5914,7 @@
       "dllCount": 0
     },
     {
-      "index": 402,
+      "index": 401,
       "packageId": "weishanmaowei.waitaofix",
       "name": "原版服饰渲染层修复",
       "source": "Workshop",
@@ -6209,7 +5928,7 @@
       "dllCount": 0
     },
     {
-      "index": 403,
+      "index": 402,
       "packageId": "3hstltd.nohairchange",
       "name": "Bill Doors' No Auto Hairstyle Change",
       "source": "Workshop",
@@ -6222,7 +5941,7 @@
       "dllCount": 3
     },
     {
-      "index": 404,
+      "index": 403,
       "packageId": "sl4vp0wer.weareunited",
       "name": "We Are United",
       "source": "Workshop",
@@ -6238,7 +5957,7 @@
       "dllCount": 5
     },
     {
-      "index": 405,
+      "index": 404,
       "packageId": "mlie.smarterdeconstructionandmining",
       "name": "Smarter Deconstruction and Mining (Continued)",
       "source": "Workshop",
@@ -6251,11 +5970,11 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "3678FA9C71528C8F90E96480E0D6569ED0A314A7648FF104C2B52F98A9C9EBA5",
+      "aboutSha256": "BCDDEAF321ED999EEA2D556819F9015A555E697225CF164C0D1834587F1BEBAD",
       "dllCount": 11
     },
     {
-      "index": 406,
+      "index": 405,
       "packageId": "pat.moveablemonoliths",
       "name": "Patricia's Moveable Monoliths",
       "source": "Workshop",
@@ -6268,7 +5987,7 @@
       "dllCount": 1
     },
     {
-      "index": 407,
+      "index": 406,
       "packageId": "weilbyte.snapout",
       "name": "Snap Out!",
       "source": "Workshop",
@@ -6280,13 +5999,14 @@
         "1.3",
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "9F2EF22C0351760923F074F0F29C24D5A80C072E3D6AFCA4C92C4689402A6467",
-      "dllCount": 17
+      "aboutSha256": "C02471AD4CB5ED30B8F5DDE406C8CFBE34437542EE2550B4FE7758D85E93737F",
+      "dllCount": 19
     },
     {
-      "index": 408,
+      "index": 407,
       "packageId": "balistafreak.stopdropandroll",
       "name": "Stop, Drop, And Roll! [BAL]",
       "source": "Workshop",
@@ -6302,7 +6022,7 @@
       "dllCount": 39
     },
     {
-      "index": 409,
+      "index": 408,
       "packageId": "marvinkosh.ughyougotme",
       "name": "Ugh You Got Me",
       "source": "Workshop",
@@ -6321,7 +6041,7 @@
       "dllCount": 7
     },
     {
-      "index": 410,
+      "index": 409,
       "packageId": "doug.nojobauthors",
       "name": "No Job Authors",
       "source": "Workshop",
@@ -6338,7 +6058,7 @@
       "dllCount": 6
     },
     {
-      "index": 411,
+      "index": 410,
       "packageId": "fed1splay.pawntargetfix",
       "name": "Pawn Target Fix",
       "source": "Workshop",
@@ -6355,7 +6075,7 @@
       "dllCount": 5
     },
     {
-      "index": 412,
+      "index": 411,
       "packageId": "owlchemist.smartfarming",
       "name": "Smart Farming",
       "source": "Workshop",
@@ -6370,7 +6090,7 @@
       "dllCount": 6
     },
     {
-      "index": 413,
+      "index": 412,
       "packageId": "crashm.colorcodedmoodbar.11",
       "name": "CM Color Coded Mood Bar [1.1+]",
       "source": "Workshop",
@@ -6388,7 +6108,7 @@
       "dllCount": 20
     },
     {
-      "index": 414,
+      "index": 413,
       "packageId": "bodlosh.weaponstats",
       "name": "WeaponStats",
       "source": "Workshop",
@@ -6406,7 +6126,7 @@
       "dllCount": 8
     },
     {
-      "index": 415,
+      "index": 414,
       "packageId": "pigeaca.reefkin",
       "name": "Ocean Overhaul",
       "source": "Workshop",
@@ -6415,11 +6135,11 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "355BAF7487BDB9E01FF59889C6DF56AA7C6984A8774504C5FF879180E3DC9DDA",
+      "aboutSha256": "48450267FA4397AA444AAC5A9096782E063920808E40B5A8DD40F19400FB1FEB",
       "dllCount": 2
     },
     {
-      "index": 416,
+      "index": 415,
       "packageId": "asavikle.xml.extensions.cn",
       "name": "XML Extensions简繁中文汉化",
       "source": "Workshop",
@@ -6437,7 +6157,7 @@
       "dllCount": 0
     },
     {
-      "index": 417,
+      "index": 416,
       "packageId": "rwzh.chinesepack.humanoidalienraces",
       "name": "Humanoid Alien Races zh-pack",
       "source": "Workshop",
@@ -6458,7 +6178,7 @@
       "dllCount": 0
     },
     {
-      "index": 418,
+      "index": 417,
       "packageId": "zal.musicmanager.zh",
       "name": "Music Manager zh",
       "source": "Workshop",
@@ -6473,7 +6193,7 @@
       "dllCount": 0
     },
     {
-      "index": 419,
+      "index": 418,
       "packageId": "gwinnbleidd.mothballedanddeadpawns.zh",
       "name": "Better GC:Mothballed and World Pawns简中汉化包",
       "source": "Workshop",
@@ -6487,7 +6207,7 @@
       "dllCount": 0
     },
     {
-      "index": 420,
+      "index": 419,
       "packageId": "zh.dubwise.dubsperformanceanalyzer.steam",
       "name": "Dubs Performance Analyzer_zh",
       "source": "Workshop",
@@ -6499,7 +6219,7 @@
       "dllCount": 0
     },
     {
-      "index": 421,
+      "index": 420,
       "packageId": "ilyvion.loadingprogress.zh",
       "name": "Loading Progress（简中汉化）",
       "source": "Workshop",
@@ -6514,7 +6234,7 @@
       "dllCount": 0
     },
     {
-      "index": 422,
+      "index": 421,
       "packageId": "chinesepackage.owlchemist.midsaversaver",
       "name": "Mid-saver Saver_zh",
       "source": "Workshop",
@@ -6522,13 +6242,14 @@
       "supportedVersions": [
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "62AD4749DDCF0C9DE1982877AFF54767002305FD0A10FBC963A64EF5A50D1A0E",
+      "aboutSha256": "5134AEF25D3104E885A099997A1943BCFBC61DA564629F041F8579B99807C7EA",
       "dllCount": 0
     },
     {
-      "index": 423,
+      "index": 422,
       "packageId": "poupun.isekaicreaturesaddon.zh",
       "name": "ISEKAI CREATURES ADD-ON - Isekai RPG Leveling zh-pack",
       "source": "Workshop",
@@ -6543,7 +6264,7 @@
       "dllCount": 0
     },
     {
-      "index": 424,
+      "index": 423,
       "packageId": "rimcrow.isekaidungeonszh",
       "name": "ISEKAI DUNGEONS ADD-ON 简体中文",
       "source": "Workshop",
@@ -6556,7 +6277,7 @@
       "dllCount": 0
     },
     {
-      "index": 425,
+      "index": 424,
       "packageId": "local.hito.isekaiarmory.zh",
       "name": "异世界军械库（ISEKAI Armory） - 简体/繁体中文汉化",
       "source": "Workshop",
@@ -6568,7 +6289,7 @@
       "dllCount": 0
     },
     {
-      "index": 426,
+      "index": 425,
       "packageId": "zh.rooandgloomy.yuranracemod",
       "name": "Yuran race_zh",
       "source": "Workshop",
@@ -6584,7 +6305,7 @@
       "dllCount": 0
     },
     {
-      "index": 427,
+      "index": 426,
       "packageId": "rooandgloomy.dragonianracemod.cht.chs",
       "name": "Gloomy Dragonian race中文語言包",
       "source": "Workshop",
@@ -6599,7 +6320,7 @@
       "dllCount": 0
     },
     {
-      "index": 428,
+      "index": 427,
       "packageId": "rwzh.chinesepack.dubsbadhygiene",
       "name": "Dubs Bad Hygiene zh-pack",
       "source": "Workshop",
@@ -6620,7 +6341,7 @@
       "dllCount": 0
     },
     {
-      "index": 429,
+      "index": 428,
       "packageId": "shavius.vbe.zh",
       "name": "Vanilla Brewing Expanded zh pack",
       "source": "Workshop",
@@ -6638,7 +6359,7 @@
       "dllCount": 0
     },
     {
-      "index": 430,
+      "index": 429,
       "packageId": "shavius.vpe.zh",
       "name": "Vanilla Plants Expanded zh pack",
       "source": "Workshop",
@@ -6656,7 +6377,7 @@
       "dllCount": 0
     },
     {
-      "index": 431,
+      "index": 430,
       "packageId": "jaxe.bubbles.zh.hc",
       "name": "Interaction Bubbles_zh",
       "source": "Workshop",
@@ -6672,7 +6393,7 @@
       "dllCount": 0
     },
     {
-      "index": 432,
+      "index": 431,
       "packageId": "shavius.vpsye.zh",
       "name": "Vanilla Psycast Expanded zh pack",
       "source": "Workshop",
@@ -6688,7 +6409,7 @@
       "dllCount": 0
     },
     {
-      "index": 433,
+      "index": 432,
       "packageId": "rwzh.chinesepack.furniturebase",
       "name": "GloomyFurniture zh-pack",
       "source": "Workshop",
@@ -6709,7 +6430,7 @@
       "dllCount": 0
     },
     {
-      "index": 434,
+      "index": 433,
       "packageId": "zh.mzmgow.rebuild",
       "name": "ReBuild: Doors and Corners_zh",
       "source": "Workshop",
@@ -6724,7 +6445,7 @@
       "dllCount": 0
     },
     {
-      "index": 435,
+      "index": 434,
       "packageId": "rwzh.chinesepack.vfe",
       "name": "Vanilla Furniture Expanded zh-pack",
       "source": "Workshop",
@@ -6741,7 +6462,7 @@
       "dllCount": 0
     },
     {
-      "index": 436,
+      "index": 435,
       "packageId": "zh.vanillaexpanded.vfepropsanddecor",
       "name": "Vanilla Furniture Expanded - Props and Decor_zh",
       "source": "Workshop",
@@ -6756,7 +6477,7 @@
       "dllCount": 0
     },
     {
-      "index": 437,
+      "index": 436,
       "packageId": "zh.mzmgow.ponpeco.pf",
       "name": "Ponpeco Furnitures_zh",
       "source": "Workshop",
@@ -6771,7 +6492,7 @@
       "dllCount": 0
     },
     {
-      "index": 438,
+      "index": 437,
       "packageId": "zh.lat.rimstro",
       "name": "Rimstro_zh",
       "source": "Workshop",
@@ -6789,7 +6510,7 @@
       "dllCount": 0
     },
     {
-      "index": 439,
+      "index": 438,
       "packageId": "rwzh.chinesepack.dubspaintshop",
       "name": "Dub's Paint Shop zh-pack",
       "source": "Workshop",
@@ -6810,7 +6531,7 @@
       "dllCount": 0
     },
     {
-      "index": 440,
+      "index": 439,
       "packageId": "holarula.mlie.sdbridges.zh",
       "name": "[sd]Bridges 桥 简/繁汉化",
       "source": "Workshop",
@@ -6823,7 +6544,7 @@
       "dllCount": 0
     },
     {
-      "index": 441,
+      "index": 440,
       "packageId": "zh.mzmgow.oels.naname.doors.floors",
       "name": "NANAME Doors&Floors&Walls_zh",
       "source": "Workshop",
@@ -6837,7 +6558,7 @@
       "dllCount": 0
     },
     {
-      "index": 442,
+      "index": 441,
       "packageId": "zh.gomi.simplestairs",
       "name": "SimpleStairs_zh",
       "source": "Workshop",
@@ -6851,7 +6572,7 @@
       "dllCount": 0
     },
     {
-      "index": 443,
+      "index": 442,
       "packageId": "lan.ppclothes.zh",
       "name": "Ponpeco Kids' Clothes_zh",
       "source": "Workshop",
@@ -6866,7 +6587,7 @@
       "dllCount": 0
     },
     {
-      "index": 444,
+      "index": 443,
       "packageId": "rwzh.chinesepack.jewelry",
       "name": "Jewelry zh-pack",
       "source": "Workshop",
@@ -6886,7 +6607,7 @@
       "dllCount": 0
     },
     {
-      "index": 445,
+      "index": 444,
       "packageId": "zh.mzmgow.vanillaexpanded.vanillafoodvarietyexpanded",
       "name": "Vanilla Food Variety Expanded_zh",
       "source": "Workshop",
@@ -6900,7 +6621,7 @@
       "dllCount": 0
     },
     {
-      "index": 446,
+      "index": 445,
       "packageId": "zh.mzmgow.vanillaexpanded.vanillaaspirationsexpanded",
       "name": "Vanilla Aspirations Expanded_zh",
       "source": "Workshop",
@@ -6914,7 +6635,7 @@
       "dllCount": 0
     },
     {
-      "index": 447,
+      "index": 446,
       "packageId": "vanillaexpanded.vanillabackstoriesexpanded.zh",
       "name": "Vanilla Backstories Expanded zh-pack",
       "source": "Workshop",
@@ -6928,7 +6649,7 @@
       "dllCount": 0
     },
     {
-      "index": 448,
+      "index": 447,
       "packageId": "zh.mzmgow.sarg.alpharandom",
       "name": "Alpha Random_zh",
       "source": "Workshop",
@@ -6941,7 +6662,7 @@
       "dllCount": 0
     },
     {
-      "index": 449,
+      "index": 448,
       "packageId": "zh.traitraritycolors",
       "name": "Trait Rarity Colors简体中文汉化包",
       "source": "Workshop",
@@ -6959,7 +6680,7 @@
       "dllCount": 0
     },
     {
-      "index": 450,
+      "index": 449,
       "packageId": "rwzh.chinesepack.vanillatraitsexpanded",
       "name": "Vanilla Traits Expanded zh-pack",
       "source": "Workshop",
@@ -6978,7 +6699,7 @@
       "dllCount": 0
     },
     {
-      "index": 451,
+      "index": 450,
       "packageId": "sarg.alphagenes.zh",
       "name": "Alpha Genes 简繁汉化",
       "source": "Workshop",
@@ -6993,7 +6714,7 @@
       "dllCount": 0
     },
     {
-      "index": 452,
+      "index": 451,
       "packageId": "xenotypesummary.kazzh",
       "name": "Xenotype Summary_zh",
       "source": "Workshop",
@@ -7005,7 +6726,7 @@
       "dllCount": 0
     },
     {
-      "index": 453,
+      "index": 452,
       "packageId": "spirit.guldennew.zht",
       "name": "Gulden Biome [zht+zh]",
       "source": "Workshop",
@@ -7018,7 +6739,7 @@
       "dllCount": 0
     },
     {
-      "index": 454,
+      "index": 453,
       "packageId": "zh.m00nl1ght.geologicallandforms",
       "name": "Geological Landforms_zh",
       "source": "Workshop",
@@ -7035,7 +6756,7 @@
       "dllCount": 0
     },
     {
-      "index": 455,
+      "index": 454,
       "packageId": "zh.pb3n.simplewarrants",
       "name": "Simple Warrants_zh",
       "source": "Workshop",
@@ -7051,7 +6772,7 @@
       "dllCount": 0
     },
     {
-      "index": 456,
+      "index": 455,
       "packageId": "hanami.chinesepack.unlimitedthreatscale.1trickpwnyta",
       "name": "Unlimited Threat Scale个人汉化",
       "source": "Workshop",
@@ -7063,7 +6784,7 @@
       "dllCount": 0
     },
     {
-      "index": 457,
+      "index": 456,
       "packageId": "chinesepack.visibleraidpoints.1trickpwnyta",
       "name": "Visible Raid Points简体中文汉化",
       "source": "Workshop",
@@ -7077,7 +6798,7 @@
       "dllCount": 0
     },
     {
-      "index": 458,
+      "index": 457,
       "packageId": "tianti.ch.visiblewealth",
       "name": "Visible Wealth_zh",
       "source": "Workshop",
@@ -7090,7 +6811,7 @@
       "dllCount": 0
     },
     {
-      "index": 459,
+      "index": 458,
       "packageId": "shavius.vfeinsectoids2.zh",
       "name": "Vanilla Factions Expanded - Insectoids2 虫族派系扩展2 zh pack",
       "source": "Workshop",
@@ -7104,7 +6825,7 @@
       "dllCount": 0
     },
     {
-      "index": 460,
+      "index": 459,
       "packageId": "rwzh.leafzxg.betterinfestations",
       "name": "Better Infestations zh-pack",
       "source": "Workshop",
@@ -7125,7 +6846,7 @@
       "dllCount": 0
     },
     {
-      "index": 461,
+      "index": 460,
       "packageId": "lemontea.bloodanimationszh",
       "name": "Blood Animations 汉化补丁",
       "source": "Workshop",
@@ -7133,13 +6854,14 @@
       "supportedVersions": [
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "B30CA66A43746C238BAF1743F2BBDE6E3D2B6FC5E21F62CDD46FB6B5B5EA6751",
+      "aboutSha256": "ACD2BBE8FAB65E7087F0442B905254FBD458C1C53BBE5877BC93A7A430186E2D",
       "dllCount": 0
     },
     {
-      "index": 462,
+      "index": 461,
       "packageId": "zh.com.yayo.yayoani",
       "name": "Yayo's Animation_zh",
       "source": "Workshop",
@@ -7154,7 +6876,7 @@
       "dllCount": 0
     },
     {
-      "index": 463,
+      "index": 462,
       "packageId": "day29zh.facialanimation",
       "name": "[NL] Facial Animation - WIP-zh",
       "source": "Workshop",
@@ -7172,7 +6894,7 @@
       "dllCount": 0
     },
     {
-      "index": 464,
+      "index": 463,
       "packageId": "rwzh.chinesepack.vhe",
       "name": "Vanilla Hair Expanded zh-pack",
       "source": "Workshop",
@@ -7193,7 +6915,7 @@
       "dllCount": 0
     },
     {
-      "index": 465,
+      "index": 464,
       "packageId": "zh.mzmgow.sbz.neatstorage",
       "name": "[sbz] Neat Storage_zh",
       "source": "Workshop",
@@ -7207,7 +6929,7 @@
       "dllCount": 0
     },
     {
-      "index": 466,
+      "index": 465,
       "packageId": "zh.mzmgow.sbz.bookcase",
       "name": "[sbz] Bookcase_zh",
       "source": "Workshop",
@@ -7220,7 +6942,7 @@
       "dllCount": 0
     },
     {
-      "index": 467,
+      "index": 466,
       "packageId": "zh.adaptive.storage.neolithic",
       "name": "Adaptive Storage_zh",
       "source": "Workshop",
@@ -7235,7 +6957,7 @@
       "dllCount": 0
     },
     {
-      "index": 468,
+      "index": 467,
       "packageId": "zh.m00nl1ght.mappreview",
       "name": "Map Preview_zh",
       "source": "Workshop",
@@ -7251,7 +6973,7 @@
       "dllCount": 0
     },
     {
-      "index": 469,
+      "index": 468,
       "packageId": "rwzh.chinesepack.mapdesigner",
       "name": "Map Designer zh-pack",
       "source": "Workshop",
@@ -7272,7 +6994,7 @@
       "dllCount": 0
     },
     {
-      "index": 470,
+      "index": 469,
       "packageId": "shouer.chinesepack.rimhud",
       "name": "RimHUD_zh",
       "source": "Workshop",
@@ -7287,7 +7009,7 @@
       "dllCount": 0
     },
     {
-      "index": 471,
+      "index": 470,
       "packageId": "day29zh.nicehealthtab",
       "name": "Nice Health Tab-zh",
       "source": "Workshop",
@@ -7300,7 +7022,7 @@
       "dllCount": 0
     },
     {
-      "index": 472,
+      "index": 471,
       "packageId": "lan.compacthediffs.zh",
       "name": "Compact Hediffs_zh",
       "source": "Workshop",
@@ -7316,23 +7038,23 @@
       "dllCount": 0
     },
     {
-      "index": 473,
+      "index": 472,
       "packageId": "caesarv6.damageindicators.zh.hc",
-      "name": "Damage Indicators [1.6]_zh",
+      "name": "Damage Indicators [1.7]_zh",
       "source": "Workshop",
       "workshopId": "2708368978",
       "supportedVersions": [
-        "1.2",
         "1.3",
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "2F667ADB354EDE50D14E2489FBD90F9E98E00A700FAACADB75D9A35FA15C6D4D",
+      "aboutSha256": "790893F0F7FEE3B05391F07A05990E1E4EC9D9B536FADB3D0557F1ED7E8822EA",
       "dllCount": 0
     },
     {
-      "index": 474,
+      "index": 473,
       "packageId": "rwzh.chinesepack.dubsmintmenus",
       "name": "Dubs Mint Menus zh-pack",
       "source": "Workshop",
@@ -7352,7 +7074,7 @@
       "dllCount": 0
     },
     {
-      "index": 475,
+      "index": 474,
       "packageId": "rwzh.chinesepack.dubsmintminimap",
       "name": "Dubs Mint Minimap zh-pack",
       "source": "Workshop",
@@ -7373,7 +7095,7 @@
       "dllCount": 0
     },
     {
-      "index": 476,
+      "index": 475,
       "packageId": "andromeda.nicebilltab.zh",
       "name": "Nice Bill Tab zh-pack",
       "source": "Workshop",
@@ -7383,11 +7105,11 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "C3AF63629B6D717C3DA6C4361C49F1B4186680EC0DEECE5B4B90D3688C597767",
+      "aboutSha256": "AF666FB9051A30CDBDE4C736FC5D64AD0D2F94920213649904631385BA7647E6",
       "dllCount": 0
     },
     {
-      "index": 477,
+      "index": 476,
       "packageId": "andromeda.niceplantsmenu.zh",
       "name": "Nice Plants Menu zh-pack",
       "source": "Workshop",
@@ -7396,11 +7118,11 @@
         "1.6",
         "1.7"
       ],
-      "aboutSha256": "01FEF13B2B442036A6A03489764B3307F36D5BE2EFF2B28B71288A0515967CDE",
+      "aboutSha256": "166F7089E155E42B8865173D269578983E50E7925AEEEE6EC6588CD47A2823D4",
       "dllCount": 0
     },
     {
-      "index": 478,
+      "index": 477,
       "packageId": "laiguai.nicescheduletab.zh",
       "name": "Sleek Work Schedule Tab - 简&繁汉化包",
       "source": "Workshop",
@@ -7413,7 +7135,7 @@
       "dllCount": 0
     },
     {
-      "index": 479,
+      "index": 478,
       "packageId": "rwzh.leafzxg.animaltab",
       "name": "Animal_Tab_zh",
       "source": "Workshop",
@@ -7430,7 +7152,7 @@
       "dllCount": 0
     },
     {
-      "index": 480,
+      "index": 479,
       "packageId": "rwzh.chinesepack.achtung",
       "name": "Achtung! zh-pack",
       "source": "Workshop",
@@ -7450,7 +7172,7 @@
       "dllCount": 0
     },
     {
-      "index": 481,
+      "index": 480,
       "packageId": "hatti.qualitybuilder.zh",
       "name": "QualityBuilder_zh 建造品质",
       "source": "Workshop",
@@ -7468,7 +7190,7 @@
       "dllCount": 0
     },
     {
-      "index": 482,
+      "index": 481,
       "packageId": "soulwolf.ch.smartspeed",
       "name": "Smart Speed_zh",
       "source": "Workshop",
@@ -7484,7 +7206,7 @@
       "dllCount": 0
     },
     {
-      "index": 483,
+      "index": 482,
       "packageId": "rwzh.chinesepack.rangefinder",
       "name": "Range Finder zh-pack",
       "source": "Workshop",
@@ -7505,7 +7227,7 @@
       "dllCount": 0
     },
     {
-      "index": 484,
+      "index": 483,
       "packageId": "co.uk.epicguru.whatsthatmod.zh.hc",
       "name": "What's That Mod_zh",
       "source": "Workshop",
@@ -7522,7 +7244,7 @@
       "dllCount": 0
     },
     {
-      "index": 485,
+      "index": 484,
       "packageId": "ts.zh.leo.cleanresearchsort",
       "name": "Clean Research Sort - 汉化",
       "source": "Workshop",
@@ -7536,7 +7258,7 @@
       "dllCount": 0
     },
     {
-      "index": 486,
+      "index": 485,
       "packageId": "leo.cleancommandbar.zh",
       "name": "Clean Command Bar（简中汉化）",
       "source": "Workshop",
@@ -7551,7 +7273,7 @@
       "dllCount": 0
     },
     {
-      "index": 487,
+      "index": 486,
       "packageId": "scherub.planningextended.zh",
       "name": "Planning Extended_zh",
       "source": "Workshop",
@@ -7566,7 +7288,7 @@
       "dllCount": 0
     },
     {
-      "index": 488,
+      "index": 487,
       "packageId": "rwzh.chinesepack.expandedincidents",
       "name": "Expanded Incidents zh-pack",
       "source": "Workshop",
@@ -7587,7 +7309,7 @@
       "dllCount": 0
     },
     {
-      "index": 489,
+      "index": 488,
       "packageId": "rwzh.chinesepack.vanillaexpandedvee",
       "name": "Vanilla Events Expanded zh-pack",
       "source": "Workshop",
@@ -7604,7 +7326,7 @@
       "dllCount": 0
     },
     {
-      "index": 490,
+      "index": 489,
       "packageId": "rwzh.chinesepack.vanillasocialinteractionsexpanded",
       "name": "Vanilla Social Interactions Expanded zh-pack",
       "source": "Workshop",
@@ -7625,7 +7347,7 @@
       "dllCount": 0
     },
     {
-      "index": 491,
+      "index": 490,
       "packageId": "shavius.yayocombat3.zh",
       "name": "Yayo's Combat 3 zh pack",
       "source": "Workshop",
@@ -7643,7 +7365,7 @@
       "dllCount": 0
     },
     {
-      "index": 492,
+      "index": 491,
       "packageId": "rwzh.chinesepack.goexplore",
       "name": "Go Explore! zh-pack",
       "source": "Workshop",
@@ -7664,7 +7386,7 @@
       "dllCount": 0
     },
     {
-      "index": 493,
+      "index": 492,
       "packageId": "leafmeteor.giddyup2.zhcn",
       "name": "Giddy-Up 2 简体中文补丁",
       "source": "Workshop",
@@ -7677,7 +7399,7 @@
       "dllCount": 0
     },
     {
-      "index": 494,
+      "index": 493,
       "packageId": "chinesepack.veterano.mythicages.megafaunabestiary",
       "name": "Mythic Ages: Megafauna Bestiary zh-pack",
       "source": "Workshop",
@@ -7696,7 +7418,7 @@
       "dllCount": 0
     },
     {
-      "index": 495,
+      "index": 494,
       "packageId": "rwzh.chinesepack.allowtool",
       "name": "Allow Tool zh-pack",
       "source": "Workshop",
@@ -7717,7 +7439,7 @@
       "dllCount": 0
     },
     {
-      "index": 496,
+      "index": 495,
       "packageId": "shavius.vfemedieval2.zh",
       "name": "Vanilla Factions Expanded - Medieval 2 zh pack",
       "source": "Workshop",
@@ -7731,7 +7453,7 @@
       "dllCount": 0
     },
     {
-      "index": 497,
+      "index": 496,
       "packageId": "zh.vanillaexpanded.outposts",
       "name": "Vanilla Outposts Expanded_zh",
       "source": "Workshop",
@@ -7748,7 +7470,7 @@
       "dllCount": 0
     },
     {
-      "index": 498,
+      "index": 497,
       "packageId": "shavius.vie.zh",
       "name": "Vanilla Ideology Expanded zh pack",
       "source": "Workshop",
@@ -7766,7 +7488,7 @@
       "dllCount": 0
     },
     {
-      "index": 499,
+      "index": 498,
       "packageId": "zh.sarg.alphamemes",
       "name": "Alpha Memes_zh",
       "source": "Workshop",
@@ -7781,7 +7503,7 @@
       "dllCount": 0
     },
     {
-      "index": 500,
+      "index": 499,
       "packageId": "zh.sarg.alphapropsparks",
       "name": "Alpha Props_zh",
       "source": "Workshop",
@@ -7796,7 +7518,7 @@
       "dllCount": 0
     },
     {
-      "index": 501,
+      "index": 500,
       "packageId": "zh.co.uk.epicguru.meleeanimation",
       "name": "Melee Animation_zh",
       "source": "Workshop",
@@ -7810,7 +7532,7 @@
       "dllCount": 0
     },
     {
-      "index": 502,
+      "index": 501,
       "packageId": "akiu.epochs.zh",
       "name": "Epochs Series zh-pack",
       "source": "Workshop",
@@ -7818,13 +7540,14 @@
       "supportedVersions": [
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "3033B25C98A5BF078731FD7C71D7E0B6E807E97E7C8D34934C3271F96CDE6F74",
+      "aboutSha256": "EDFC4B8B7F1AE85B3CB4A8E4BC93C5D8F23BEAEC4BCA19470F41FB077566F69E",
       "dllCount": 0
     },
     {
-      "index": 503,
+      "index": 502,
       "packageId": "cn.dinosaur.outland.genetics",
       "name": "Outland - Genetics Simplified Chinese",
       "source": "Workshop",
@@ -7838,7 +7561,7 @@
       "dllCount": 0
     },
     {
-      "index": 504,
+      "index": 503,
       "packageId": "spirit.outlandmorefloors.zht",
       "name": "Outland - More Floors [zht+zh]",
       "source": "Workshop",
@@ -7852,7 +7575,7 @@
       "dllCount": 0
     },
     {
-      "index": 505,
+      "index": 504,
       "packageId": "ferny.progressioneducation.zh",
       "name": "Progression: Education 汉化",
       "source": "Workshop",
@@ -7865,7 +7588,7 @@
       "dllCount": 0
     },
     {
-      "index": 506,
+      "index": 505,
       "packageId": "mooncell.aotr.zh",
       "name": "Architecture of the Rim (incl. corners)ZH-中文汉化(1.6)",
       "source": "Workshop",
@@ -7878,7 +7601,7 @@
       "dllCount": 0
     },
     {
-      "index": 507,
+      "index": 506,
       "packageId": "zh.warlocksforge.fishtraps",
       "name": "Fish Traps_zh",
       "source": "Workshop",
@@ -7893,7 +7616,7 @@
       "dllCount": 0
     },
     {
-      "index": 508,
+      "index": 507,
       "packageId": "gousheng.glowbugjars.zh.75",
       "name": "Glowbug Jars 简体中文汉化",
       "source": "Workshop",
@@ -7905,7 +7628,7 @@
       "dllCount": 0
     },
     {
-      "index": 509,
+      "index": 508,
       "packageId": "laiguai.medieval.overlap.remover.zh",
       "name": "Medieval Overlap Remover - 简&繁汉化包",
       "source": "Workshop",
@@ -7918,7 +7641,7 @@
       "dllCount": 0
     },
     {
-      "index": 510,
+      "index": 509,
       "packageId": "rwzh.chinesepack.tabletoptrove",
       "name": "Tabletop_Trove_Additional_Joy_Objects_and_Decor_zh",
       "source": "Workshop",
@@ -7939,7 +7662,7 @@
       "dllCount": 0
     },
     {
-      "index": 511,
+      "index": 510,
       "packageId": "zh.lanilor.lootboxes",
       "name": "Loot Boxes_zh",
       "source": "Workshop",
@@ -7957,7 +7680,7 @@
       "dllCount": 0
     },
     {
-      "index": 512,
+      "index": 511,
       "packageId": "huppias.dragonsdescent.simplifiedchinese",
       "name": "Dragons Descent - 简体中文",
       "source": "Workshop",
@@ -7974,7 +7697,7 @@
       "dllCount": 0
     },
     {
-      "index": 513,
+      "index": 512,
       "packageId": "zh.harkon.biotechaddon.medievaldeathrestcoffin",
       "name": "[HRK] Medieval deathrest coffin_zh",
       "source": "Workshop",
@@ -7988,7 +7711,7 @@
       "dllCount": 0
     },
     {
-      "index": 514,
+      "index": 513,
       "packageId": "bammalting.bamstructure.zh",
       "name": "BamStructure_zh Bam的家具 - 简繁中文汉化包",
       "source": "Workshop",
@@ -8000,7 +7723,7 @@
       "dllCount": 0
     },
     {
-      "index": 515,
+      "index": 514,
       "packageId": "rwzh.chinesepack.gloomyextrakitchen",
       "name": "Gloomy Extra - Kitchen zh-pack",
       "source": "Workshop",
@@ -8021,7 +7744,7 @@
       "dllCount": 0
     },
     {
-      "index": 516,
+      "index": 515,
       "packageId": "zh.loftbedbunkbeds",
       "name": "Loft Bed&Bunk Beds_zh",
       "source": "Workshop",
@@ -8036,7 +7759,7 @@
       "dllCount": 0
     },
     {
-      "index": 517,
+      "index": 516,
       "packageId": "ariandel.okagrim.duskwood",
       "name": "DuskWoodBiome黄昏森林生物群系简体中文翻译",
       "source": "Workshop",
@@ -8048,7 +7771,7 @@
       "dllCount": 0
     },
     {
-      "index": 518,
+      "index": 517,
       "packageId": "maiya.ponpecoaccessories.zh",
       "name": "Ponpeco Accessories 简繁中文汉化",
       "source": "Workshop",
@@ -8060,7 +7783,7 @@
       "dllCount": 0
     },
     {
-      "index": 519,
+      "index": 518,
       "packageId": "zh.kongkim.medievalwalls",
       "name": "Medieval Walls_zh",
       "source": "Workshop",
@@ -8076,7 +7799,7 @@
       "dllCount": 0
     },
     {
-      "index": 520,
+      "index": 519,
       "packageId": "mlikyfox.decorativecliffs.chs",
       "name": "Decorative Cliffs 中文个人翻译",
       "source": "Workshop",
@@ -8090,7 +7813,7 @@
       "dllCount": 0
     },
     {
-      "index": 521,
+      "index": 520,
       "packageId": "spirit.tmods.morefloors.zht",
       "name": "[T] MoreFloors [zht+zh]",
       "source": "Workshop",
@@ -8104,7 +7827,7 @@
       "dllCount": 0
     },
     {
-      "index": 522,
+      "index": 521,
       "packageId": "zh.animal.bedsnew",
       "name": "More animal beds_zh",
       "source": "Workshop",
@@ -8118,7 +7841,7 @@
       "dllCount": 0
     },
     {
-      "index": 523,
+      "index": 522,
       "packageId": "zh.chair.overhaul",
       "name": "Graphic Chair Overhaul 2_zh",
       "source": "Workshop",
@@ -8133,7 +7856,7 @@
       "dllCount": 0
     },
     {
-      "index": 524,
+      "index": 523,
       "packageId": "ttyet.unagideco.zh",
       "name": "UNAGI Decorative Furniture 汉化TTYET",
       "source": "Workshop",
@@ -8147,7 +7870,7 @@
       "dllCount": 0
     },
     {
-      "index": 525,
+      "index": 524,
       "packageId": "rwzh.chinesepack.standalonehotspring",
       "name": "Standalone Hot Spring zh-pack",
       "source": "Workshop",
@@ -8168,7 +7891,7 @@
       "dllCount": 0
     },
     {
-      "index": 526,
+      "index": 525,
       "packageId": "tpzy.ccj66629",
       "name": "Thrumbo Plushie 简体中文汉化包",
       "source": "Workshop",
@@ -8185,7 +7908,7 @@
       "dllCount": 0
     },
     {
-      "index": 527,
+      "index": 526,
       "packageId": "spirit.doormat.zht",
       "name": "Door Mat [zht+zh]",
       "source": "Workshop",
@@ -8200,7 +7923,7 @@
       "dllCount": 0
     },
     {
-      "index": 528,
+      "index": 527,
       "packageId": "hazn.huntingtraps.zh",
       "name": "Hunting Traps_zh 捕猎陷阱 - 简繁中文汉化包",
       "source": "Workshop",
@@ -8214,7 +7937,7 @@
       "dllCount": 0
     },
     {
-      "index": 529,
+      "index": 528,
       "packageId": "zh.badoaks.campfirestews",
       "name": "Campfire Stews简体中文翻译",
       "source": "Workshop",
@@ -8226,7 +7949,7 @@
       "dllCount": 0
     },
     {
-      "index": 530,
+      "index": 529,
       "packageId": "gousheng.faminefood.zh.102",
       "name": "Famine Food 简体中文汉化",
       "source": "Workshop",
@@ -8238,7 +7961,7 @@
       "dllCount": 0
     },
     {
-      "index": 531,
+      "index": 530,
       "packageId": "zh.clowncat.voee.ranch",
       "name": "Vanilla Outposts Expanded Expanded: Ranch&Trading_zh",
       "source": "Workshop",
@@ -8253,7 +7976,7 @@
       "dllCount": 0
     },
     {
-      "index": 532,
+      "index": 531,
       "packageId": "weareunited.language.cnpack",
       "name": "[1.6]We Are United-简繁汉化",
       "source": "Workshop",
@@ -8286,7 +8009,7 @@
       "dllCount": 0
     },
     {
-      "index": 533,
+      "index": 532,
       "packageId": "oninotamasi.legodude17.smartdecon.zh",
       "name": "Smarter Deconstruction and Mining繁簡漢化",
       "source": "Workshop",
@@ -8296,13 +8019,14 @@
         "1.3",
         "1.4",
         "1.5",
-        "1.6"
+        "1.6",
+        "1.7"
       ],
-      "aboutSha256": "2AB6D87799F2E335F04FDE38C7D1441756C4C2EA936A42BB6521CACC6FFD03FC",
+      "aboutSha256": "847B8F48B1016CABB13E0118BB92ABD1647ACAFA7748ABD61F40DDE75B072B1E",
       "dllCount": 0
     },
     {
-      "index": 534,
+      "index": 533,
       "packageId": "pat.moveablemonoliths.zh",
       "name": "Patricia's Moveable Monoliths（简中汉化）",
       "source": "Workshop",
@@ -8318,7 +8042,7 @@
       "dllCount": 0
     },
     {
-      "index": 535,
+      "index": 534,
       "packageId": "bodlosh.weaponstats.zh.hc",
       "name": "WeaponStats_zh",
       "source": "Workshop",
@@ -8335,7 +8059,7 @@
       "dllCount": 0
     },
     {
-      "index": 536,
+      "index": 535,
       "packageId": "oninotamasi.mlie.stufflist.zh",
       "name": "Stuff List繁簡漢化",
       "source": "Workshop",
@@ -8354,7 +8078,7 @@
       "dllCount": 0
     },
     {
-      "index": 537,
+      "index": 536,
       "packageId": "hecatessg.avilmask.nonunopinata.cn",
       "name": "Non uno Pinata (don't drop items)简体中文汉化",
       "source": "Workshop",
@@ -8367,7 +8091,423 @@
       "dllCount": 0
     },
     {
+      "index": 537,
+      "packageId": "sideria.bodyphysics",
+      "name": "Body Soft Physics",
+      "source": "Workshop",
+      "workshopId": "3850963449",
+      "supportedVersions": [
+        "1.7"
+      ],
+      "aboutSha256": "4EBF084335D5484E6849126492D24CEAECB013F5B902E760C86DB743534CE276",
+      "dllCount": 1
+    },
+    {
       "index": 538,
+      "packageId": "rwzh.chinesepack.hugslib",
+      "name": "HugsLib zh-pack",
+      "source": "Workshop",
+      "workshopId": "1798770746",
+      "supportedVersions": [
+        "1.0",
+        "1.1",
+        "1.2",
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8",
+        "1.9"
+      ],
+      "aboutSha256": "CEE19C869900D09C32D62270C7AA0D6E1BC005ED9E8116F2CA2AF14E2232DFA4",
+      "dllCount": 0
+    },
+    {
+      "index": 539,
+      "packageId": "dubwise.dubsperformanceanalyzer.steam.ru",
+      "name": "Dubs Performance Analyzer ru zh pl",
+      "source": "Workshop",
+      "workshopId": "2892458261",
+      "supportedVersions": [
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8"
+      ],
+      "aboutSha256": "BD0C8870A862079BE3B7C356FDB652E4EE5ACC6F2C3334DD0BF09CF9398D4F47",
+      "dllCount": 0
+    },
+    {
+      "index": 540,
+      "packageId": "rimworld.zh.ferny.storagestatsindescription",
+      "name": "Storage Stats in Description 简体中文",
+      "source": "Workshop",
+      "workshopId": "3847789506",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "503799738E3A0354BD96167DA4C8F87217B21C4A1D6A17CE482EA963C7765B99",
+      "dllCount": 0
+    },
+    {
+      "index": 541,
+      "packageId": "rwzh.chinesepack.vanillafactionsexpandedcore",
+      "name": "Vanilla Expanded Framework zh-pack",
+      "source": "Workshop",
+      "workshopId": "2024971883",
+      "supportedVersions": [
+        "1.0",
+        "1.1",
+        "1.2",
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8",
+        "1.9"
+      ],
+      "aboutSha256": "558B6C73BD05649B2B9EEA95C35F7BEBDFBEEBDE39275B7984DEFEE8998C4F08",
+      "dllCount": 0
+    },
+    {
+      "index": 542,
+      "packageId": "candle.minesightzh",
+      "name": "Mine Sight 简体中文汉化",
+      "source": "Workshop",
+      "workshopId": "3838724849",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "C96C253FF9CA6F14AA7A5B73684AA5CC15254658FEE4E8E1D022C00526000637",
+      "dllCount": 0
+    },
+    {
+      "index": 543,
+      "packageId": "candle.nicehealthtabzh",
+      "name": "Nice Health Tab 简体中文汉化",
+      "source": "Workshop",
+      "workshopId": "3837995720",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "DF3E9BDBD1253FAF4407BFB8265B73553BEE8623653BA98C5C49CBEA7FFFBC80",
+      "dllCount": 0
+    },
+    {
+      "index": 544,
+      "packageId": "zh.syrchalis.processor.framework",
+      "name": "[SYR] Processor Framework_zh",
+      "source": "Workshop",
+      "workshopId": "2969948866",
+      "supportedVersions": [
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8"
+      ],
+      "aboutSha256": "10759CF42C5A760BEA07D1229201AACAEA678A3D21F616D9DBC52D94DA50ADA5",
+      "dllCount": 0
+    },
+    {
+      "index": 545,
+      "packageId": "rwzh.chinesepack.vwe",
+      "name": "Vanilla Weapons Expanded zh-pack",
+      "source": "Workshop",
+      "workshopId": "2459440010",
+      "supportedVersions": [
+        "1.4",
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8",
+        "1.9"
+      ],
+      "aboutSha256": "23C6E3CD1113955F4DA825164A48A207562CBD048610C26A1EEE9C30C636D09D",
+      "dllCount": 0
+    },
+    {
+      "index": 546,
+      "packageId": "rwzh.chinesepack.vappe",
+      "name": "Vanilla Apparel Expanded zh-pack",
+      "source": "Workshop",
+      "workshopId": "2035864722",
+      "supportedVersions": [
+        "1.4",
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8",
+        "1.9"
+      ],
+      "aboutSha256": "D5D10A17958D40E51E82EA5B285166B91D06EF7990FFD9E0DC8C175722B3D286",
+      "dllCount": 0
+    },
+    {
+      "index": 547,
+      "packageId": "zh.ray1203.simplecamerasetting",
+      "name": "SimpleCameraSetting-汉化",
+      "source": "Workshop",
+      "workshopId": "3238081374",
+      "supportedVersions": [
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8"
+      ],
+      "aboutSha256": "4764B7386F54247851B2E409A1C0917B6FB653141FE31B8013CB916284D5DDA7",
+      "dllCount": 0
+    },
+    {
+      "packageId": "ferny.perspectiveshift.zh",
+      "name": "Perspective Shift 简繁汉化",
+      "source": "Workshop",
+      "workshopId": "3686684861",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "600816EA5B6BC1547C92D301CB00225D293B547EF8086C9B2849B0E6BABD4B80",
+      "dllCount": 0,
+      "index": 548
+    },
+    {
+      "index": 549,
+      "packageId": "rwzh.chinesepack.snapout",
+      "name": "Snap Out! zh-pack",
+      "source": "Workshop",
+      "workshopId": "2214380294",
+      "supportedVersions": [
+        "1.0",
+        "1.1",
+        "1.2",
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6",
+        "1.7",
+        "1.8",
+        "1.9"
+      ],
+      "aboutSha256": "3F0E4F78843D4983136137E374FFE9DB15DC2C9AD8D11F58E940D0688A8AB1A2",
+      "dllCount": 0
+    },
+    {
+      "index": 550,
+      "packageId": "lemontea.simplesidearms",
+      "name": "Simple sidearms 简繁中文汉化",
+      "source": "Workshop",
+      "workshopId": "3369013698",
+      "supportedVersions": [
+        "1.0",
+        "1.1",
+        "1.2",
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6"
+      ],
+      "aboutSha256": "82A96FEA8CC7071AE845B33368B9CD85EA9DC3328FA9A9FB06E9ED653F7BCED3",
+      "dllCount": 0
+    },
+    {
+      "index": 551,
+      "packageId": "candle.qualitybuilderzh",
+      "name": "QualityBuilder 简体中文汉化",
+      "source": "Workshop",
+      "workshopId": "3837972374",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "E373ABFE345885B1FFD4AE36A297357578D83C5046215D22C815E4F2AD6759E9",
+      "dllCount": 0
+    },
+    {
+      "index": 552,
+      "packageId": "qualcolor.zh",
+      "name": "Quality Colors zh 简体中文汉化",
+      "source": "Workshop",
+      "workshopId": "2891521968",
+      "supportedVersions": [
+        "1.2",
+        "1.3",
+        "1.4"
+      ],
+      "aboutSha256": "ABE0DA43904796D41D3E5A98A9BD0E57A74390808FD5A698915FA8E2D2A4101F",
+      "dllCount": 0
+    },
+    {
+      "index": 553,
+      "packageId": "zh.rabiosus.autoblink",
+      "name": "AutoBlink 自动传送框架 简体汉化包",
+      "source": "Workshop",
+      "workshopId": "3495269221",
+      "supportedVersions": [
+        "1.5",
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "662011BAF7C660846C9788896493CA31F7820BEB6BB3181B43567C4865BFBED9",
+      "dllCount": 0
+    },
+    {
+      "index": 554,
+      "packageId": "qulee.injuredcarryzh",
+      "name": "Injured Carry简中汉化",
+      "source": "Workshop",
+      "workshopId": "3750354429",
+      "supportedVersions": [
+        "1.6"
+      ],
+      "aboutSha256": "40B30054503FF90737E6602425D0DD0D4B8D079ED5829AB18971438786A838ED",
+      "dllCount": 0
+    },
+    {
+      "index": 555,
+      "packageId": "rimworld.zh.inglix.widermarriagespot",
+      "name": "Wider Marriage Spot 简体中文",
+      "source": "Workshop",
+      "workshopId": "3847789971",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "E57B72D8F060877BF78E91614E6C81DADE41C58D42085CD91A41ECE3B6B3B366",
+      "dllCount": 0
+    },
+    {
+      "index": 556,
+      "packageId": "rimworld.zh.rabiosus.drawfromcenter",
+      "name": "Draw From Center 简体中文",
+      "source": "Workshop",
+      "workshopId": "3847790971",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "ECED0390CB43EAAB7A2B53E13B9D2107A9C002239E35608F12F0087DB7DE9E20",
+      "dllCount": 0
+    },
+    {
+      "index": 557,
+      "packageId": "rimworld.zh.spacemoth.showknowntechprints",
+      "name": "Show Known Techprints 简体中文",
+      "source": "Workshop",
+      "workshopId": "3847792375",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "D8D71FCB552403C4F5D0898856B2F04E1E9D9BB8DE4A2155E1E203662F08FE80",
+      "dllCount": 0
+    },
+    {
+      "index": 558,
+      "packageId": "neronix17.outland.chs",
+      "name": "Outland（外域）系列 - 简繁汉化",
+      "source": "Workshop",
+      "workshopId": "3733266908",
+      "supportedVersions": [
+        "1.4",
+        "1.5",
+        "1.6"
+      ],
+      "aboutSha256": "6E5B6CBBF538C40E5F997D5E99246C2D0E944985D48E2E96DE18B7F84285501A",
+      "dllCount": 4
+    },
+    {
+      "index": 559,
+      "packageId": "zh.progressioneducation",
+      "name": "Progression: Education 简体中文汉化",
+      "source": "Workshop",
+      "workshopId": "3857777290",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "DDA592A092C626E55FF8D1F495A808E35A86B834D54EB149367325E624F28C18",
+      "dllCount": 0
+    },
+    {
+      "index": 560,
+      "packageId": "erifessor.nanamewalls.zhcn",
+      "name": "Hull Style: NANAME Walls - 简体中文汉化",
+      "source": "Workshop",
+      "workshopId": "3818386184",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "280747A1CFB04733EE5644DCE78F3FBE18F43A725FBE69975C3669B4343F7A6E",
+      "dllCount": 0
+    },
+    {
+      "index": 561,
+      "packageId": "laiguai.medievaloverhaul.qolfixes.zh",
+      "name": "Medieval Overhaul: QoL & Fixes - 简&繁汉化包",
+      "source": "Workshop",
+      "workshopId": "3798964250",
+      "supportedVersions": [
+        "1.6",
+        "1.7"
+      ],
+      "aboutSha256": "6A4011A7188FBC4E1187C088407BD7F0080800BB353F86AF0117C57D773CC9E9",
+      "dllCount": 0
+    },
+    {
+      "index": 562,
+      "packageId": "zh.mzmgow.mewn.medievalsigns",
+      "name": "Medieval Signs_zh",
+      "source": "Workshop",
+      "workshopId": "3490493515",
+      "supportedVersions": [
+        "1.5",
+        "1.6"
+      ],
+      "aboutSha256": "44C3A2C39C1995BEA0C16FAB9231B51284150FF6F063B75AEC404C2AF533AC4F",
+      "dllCount": 0
+    },
+    {
+      "index": 563,
+      "packageId": "leo.propsdecor.zh",
+      "name": "Miniature Props and Decor汉化",
+      "source": "Workshop",
+      "workshopId": "3596289299",
+      "supportedVersions": [
+        "1.4",
+        "1.5",
+        "1.6"
+      ],
+      "aboutSha256": "08FD55E66A00EEFFCE826C474905F05E01133937F1DAE584A579BE0864BCA01E",
+      "dllCount": 0
+    },
+    {
+      "index": 564,
+      "packageId": "chinesetranslation.bazoka81",
+      "name": "Tabletop Decorations&Wall Decorations&Lava Lamps_zh",
+      "source": "Workshop",
+      "workshopId": "2539148798",
+      "supportedVersions": [
+        "1.2",
+        "1.3",
+        "1.4",
+        "1.5",
+        "1.6"
+      ],
+      "aboutSha256": "0D7400C23392D373D18A9F25985BE56F43B66ED2AB052DC9BC2119B821961B0D",
+      "dllCount": 0
+    },
+    {
+      "index": 565,
       "packageId": "rimiris.rimiris.beta",
       "name": "RimIris Beta",
       "source": "Workshop",

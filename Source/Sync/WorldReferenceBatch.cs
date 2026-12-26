@@ -414,7 +414,9 @@ internal sealed class WorldReferenceBatch : IExposable
                 }
 
                 ThingScribeSerializer.WarmUpDeserializedPawnLifeStages(added);
+                try { ThingScribeSerializer.ForgetRecentlyDespawnedPawn(added.GetUniqueLoadID()); } catch { }
                 ThingScribeSerializer.RegisterLiveCrossRefObject(added);
+                ClientSyncApplier.RebindReplacedPawnReferences(added);
             }
         }
 
@@ -618,11 +620,24 @@ internal sealed class WorldReferenceBatch : IExposable
         if (World && Find.WorldPawns != null)
         {
             ThingScribeSerializer.WarmUpDeserializedPawnLifeStages(Find.WorldPawns);
+            var allWorldPawns = Find.WorldPawns.AllPawnsAliveOrDead;
             if (!ThingScribeSerializer.TryRefreshLiveCrossRefDomainInPlace(Find.WorldPawns))
             {
-                var allWorldPawns = Find.WorldPawns.AllPawnsAliveOrDead;
                 for (int i = 0; i < allWorldPawns.Count; i++)
                     ThingScribeSerializer.RegisterLiveCrossRefObject(allWorldPawns[i]);
+            }
+            var trackedRoleOrLeaderIds = ClientSyncApplier.CollectReferencedRoleAndLeaderPawnIds(
+                game.World?.ideoManager,
+                game.World?.factionManager);
+            for (int i = 0; i < allWorldPawns.Count; i++)
+            {
+                var wp = allWorldPawns[i];
+                if (wp == null) continue;
+                try { ThingScribeSerializer.ForgetRecentlyDespawnedPawn(wp.GetUniqueLoadID()); } catch { }
+                if (trackedRoleOrLeaderIds != null && trackedRoleOrLeaderIds.Contains(wp.thingIDNumber))
+                    ClientSyncApplier.RebindReplacedPawnReferences(wp);
+                else if (game.World?.ideoManager != null)
+                    ClientSyncApplier.RebindSinglePawnIdeoReferences(wp, game.World.ideoManager);
             }
         }
         else if ((_hasWorldPawnsAdded || _hasWorldPawnsRemoved) && Find.WorldPawns != null)
@@ -647,8 +662,10 @@ internal sealed class WorldReferenceBatch : IExposable
         {
             if (pawn == null || pawn.thingIDNumber <= 0) return false;
             ThingScribeSerializer.WarmUpDeserializedPawnLifeStages(pawn);
+            try { ThingScribeSerializer.ForgetRecentlyDespawnedPawn(pawn.GetUniqueLoadID()); } catch { }
             staged[pawn.thingIDNumber] = pawn;
             ThingScribeSerializer.RegisterLiveCrossRefObject(pawn);
+            ClientSyncApplier.RebindReplacedPawnReferences(pawn);
         }
         return true;
     }

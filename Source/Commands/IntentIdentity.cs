@@ -14,9 +14,21 @@ namespace RimCoop.Commands;
 internal static class IntentIdentity
 {
     private static readonly Dictionary<Type, FieldInfo[]> ClosureFields = new();
-    internal static long Language => LanguageKey(LanguageDatabase.activeLanguage?.folderName);
-    internal static long LanguageKey(string? name) =>
-        string.IsNullOrEmpty(name) ? 0 : unchecked((long)SyncPerfTuning.ComputeFnv1a64(name));
+    internal static long Language => LanguageKey(
+        LanguageDatabase.activeLanguage?.folderName,
+        IsDevPseudoTranslationActive());
+
+    internal static bool IsDevPseudoTranslationActive() =>
+        Prefs.DevMode &&
+        LanguageDatabase.activeLanguage != null &&
+        LanguageDatabase.defaultLanguage != null &&
+        !ReferenceEquals(LanguageDatabase.activeLanguage, LanguageDatabase.defaultLanguage);
+
+    internal static long LanguageKey(string? name, bool devPseudoTranslation = false) =>
+        string.IsNullOrEmpty(name)
+            ? 0
+            : unchecked((long)SyncPerfTuning.ComputeFnv1a64(devPseudoTranslation ? $"{name}#devpseudo" : name));
+
     internal static bool Translated(long source, long local) => source != 0 && local != 0 && source != local;
 
     private static readonly Dictionary<Type, FieldInfo?> DirectDefinitions = new();

@@ -78,7 +78,8 @@ public static partial class ColonyStateSync
                 return;
             if (ThingScribeSerializer.TrySerializeExposable(__instance, out string xml))
             {
-                SendClientStateAction(giverThing.Map.uniqueID, ColonyStateActionKind.BillStackScribe, giverThing.thingIDNumber, 0, string.Empty, xml);
+                if (SendClientStateAction(giverThing.Map.uniqueID, ColonyStateActionKind.BillStackScribe, giverThing.thingIDNumber, 0, string.Empty, xml))
+                    MirrorSyncRuntime.ClientApplier.SuppressInspectRefresh(giverThing.thingIDNumber, 1500);
             }
         }
         else if (CanBroadcastFromHost)

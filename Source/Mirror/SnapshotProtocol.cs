@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Security.Cryptography;
 
 namespace RimCoop.Mirror;
@@ -40,7 +42,87 @@ public static class SnapshotProtocol
     public const int ChunkHeaderBytes = 1 + 8 + 16 + 4 + 4;                 // 33 bytes
     public const int EndBytes = 1 + 8 + 16 + 4 + Sha256Bytes;               // 61 bytes
 
+    public const int DefaultMinimumCompressBytes = 1024;
+
     public static byte[] ComputeSha256(ReadOnlySpan<byte> data) => SHA256.HashData(data);
+
+    public static bool IsGzipWirePayload(ReadOnlySpan<byte> data) =>
+        data.Length >= 18 && data[0] == 0x1F && data[1] == 0x8B && data[2] == 0x08;
+
+    /// <summary>
+    /// Compresses raw UTF-8 snapshot XML with GZip (Fastest) for wire transfer when doing so
+    /// shrinks the payload. Self-identifies via standard GZip magic bytes (0x1F 0x8B 0x08),
+    /// remaining unambiguous against UTF-8 XML ('&lt;' or UTF-8 BOM).
+    /// </summary>
+    public static byte[] CompressPayloadForWire(byte[] rawBytes, int minBytesToCompress = DefaultMinimumCompressBytes)
+    {
+        ArgumentNullException.ThrowIfNull(rawBytes);
+        if (rawBytes.Length < Math.Max(64, minBytesToCompress) || IsGzipWirePayload(rawBytes))
+            return rawBytes;
+
+        int initialCap = Math.Clamp(rawBytes.Length / 6, 4096, 16 * 1024 * 1024);
+        using var ms = new MemoryStream(initialCap);
+        using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            gz.Write(rawBytes, 0, rawBytes.Length);
+        }
+        if (ms.Length <= 0 || ms.Length >= rawBytes.Length || ms.Length > MaxSnapshotBytes)
+            return rawBytes;
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Decompresses a GZip-compressed wire snapshot payload with strict <paramref name="maxDecompressedBytes"/>
+    /// enforcement against zip bombs. Returns uncompressed payloads as-is with zero allocation.
+    /// </summary>
+    public static bool TryDecompressWirePayload(
+        byte[] wireBytes,
+        out byte[] rawBytes,
+        int maxDecompressedBytes = MaxSnapshotBytes)
+    {
+        rawBytes = Array.Empty<byte>();
+        if (wireBytes == null || wireBytes.Length == 0 || maxDecompressedBytes <= 0)
+            return false;
+
+        if (!IsGzipWirePayload(wireBytes))
+        {
+            if (wireBytes.Length > maxDecompressedBytes)
+                return false;
+            rawBytes = wireBytes;
+            return true;
+        }
+
+        byte[] scratch = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            using var input = new MemoryStream(wireBytes, writable: false);
+            using var gz = new GZipStream(input, CompressionMode.Decompress, leaveOpen: true);
+            int initialCap = (int)Math.Clamp((long)wireBytes.Length * 6L, 4096L, Math.Min(maxDecompressedBytes, 64 * 1024 * 1024));
+            using var output = new MemoryStream(initialCap);
+            long total = 0;
+            int read;
+            while ((read = gz.Read(scratch, 0, scratch.Length)) > 0)
+            {
+                total += read;
+                if (total > maxDecompressedBytes)
+                    return false;
+                output.Write(scratch, 0, read);
+            }
+            if (total <= 0)
+                return false;
+            rawBytes = output.ToArray();
+            return true;
+        }
+        catch
+        {
+            rawBytes = Array.Empty<byte>();
+            return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
 
     public static byte[] EncodeBegin(in SnapshotBeginPayload p)
     {

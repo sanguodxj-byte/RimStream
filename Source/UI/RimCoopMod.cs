@@ -17,6 +17,7 @@ public sealed class RimCoopSettings : ModSettings
     public int MaxPlayers = 8;
     public bool LoopbackOnly = false;
     public bool AutoApproveJoin = true;
+    public bool AutoPauseHostDuringSync = true;
     public bool ShowOverlay = false;
 
     // In-game UI & HUD panel toggles (all configurable in Mod Settings & quick room panel)
@@ -104,6 +105,7 @@ public sealed class RimCoopSettings : ModSettings
         Scribe_Values.Look(ref MaxPlayers, "MaxPlayers", 8);
         Scribe_Values.Look(ref LoopbackOnly, "LoopbackOnly", false);
         Scribe_Values.Look(ref AutoApproveJoin, "AutoApproveJoin", true);
+        Scribe_Values.Look(ref AutoPauseHostDuringSync, "AutoPauseHostDuringSync", true);
         Scribe_Values.Look(ref ShowOverlay, "ShowOverlay", false);
 
         Scribe_Values.Look(ref ShowStatusHud, "ShowStatusHud", true);
@@ -165,6 +167,15 @@ public sealed class RimCoopMod : Mod
         if (GenCommandLine.TryGetCommandLineArg("rimcoop-name", out string cliName) && !string.IsNullOrWhiteSpace(cliName))
         {
             RimCoopSession.SetLocalPlayerNameOverride(cliName);
+        }
+        if (GenCommandLine.TryGetCommandLineArg("rimcoop-sim-rtt", out string simRttStr) &&
+            int.TryParse(simRttStr, out int simRttMs))
+        {
+            int simJitterMs = GenCommandLine.TryGetCommandLineArg("rimcoop-sim-jitter", out string simJitterStr) &&
+                              int.TryParse(simJitterStr, out int parsedJitter)
+                ? parsedJitter
+                : 0;
+            Net.StreamClientConnection.SetSimulatedWireLatency(simRttMs, simJitterMs);
         }
 
         // A large profile can take longer to load than the Hello deadline.
@@ -284,6 +295,8 @@ public sealed class RimCoopMod : Mod
             Dialog_Multiplayer.Open();
         if (Widgets.ButtonText(new Rect(btnRow.x + halfW + 8f, btnRow.y, halfW, 30f), "RimCoop_OpenRoomPanelBtn".Translate()))
             RimCoopTabOverlay.OpenRoomPanel(forceEvenIfInactive: true);
+        list.Gap(4f);
+        list.CheckboxLabeled("RimCoop_AutoPauseDuringSync".Translate(), ref Settings.AutoPauseHostDuringSync, "RimCoop_AutoPauseDuringSyncTip".Translate());
 
         list.Gap(10f);
 

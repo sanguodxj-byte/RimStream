@@ -3011,21 +3011,29 @@ public sealed partial class HostSyncPublisher
 		return false;
 	}
 
+	internal const int MaxModComponentXmlDiffChars = 262_144;
+
 	internal static bool TryEncodeModComponentDelta(string? previousXml, string currentXml, bool forceFull, out string wireXml)
 	{
-		if (!forceFull && string.Equals(previousXml, currentXml, StringComparison.Ordinal))
-		{
-			wireXml = string.Empty;
-			return false;
-		}
-		if (!forceFull && !string.IsNullOrEmpty(previousXml) && ThingScribeSerializer.TryBuildSnapshotDiff(previousXml, currentXml, out string diffXml) && !string.IsNullOrEmpty(diffXml) && diffXml.Length + "DIFF:".Length < currentXml.Length)
-		{
-			wireXml = "DIFF:" + diffXml;
+	if (!forceFull && string.Equals(previousXml, currentXml, StringComparison.Ordinal))
+	{
+	 wireXml = string.Empty;
+	 return false;
+	}
+	if (!forceFull &&
+	   !string.IsNullOrEmpty(previousXml) &&
+	    previousXml.Length <= MaxModComponentXmlDiffChars &&
+	    currentXml.Length <= MaxModComponentXmlDiffChars &&
+	    ThingScribeSerializer.TryBuildSnapshotDiff(previousXml, currentXml, out string diffXml) &&
+	     !string.IsNullOrEmpty(diffXml) &&
+			    diffXml.Length + "DIFF:".Length < currentXml.Length)
+			{
+				wireXml = "DIFF:" + diffXml;
+				return true;
+			}
+			wireXml = currentXml;
 			return true;
 		}
-		wireXml = currentXml;
-		return true;
-	}
 
 	private bool TryBuildModComponentsPayload(int mapId, bool forceFull, ModComponentBaselines.Batch commit, out string xml, out int next)
 	{
@@ -3034,8 +3042,9 @@ public sealed partial class HostSyncPublisher
 		int skip = ((!forceFull) ? _componentCursor.GetValueOrDefault(mapId) : 0);
 		int index = 0;
 		int captured = 0;
+		int fastSkipped = 0;
 		bool paused = false;
-		long start = Stopwatch.GetTimestamp();
+			long start = Stopwatch.GetTimestamp();
 		if (mapId < 0)
 		{
 			List<GameComponent> list = Current.Game?.components;
@@ -3108,25 +3117,48 @@ public sealed partial class HostSyncPublisher
 		return !string.IsNullOrEmpty(xml);
 		void TryAppend<T>(byte scope, List<T> components, T? comp) where T : class, IExposable
 		{
-			if (!paused && index++ >= skip && comp != null && IsStatefulModComponentType(comp.GetType(), typeof(T)))
-			{
-				if (!forceFull && captured > 0 && (captured >= 12 || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 1.0))
-				{
-					paused = true;
-					index--;
-				}
-				else
-				{
+		if (!paused && index++ >= skip && comp != null && IsStatefulModComponentType(comp.GetType(), typeof(T)))
+		{
+		if (!forceFull && ((captured > 0 && (captured >= 12 || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 1.0)) || fastSkipped >= 64))
+		{
+		paused = true;
+		index--;
+		 return;
+		}
+		if (!ComponentIdentity.TryGetUniqueKey(components, comp, out string key))
+		{
+		captured++;
+		return;
+		}
+		ulong? fastDigest = null;
+		if (SectorIntegrityReconciler.TryComputeFastModComponentDigest(comp, out ulong computedDigest))
+		{
+		 fastDigest = computedDigest;
+		  if (commit.TryShouldSkipUnchangedFastDigest(scope, key, computedDigest))
+		   {
+							fastSkipped++;
+							return;
+						}
+					}
+					else if (commit.TryShouldThrottleHeavyPoll(scope, key, isPaused: Current.Game?.tickManager?.Paused == true))
+					{
+						fastSkipped++;
+						return;
+					}
+					bool hadDeliveredBaseline = commit.HasDeliveredBaseline(scope, key);
 					captured++;
-					if (ComponentIdentity.TryGetUniqueKey(components, comp, out string key) && ThingScribeSerializer.TrySerializeExposable(comp, out string xml3))
+					if (ThingScribeSerializer.TrySerializeExposable(comp, out string xml3))
 					{
 						SnapshotPawnCollections.PruneHostOrphanPawnRefs(comp, ref xml3);
 						xml3 = LocalUiScribeFilter.StripLocalUiFields(xml3);
-						commit.Add(scope, key, xml3);
+						commit.Add(scope, key, xml3, fastDigest);
+						if (!forceFull && hadDeliveredBaseline && xml3.Length > ModComponentBaselines.MaxRefreshBytes)
+						{
+							paused = true;
+						}
 					}
 				}
 			}
-		}
 	}
 
 	public int LastPublishedQuestXmlChars { get; private set; }

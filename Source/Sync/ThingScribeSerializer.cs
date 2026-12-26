@@ -278,7 +278,7 @@ public static partial class ThingScribeSerializer
 
     [ThreadStatic] private static StringBuilder? saveBuffer;
     [ThreadStatic] internal static int ForceExplicitScribeValuesDepth;
-    internal const int MaxReusableSaveBufferCapacity = 1024 * 1024;
+    internal const int MaxReusableSaveBufferCapacity = 8 * 1024 * 1024;
 
     internal static Action<double, int, string>? ScribeSaveObservedHook { get; set; }
     internal static Action<double, string>? ScribeLoadObservedHook { get; set; }

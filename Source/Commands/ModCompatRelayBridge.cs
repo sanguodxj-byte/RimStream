@@ -173,7 +173,14 @@ public static class ModCompatRelayBridge
             "ModCompatRelayBridge.ApplyGiddyUpMirrorNullMountGuard",
             ["Harmony", "MirrorWorldBootstrap"],
             ["Skip GiddyUp StatPart_Riding null-mount guard on Mirror Clients"],
-            "Retire when GiddyUp guards null Mount in StatPart_Riding or generic StatPart mirror guard replaces it")
+            "Retire when GiddyUp guards null Mount in StatPart_Riding or generic StatPart mirror guard replaces it"),
+        new(
+            "PerspectiveShift",
+            "PerspectiveShift",
+            "ModCompatRelayBridge.ApplyPerspectiveShiftBridge",
+            ["PeerPossessionRegistry", "DeclarativeStaticPossessionProvider", "UniversalDirectMotionRelay", "UniversalDirectCombatAndJobRelay", "UniversalContainerMutationRelay"],
+            ["Skip multi-peer static State.Avatar rotation; fall back to generic direct-motion and container relays"],
+            "Retire declarative StaticPossessionBindingSpec entry when mod adopts native multi-peer Avatar slots or ModCapabilityScanner static-possession tag")
     ];
 
     private static readonly Dictionary<string, bool> AdapterOverridesForTest = new(StringComparer.OrdinalIgnoreCase);
@@ -315,6 +322,10 @@ public static class ModCompatRelayBridge
         bool hasGiddyUp = AccessTools.TypeByName("GiddyUp.StatPart_Riding") != null &&
                           AccessTools.TypeByName("GiddyUp.ExtendedDataStorage") != null;
         TryApplyOptionalAdapter("GiddyUp", hasGiddyUp, () => ApplyGiddyUpMirrorNullMountGuard(harmony));
+
+        bool hasPerspectiveShift = AccessTools.TypeByName("PerspectiveShift.State") != null &&
+                                   AccessTools.TypeByName("PerspectiveShift.Avatar") != null;
+        TryApplyOptionalAdapter("PerspectiveShift", hasPerspectiveShift, () => ApplyPerspectiveShiftBridge(harmony));
 
         SuppressRenderDrivenTickSchedulers();
     }
@@ -1078,5 +1089,39 @@ public static class ModCompatRelayBridge
 
         startPath!.Invoke(vp, [destTile, null, true, true]);
         return true;
+    }
+
+    private static void ApplyPerspectiveShiftBridge(Harmony harmony)
+    {
+        var stateType = AccessTools.TypeByName("PerspectiveShift.State");
+        var avatarType = AccessTools.TypeByName("PerspectiveShift.Avatar");
+        if (stateType == null || avatarType == null)
+            return;
+
+        var spec = new StaticPossessionBindingSpec(
+            ProviderId: "PerspectiveShift",
+            StateType: stateType,
+            AvatarType: avatarType,
+            AvatarStaticFieldName: "Avatar",
+            AvatarPawnFieldName: "pawn",
+            LastAvatarPawnFieldName: "lastAvatarPawn",
+            DrawingGizmosFlagFieldName: "DrawingTopRightGizmos",
+            CameraLockNullableFieldName: "CameraLockPosition",
+            SetAvatarMethodName: "SetAvatar",
+            ClearAvatarMethodName: "ClearAvatar",
+            AvatarTickMethodName: "Tick",
+            CleanupPawnMethodName: "CleanupPawnState",
+            SharedPawnSetFieldName: "seekAtWillPawns",
+            ForcedInteractionFieldName: "forcedInteraction",
+            SkipDialogFieldName: "skipDialog",
+            AvatarInteractingDoorFieldName: "interactingDoor",
+            AvatarDrawGizmosMethodName: "DrawPlayerGizmos",
+            AvatarGizmoBoundsFieldName: "gizmoBounds");
+
+        PeerPossessionRegistry.Shared.RegisterProvider(new DeclarativeStaticPossessionProvider(spec, harmony));
+        UniversalIntentPatches.RegisterLocalOnlyGizmoPredicate(static cmd =>
+            UnityEngine.Event.current?.button == 1 &&
+            string.Equals(cmd.GetType().Name, "Command_FulfillNeeds", StringComparison.Ordinal));
+        Log.Message("[RimCoop.ModCompat] PerspectiveShift declarative possession provider activated.");
     }
 }

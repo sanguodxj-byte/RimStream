@@ -49,6 +49,10 @@ internal static class R605TargetedFixesChecks
         run("R629_PlaytestLatencyAndLogFixes_InteractiveLaneConnectDebounceLazyCacheBaselineOrphanWithholdAndZones", PlaytestLatencyAndLogFixesInteractiveLaneConnectDebounceLazyCacheBaselineOrphanWithholdAndZones);
         run("R630_AsymmetricClientTypeClassification_ExtraCompForensics_And_HeavyQuestDedup", AsymmetricClientTypeClassificationExtraCompForensicsAndHeavyQuestDedup);
         run("R630_ImmediateCommandFlush_NotSuppressedByPeriodicPoseAndCoalescesSub2MsBursts", ImmediateCommandFlushNotSuppressedByPeriodicPoseAndCoalescesSub2MsBursts);
+        run("R631_StreamingModComponentsXml_And_ZeroCopySpanWireCodec_RoundTripAndValidation", StreamingModComponentsXmlAndZeroCopySpanWireCodecRoundTripAndValidation);
+        run("R631_ModComponentFastDigest_HeavyPollCoalesce_And_LocalUiTagScanner", ModComponentFastDigestHeavyPollCoalesceAndLocalUiTagScanner);
+        run("R631_DirectCrossRefResolution_QuestDomainRefresh_And_AutoPropertyPawnDictPrune", DirectCrossRefResolutionQuestDomainRefreshAndAutoPropertyPawnDictPrune);
+        run("R632_PresenceBadgeSameMapSuppression_And_CrossMapLabeling", PresenceBadgeSameMapSuppressionAndCrossMapLabeling);
     }
 
     private static void Require(bool condition, string message)
@@ -1371,8 +1375,8 @@ internal static class R605TargetedFixesChecks
     {
         MirrorSyncPatches.ApplyExplicitScribeValuePatches(new HarmonyLib.Harmony("rimcoop.tests.r627.scribe"));
 
-        Require(ThingScribeSerializer.MaxReusableSaveBufferCapacity == 1024 * 1024,
-            $"MaxReusableSaveBufferCapacity must be 1 MiB to avoid LOH churn; got {ThingScribeSerializer.MaxReusableSaveBufferCapacity}.");
+        Require(ThingScribeSerializer.MaxReusableSaveBufferCapacity == 8 * 1024 * 1024,
+            $"MaxReusableSaveBufferCapacity must be 8M chars to avoid multi-MiB substate LOH churn; got {ThingScribeSerializer.MaxReusableSaveBufferCapacity}.");
 
         // Bulk substate containers must NOT force explicit default scalar emission.
         var exposable = new AsymmetricSettingsExposable
@@ -2246,5 +2250,408 @@ internal static class R605TargetedFixesChecks
             typeof(RimCoopSession).GetProperty("HostServer", All)!.SetValue(null, prevServer);
             typeof(RimCoopSession).GetField("_hostHandshake", All)!.SetValue(null, prevHandshake);
         }
+    }
+
+    private sealed class R631ProvableScalarMapComp(Map map) : MapComponent(map)
+    {
+        public int Energy = 42;
+        public float Ratio = 0.5f;
+        public string Tag = "alpha";
+
+        public override void ExposeData()
+        {
+            Scribe_Values.Look(ref Energy, "energy", 0);
+            Scribe_Values.Look(ref Ratio, "ratio", 0f);
+            Scribe_Values.Look(ref Tag, "tag", "");
+        }
+    }
+
+    private sealed class R631HeavyGridMapComp(Map map) : MapComponent(map)
+    {
+        public string HugeGridPayload = new('A', 70_000);
+        public List<int> CellHashes = [1, 2, 3];
+        public int Saves;
+        public int LoadPasses;
+
+        public override void ExposeData()
+        {
+            if (Scribe.mode == LoadSaveMode.Saving)
+                Saves++;
+            else
+                LoadPasses++;
+            Scribe_Values.Look(ref HugeGridPayload, "hugeGridPayload", "");
+            Scribe_Collections.Look(ref CellHashes, "cellHashes", LookMode.Value);
+        }
+    }
+
+    private sealed class R631CustomLabelUiMapComp(Map map) : MapComponent(map)
+    {
+        private int _opaquePos = 15;
+        public int GameplayScore = 7;
+
+        public override void ExposeData()
+        {
+            Scribe_Values.Look(ref _opaquePos, "windowPos", 0);
+            Scribe_Values.Look(ref GameplayScore, "gameplayScore", 0);
+        }
+    }
+
+    private sealed class R631AutoPropBirthdayWorldComp(World world) : WorldComponent(world)
+    {
+        public Dictionary<Pawn, int> birthdayPawnsOncePerYear { get; set; } = new();
+        private HashSet<Pawn> _trackedVisitors = new();
+        public HashSet<Pawn> TrackedVisitors => _trackedVisitors;
+    }
+
+    private sealed class R631LogRefDummyExposable : IExposable
+    {
+        public LogEntry? Entry;
+        public RimWorld.Quest? LinkedQuest;
+        public Letter? LinkedLetter;
+
+        public void ExposeData()
+        {
+            Scribe_References.Look(ref Entry, "entry");
+            Scribe_References.Look(ref LinkedQuest, "linkedQuest");
+            Scribe_References.Look(ref LinkedLetter, "linkedLetter");
+        }
+    }
+
+    private static void StreamingModComponentsXmlAndZeroCopySpanWireCodecRoundTripAndValidation()
+    {
+        var entries = new List<ModComponentStateEntry>
+        {
+            new(0, "ModA.GameComp", "<ModA><count>7</count><note>中文 &amp; &lt;tag&gt;</note></ModA>"),
+            new(1, "ModB.WorldComp", "DIFF:<ModB rimcoop_removed=\"oldField\"><active>True</active></ModB>"),
+            new(2, "ModC.MapComp#1", "<ModC><blob>" + new string('Z', 80_000) + "</blob></ModC>")
+        };
+
+        string packed = SyncWireCodec.PackModComponentsXml(entries);
+        Require(SyncWireCodec.TryUnpackModComponentsXml(packed, out var unpacked) && unpacked.Count == 3,
+            "Streaming TryUnpackModComponentsXml must unpack valid multi-entry bundle.");
+        for (int i = 0; i < entries.Count; i++)
+        {
+            Require(unpacked[i] == entries[i],
+                $"Unpacked entry {i} mismatch: expected {entries[i]}, got {unpacked[i]}");
+        }
+
+        string withHeaderAndComments = "<?xml version=\"1.0\"?>\n<!--ok-->" + packed + "<!--tail-->\n";
+        Require(SyncWireCodec.TryUnpackModComponentsXml(withHeaderAndComments, out var unpackedWithMisc) &&
+                unpackedWithMisc.Count == 3 && unpackedWithMisc[0] == entries[0],
+            "Streaming TryUnpackModComponentsXml must accept outer XML declaration and outer comments.");
+
+        Require(!SyncWireCodec.TryUnpackModComponentsXml("<RimCoopModComponents/>", out var bad0) && bad0.Count == 0,
+            "Empty RimCoopModComponents root must be rejected.");
+        Require(!SyncWireCodec.TryUnpackModComponentsXml("<RimCoopModComponents>stray<Component scope=\"0\" type=\"T\">x</Component></RimCoopModComponents>", out var bad1) && bad1.Count == 0,
+            "Stray text inside RimCoopModComponents must be rejected.");
+        Require(!SyncWireCodec.TryUnpackModComponentsXml("<RimCoopModComponents><Component scope=\"0\" type=\"T\"><rawChild/></Component></RimCoopModComponents>", out var bad2) && bad2.Count == 0,
+            "Unescaped child element inside Component must be rejected.");
+        Require(!SyncWireCodec.TryUnpackModComponentsXml("<RimCoopModComponents><Component scope=\"0\" type=\"T\"/></RimCoopModComponents>", out var bad3) && bad3.Count == 0,
+            "Empty Component element must be rejected.");
+        Require(!SyncWireCodec.TryUnpackModComponentsXml("<RimCoopModComponents><Component scope=\"0\" type=\"T\">a</Component><Other/></RimCoopModComponents>", out var bad4) && bad4.Count == 0,
+            "Non-Component sibling element must be rejected and clear partial list.");
+
+        // Zero-copy Span decoders: full round-trip + every truncated prefix must reject cleanly
+        var inspectFull = new PawnInspectSyncMessage(
+            HostEpoch: 99,
+            MapId: 2,
+            PawnId: 404,
+            JobReport: "Hauling 灵石",
+            Needs: [new PawnNeedEntry("Food", 0.75f), new PawnNeedEntry("Rest", 0.42f)],
+            HediffSetXml: "<hediffs><li>ok</li></hediffs>",
+            EquipmentXml: "<equip/>",
+            ApparelXml: "<apparel/>",
+            AbilitiesXml: "<abilities>1</abilities>",
+            PsychicEntropyXml: "<entropy>0.2</entropy>",
+            CustomComps: [new PawnCustomCompEntry(3, "Mod.CompMana", "<comp><mp>88</mp></comp>")],
+            SkillsXml: "<skills/>",
+            MemoriesXml: "<memories/>",
+            ImmunityXml: "<immunity>0.9</immunity>");
+        byte[] inspectBytes = SyncWireCodec.EncodePawnInspectSync(inspectFull);
+        Require(SyncWireCodec.TryDecodePawnInspectSync(inspectBytes, out var inspectDec) && inspectDec != null &&
+                inspectDec.PawnId == 404 &&
+                inspectDec.JobReport == "Hauling 灵石" &&
+                inspectDec.Needs.Count == 2 &&
+                inspectDec.CustomComps is { Count: 1 } &&
+                inspectDec.CustomComps[0].CompIndex == 3 &&
+                inspectDec.CustomComps[0].Xml == "<comp><mp>88</mp></comp>" &&
+                inspectDec.ImmunityXml == "<immunity>0.9</immunity>",
+            "Zero-copy TryDecodePawnInspectSync full round-trip mismatch.");
+
+        var inspectHealthOnly = new PawnInspectSyncMessage(
+            HostEpoch: 99,
+            MapId: 2,
+            PawnId: 405,
+            JobReport: "",
+            Needs: Array.Empty<PawnNeedEntry>(),
+            HediffSetXml: "<hediffs><li/></hediffs>",
+            EquipmentXml: "",
+            ApparelXml: "",
+            HealthOnlyCarrierId: 12,
+            ImmunityXml: "<imm/>");
+        byte[] healthOnlyBytes = SyncWireCodec.EncodePawnInspectSync(inspectHealthOnly);
+        Require(SyncWireCodec.TryDecodePawnInspectSync(healthOnlyBytes, out var healthOnlyDec) &&
+                healthOnlyDec is { HealthOnlyCarrierId: 12, ImmunityXml: "<imm/>", HediffSetXml: "<hediffs><li/></hediffs>" },
+            "Zero-copy TryDecodePawnInspectSync health-only round-trip mismatch.");
+
+        var visualMsg = new VisualEventBatchMessage(77, 1,
+        [
+            new VisualEventEntry(VisualEventKind.Particle, "Mote_Spark", 12.5f, 34.25f, 1.5f, 0) { Style = new ParticleStyle(0xAABBCCDDu, 15f, -3f, 90f, 4f) },
+            new VisualEventEntry(VisualEventKind.FloatingText, "+12 灵力", 10f, 20f, 1f, 2) { Style = new ParticleStyle(null, 0f, 0f, 0f, 1f) },
+            new VisualEventEntry(VisualEventKind.ProjectileLaunch, SyncWireCodec.PackProjectileLaunch("Bullet_Charge", 40f, 55f, "<proj><dmg>18</dmg></proj>"), 5f, 6f, 1f, 0)
+        ]);
+        byte[] visualBytes = SyncWireCodec.EncodeVisualEventBatch(visualMsg);
+        Require(SyncWireCodec.TryDecodeVisualEventBatch(visualBytes, out var visualDec) &&
+                visualDec is { Events.Count: 3 } &&
+                visualDec.Events[0].Style.Color == 0xAABBCCDDu &&
+                visualDec.Events[1].Style.Color == null &&
+                visualDec.Events[1].DefOrText == "+12 灵力" &&
+                SyncWireCodec.TryUnpackProjectileLaunch(visualDec.Events[2].DefOrText, out string pDef, out _, out _, out string? pXml) &&
+                pDef == "Bullet_Charge" && pXml == "<proj><dmg>18</dmg></proj>",
+            "Zero-copy TryDecodeVisualEventBatch round-trip mismatch.");
+
+        var gridMsg = new GridDeltaBatchMessage(77, 1, [new GridDeltaEntry(5, 9, GridDeltaKind.Terrain, "SoilRich", 0f, true)]);
+        byte[] gridBytes = SyncWireCodec.EncodeGridDeltaBatch(gridMsg);
+        Require(SyncWireCodec.TryDecodeGridDeltaBatch(gridBytes, out var gridDec) &&
+                gridDec is { Changes.Count: 1 } && gridDec.Changes[0].DefName == "SoilRich" && gridDec.Changes[0].BoolValue,
+            "Zero-copy TryDecodeGridDeltaBatch round-trip mismatch.");
+
+        var desigMsg = new DesignationDeltaBatchMessage(77, 1, [new DesignationDeltaEntry(true, "Mine", 3, 4, -1, "Structure_Blue")]);
+        byte[] desigBytes = SyncWireCodec.EncodeDesignationDeltaBatch(desigMsg);
+        Require(SyncWireCodec.TryDecodeDesignationDeltaBatch(desigBytes, out var desigDec) &&
+                desigDec is { Changes.Count: 1 } && desigDec.Changes[0].ColorDefName == "Structure_Blue",
+            "Zero-copy TryDecodeDesignationDeltaBatch round-trip mismatch.");
+
+        for (int cut = 0; cut < gridBytes.Length; cut++)
+            Require(!SyncWireCodec.TryDecodeGridDeltaBatch(gridBytes.AsSpan(0, cut), out _), "Truncated GridDeltaBatch must fail.");
+        for (int cut = 0; cut < desigBytes.Length; cut++)
+            Require(!SyncWireCodec.TryDecodeDesignationDeltaBatch(desigBytes.AsSpan(0, cut), out _), "Truncated DesignationDeltaBatch must fail.");
+    }
+
+    private static void ModComponentFastDigestHeavyPollCoalesceAndLocalUiTagScanner()
+    {
+        const System.Reflection.BindingFlags NonPubInst = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        const System.Reflection.BindingFlags NonPubStatic = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        var prevGame = Current.Game;
+        try
+        {
+            var game = Bare<Game>();
+            var map = CreateMinimalMap(631);
+            var fastComp = new R631ProvableScalarMapComp(map);
+            var heavyComp = new R631HeavyGridMapComp(map);
+            var customUiComp = new R631CustomLabelUiMapComp(map);
+            map.components = [fastComp, heavyComp];
+            typeof(Game).GetField("maps", NonPubInst)!.SetValue(game, new List<Map> { map });
+            Current.Game = game;
+
+            Require(SectorIntegrityReconciler.TryComputeFastModComponentDigest(fastComp, out ulong d0),
+                "Pure scalar MapComponent must be provably covered by TryComputeFastModComponentDigest.");
+            Require(!SectorIntegrityReconciler.TryComputeFastModComponentDigest(heavyComp, out _),
+                "Side-effect / Scribe_Collections MapComponent must return false on TryComputeFastModComponentDigest.");
+
+            Require(!LocalUiScribeFilter.ComponentTypeMayEmitLocalUiXmlTag(typeof(R631HeavyGridMapComp)),
+                "Pure gameplay grid MapComponent must be proven free of local-UI XML tags.");
+            Require(LocalUiScribeFilter.ComponentTypeMayEmitLocalUiXmlTag(typeof(R631CustomLabelUiMapComp)),
+                "MapComponent emitting 'windowPos' literal via _opaquePos field must be detected by IL Ldstr scan.");
+
+            // Single-pass opening-tag scanner must NOT false-positive on base64/inner text containing local-UI words
+            string base64FalsePositive = "<GridComp><payload>AAAAisOpenBBBBOverlayCCCCwindowPosDDDD</payload></GridComp>";
+            Require(!LocalUiScribeFilter.MayContainLocalUiField(base64FalsePositive),
+                "Opening-tag scanner must ignore inner text / base64 containing local-UI substrings.");
+            Require(LocalUiScribeFilter.MayContainLocalUiField("<UiComp><windowPos>(10, 20)</windowPos></UiComp>"),
+                "Opening-tag scanner must detect real <windowPos> element tag.");
+            Require(LocalUiScribeFilter.MayContainLocalUiField("<UiComp rimcoop_removed=\"isOpen\"><x>1</x></UiComp>", checkRemovedAttribute: true),
+                "Opening-tag scanner must detect rimcoop_removed attribute on diffs.");
+
+            var pub = new HostSyncPublisher();
+            var buildPayload = typeof(HostSyncPublisher).GetMethod("TryBuildModComponentsPayload", NonPubInst)!;
+            var baselines = new ModComponentBaselines();
+
+            // 1. Uncommitted batch (simulating failed peer send): FastDigest must NOT advance prematurely!
+            var bUncommitted = new ModComponentBaselines.Batch(baselines, 631, 1000, false);
+            object[] argsUncommitted = [631, false, bUncommitted, "", 0];
+            Require((bool)buildPayload.Invoke(pub, argsUncommitted)!, "Initial uncommitted build must produce payload.");
+            Require(heavyComp.Saves == 1, "Heavy component must serialize on initial uncommitted pass.");
+
+            // Retry at t=1100 without Commit(): must STILL serialize both components!
+            var bInitial = new ModComponentBaselines.Batch(baselines, 631, 1100, false);
+            object[] argsInit = [631, false, bInitial, "", 0];
+            Require((bool)buildPayload.Invoke(pub, argsInit)! &&
+                    SyncWireCodec.TryUnpackModComponentsXml((string)argsInit[3], out var initEntries) &&
+                    initEntries.Count == 2,
+                "Retry after uncommitted batch must emit both components.");
+            bInitial.Commit();
+            Require(heavyComp.Saves == 2, $"Expected heavyComp.Saves == 2 after retry, got {heavyComp.Saves}");
+
+            // 2. Unchanged poll at t=2600 (1.5s later): fastComp skipped via FastDigest, heavyComp (>64KB) throttled within 4.5s!
+            var bSteady = new ModComponentBaselines.Batch(baselines, 631, 2600, false);
+            object[] argsSteady = [631, false, bSteady, "", 0];
+            bool anySteady = (bool)buildPayload.Invoke(pub, argsSteady)!;
+            Require(!anySteady && heavyComp.Saves == 2,
+                $"Unchanged poll at +1.5s must skip provable fastComp and throttle >64KB heavyComp (heavySaves={heavyComp.Saves}).");
+
+            // 3. Mutating fastComp at t=3000 must be detected immediately by FastDigest!
+            fastComp.Energy = 99;
+            Require(SectorIntegrityReconciler.TryComputeFastModComponentDigest(fastComp, out ulong d1) && d1 != d0,
+                "FastDigest must change on scalar mutation.");
+            var bMut = new ModComponentBaselines.Batch(baselines, 631, 3000, false);
+            object[] argsMut = [631, false, bMut, "", 0];
+            Require((bool)buildPayload.Invoke(pub, argsMut)! &&
+                    SyncWireCodec.TryUnpackModComponentsXml((string)argsMut[3], out var mutEntries) &&
+                    mutEntries.Count == 1 && mutEntries[0].Xml.Contains("DIFF:", StringComparison.Ordinal),
+                "Scalar mutation on fastComp must emit DIFF entry immediately.");
+            bMut.Commit();
+
+            // 4. Heavy >256KB component delta must skip TryBuildSnapshotDiff and send compact full XML, and Client must apply without pre-serializing!
+            string hugePrev = "<R631HeavyGridMapComp><hugeGridPayload>" + new string('A', 270_000) + "</hugeGridPayload><cellHashes><li>1</li></cellHashes></R631HeavyGridMapComp>";
+            string hugeCurr = "<R631HeavyGridMapComp><hugeGridPayload>" + new string('B', 270_000) + "</hugeGridPayload><cellHashes><li>1</li><li>9</li></cellHashes></R631HeavyGridMapComp>";
+            Require(HostSyncPublisher.TryEncodeModComponentDelta(hugePrev, hugeCurr, forceFull: false, out string hugeWire) &&
+                    !hugeWire.StartsWith("DIFF:", StringComparison.Ordinal),
+                ">256K char component update must send full XML instead of building 2x LOH XmlDocument diff DOMs.");
+
+            var clientHeavy = new R631HeavyGridMapComp(map) { HugeGridPayload = "old", CellHashes = [0] };
+            var applyComp = typeof(ClientSyncApplier).GetMethod("ApplyComponentRecord", NonPubStatic)!;
+            bool appliedHeavy = (bool)applyComp.Invoke(null, [new ModComponentStateEntry(2, typeof(R631HeavyGridMapComp).FullName!, hugeCurr), clientHeavy, map])!;
+            Require(appliedHeavy && clientHeavy.HugeGridPayload.Length == 270_000 && clientHeavy.HugeGridPayload[0] == 'B' &&
+                    clientHeavy.CellHashes.SequenceEqual([1, 9]) && clientHeavy.Saves == 0 && clientHeavy.LoadPasses == 3,
+                $"Client >64KB non-UI component apply must skip pre-load Saving pass (expected Saves=0, LoadPasses=3, got Saves={clientHeavy.Saves}, LoadPasses={clientHeavy.LoadPasses}).");
+
+            // Whereas R631CustomLabelUiMapComp (>64KB XML) MUST preserve local windowPos because ComponentTypeMayEmitLocalUiXmlTag == true!
+            _ = customUiComp;
+        }
+        finally
+        {
+            Current.Game = prevGame;
+        }
+    }
+
+    private static void DirectCrossRefResolutionQuestDomainRefreshAndAutoPropertyPawnDictPrune()
+    {
+        const System.Reflection.BindingFlags NonPubInst = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var prevGame = Current.Game;
+        try
+        {
+            var game = Bare<Game>();
+            var world = Bare<World>();
+            var map = CreateMinimalMap(632);
+            map.listerThings = new ListerThings(ListerThingsUse.Global);
+            typeof(Game).GetField("maps", NonPubInst)!.SetValue(game, new List<Map> { map });
+            typeof(Game).GetField("worldInt", NonPubInst)!.SetValue(game, world);
+            var qm = new RimWorld.QuestManager();
+            var tsm = new RimWorld.TransportShipManager();
+            var ls = new LetterStack();
+            var playLog = new PlayLog();
+            var battleLog = new BattleLog();
+            game.questManager = qm;
+            game.transportShipManager = tsm;
+            game.letterStack = ls;
+            game.playLog = playLog;
+            game.battleLog = battleLog;
+            Current.Game = game;
+
+            ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
+            ThingScribeSerializer.ResetLiveCrossReferenceDiagnostics();
+            ThingScribeSerializer.RefreshReferenceCache();
+            Require(ThingScribeSerializer.LiveCrossRefFullRebuildCount == 1,
+                $"Expected initial RefreshReferenceCache rebuild count 1, got {ThingScribeSerializer.LiveCrossRefFullRebuildCount}");
+
+            // 1. QuestSnapshot domain-scoped refresh must NOT invalidate the live cross-ref cache!
+            var addedQuest = new RimWorld.Quest { id = 771, name = "R631Quest" };
+            qm.QuestsListForReading.Add(addedQuest);
+            Require(ThingScribeSerializer.ShouldInvalidateLiveCrossRefCacheAfterRefresh(new ThingScribeSerializer.QuestSnapshot(false)) &&
+                    ThingScribeSerializer.TryRefreshLiveCrossRefDomainInPlace(new ThingScribeSerializer.QuestSnapshot(false)),
+                "QuestSnapshot must refresh QuestManager + TransportShipManager domains in place.");
+
+            // 2. Direct flat-domain resolution: newly added Letter_882 (not yet in cache) + missing LogEntry_999888
+            // must resolve Letter_882 and negatively cache LogEntry_999888 with ZERO full world directory rebuilds!
+            var liveLetter = new StandardLetter { ID = 882 };
+            ls.LettersListForReading.Add(liveLetter);
+
+            System.Threading.Thread.Sleep(260); // Exceed LiveCrossRefCacheTtlMs (250ms) so rebuild WOULD trigger if anyMissing remained true!
+            var holder = new R631LogRefDummyExposable();
+            string xmlWithMissingLogAndNewLetter =
+                "<R631LogRefDummyExposable><entry>LogEntry_999888</entry><linkedQuest>Quest_771</linkedQuest><linkedLetter>Letter_882</linkedLetter></R631LogRefDummyExposable>";
+            Require(ThingScribeSerializer.TryRefreshExposableInPlace(holder, xmlWithMissingLogAndNewLetter, map),
+                "Refresh with missing LogEntry_999888 + live Quest_771 + live Letter_882 must succeed.");
+            Require(ReferenceEquals(holder.LinkedQuest, addedQuest) &&
+                    ReferenceEquals(holder.LinkedLetter, liveLetter) &&
+                    holder.Entry == null &&
+                    ThingScribeSerializer.LiveCrossRefFullRebuildCount == 1,
+                $"Direct flat-domain resolver must resolve Quest_771 & Letter_882 and negatively cache missing LogEntry_999888 with 0 full rebuilds (rebuilds={ThingScribeSerializer.LiveCrossRefFullRebuildCount}).");
+
+            // 3. Auto-property birthdayPawnsOncePerYear & underscore _trackedVisitors orphan Pawn pruning
+            var wp = Bare<WorldPawns>();
+            var aliveSet = new HashSet<Pawn>();
+            typeof(WorldPawns).GetField("pawnsAlive", NonPubInst)!.SetValue(wp, aliveSet);
+            typeof(WorldPawns).GetField("pawnsMothballed", NonPubInst)!.SetValue(wp, new HashSet<Pawn>());
+            typeof(WorldPawns).GetField("pawnsDead", NonPubInst)!.SetValue(wp, new HashSet<Pawn>());
+            typeof(WorldPawns).GetField("pawnsForcefullyKeptAsWorldPawns", NonPubInst)!.SetValue(wp, new HashSet<Pawn>());
+            world.worldPawns = wp;
+
+            var pDef = new ThingDef { defName = "R631_Human", thingClass = typeof(Pawn), category = ThingCategory.Pawn };
+            var mapIdxField = typeof(Thing).GetField("mapIndexOrState", NonPubInst)!;
+            var keptPawn = Bare<Pawn>();
+            keptPawn.def = pDef;
+            keptPawn.thingIDNumber = 63110;
+            mapIdxField.SetValue(keptPawn, (sbyte)-1);
+            aliveSet.Add(keptPawn);
+
+            var orphanPawn = Bare<Pawn>();
+            orphanPawn.def = pDef;
+            orphanPawn.thingIDNumber = 63199;
+            mapIdxField.SetValue(orphanPawn, (sbyte)-1);
+
+            var bdayComp = new R631AutoPropBirthdayWorldComp(world);
+            bdayComp.birthdayPawnsOncePerYear[keptPawn] = 5501;
+            bdayComp.birthdayPawnsOncePerYear[orphanPawn] = 5501;
+            bdayComp.TrackedVisitors.Add(keptPawn);
+            bdayComp.TrackedVisitors.Add(orphanPawn);
+
+            string rawCompXml =
+                "<li Class=\"R631AutoPropBirthdayWorldComp\">" +
+                $"<birthdayPawnsOncePerYear><keys><li>{keptPawn.GetUniqueLoadID()}</li><li>{orphanPawn.GetUniqueLoadID()}</li></keys><values><li>5501</li><li>5501</li></values></birthdayPawnsOncePerYear>" +
+                $"<trackedVisitors><li>{keptPawn.GetUniqueLoadID()}</li><li>{orphanPawn.GetUniqueLoadID()}</li></trackedVisitors>" +
+                "</li>";
+            int prunedHost = SnapshotPawnCollections.PruneHostOrphanPawnRefs(bdayComp, ref rawCompXml, wp);
+            Require(prunedHost == 2 &&
+                    rawCompXml.Contains(keptPawn.GetUniqueLoadID(), StringComparison.Ordinal) &&
+                    !rawCompXml.Contains(orphanPawn.GetUniqueLoadID(), StringComparison.Ordinal),
+                $"Auto-property & underscore Pawn collections must prune both orphan entries (pruned={prunedHost}, xml={rawCompXml}).");
+        }
+        finally
+        {
+            ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
+            Current.Game = prevGame;
+        }
+    }
+
+    private static void PresenceBadgeSameMapSuppressionAndCrossMapLabeling()
+    {
+        Require(RimCoop.UI.RimCoopTabOverlay.SelectPresenceBadgeKey(sameMap: true, hasSelection: false) == null,
+            "Same-map idle teammate must select null badge key.");
+        Require(RimCoop.UI.RimCoopTabOverlay.SelectPresenceBadgeKey(sameMap: true, hasSelection: true) == "RimCoop_PresenceSelectedBadge",
+            "Same-map teammate with selection must select RimCoop_PresenceSelectedBadge.");
+        Require(RimCoop.UI.RimCoopTabOverlay.SelectPresenceBadgeKey(sameMap: false, hasSelection: false) == "RimCoop_PresenceMapBadge",
+            "Cross-map idle teammate must select RimCoop_PresenceMapBadge.");
+        Require(RimCoop.UI.RimCoopTabOverlay.SelectPresenceBadgeKey(sameMap: false, hasSelection: true) == "RimCoop_PresenceMapAndSelectedBadge",
+            "Cross-map teammate with selection must select RimCoop_PresenceMapAndSelectedBadge.");
+
+        // Same-map teammate with nothing selected must NOT display bare colony settlement name (e.g. "(加拉太)").
+        string sameIdle = RimCoop.UI.RimCoopTabOverlay.FormatPresenceBadge(sameMap: true, mapName: "Galatia", selectedLabel: null);
+        Require(sameIdle.Length == 0, $"Expected empty badge for same-map idle teammate, got '{sameIdle}'.");
+
+        // Same-map teammate with selected target displays selection badge without redundant colony name.
+        string sameSel = RimCoop.UI.RimCoopTabOverlay.FormatPresenceBadge(sameMap: true, mapName: "Galatia", selectedLabel: "Eve");
+        Require(sameSel.Contains("Eve", StringComparison.Ordinal) && !sameSel.Contains("Galatia", StringComparison.Ordinal),
+            $"Same-map selected badge must show target without redundant map name, got '{sameSel}'.");
+
+        // Cross-map teammate displays explicit map badge (and selection when present).
+        string crossIdle = RimCoop.UI.RimCoopTabOverlay.FormatPresenceBadge(sameMap: false, mapName: "Galatia", selectedLabel: null);
+        Require(crossIdle.Contains("Galatia", StringComparison.Ordinal),
+            $"Cross-map idle badge must include map name, got '{crossIdle}'.");
+
+        string crossSel = RimCoop.UI.RimCoopTabOverlay.FormatPresenceBadge(sameMap: false, mapName: "Galatia", selectedLabel: "Eve");
+        Require(crossSel.Contains("Galatia", StringComparison.Ordinal) && crossSel.Contains("Eve", StringComparison.Ordinal),
+            $"Cross-map selected badge must include both map and target, got '{crossSel}'.");
     }
 }

@@ -4,7 +4,6 @@
   "files": [
     "1.7/Assemblies/RimCoop.deps.json",
     "1.7/Assemblies/RimCoop.dll",
-    "1.7/BridgeTools/RimCoopChecks.BridgeTools.dll",
     "About/About.xml",
     "About/Preview.png",
     "About/PublishedFileId.txt",
@@ -28,6 +27,7 @@
     "_Work"
   ],
   "retire": {
+    "1.7/BridgeTools/RimCoopChecks.BridgeTools.dll": "d28b6e74d7813a577067efdcc558f7b8591496265032781e1f2f01dff3e31e85",
     "1.7/Assemblies/RimCoop.dll.bak_pre_draft_sync": "204bfcd2cd73e1cc6b31b460d9f44bcb5e4124743c457019c49ecc64caee33f7",
     "1.7/Assemblies/RimCoop.dll.bak_pre_giddyup_fix": "84f6461afa43ff6238ad1cfc7dc739ab277c9bfbf2d83f78ddbb6185319fc6cd",
     "1.7/Assemblies/RimCoop.dll.bak_pre_v4_perf_fix": "7210743396c28ff4a3020dfce54ee69d8972cdb4fbc09520650460b2407a2e60"

@@ -399,11 +399,15 @@ public static class GenericITabCompSync
 
         InspectTabHubFrameState? frame = null;
 
-        if ((tab is ITab_Bills || tab is ITab_Pawn_Health) && ColonyStateSync.TryBeginBillsTabCapture(tab, out var billsBefore))
+        if (tab is ITab_Bills || tab is ITab_Pawn_Health)
         {
-            frame ??= new InspectTabHubFrameState();
-            frame.BillsState = billsBefore;
-            frame.HasBillsState = true;
+            ColonyStateSync.SetActiveBillDropdownGiver(ColonyStateSync.ResolveBillsTabGiver(tab));
+            if (ColonyStateSync.TryBeginBillsTabCapture(tab, out var billsBefore))
+            {
+                frame ??= new InspectTabHubFrameState();
+                frame.BillsState = billsBefore;
+                frame.HasBillsState = true;
+            }
         }
 
         if (tab is ITab_Pawn_Health && TryBeginHealthTabCareCapture(out var healthCareBefore))
@@ -494,6 +498,7 @@ public static class GenericITabCompSync
         _activeDropdownCaptureGlobalComps = false;
         _activeDropdownCaptureWorldObjectId = -1;
         _activeDropdownCaptureForcedApparelPawn = null;
+        ColonyStateSync.RestoreActiveBillDropdownTarget(null);
         if (__state == null)
             return;
 
@@ -819,10 +824,14 @@ public static class GenericITabCompSync
         if (!interactive) return false;
 
         bool isNonCoreTab = ThingScribeSerializer.IsNonCoreModType(tab.GetType());
+        // Container item-list tabs (e.g. AdaptiveStorage.ContentsITab, LWM DeepStorage) inspect/scroll
+        // hundreds of stored items and never mutate global GameComponents; skipping CaptureGlobalComps
+        // prevents full-world GameComponent Scribe scans on every click/scroll inside large containers.
+        bool captureGlobalComps = isNonCoreTab && tab is not ITab_ContentsBase && ev!.type != EventType.ScrollWheel;
         var targets = CaptureSelectedTargets();
         ZoneSnapshot? zoneSnap = CaptureSelectedZone();
         var snapshots = targets.Length > 0 ? CaptureSnapshots(targets) : new List<TargetSnapshot>(0);
-        List<ExposableDiffSession.GlobalCompSnap>? globalComps = isNonCoreTab
+        List<ExposableDiffSession.GlobalCompSnap>? globalComps = captureGlobalComps
             ? ExposableDiffSession.CaptureGlobalComps(Current.Game?.CurrentMap)
             : null;
         WorldObjectSnapshot? worldObjSnap = isNonCoreTab && tab is WITab
@@ -836,7 +845,7 @@ public static class GenericITabCompSync
         state = new FillTabState(isClient, snapshots, zoneSnap, globalComps, worldObjSnap);
         _activeDropdownCaptureTargets = targets;
         _activeDropdownCaptureZone = zoneSnap != null ? new ZoneTargetRef(zoneSnap.MapId, zoneSnap.ZoneId) : null;
-        _activeDropdownCaptureGlobalComps = isNonCoreTab;
+        _activeDropdownCaptureGlobalComps = captureGlobalComps;
         _activeDropdownCaptureWorldObjectId = worldObjSnap?.WorldObjectId ?? -1;
         return true;
     }
@@ -899,6 +908,7 @@ public static class GenericITabCompSync
         _activeDropdownCaptureGlobalComps = false;
         _activeDropdownCaptureWorldObjectId = -1;
         _activeDropdownCaptureForcedApparelPawn = null;
+        ColonyStateSync.RestoreActiveBillDropdownTarget(null);
     }
 
     private static void WindowStack_Add_Postfix(Window __0)

@@ -29,7 +29,43 @@ public static partial class ThingScribeSerializer
         try
         {
             var colonists = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive_FreeColonists_NoCryptosleep;
-            RecacheIdeoBelieverCountFromPawns(ideo, colonists);
+            List<Pawn>? withInTransit = null;
+            Pawn[]? recentSnapshot = null;
+            lock (RecentlyDespawnedLock)
+            {
+                if (RecentlyDespawnedPawns.Count > 0)
+                    recentSnapshot = RecentlyDespawnedPawns.Values.ToArray();
+            }
+            if (recentSnapshot != null)
+            {
+                Faction? playerFaction = Current.Game?.World?.factionManager?.OfPlayer;
+                for (int r = 0; r < recentSnapshot.Length; r++)
+                {
+                    Pawn? rp = recentSnapshot[r];
+                    if (rp == null || rp.Destroyed || rp.Discarded || (rp.health != null && rp.Dead))
+                        continue;
+                    if (rp.RaceProps?.Humanlike != true || (playerFaction != null && rp.Faction != playerFaction))
+                        continue;
+                    bool alreadyListed = false;
+                    if (colonists != null)
+                    {
+                        for (int c = 0; c < colonists.Count; c++)
+                        {
+                            if (colonists[c] != null && colonists[c].thingIDNumber == rp.thingIDNumber)
+                            {
+                                alreadyListed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!alreadyListed)
+                    {
+                        withInTransit ??= colonists != null ? new List<Pawn>(colonists) : new List<Pawn>(4);
+                        withInTransit.Add(rp);
+                    }
+                }
+            }
+            RecacheIdeoBelieverCountFromPawns(ideo, withInTransit ?? (IReadOnlyList<Pawn>?)colonists);
         }
         catch (Exception ex) { SyncFaultTracker.RecordRecoverable(SyncFaultCategory.Serialization, "ThingScribeSerializer.WorldSubstate.Catch2", ex); }
     }
@@ -55,6 +91,244 @@ public static partial class ThingScribeSerializer
 
     private static readonly MethodInfo? ZoneManagerRebuildZoneGridMethod =
         typeof(ZoneManager).GetMethod("RebuildZoneGrid", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PawnTrackerIdeoFieldRef =
+        typeof(Pawn_IdeoTracker).GetField("ideo", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PawnTrackerPreviousIdeosFieldRef =
+        typeof(Pawn_IdeoTracker).GetField("previousIdeos", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PawnTrackerBabyIdeoExposureFieldRef =
+        typeof(Pawn_IdeoTracker).GetField("babyIdeoExposure", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? PreceptRoleMultiChosenPawnsCacheFieldRef =
+        typeof(Precept_RoleMulti).GetField("chosenPawnsCache", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static void CollectWorldObjectHeldPawns(
+        WorldObjectsHolder? holder,
+        List<Pawn> destination,
+        HashSet<Pawn>? seen = null)
+    {
+        List<WorldObject>? all = holder?.AllWorldObjects;
+        if (all == null || all.Count == 0)
+            return;
+        seen ??= new HashSet<Pawn>(ReferenceEqualityComparer.Instance);
+        List<Thing>? recursiveScratch = null;
+        for (int i = 0; i < all.Count; i++)
+        {
+            WorldObject? wo = all[i];
+            if (wo == null || wo is MapParent { HasMap: true })
+                continue;
+            if (wo is Caravan caravan)
+            {
+                List<Pawn>? cp = caravan.PawnsListForReading;
+                if (cp != null)
+                {
+                    for (int p = 0; p < cp.Count; p++)
+                    {
+                        Pawn? pawn = cp[p];
+                        if (pawn != null && seen.Add(pawn))
+                            destination.Add(pawn);
+                    }
+                }
+            }
+            if (wo is IThingHolder thingHolder)
+            {
+                recursiveScratch ??= new List<Thing>(16);
+                recursiveScratch.Clear();
+                try
+                {
+                    ThingOwnerUtility.GetAllThingsRecursively(thingHolder, recursiveScratch, allowUnreal: false);
+                }
+                catch
+                {
+                    recursiveScratch.Clear();
+                }
+                for (int t = 0; t < recursiveScratch.Count; t++)
+                {
+                    if (recursiveScratch[t] is Pawn heldPawn && seen.Add(heldPawn))
+                        destination.Add(heldPawn);
+                }
+            }
+        }
+    }
+
+    internal static int RebindSinglePawnIdeoReferences(Pawn? pawn, IdeoManager? im)
+    {
+        Pawn_IdeoTracker? tracker = pawn?.ideo;
+        List<Ideo>? ideos = im?.IdeosListForReading;
+        if (tracker == null || ideos == null || ideos.Count == 0)
+            return 0;
+        int rebound = 0;
+        if (PawnTrackerIdeoFieldRef?.GetValue(tracker) is Ideo curIdeo)
+        {
+            for (int i = 0; i < ideos.Count; i++)
+            {
+                Ideo? live = ideos[i];
+                if (live != null && live.id == curIdeo.id)
+                {
+                    if (!ReferenceEquals(curIdeo, live))
+                    {
+                        PawnTrackerIdeoFieldRef.SetValue(tracker, live);
+                        rebound++;
+                    }
+                    break;
+                }
+            }
+        }
+        if (PawnTrackerPreviousIdeosFieldRef?.GetValue(tracker) is List<Ideo> prevList)
+        {
+            for (int j = prevList.Count - 1; j >= 0; j--)
+            {
+                Ideo? prev = prevList[j];
+                if (prev == null) continue;
+                for (int i = 0; i < ideos.Count; i++)
+                {
+                    Ideo? live = ideos[i];
+                    if (live != null && live.id == prev.id)
+                    {
+                        if (!ReferenceEquals(prev, live))
+                        {
+                            prevList[j] = live;
+                            rebound++;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (PawnTrackerBabyIdeoExposureFieldRef?.GetValue(tracker) is List<Pawn_IdeoTracker.IdeoExposureWeight> expList)
+        {
+            for (int j = expList.Count - 1; j >= 0; j--)
+            {
+                Pawn_IdeoTracker.IdeoExposureWeight? exp = expList[j];
+                if (exp?.ideo == null) continue;
+                for (int i = 0; i < ideos.Count; i++)
+                {
+                    Ideo? live = ideos[i];
+                    if (live != null && live.id == exp.ideo.id)
+                    {
+                        if (!ReferenceEquals(exp.ideo, live))
+                        {
+                            exp.ideo = live;
+                            rebound++;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        return rebound;
+    }
+
+    internal static int RebindPawnRoleAndLeaderReferences(Pawn? replacementPawn)
+    {
+        if (replacementPawn == null || Current.Game?.World == null)
+            return 0;
+        int targetId = replacementPawn.thingIDNumber;
+        int rebound = RebindSinglePawnIdeoReferences(replacementPawn, Find.IdeoManager);
+        bool roleRebound = false;
+
+        List<Ideo>? ideos = Find.IdeoManager?.IdeosListForReading;
+        if (ideos != null)
+        {
+            for (int m = 0; m < ideos.Count; m++)
+            {
+                List<Precept>? precepts = ideos[m]?.PreceptsListForReading;
+                if (precepts == null) continue;
+                for (int n = 0; n < precepts.Count; n++)
+                {
+                    if (precepts[n] is Precept_RoleSingle roleSingle &&
+                        roleSingle.chosenPawn?.pawn != null &&
+                        roleSingle.chosenPawn.pawn.thingIDNumber == targetId)
+                    {
+                        if (!ReferenceEquals(roleSingle.chosenPawn.pawn, replacementPawn))
+                        {
+                            roleSingle.chosenPawn.pawn = replacementPawn;
+                            rebound++;
+                            roleRebound = true;
+                        }
+                        RebindRoleInstanceAbilities(roleSingle, roleSingle.chosenPawn, replacementPawn);
+                    }
+                    else if (precepts[n] is Precept_RoleMulti roleMulti)
+                    {
+                        if (roleMulti.chosenPawns != null)
+                        {
+                            for (int num = 0; num < roleMulti.chosenPawns.Count; num++)
+                            {
+                                IdeoRoleInstance? inst = roleMulti.chosenPawns[num];
+                                if (inst?.pawn != null && inst.pawn.thingIDNumber == targetId)
+                                {
+                                    if (!ReferenceEquals(inst.pawn, replacementPawn))
+                                    {
+                                        inst.pawn = replacementPawn;
+                                        rebound++;
+                                        roleRebound = true;
+                                    }
+                                    RebindRoleInstanceAbilities(roleMulti, inst, replacementPawn);
+                                }
+                            }
+                        }
+                        if (PreceptRoleMultiChosenPawnsCacheFieldRef?.GetValue(roleMulti) is List<IdeoRoleInstance> cachedRolePawns)
+                        {
+                            for (int num = 0; num < cachedRolePawns.Count; num++)
+                            {
+                                IdeoRoleInstance? cachedInst = cachedRolePawns[num];
+                                if (cachedInst?.pawn != null && cachedInst.pawn.thingIDNumber == targetId)
+                                {
+                                    if (!ReferenceEquals(cachedInst.pawn, replacementPawn))
+                                    {
+                                        cachedInst.pawn = replacementPawn;
+                                        rebound++;
+                                    }
+                                    RebindRoleInstanceAbilities(roleMulti, cachedInst, replacementPawn);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        List<Faction>? allFactions = Find.FactionManager?.AllFactionsListForReading;
+        if (allFactions != null)
+        {
+            for (int f = 0; f < allFactions.Count; f++)
+            {
+                Faction? faction = allFactions[f];
+                if (faction?.leader != null && faction.leader.thingIDNumber == targetId && !ReferenceEquals(faction.leader, replacementPawn))
+                {
+                    faction.leader = replacementPawn;
+                    rebound++;
+                }
+            }
+        }
+
+        if (roleRebound)
+        {
+            try { replacementPawn.abilities?.Notify_TemporaryAbilitiesChanged(); } catch { }
+            try { replacementPawn.Notify_DisabledWorkTypesChanged(); } catch { }
+            try { replacementPawn.apparel?.Notify_RoleChanged(); } catch { }
+        }
+        return rebound;
+
+        static void RebindRoleInstanceAbilities(Precept_Role role, IdeoRoleInstance? instance, Pawn pawn)
+        {
+            if (instance == null) return;
+            instance.sourceRole = role;
+            if (instance.abilities == null) return;
+            for (int a = 0; a < instance.abilities.Count; a++)
+            {
+                Ability? ability = instance.abilities[a];
+                if (ability == null) continue;
+                ability.pawn = pawn;
+                try
+                {
+                    Verb? v = ability.verb;
+                    if (v != null)
+                        v.caster = pawn;
+                }
+                catch { }
+                ability.sourcePrecept = role;
+            }
+        }
+    }
     private static readonly FieldInfo? ZoneHiddenFieldRef =
         typeof(Zone).GetField("hidden", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
     private static readonly FieldInfo? ZoneBaseLabelFieldRef =
@@ -1215,11 +1489,114 @@ public static partial class ThingScribeSerializer
         }
     }
 
+    private static readonly FieldInfo? MapLoadedFullThingsField =
+        typeof(Map).GetField("loadedFullThings", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? MapPortalPocketMapField =
+        typeof(MapPortal).GetField("pocketMap", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static bool TryParsePortalLinkSpec(
+        string? spec,
+        out int portalMapId,
+        out int portalThingId,
+        out int pocketMapId,
+        out int exitThingId)
+    {
+        portalMapId = -1;
+        portalThingId = -1;
+        pocketMapId = -1;
+        exitThingId = -1;
+        if (string.IsNullOrWhiteSpace(spec))
+            return false;
+
+        string[] parts = spec.Split('|');
+        if (parts.Length != 4)
+            return false;
+
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (!int.TryParse(parts[0], System.Globalization.NumberStyles.Integer, inv, out portalMapId) || portalMapId < 0 ||
+            !int.TryParse(parts[1], System.Globalization.NumberStyles.Integer, inv, out portalThingId) || portalThingId < 0 ||
+            !int.TryParse(parts[2], System.Globalization.NumberStyles.Integer, inv, out pocketMapId) || pocketMapId < 0 ||
+            !int.TryParse(parts[3], System.Globalization.NumberStyles.Integer, inv, out exitThingId) || exitThingId < -1)
+        {
+            portalMapId = -1;
+            portalThingId = -1;
+            pocketMapId = -1;
+            exitThingId = -1;
+            return false;
+        }
+        return true;
+    }
+
+    internal static int ApplyIncrementalPortalLinks(
+        IReadOnlyList<string>? portalLinkSpecs,
+        IList<Map> liveGameMaps,
+        IReadOnlyList<Map> attachedMaps)
+    {
+        if (portalLinkSpecs == null || portalLinkSpecs.Count == 0 || liveGameMaps == null || attachedMaps == null || attachedMaps.Count == 0)
+            return 0;
+
+        var attachedById = new Dictionary<int, Map>(attachedMaps.Count);
+        for (int i = 0; i < attachedMaps.Count; i++)
+        {
+            var m = attachedMaps[i];
+            if (m != null && m.uniqueID >= 0)
+                attachedById[m.uniqueID] = m;
+        }
+
+        int linked = 0;
+        for (int i = 0; i < portalLinkSpecs.Count; i++)
+        {
+            if (!TryParsePortalLinkSpec(portalLinkSpecs[i], out int portalMapId, out int portalThingId, out int pocketMapId, out int exitThingId))
+                continue;
+            if (!attachedById.TryGetValue(pocketMapId, out var pocketMap))
+                continue;
+
+            Map? portalMap = null;
+            for (int m = 0; m < liveGameMaps.Count; m++)
+            {
+                var cand = liveGameMaps[m];
+                if (cand != null && !cand.Disposed && cand.uniqueID == portalMapId)
+                {
+                    portalMap = cand;
+                    break;
+                }
+            }
+            if (portalMap == null)
+                continue;
+
+            if (Core.EntityLookup.FindThingOnMap(portalMap, portalThingId) is not MapPortal portal)
+                continue;
+
+            MapPortalPocketMapField?.SetValue(portal, pocketMap);
+            if (exitThingId >= 0 && Core.EntityLookup.FindThingOnMap(pocketMap, exitThingId) is PocketMapExit exit)
+            {
+                portal.exit = exit;
+                if (exit.entrance == null)
+                    exit.entrance = portal;
+            }
+            linked++;
+        }
+        return linked;
+    }
+
     public static bool TryRefreshWorldObjectsInPlace(WorldObjectsHolder? holder, string xml, Map? targetMap)
     {
         if (holder == null || string.IsNullOrWhiteSpace(xml) || Scribe.mode != LoadSaveMode.Inactive)
             return false;
 
+        return TryRefreshWorldObjectsCore(holder, () => TryRefreshExposableInPlace(holder, xml, targetMap));
+    }
+
+    internal static bool TryRefreshWorldObjectsElementInPlace(WorldObjectsHolder? holder, XmlElement? element)
+    {
+        if (holder == null || element == null || Scribe.mode != LoadSaveMode.Inactive)
+            return false;
+
+        return TryRefreshWorldObjectsCore(holder, () => TryRefreshExposableElementInPlace(holder, element, targetMap: null));
+    }
+
+    private static bool TryRefreshWorldObjectsCore(WorldObjectsHolder holder, Func<bool> refreshAction)
+    {
         List<int>? selectedIds = null;
         var worldSelector = Current.Game?.World != null ? Find.WorldSelector : null;
         var curSelected = worldSelector?.SelectedObjects;
@@ -1249,7 +1626,7 @@ public static partial class ThingScribeSerializer
 
         ReleasePooledWorldPaths(holder);
 
-        bool ok = TryRefreshExposableInPlace(holder, xml, targetMap);
+        bool ok = refreshAction();
         if (ok)
         {
             if (preservedWaypoints is { Count: > 0 } && routePlanner is { Active: true })
@@ -1280,6 +1657,297 @@ public static partial class ThingScribeSerializer
         }
 
         return ok;
+    }
+
+    internal static bool TryParseMapIdSetCsv(string? csv, HashSet<int> destination)
+    {
+        destination.Clear();
+        if (string.IsNullOrWhiteSpace(csv))
+            return false;
+
+        string[] parts = csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (!int.TryParse(parts[i], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int id) || id < 0)
+            {
+                destination.Clear();
+                return false;
+            }
+            destination.Add(id);
+        }
+        return destination.Count > 0;
+    }
+
+    internal static bool DoesClientBaseMapTopologyMatch(
+        IReadOnlyCollection<int> actualClientMapIds,
+        IReadOnlySet<int> expectedBaseMapIds,
+        IReadOnlySet<int> expectedAddedMapIds)
+    {
+        if (actualClientMapIds == null || expectedBaseMapIds == null || expectedAddedMapIds == null)
+            return false;
+        if (expectedBaseMapIds.Count == 0 || expectedAddedMapIds.Count == 0)
+            return false;
+        if (actualClientMapIds.Count != expectedBaseMapIds.Count)
+            return false;
+
+        foreach (int actualId in actualClientMapIds)
+        {
+            if (!expectedBaseMapIds.Contains(actualId) || expectedAddedMapIds.Contains(actualId))
+                return false;
+        }
+        return true;
+    }
+
+    internal static bool TryApplyIncrementalAddMapPayload(
+        byte[] utf8XmlBytes,
+        bool sanitizeXmlNodes,
+        IList<Map> liveGameMaps,
+        out List<Map> attachedMaps,
+        out int snapshotCurrentMapId,
+        out string failureReason,
+        Action<Pawn, Map>? prepareLoadedPawnBeforeSpawn = null)
+    {
+        attachedMaps = new List<Map>();
+        snapshotCurrentMapId = -1;
+        failureReason = string.Empty;
+
+        if (utf8XmlBytes == null || utf8XmlBytes.Length == 0 || liveGameMaps == null || Scribe.mode != LoadSaveMode.Inactive)
+        {
+            failureReason = "invalid_preconditions";
+            return false;
+        }
+
+        XmlDocument doc;
+        try
+        {
+            using var ms = new System.IO.MemoryStream(utf8XmlBytes, writable: false);
+            using var reader = new XmlTextReader(ms)
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
+            doc = new XmlDocument { XmlResolver = null };
+            doc.Load(reader);
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"xml_parse_failed:{ex.GetType().Name}";
+            return false;
+        }
+
+        if (doc.DocumentElement is not { Name: "rimcoopAddMap" } root)
+        {
+            failureReason = "unexpected_root_element";
+            return false;
+        }
+
+        var expectedBaseIds = new HashSet<int>();
+        var expectedAddedIds = new HashSet<int>();
+        if (!TryParseMapIdSetCsv(root["baseMapIds"]?.InnerText, expectedBaseIds) ||
+            !TryParseMapIdSetCsv(root["addedMapIds"]?.InnerText, expectedAddedIds))
+        {
+            failureReason = "invalid_map_id_manifest";
+            return false;
+        }
+
+        var actualClientIds = new HashSet<int>();
+        for (int i = 0; i < liveGameMaps.Count; i++)
+        {
+            var existing = liveGameMaps[i];
+            if (existing != null && !existing.Disposed)
+                actualClientIds.Add(existing.uniqueID);
+        }
+        if (!DoesClientBaseMapTopologyMatch(actualClientIds, expectedBaseIds, expectedAddedIds))
+        {
+            failureReason = $"base_topology_mismatch(actual={string.Join(",", actualClientIds)},expected={string.Join(",", expectedBaseIds)})";
+            return false;
+        }
+
+        if (!int.TryParse(root["currentMapId"]?.InnerText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out snapshotCurrentMapId))
+            snapshotCurrentMapId = -1;
+
+        if (sanitizeXmlNodes)
+        {
+            SanitizeUnnumberedThingRefsInXml(root);
+            PruneNullDictionaryKeyEntriesInXml(root);
+        }
+
+        if (root["uniqueIDsManager"] is XmlElement uidsEl && Current.Game?.uniqueIDsManager != null)
+        {
+            if (!TryRefreshExposableElementInPlace(Current.Game.uniqueIDsManager, uidsEl, targetMap: null))
+            {
+                failureReason = "unique_ids_refresh_failed";
+                return false;
+            }
+        }
+
+        if (root["worldObjects"] is XmlElement worldObjectsEl)
+        {
+            if (Find.WorldObjects == null || !TryRefreshWorldObjectsElementInPlace(Find.WorldObjects, worldObjectsEl))
+            {
+                failureReason = "world_objects_refresh_failed";
+                return false;
+            }
+            InvalidateLiveCrossReferenceCache();
+        }
+
+        if (root["addedMaps"] == null)
+        {
+            failureReason = "missing_added_maps_node";
+            return false;
+        }
+
+        ProgramState prevState = Current.ProgramState;
+        var newlyAddedToGame = new List<Map>(expectedAddedIds.Count);
+        var newlyAddedPocketParents = new List<PocketMapParent>();
+        List<string>? portalLinkSpecs = null;
+        var worldPocketMaps = Current.Game?.World?.pocketMaps;
+        using var postLongEventScope = BeginDeferredPostLongEventScope();
+        using var mirrorScope = ClientScribeScopeHook?.Invoke();
+        using var batchScope = BeginCrossRefBatchScope(CrossRefBatchMode.MirrorIncremental);
+        try
+        {
+            if (prevState == ProgramState.Playing)
+                Current.ProgramState = ProgramState.MapInitializing;
+
+            Scribe.loader.curXmlParent = root;
+            Scribe.loader.curParent = null;
+            Scribe.loader.curPathRelToParent = null;
+            Scribe.mode = LoadSaveMode.LoadingVars;
+
+            if (root["addedPocketMapParents"] != null)
+            {
+                List<PocketMapParent>? deserializedPocketParents = null;
+                Scribe_Collections.Look(ref deserializedPocketParents, "addedPocketMapParents", LookMode.Deep);
+                if (deserializedPocketParents != null)
+                {
+                    for (int i = 0; i < deserializedPocketParents.Count; i++)
+                    {
+                        var pmp = deserializedPocketParents[i];
+                        if (pmp == null) continue;
+                        newlyAddedPocketParents.Add(pmp);
+                    }
+                }
+            }
+
+            if (root["portalLinks"] != null)
+            {
+                Scribe_Collections.Look(ref portalLinkSpecs, "portalLinks", LookMode.Value);
+            }
+
+            List<Map>? deserializedMaps = null;
+            Scribe_Collections.Look(ref deserializedMaps, "addedMaps", LookMode.Deep);
+            if (deserializedMaps == null || deserializedMaps.Count != expectedAddedIds.Count)
+            {
+                Scribe.ForceStop();
+                failureReason = "deserialized_map_count_mismatch";
+                return false;
+            }
+
+            for (int i = 0; i < deserializedMaps.Count; i++)
+            {
+                var m = deserializedMaps[i];
+                if (m == null || !expectedAddedIds.Contains(m.uniqueID))
+                {
+                    Scribe.ForceStop();
+                    failureReason = "deserialized_map_id_mismatch";
+                    return false;
+                }
+            }
+
+            if (worldPocketMaps != null && newlyAddedPocketParents.Count > 0)
+            {
+                for (int i = 0; i < newlyAddedPocketParents.Count; i++)
+                {
+                    var pmp = newlyAddedPocketParents[i];
+                    bool exists = false;
+                    for (int j = 0; j < worldPocketMaps.Count; j++)
+                    {
+                        var cur = worldPocketMaps[j];
+                        if (ReferenceEquals(cur, pmp) || (cur != null && pmp.ID >= 0 && cur.ID == pmp.ID))
+                        {
+                            worldPocketMaps[j] = pmp;
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists)
+                        worldPocketMaps.Add(pmp);
+                }
+            }
+
+            for (int i = 0; i < deserializedMaps.Count; i++)
+            {
+                var m = deserializedMaps[i];
+                liveGameMaps.Add(m);
+                newlyAddedToGame.Add(m);
+            }
+
+            SeedLiveCrossReferenceDirectory(targetMap: null);
+            PrepareCrossReferencingExposablesBeforeFinalize(Scribe.loader.crossRefs);
+            SanitizeCrossRefsBatchBeforeFinalize(
+                Scribe.loader.crossRefs,
+                includeMirrorPolicies: true,
+                mode: CrossRefBatchMode.MirrorIncremental);
+            Scribe.loader.FinalizeLoading();
+
+            for (int i = 0; i < newlyAddedToGame.Count; i++)
+            {
+                var m = newlyAddedToGame[i];
+                if (MapLoadedFullThingsField?.GetValue(m) is List<Thing> fullThings)
+                {
+                    for (int t = 0; t < fullThings.Count; t++)
+                    {
+                        if (fullThings[t] is Pawn prePawn)
+                        {
+                            TryConsumeRecentlyDespawnedDifferentPawn(prePawn.GetUniqueLoadID(), prePawn);
+                            prepareLoadedPawnBeforeSpawn?.Invoke(prePawn, m);
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < newlyAddedToGame.Count; i++)
+            {
+                var m = newlyAddedToGame[i];
+                m.FinalizeLoading();
+                m.Parent?.FinalizeLoading();
+            }
+
+            ApplyIncrementalPortalLinks(portalLinkSpecs, liveGameMaps, newlyAddedToGame);
+            ReconcileRefreshedWorldObjects(Find.WorldObjects);
+            ReconcilePocketMaps(worldPocketMaps, Find.WorldObjects?.AllWorldObjects, liveGameMaps);
+            InvalidateLiveCrossReferenceCache();
+
+            batchScope.MarkSucceeded();
+            postLongEventScope.MarkSucceeded();
+            attachedMaps = newlyAddedToGame;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ClearCrossRefSanitizationStamp();
+            Scribe.ForceStop();
+            for (int i = newlyAddedToGame.Count - 1; i >= 0; i--)
+            {
+                var m = newlyAddedToGame[i];
+                liveGameMaps.Remove(m);
+                try { m.Dispose(); } catch { }
+            }
+            if (worldPocketMaps != null && newlyAddedPocketParents.Count > 0)
+            {
+                for (int i = 0; i < newlyAddedPocketParents.Count; i++)
+                    worldPocketMaps.Remove(newlyAddedPocketParents[i]);
+            }
+            InvalidateLiveCrossReferenceCache();
+            failureReason = $"{ex.GetType().Name}:{ex.Message}";
+            return false;
+        }
+        finally
+        {
+            if (Current.ProgramState != prevState)
+                Current.ProgramState = prevState;
+        }
     }
 
     public static void NormalizeFactionRandomKey(Faction? faction)
@@ -1405,6 +2073,18 @@ public static partial class ThingScribeSerializer
             }
         }
 
+        if (liveMaps != null)
+        {
+            for (int m = 0; m < liveMaps.Count; m++)
+            {
+                if (liveMaps[m]?.info?.parent is PocketMapParent mapPmp && seen.Add(mapPmp))
+                {
+                    pocketMaps.Add(mapPmp);
+                    changes++;
+                }
+            }
+        }
+
         return changes;
     }
 
@@ -1475,27 +2155,36 @@ public static partial class ThingScribeSerializer
             {
                 WorldObjectFactionField?.SetValue(wo, playerFaction);
             }
+        }
 
-            if (wo is Caravan caravan)
+        var heldPawns = new List<Pawn>();
+        CollectWorldObjectHeldPawns(holder, heldPawns);
+        HashSet<Ideo>? dirtyIdeos = null;
+        for (int p = 0; p < heldPawns.Count; p++)
+        {
+            var pawn = heldPawns[p];
+            if (pawn == null)
+                continue;
+
+            if (playerFaction != null && pawn.Faction != null && pawn.Faction.loadID == playerFaction.loadID && !ReferenceEquals(pawn.Faction, playerFaction))
             {
-                var pawns = caravan.PawnsListForReading;
-                if (pawns != null)
-                {
-                    for (int p = 0; p < pawns.Count; p++)
-                    {
-                        var pawn = pawns[p];
-                        if (pawn == null)
-                            continue;
-
-                        if (playerFaction != null && pawn.Faction != null && pawn.Faction.loadID == playerFaction.loadID && !ReferenceEquals(pawn.Faction, playerFaction))
-                        {
-                            ThingFactionField?.SetValue(pawn, playerFaction);
-                        }
-
-                        SanitizeCaravanPawnBasic(pawn);
-                    }
-                }
+                ThingFactionField?.SetValue(pawn, playerFaction);
             }
+
+            SanitizeCaravanPawnBasic(pawn);
+            try { ForgetRecentlyDespawnedPawn(pawn.GetUniqueLoadID()); } catch { }
+            RegisterLiveCrossRefObject(pawn);
+            RebindPawnRoleAndLeaderReferences(pawn);
+            if (pawn.RaceProps?.Humanlike == true && pawn.ideo?.Ideo is { } pawnIdeo)
+            {
+                (dirtyIdeos ??= new HashSet<Ideo>(ReferenceEqualityComparer.Instance)).Add(pawnIdeo);
+            }
+        }
+
+        if (dirtyIdeos != null)
+        {
+            foreach (var ideo in dirtyIdeos)
+                TryRecacheIdeoBelieverCount(ideo, isHost: false);
         }
 
         if (Current.Game != null)

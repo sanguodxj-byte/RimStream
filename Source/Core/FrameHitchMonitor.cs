@@ -20,11 +20,24 @@ public static class FrameHitchMonitor
         int GcGen0Delta,
         int GcGen1Delta,
         int GcGen2Delta,
-        string Label);
+        string Label,
+        long ObservedAtWallMs = 0);
+
+    public readonly record struct SlowScribeSaveEntry(
+        string Label,
+        long Count,
+        double TotalMs,
+        double MaxMs,
+        int MaxChars,
+        long LastWallMs);
 
     private const int FrameSampleRingSize = 512;
-    private const int RecentHitchRingSize = 16;
+    private const int RecentHitchRingSize = 32;
     private const double HitchRecordThresholdMs = 33.34;
+    private const double SlowScribeSaveThresholdMs = 4.0;
+    private const int MaxTrackedSlowSaveLabels = 32;
+    private static readonly Dictionary<string, SlowScribeSaveEntry> SlowScribeSaves = new(StringComparer.Ordinal);
+    private static readonly object SlowSaveGate = new();
 
     private static readonly double[] FrameSamples = new double[FrameSampleRingSize];
     private static readonly HitchEvent[] RecentHitches = new HitchEvent[RecentHitchRingSize];
@@ -115,6 +128,8 @@ public static class FrameHitchMonitor
         TotalGcGen0 = 0;
         TotalGcGen1 = 0;
         TotalGcGen2 = 0;
+        lock (SlowSaveGate)
+            SlowScribeSaves.Clear();
     }
 
     public static void NotifyDiscontinuity()
@@ -205,7 +220,8 @@ public static class FrameHitchMonitor
                 dGc0,
                 dGc1,
                 dGc2,
-                label);
+                label,
+                Environment.TickCount64);
             _hitchWriteIdx = (_hitchWriteIdx + 1) % RecentHitchRingSize;
             if (_hitchCount < RecentHitchRingSize)
                 _hitchCount++;
@@ -258,6 +274,45 @@ public static class FrameHitchMonitor
             _frameMaxLabelMs = saveMs;
             _frameMaxLabel = string.IsNullOrEmpty(label) ? "ScribeSave" : $"Save:{label}";
         }
+        if (saveMs >= SlowScribeSaveThresholdMs)
+        {
+            string key = string.IsNullOrEmpty(label) ? "Unknown" : label;
+            long wallMs = Environment.TickCount64;
+            lock (SlowSaveGate)
+            {
+                if (SlowScribeSaves.TryGetValue(key, out var prev))
+                {
+                    SlowScribeSaves[key] = new SlowScribeSaveEntry(
+                        key,
+                        prev.Count + 1,
+                        prev.TotalMs + saveMs,
+                        Math.Max(prev.MaxMs, saveMs),
+                        Math.Max(prev.MaxChars, xmlChars),
+                        wallMs);
+                }
+                else if (SlowScribeSaves.Count < MaxTrackedSlowSaveLabels)
+                {
+                    SlowScribeSaves[key] = new SlowScribeSaveEntry(
+                        key,
+                        1,
+                        saveMs,
+                        saveMs,
+                        xmlChars,
+                        wallMs);
+                }
+            }
+        }
+    }
+
+    public static List<SlowScribeSaveEntry> GetSlowScribeSavesSnapshot()
+    {
+        List<SlowScribeSaveEntry> list;
+        lock (SlowSaveGate)
+        {
+            list = new List<SlowScribeSaveEntry>(SlowScribeSaves.Values);
+        }
+        list.Sort(static (a, b) => b.MaxMs.CompareTo(a.MaxMs));
+        return list;
     }
 
     public static void RecordScribeLoad(double loadMs, string label)

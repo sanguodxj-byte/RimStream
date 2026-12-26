@@ -15,7 +15,8 @@ public enum RejectReason : byte
     UnauthenticatedPacket = 6,
     ServerBusy = 7,
     HostStopping = 8,
-    DefDatabaseMismatch = 9
+    DefDatabaseMismatch = 9,
+    InvalidPassword = 10
 }
 
 public readonly record struct ModEntry(string PackageId, string Name, string ContentHash)
@@ -278,7 +279,8 @@ public sealed record HelloPayload(
     Guid ClientNonce,
     string PlayerName,
     ModManifest Manifest,
-    Guid ResumeKey = default);
+    Guid ResumeKey = default,
+    string RoomPasswordHash = "");
 
 public sealed record WelcomePayload(
     ushort ProtocolVersion,
@@ -304,6 +306,19 @@ public static class HandshakeCodec
     public const ushort CurrentProtocolVersion = 14;
     public const int MaxDetailBytes = 1024;
     public const int MaxPlayerNameBytes = 128;
+    public const int MaxRoomPasswordChars = 64;
+    private const byte PasswordExtensionTag = (byte)'P';
+
+    public static string ComputePasswordHashHex(string? password)
+    {
+        string clean = (password ?? string.Empty).Trim();
+        if (clean.Length == 0)
+            return string.Empty;
+        if (clean.Length > MaxRoomPasswordChars)
+            clean = clean[..MaxRoomPasswordChars];
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes("RimCoop.RoomPw.v1:" + clean));
+        return Convert.ToHexString(digest);
+    }
 
     public static byte[] EncodeHello(HelloPayload hello)
     {
@@ -311,8 +326,11 @@ public static class HandshakeCodec
             throw new ArgumentException("ClientNonce must be non-empty.", nameof(hello));
         if (hello.Manifest.ActiveMods.Count > ModManifest.MaxMods)
             throw new InvalidDataException($"Active mod count exceeds limit ({ModManifest.MaxMods}).");
+        string pwHash = (hello.RoomPasswordHash ?? string.Empty).Trim();
+        if (pwHash.Length != 0 && (pwHash.Length != 64 || !pwHash.All(char.IsAsciiHexDigit)))
+            throw new InvalidDataException("Invalid RoomPasswordHash hex digest.");
 
-        using var ms = new MemoryStream(256 + hello.Manifest.ActiveMods.Count * 32);
+        using var ms = new MemoryStream(289 + hello.Manifest.ActiveMods.Count * 32);
         using var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
 
         w.Write(hello.ProtocolVersion);
@@ -329,6 +347,11 @@ public static class HandshakeCodec
             w.Write(Convert.FromHexString(mod.ContentHash));
         }
         WriteString(w, hello.Manifest.DefsHash, 64);
+        if (pwHash.Length == 64)
+        {
+            w.Write(PasswordExtensionTag);
+            w.Write(Convert.FromHexString(pwHash));
+        }
         w.Flush();
         return ms.ToArray();
     }
@@ -370,12 +393,24 @@ public static class HandshakeCodec
             }
 
             if (!TryReadString(r, 64, out string defsHash)) return false;
-            if (ms.Position != ms.Length) return false;
+            string roomPasswordHash = string.Empty;
+            long remaining = ms.Length - ms.Position;
+            if (remaining == 33)
+            {
+                if (r.ReadByte() != PasswordExtensionTag) return false;
+                byte[] pwBytes = r.ReadBytes(32);
+                if (pwBytes.Length != 32) return false;
+                roomPasswordHash = Convert.ToHexString(pwBytes);
+            }
+            else if (remaining != 0)
+            {
+                return false;
+            }
 
             var manifest = new ModManifest(gameVersion, mods, defsHash);
             if (!manifest.Fingerprint.SequenceEqual(wireFingerprint)) return false;
 
-            hello = new HelloPayload(proto, nonce, playerName, manifest, resumeKey);
+            hello = new HelloPayload(proto, nonce, playerName, manifest, resumeKey, roomPasswordHash);
             return true;
         }
         catch

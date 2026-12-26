@@ -48,7 +48,7 @@ public sealed class MirrorPawnInterpolator
 
     public double InterpDelaySec { get; set; } = DefaultInterpDelaySec;
 
-    public bool PushSample(int thingId, int hostTick, double nowSec, float drawX, float drawZ, out bool snapped)
+    public bool PushSample(int thingId, int hostTick, double nowSec, float drawX, float drawZ, out bool snapped, bool resetAndSnap = false)
     {
         if (!_tracks.TryGetValue(thingId, out var track))
         {
@@ -66,8 +66,11 @@ public sealed class MirrorPawnInterpolator
         }
 
         var samples = track.Samples;
-        if (samples.Count == 0)
+        if (resetAndSnap || samples.Count == 0)
         {
+            samples.Clear();
+            track.ResetCadence();
+            track.LastRenderTime = double.NegativeInfinity;
             samples.Add(new PoseSample(nowSec, drawX, drawZ));
             track.LastHostTick = hostTick;
             snapped = true;

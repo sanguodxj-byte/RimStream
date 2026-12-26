@@ -16,7 +16,9 @@ public enum HudBannerKind
     SyncingSnapshot = 1,
     LoadingMirrorWorld = 2,
     ClientDisconnected = 3,
-    SpectatorMode = 4
+    SpectatorMode = 4,
+    HostSyncingPeers = 5,
+    HostWaitingPeerLoad = 6
 }
 
 /// <summary>
@@ -46,6 +48,7 @@ public static class RimCoopStatusHud
     private static long _cachedPillRttMs = -1;
     private static bool _cachedPillSpectator;
     private static bool _cachedPillAgentRunning;
+    private static bool _cachedPillHostSyncing;
     private static int _cachedPillBoundPort = -1;
     private static string _cachedPillSummaryText = string.Empty;
     private static string _cachedPillTooltipText = string.Empty;
@@ -72,8 +75,51 @@ public static class RimCoopStatusHud
         bool isMirrorWorldReady,
         bool isLocalSpectator,
         float snapshotProgress01,
+        out int progressPercent) =>
+        EvaluateHudBannerState(
+            role,
+            isCurrentGameMirror,
+            isClientConnected,
+            isClientAuthenticated,
+            isReceivingSnapshot,
+            isMirrorWorldLoading,
+            isMirrorWorldReady,
+            isLocalSpectator,
+            snapshotProgress01,
+            isHostStreamingSnapshot: false,
+            isHostWaitingPeerLoad: false,
+            hostSyncProgress01: 0f,
+            out progressPercent);
+
+    internal static HudBannerKind EvaluateHudBannerState(
+        RimCoopRole role,
+        bool isCurrentGameMirror,
+        bool isClientConnected,
+        bool isClientAuthenticated,
+        bool isReceivingSnapshot,
+        bool isMirrorWorldLoading,
+        bool isMirrorWorldReady,
+        bool isLocalSpectator,
+        float snapshotProgress01,
+        bool isHostStreamingSnapshot,
+        bool isHostWaitingPeerLoad,
+        float hostSyncProgress01,
         out int progressPercent)
     {
+        if (role == RimCoopRole.Host)
+        {
+            if (isHostStreamingSnapshot)
+            {
+                progressPercent = Mathf.Clamp(Mathf.RoundToInt(hostSyncProgress01 * 100f), 0, 100);
+                return HudBannerKind.HostSyncingPeers;
+            }
+            if (isHostWaitingPeerLoad)
+            {
+                progressPercent = 100;
+                return HudBannerKind.HostWaitingPeerLoad;
+            }
+        }
+
         progressPercent = Mathf.Clamp(Mathf.RoundToInt(snapshotProgress01 * 100f), 0, 100);
 
         if (isReceivingSnapshot)
@@ -136,6 +182,49 @@ public static class RimCoopStatusHud
             ? Mathf.Clamp(savedOffsetY, 4f, Mathf.Max(4f, screenHeight - pillHeight - 4f))
             : defaultY;
         return new Rect(x, y, pillWidth, pillHeight);
+    }
+
+    public static Rect ActivePillScreenRect => _activePillScreenRect;
+
+    /// <summary>
+    /// Returns the logical <see cref="Verse.UI"/> Y coordinate below any visible status pill in the specified
+    /// horizontal screen half (when the pill sits in the upper quarter of the viewport), or 0f when no clearance
+    /// beyond the default HUD margin is needed.
+    /// </summary>
+    public static float GetTopCornerClearanceY(bool isRightCorner)
+    {
+        if (Current.ProgramState != ProgramState.Playing)
+            return 0f;
+        if (!(RimCoopMod.Settings?.ShowStatusHud ?? true))
+            return 0f;
+
+        bool inSession = RimCoopSession.IsHost || RimCoopSession.IsMirrorClient;
+        bool inMirrorGame = MirrorWorldBootstrap.IsCurrentGameMirror;
+        if (!inSession && !inMirrorGame && !RimCoopAgentServer.IsRunning)
+            return 0f;
+
+        float screenW = Verse.UI.screenWidth;
+        float screenH = Verse.UI.screenHeight;
+        if (screenW <= 1f || screenH <= 1f)
+            return 0f;
+
+        Rect pill = _activePillScreenRect.width > 1f
+            ? _activePillScreenRect
+            : ComputePillScreenRect(
+                180f,
+                26f,
+                RimCoopMod.Settings?.StatusHudOffsetX ?? -1f,
+                RimCoopMod.Settings?.StatusHudOffsetY ?? -1f,
+                screenW,
+                screenH);
+
+        bool overlapsHorizontalHalf = isRightCorner
+            ? pill.xMax >= screenW * 0.52f
+            : pill.x <= screenW * 0.48f;
+        if (!overlapsHorizontalHalf || pill.y > Mathf.Min(180f, screenH * 0.25f))
+            return 0f;
+
+        return pill.yMax + 8f;
     }
 
     private static bool HasAbsorbingModalWindow(WindowStack ws)
@@ -340,8 +429,8 @@ public static class RimCoopStatusHud
             bool hovered = Mouse.IsOver(localRect);
             Widgets.DrawBoxSolidWithOutline(
                 localRect,
-                new Color(0.05f, 0.07f, 0.11f, hovered ? 0.72f : 0.48f),
-                new Color(0.45f, 0.64f, 0.88f, hovered ? 0.78f : 0.38f),
+                new Color(0.09f, 0.10f, 0.12f, hovered ? 0.80f : 0.56f),
+                new Color(0.38f, 0.40f, 0.44f, hovered ? 0.88f : 0.48f),
                 1);
 
             // Status indicator dot
@@ -434,10 +523,12 @@ public static class RimCoopStatusHud
         {
             int players = 1 + RimCoopSession.AuthenticatedPeerCount;
             int pendingCount = MirrorWorldBootstrap.GetPendingDisclosurePeersSnapshot().Count;
+            bool hostSyncing = MirrorWorldBootstrap.IsHostSyncingPeers;
             bool agentRunning = RimCoopAgentServer.IsRunning;
             if (_cachedPillMode != mode ||
                 players != _cachedPillPlayers ||
                 pendingCount != _cachedPillPendingCount ||
+                hostSyncing != _cachedPillHostSyncing ||
                 isolatedFaults != _cachedPillIsolatedFaults ||
                 agentRunning != _cachedPillAgentRunning ||
                 backlog.OldestPendingAgeMs != _cachedPillOldestPendingAgeMs ||
@@ -449,16 +540,19 @@ public static class RimCoopStatusHud
                 _cachedPillMode = mode;
                 _cachedPillPlayers = players;
                 _cachedPillPendingCount = pendingCount;
+                _cachedPillHostSyncing = hostSyncing;
                 _cachedPillIsolatedFaults = isolatedFaults;
                 _cachedPillAgentRunning = agentRunning;
                 _cachedPillOldestPendingAgeMs = backlog.OldestPendingAgeMs;
                 _cachedPillStateLagSeq = backlog.MaxStateLagVersion;
                 _cachedPillPaused = isPaused;
                 _cachedPillBottleneck = diag.PrimaryBottleneck;
-                _cachedPillDotColor = (pendingCount > 0 || isAbnormal)
+                _cachedPillDotColor = (pendingCount > 0 || hostSyncing || isAbnormal)
                     ? new Color(0.98f, 0.80f, 0.26f, 1f)
                     : new Color(0.40f, 0.90f, 0.52f, 1f);
                 string baseText = "RimCoop_PillHostSummary".Translate(players);
+                if (hostSyncing)
+                    baseText += " · " + Loc("RimCoop_TagSyncing", "Syncing");
                 if (healthSuffix.Length > 0) baseText += healthSuffix;
                 _cachedPillSummaryText = agentRunning ? $"{baseText} · AI" : baseText;
                 _cachedPillTooltipText = FormatDiagnosticsTooltip(
@@ -722,7 +816,8 @@ public static class RimCoopStatusHud
             new("RimCoop_Multiplayer".Translate(), Dialog_Multiplayer.Open)
         };
 
-        if (RimCoopMod.Settings.ShowCompanionConsoleButton)
+        if (RimCoopMod.Settings.ShowCompanionConsoleButton &&
+            (RimCoopMod.Settings.EnableAgentApi || RimCoopAgentServer.IsRunning))
         {
             opts.Add(new FloatMenuOption("RimCoop_OpenCompanionConsoleBtn".Translate(), Window_RimCoopCompanion.Open));
         }
@@ -743,8 +838,14 @@ public static class RimCoopStatusHud
         Find.WindowStack?.Add(new FloatMenu(opts));
     }
 
-    private static HudBannerKind EvaluateCurrentBannerState(out int pct) =>
-        EvaluateHudBannerState(
+    private static HudBannerKind EvaluateCurrentBannerState(out int pct)
+    {
+        MirrorWorldBootstrap.GetHostSyncBannerState(
+            out bool hostStreaming,
+            out bool hostWaitingLoad,
+            out float hostProg01,
+            out _);
+        return EvaluateHudBannerState(
             RimCoopSession.Role,
             MirrorWorldBootstrap.IsCurrentGameMirror,
             RimCoopSession.IsClientConnected,
@@ -754,7 +855,11 @@ public static class RimCoopStatusHud
             MirrorWorldBootstrap.IsMirrorWorldReady,
             CoopPresenceManager.IsLocalSpectator,
             MirrorWorldBootstrap.SnapshotProgress01,
+            hostStreaming,
+            hostWaitingLoad,
+            hostProg01,
             out pct);
+    }
 
     private static void DrawDisconnectBannerWindowContents()
     {
@@ -849,26 +954,35 @@ public static class RimCoopStatusHud
             Text.WordWrap = false;
             float centerX = Verse.UI.screenWidth * 0.5f;
 
-            if (kind is HudBannerKind.SyncingSnapshot or HudBannerKind.LoadingMirrorWorld)
+            if (kind is HudBannerKind.SyncingSnapshot
+                or HudBannerKind.LoadingMirrorWorld
+                or HudBannerKind.HostSyncingPeers
+                or HudBannerKind.HostWaitingPeerLoad)
             {
                 float w = Mathf.Min(380f, Verse.UI.screenWidth - 40f);
                 var rect = new Rect(centerX - w * 0.5f, 84f, w, 34f);
                 Widgets.DrawBoxSolidWithOutline(
                     rect,
-                    new Color(0.05f, 0.08f, 0.13f, 0.72f),
-                    new Color(0.38f, 0.65f, 0.96f, 0.75f),
+                    new Color(0.09f, 0.10f, 0.12f, 0.80f),
+                    Dialog_Multiplayer.CardOutline,
                     1);
 
                 var barRect = rect.ContractedBy(5f);
-                float fill = kind == HudBannerKind.LoadingMirrorWorld ? 1f : Mathf.Clamp01(pct / 100f);
+                float fill = kind is HudBannerKind.LoadingMirrorWorld or HudBannerKind.HostWaitingPeerLoad
+                    ? 1f
+                    : Mathf.Clamp01(pct / 100f);
                 Widgets.FillableBar(barRect, fill);
 
                 Text.Font = GameFont.Tiny;
                 Text.Anchor = TextAnchor.MiddleCenter;
                 GUI.color = Color.white;
-                string label = kind == HudBannerKind.LoadingMirrorWorld
-                    ? "RimCoop_StatusLoadingWorld".Translate()
-                    : "RimCoop_SnapshotProgress".Translate(pct);
+                string label = kind switch
+                {
+                    HudBannerKind.LoadingMirrorWorld => "RimCoop_StatusLoadingWorld".Translate(),
+                    HudBannerKind.HostSyncingPeers => "RimCoop_HostSyncingBanner".Translate(pct),
+                    HudBannerKind.HostWaitingPeerLoad => "RimCoop_HostWaitingPeerLoadBanner".Translate(),
+                    _ => "RimCoop_SnapshotProgress".Translate(pct)
+                };
                 Widgets.Label(barRect, label);
             }
             else if (kind == HudBannerKind.SpectatorMode)

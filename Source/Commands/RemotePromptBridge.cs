@@ -1696,6 +1696,11 @@ public static class RemotePromptBridge
 
     private static void ReplayLocalFloatMenuOnClient(RemoteLocalFloatMenuReplay replay)
     {
+        if (replay.MapId < 0)
+        {
+            ReplayWorldLocalFloatMenuOnClient(replay);
+            return;
+        }
         var map = FindMap(replay.MapId);
         if (map == null || Find.CurrentMap != map) return;
         if (replay.SelectedPawnIds == null || replay.SelectedPawnIds.Length == 0) return;
@@ -1759,6 +1764,74 @@ public static class RemotePromptBridge
         catch (Exception ex)
         {
             Log.Warning($"[RimCoop.Commands] LocalFloatMenuReplay '{replay.OptionLabel}' on client failed: {ex.Message}");
+        }
+    }
+
+    private static void ReplayWorldLocalFloatMenuOnClient(RemoteLocalFloatMenuReplay replay)
+    {
+        if (replay.SelectedPawnIds == null || replay.SelectedPawnIds.Length == 0)
+            return;
+        if (EntityLookup.FindUniqueWorldObject(replay.SelectedPawnIds[0]) is not Caravan caravan ||
+            caravan.Destroyed || !caravan.Spawned)
+        {
+            return;
+        }
+
+        WorldObject? targetWo = replay.TargetThingId >= 0
+            ? EntityLookup.FindUniqueWorldObject(replay.TargetThingId)
+            : null;
+        var tile = replay.ClickCellX >= 0
+            ? new PlanetTile(replay.ClickCellX, Math.Max(0, replay.ClickCellZ))
+            : (targetWo != null && targetWo.Tile.Valid ? targetWo.Tile : PlanetTile.Invalid);
+
+        using var localScope = UniversalIntentPatches.EnterLocalGizmoReplay();
+        try
+        {
+            var matched = NativeUniversalExecutors.ResolveWorldFloatMenuOption(
+                peerId: 0, caravan, tile, targetWo,
+                replay.OptionLabel, replay.OptionKey, replay.LanguageKey, replay.OptionIndex);
+            if (matched == null || matched.Disabled || matched.action == null)
+                return;
+
+            if (replay.ChainedOptionIndex >= 0 || !string.IsNullOrEmpty(replay.ChainedOptionLabel))
+            {
+                var wins = Find.WindowStack?.Windows;
+                int countBefore = wins?.Count ?? 0;
+                FloatMenu? transientMenu = null;
+                matched.action();
+                if (wins != null)
+                {
+                    for (int i = wins.Count - 1; i >= Math.Max(0, countBefore); i--)
+                    {
+                        if (wins[i] is FloatMenu fm)
+                        {
+                            transientMenu = fm;
+                            break;
+                        }
+                    }
+                }
+                if (transientMenu != null)
+                {
+                    var rawOpts = FloatMenuOptionsRef(transientMenu);
+                    transientMenu.Close(doCloseSound: false);
+                    var chosen = SelectChainedFloatMenuOption(
+                        rawOpts,
+                        replay.ChainedOptionIndex,
+                        replay.ChainedOptionLabel,
+                        replay.ChainedOptionKey,
+                        replay.ChainedLanguageKey);
+                    if (chosen != null && !chosen.Disabled && chosen.action != null)
+                        chosen.action();
+                }
+            }
+            else
+            {
+                matched.action();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RimCoop.Commands] World LocalFloatMenuReplay '{replay.OptionLabel}' on client failed: {ex.Message}");
         }
     }
 

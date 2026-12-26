@@ -2054,16 +2054,24 @@ public static class UniversalActionRelay
             return true;
         }
 
-        // Fallback: any IExposable via Scribe XML (use polymorphic Scribe_Deep for abstract-hierarchy subtypes)
-        if (allowXml && val is IExposable exp && CanConstructXmlValue(type))
+        // Fallback: any IExposable via Scribe XML (use polymorphic Scribe_Deep for abstract-hierarchy subtypes,
+        // plus reflected field supplement for CaravanArrivalAction / TransportersArrivalAction subclasses that
+        // omit ExposeData() or lack a parameterless constructor).
+        bool isArrivalAction = val is CaravanArrivalAction or TransportersArrivalAction;
+        if (allowXml && val is IExposable exp && (CanConstructXmlValue(type) || isArrivalAction))
         {
-            if (type.BaseType != null && type.BaseType.IsAbstract &&
+            if (isArrivalAction && TryEncodeArrivalActionPayload(exp, ref mapId, out string arrivalPayload))
+            {
+                encoded = RelayArgValue.FromExposableXml(type.FullName!, arrivalPayload);
+                return true;
+            }
+            if (HasAbstractExposableAncestor(type) &&
                 ThingScribeSerializer.TrySerializeDeepExposable(exp, out string deepXml))
             {
                 encoded = RelayArgValue.FromExposableXml(type.FullName!, "DEEP:" + deepXml);
                 return true;
             }
-            if (ThingScribeSerializer.TrySerializeExposable(exp, out string xml))
+            if (CanConstructXmlValue(type) && ThingScribeSerializer.TrySerializeExposable(exp, out string xml))
             {
                 encoded = RelayArgValue.FromExposableXml(type.FullName!, xml);
                 return true;
@@ -2394,9 +2402,17 @@ public static class UniversalActionRelay
             case RelayArgKind.ExposableXml:
             {
                 var expType = ResolveType(v.StrA, nonNullType);
-                if (expType == null || !typeof(IExposable).IsAssignableFrom(expType) || !CanConstructXmlValue(expType))
+                if (expType == null || !typeof(IExposable).IsAssignableFrom(expType))
                     return false;
                 var map = ColonyStateSync.FindMap(fallbackMapId);
+                if (v.StrB.StartsWith("ARRIVAL:", StringComparison.Ordinal))
+                {
+                    if (!IsArrivalActionHierarchyType(expType))
+                        return false;
+                    return TryDecodeArrivalActionPayload(expType, v.StrB, map, fallbackMapId, out result);
+                }
+                if (!CanConstructXmlValue(expType))
+                    return false;
                 if (v.StrB.StartsWith("DEEP:", StringComparison.Ordinal))
                 {
                     string deepXml = v.StrB.Substring(5);
@@ -2491,6 +2507,343 @@ public static class UniversalActionRelay
         !type.IsAbstract && !type.ContainsGenericParameters && (type.IsValueType ||
             type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 null, Type.EmptyTypes, null) != null);
+
+    internal static bool HasAbstractExposableAncestor(Type? type)
+    {
+        for (Type? cur = type?.BaseType; cur != null && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.IsAbstract && typeof(IExposable).IsAssignableFrom(cur))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsArrivalActionHierarchyType(Type? type) =>
+        type != null && !type.IsAbstract && !type.ContainsGenericParameters &&
+        (typeof(CaravanArrivalAction).IsAssignableFrom(type) || typeof(TransportersArrivalAction).IsAssignableFrom(type));
+
+    private static List<(int Depth, FieldInfo Field)> GetArrivalActionSupplementFields(Type type)
+    {
+        var list = new List<(int, FieldInfo)>();
+        int depth = 0;
+        for (Type? cur = type;
+             cur != null && cur != typeof(CaravanArrivalAction) && cur != typeof(TransportersArrivalAction) && cur != typeof(object);
+             cur = cur.BaseType, depth++)
+        {
+            var declared = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < declared.Length; i++)
+                list.Add((depth, declared[i]));
+        }
+        return list;
+    }
+
+    private static bool TryEncodeArrivalActionPayload(IExposable exp, ref int mapId, out string payload)
+    {
+        payload = string.Empty;
+        var type = exp.GetType();
+        if (!IsArrivalActionHierarchyType(type))
+            return false;
+
+        string xmlBody = string.Empty;
+        if (CanConstructXmlValue(type))
+        {
+            if (HasAbstractExposableAncestor(type) &&
+                ThingScribeSerializer.TrySerializeDeepExposable(exp, out string deepXml))
+            {
+                xmlBody = "DEEP:" + deepXml;
+            }
+            else if (ThingScribeSerializer.TrySerializeExposable(exp, out string plainXml))
+            {
+                xmlBody = plainXml;
+            }
+        }
+
+        var fields = GetArrivalActionSupplementFields(type);
+        var sb = new System.Text.StringBuilder(256);
+        int written = 0;
+        for (int i = 0; i < fields.Count; i++)
+        {
+            var (depth, f) = fields[i];
+            if (f.Name.IndexOfAny(new[] { '=', '|', '\n', '\r', ':' }) >= 0)
+                continue;
+            object? val;
+            try { val = f.GetValue(exp); }
+            catch { continue; }
+            if (val == null) continue;
+
+            string? token = null;
+            switch (val)
+            {
+                case WorldObject wo when wo.ID >= 0:
+                    token = "W:" + wo.ID.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    break;
+                case Thing th when th.thingIDNumber >= 0:
+                {
+                    int m = th.MapHeld?.uniqueID ?? mapId;
+                    if (m >= 0) mapId = m;
+                    token = $"T:{m.ToString(System.Globalization.CultureInfo.InvariantCulture)}:{th.thingIDNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+                    break;
+                }
+                case PlanetTile pt:
+                {
+                    int layerId = 0;
+                    if (pt.Valid && Find.World?.grid != null)
+                    {
+                        try { layerId = pt.Layer?.LayerID ?? 0; }
+                        catch { layerId = 0; }
+                    }
+                    token = $"P:{pt.tileId.ToString(System.Globalization.CultureInfo.InvariantCulture)}:{layerId.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+                    break;
+                }
+                case IntVec3 iv:
+                    token = $"C:{iv.x.ToString(System.Globalization.CultureInfo.InvariantCulture)}:{iv.y.ToString(System.Globalization.CultureInfo.InvariantCulture)}:{iv.z.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+                    break;
+                case bool b:
+                    token = b ? "B:1" : "B:0";
+                    break;
+                case int n:
+                    token = "I:" + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    break;
+                case float fl:
+                    token = "F:" + BitConverter.SingleToInt32Bits(fl).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    break;
+                case string s:
+                    token = "S:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(s));
+                    break;
+                case Def d when !string.IsNullOrEmpty(d.defName):
+                    token = $"D:{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(d.GetType().FullName ?? d.GetType().Name))}:{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(d.defName))}";
+                    break;
+                case Enum en:
+                {
+                    long bits = en.GetTypeCode() == TypeCode.UInt64
+                        ? unchecked((long)Convert.ToUInt64(en, System.Globalization.CultureInfo.InvariantCulture))
+                        : Convert.ToInt64(en, System.Globalization.CultureInfo.InvariantCulture);
+                    token = "E:" + bits.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    break;
+                }
+                default:
+                    if (!CanConstructXmlValue(type))
+                        return false;
+                    break;
+            }
+
+            if (token != null)
+            {
+                if (written > 0) sb.Append('|');
+                sb.Append(depth.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                  .Append('.')
+                  .Append(f.Name)
+                  .Append('=')
+                  .Append(token);
+                written++;
+            }
+        }
+
+        if (string.IsNullOrEmpty(xmlBody) && written == 0 && !CanConstructXmlValue(type))
+            return false;
+
+        payload = "ARRIVAL:" + sb + "\n" + xmlBody;
+        return true;
+    }
+
+    private static bool TryDecodeArrivalActionPayload(
+        Type expType,
+        string rawPayload,
+        Map? map,
+        int fallbackMapId,
+        out object? result)
+    {
+        result = null;
+        int nl = rawPayload.IndexOf('\n');
+        if (nl < 8)
+            return false;
+
+        string header = rawPayload.Substring(8, nl - 8);
+        string xmlBody = rawPayload.Substring(nl + 1);
+        IExposable? instance = null;
+
+        if (!string.IsNullOrEmpty(xmlBody) && CanConstructXmlValue(expType))
+        {
+            if (xmlBody.StartsWith("DEEP:", StringComparison.Ordinal))
+            {
+                string deepXml = xmlBody.Substring(5);
+                if (ThingScribeSerializer.TryDeserializeDeepExposable<IExposable>(deepXml, map, out var deepExp) &&
+                    deepExp != null && deepExp.GetType() == expType)
+                {
+                    instance = deepExp;
+                }
+            }
+            else
+            {
+                try { instance = Activator.CreateInstance(expType, nonPublic: true) as IExposable; }
+                catch (TargetInvocationException) { instance = null; }
+                if (instance != null && !ThingScribeSerializer.TryRefreshExposableInPlace(instance, xmlBody, map))
+                    instance = null;
+            }
+        }
+
+        if (instance == null)
+        {
+            if (CanConstructXmlValue(expType))
+            {
+                try { instance = Activator.CreateInstance(expType, nonPublic: true) as IExposable; }
+                catch (TargetInvocationException) { return false; }
+            }
+            else
+            {
+                instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(expType) as IExposable;
+            }
+        }
+        if (instance == null)
+            return false;
+
+        if (!string.IsNullOrEmpty(header))
+        {
+            var fields = GetArrivalActionSupplementFields(expType);
+            string[] entries = header.Split('|', StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < entries.Length; i++)
+            {
+                string entry = entries[i];
+                int eq = entry.IndexOf('=');
+                if (eq <= 2) continue;
+                string lhs = entry.Substring(0, eq);
+                string rhs = entry.Substring(eq + 1);
+                int dot = lhs.IndexOf('.');
+                if (dot <= 0 ||
+                    !int.TryParse(lhs.AsSpan(0, dot), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int wantDepth))
+                {
+                    continue;
+                }
+                string wantName = lhs.Substring(dot + 1);
+                FieldInfo? targetField = null;
+                for (int fIdx = 0; fIdx < fields.Count; fIdx++)
+                {
+                    if (fields[fIdx].Depth == wantDepth && string.Equals(fields[fIdx].Field.Name, wantName, StringComparison.Ordinal))
+                    {
+                        targetField = fields[fIdx].Field;
+                        break;
+                    }
+                }
+                if (targetField == null)
+                    continue;
+
+                if (!TryParseArrivalSupplementValue(rhs, targetField.FieldType, fallbackMapId, out object? parsedVal))
+                    return false;
+                targetField.SetValue(instance, parsedVal);
+            }
+        }
+
+        result = instance;
+        return true;
+    }
+
+    private static bool TryParseArrivalSupplementValue(string token, Type fieldType, int fallbackMapId, out object? value)
+    {
+        value = null;
+        if (token.Length < 2 || token[1] != ':')
+            return false;
+        char kind = token[0];
+        string body = token.Substring(2);
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var targetType = Nullable.GetUnderlyingType(fieldType) ?? fieldType;
+
+        switch (kind)
+        {
+            case 'W':
+                if (!int.TryParse(body, System.Globalization.NumberStyles.Integer, inv, out int woId))
+                    return false;
+                value = EntityLookup.FindUniqueWorldObject(woId);
+                return value != null && targetType.IsInstanceOfType(value);
+
+            case 'T':
+            {
+                int sep = body.IndexOf(':');
+                if (sep <= 0 ||
+                    !int.TryParse(body.AsSpan(0, sep), System.Globalization.NumberStyles.Integer, inv, out int mId) ||
+                    !int.TryParse(body.AsSpan(sep + 1), System.Globalization.NumberStyles.Integer, inv, out int tId))
+                {
+                    return false;
+                }
+                value = FindThingOrWorldPawn(mId >= 0 ? mId : fallbackMapId, tId);
+                return value != null && targetType.IsInstanceOfType(value);
+            }
+
+            case 'P':
+            {
+                int sep = body.IndexOf(':');
+                if (sep <= 0 ||
+                    !int.TryParse(body.AsSpan(0, sep), System.Globalization.NumberStyles.Integer, inv, out int tileId) ||
+                    !int.TryParse(body.AsSpan(sep + 1), System.Globalization.NumberStyles.Integer, inv, out int layerId))
+                {
+                    return false;
+                }
+                value = new PlanetTile(tileId, layerId);
+                return targetType.IsAssignableFrom(typeof(PlanetTile));
+            }
+
+            case 'C':
+            {
+                string[] parts = body.Split(':');
+                if (parts.Length != 3 ||
+                    !int.TryParse(parts[0], System.Globalization.NumberStyles.Integer, inv, out int x) ||
+                    !int.TryParse(parts[1], System.Globalization.NumberStyles.Integer, inv, out int y) ||
+                    !int.TryParse(parts[2], System.Globalization.NumberStyles.Integer, inv, out int z))
+                {
+                    return false;
+                }
+                value = new IntVec3(x, y, z);
+                return targetType.IsAssignableFrom(typeof(IntVec3));
+            }
+
+            case 'B':
+                value = body == "1";
+                return targetType == typeof(bool);
+
+            case 'I':
+                if (!int.TryParse(body, System.Globalization.NumberStyles.Integer, inv, out int iv))
+                    return false;
+                value = iv;
+                return targetType == typeof(int);
+
+            case 'F':
+                if (!int.TryParse(body, System.Globalization.NumberStyles.Integer, inv, out int fb))
+                    return false;
+                value = BitConverter.Int32BitsToSingle(fb);
+                return targetType == typeof(float);
+
+            case 'S':
+                try { value = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(body)); }
+                catch { return false; }
+                return targetType == typeof(string);
+
+            case 'D':
+            {
+                int sep = body.IndexOf(':');
+                if (sep <= 0) return false;
+                string defTypeName, defName;
+                try
+                {
+                    defTypeName = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(body.Substring(0, sep)));
+                    defName = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(body.Substring(sep + 1)));
+                }
+                catch { return false; }
+                var defType = ResolveType(defTypeName, targetType);
+                if (defType == null || !typeof(Def).IsAssignableFrom(defType))
+                    return false;
+                value = GenDefDatabase.GetDefSilentFail(defType, defName);
+                return value != null && targetType.IsInstanceOfType(value);
+            }
+
+            case 'E':
+                if (!targetType.IsEnum || !long.TryParse(body, System.Globalization.NumberStyles.Integer, inv, out long eb))
+                    return false;
+                value = Enum.ToObject(targetType, eb);
+                return true;
+
+            default:
+                return false;
+        }
+    }
 
     public static bool IsWireTypeSupported(Type type, bool isTarget) => CheckWireType(type, isTarget, depth: 0);
 

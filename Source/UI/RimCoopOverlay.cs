@@ -349,6 +349,7 @@ public static class RimCoopOverlay
         RejectReason.ServerBusy => "RimCoop_RejectServerBusy".Translate(),
         RejectReason.HostStopping => "RimCoop_RejectHostStopping".Translate(),
         RejectReason.DefDatabaseMismatch => "RimCoop_RejectDefDatabaseMismatch".Translate(),
+        RejectReason.InvalidPassword => "RimCoop_RejectInvalidPassword".Translate(),
         _ => "RimCoop_RejectNone".Translate()
     };
 

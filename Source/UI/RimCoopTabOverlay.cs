@@ -181,8 +181,8 @@ public static class RimCoopTabOverlay
 
             Widgets.DrawBoxSolidWithOutline(
                 panelRect,
-                new Color(0.05f, 0.07f, 0.11f, 0.72f),
-                new Color(0.42f, 0.60f, 0.86f, 0.65f),
+                new Color(0.09f, 0.10f, 0.12f, 0.78f),
+                Dialog_Multiplayer.CardOutline,
                 1);
 
             var inner = panelRect.ContractedBy(12f);
@@ -195,7 +195,7 @@ public static class RimCoopTabOverlay
             curY += 28f;
 
             Text.Font = GameFont.Tiny;
-            GUI.color = new Color(0.76f, 0.83f, 0.92f, 1f);
+            GUI.color = new Color(0.76f, 0.78f, 0.80f, 1f);
             GUI.Label(new Rect(inner.x, curY, inner.width, 18f), GetRoomSummaryContent(roster.Count), Text.CurFontStyle);
             curY += 20f;
 
@@ -208,8 +208,8 @@ public static class RimCoopTabOverlay
             }
 
             var colRect = new Rect(inner.x, curY, inner.width, colHeaderH);
-            Widgets.DrawBoxSolid(colRect, new Color(0.12f, 0.15f, 0.20f, 0.68f));
-            GUI.color = new Color(0.75f, 0.82f, 0.90f, 1f);
+            Widgets.DrawBoxSolid(colRect, new Color(0.15f, 0.16f, 0.18f, 0.82f));
+            GUI.color = new Color(0.76f, 0.78f, 0.80f, 1f);
             Widgets.Label(new Rect(colRect.x + 10f, colRect.y, 48f, colRect.height), "RimCoop_TabColColor".Translate());
             Widgets.Label(new Rect(colRect.x + 62f, colRect.y, colRect.width - 178f, colRect.height), "RimCoop_TabColPlayer".Translate());
             Text.Anchor = TextAnchor.MiddleRight;
@@ -393,14 +393,44 @@ public static class RimCoopTabOverlay
             Map? m = EntityLookup.FindMap(pres.MapId);
             if (m != null)
             {
+                bool sameMap = Find.CurrentMap != null && m.uniqueID == Find.CurrentMap.uniqueID;
                 string mapName = m.Parent?.LabelCap ?? $"#{pres.MapId}";
                 Thing? sel = pres.SelectedThingId > 0 ? EntityLookup.FindThingOnMap(m, pres.SelectedThingId) : null;
-                string badge = sel != null ? $"{mapName} · {sel.LabelShortCap}" : mapName;
-                result += $"  <color=#8EA6C2>({badge})</color>";
+                string badge = FormatPresenceBadge(sameMap, mapName, sel?.LabelShortCap);
+                if (badge.Length > 0)
+                    result += $"  <color=#B8BEC6>({badge})</color>";
             }
         }
 
         return result;
+    }
+
+    internal static string? SelectPresenceBadgeKey(bool sameMap, bool hasSelection)
+    {
+        if (sameMap)
+            return hasSelection ? "RimCoop_PresenceSelectedBadge" : null;
+        return hasSelection ? "RimCoop_PresenceMapAndSelectedBadge" : "RimCoop_PresenceMapBadge";
+    }
+
+    internal static string FormatPresenceBadge(bool sameMap, string mapName, string? selectedLabel)
+    {
+        bool hasSelection = !string.IsNullOrWhiteSpace(selectedLabel);
+        string? key = SelectPresenceBadgeKey(sameMap, hasSelection);
+        if (key == null)
+            return string.Empty;
+        if (LanguageDatabase.activeLanguage == null)
+        {
+            return sameMap
+                ? selectedLabel!
+                : (hasSelection ? $"{mapName} · {selectedLabel}" : mapName);
+        }
+
+        return key switch
+        {
+            "RimCoop_PresenceSelectedBadge" => "RimCoop_PresenceSelectedBadge".Translate(selectedLabel!),
+            "RimCoop_PresenceMapAndSelectedBadge" => "RimCoop_PresenceMapAndSelectedBadge".Translate(mapName, selectedLabel!),
+            _ => "RimCoop_PresenceMapBadge".Translate(mapName)
+        };
     }
 
     internal static bool CanJumpToPeer(int peerId, int localPeerId)
@@ -587,8 +617,8 @@ public sealed class Window_RimCoopRoomPanel : Window
         // Lighter translucent smoked-glass backdrop suitable for pinning on screen during live play
         Widgets.DrawBoxSolidWithOutline(
             fullRect,
-            new Color(0.05f, 0.07f, 0.11f, 0.56f),
-            new Color(0.42f, 0.62f, 0.88f, 0.46f),
+            new Color(0.09f, 0.10f, 0.12f, 0.64f),
+            Dialog_Multiplayer.CardOutline,
             1);
 
         var roster = CoopPresenceManager.GetPlayerRosterSnapshot();
@@ -704,16 +734,16 @@ public sealed class Window_RimCoopRoomPanel : Window
 
     private void DrawExpandedWindowContents(Rect inRect, Rect fullRect)
     {
-        // Translucent smoked-glass backdrop
+        // Translucent neutral slate backdrop matching RimWorld native chrome
         Widgets.DrawBoxSolidWithOutline(
             fullRect,
-            new Color(0.05f, 0.07f, 0.11f, 0.78f),
-            new Color(0.42f, 0.62f, 0.88f, 0.68f),
+            new Color(0.10f, 0.11f, 0.13f, 0.86f),
+            Dialog_Multiplayer.CardOutline,
             1);
 
         float curY = inRect.y;
 
-        // 1. Title + Header Quick Buttons ([迷你] | Room Settings | AI Companion)
+        // 1. Title + Header Quick Buttons ([迷你] | Room Settings | optional active AI Companion)
         Text.Font = GameFont.Medium;
         Text.Anchor = TextAnchor.MiddleLeft;
         GUI.color = Color.white;
@@ -730,7 +760,8 @@ public sealed class Window_RimCoopRoomPanel : Window
         }
         btnRight -= 64f;
 
-        if (RimCoopMod.Settings.ShowCompanionConsoleButton)
+        if (RimCoopMod.Settings.ShowCompanionConsoleButton &&
+            (RimCoopMod.Settings.EnableAgentApi || Agent.RimCoopAgentServer.IsRunning))
         {
             var aiRect = new Rect(btnRight - 96f, curY + 2f, 96f, 24f);
             if (Widgets.ButtonText(aiRect, "RimCoop_RoomBtnCompanion".Translate()))
@@ -745,7 +776,7 @@ public sealed class Window_RimCoopRoomPanel : Window
 
         // Summary line
         var roster = CoopPresenceManager.GetPlayerRosterSnapshot();
-        GUI.color = new Color(0.76f, 0.84f, 0.94f, 1f);
+        GUI.color = new Color(0.76f, 0.78f, 0.80f, 1f);
         GUI.Label(new Rect(inRect.x, curY, inRect.width, 18f), RimCoopTabOverlay.GetRoomSummaryContent(roster.Count), Text.CurFontStyle);
         GUI.color = Color.white;
         curY += 22f;
@@ -771,8 +802,8 @@ public sealed class Window_RimCoopRoomPanel : Window
 
         // 3. Player Table Header
         var colRect = new Rect(inRect.x, curY, inRect.width, 24f);
-        Widgets.DrawBoxSolid(colRect, new Color(0.12f, 0.16f, 0.22f, 0.75f));
-        GUI.color = new Color(0.76f, 0.83f, 0.92f, 1f);
+        Widgets.DrawBoxSolid(colRect, new Color(0.15f, 0.16f, 0.18f, 0.85f));
+        GUI.color = new Color(0.76f, 0.78f, 0.80f, 1f);
         Widgets.Label(new Rect(colRect.x + 8f, colRect.y, 44f, 24f), "RimCoop_TabColColor".Translate());
         Widgets.Label(new Rect(colRect.x + 54f, colRect.y, colRect.width - 310f, 24f), "RimCoop_TabColPlayer".Translate());
         Text.Anchor = TextAnchor.MiddleRight;
@@ -825,18 +856,28 @@ public sealed class Window_RimCoopRoomPanel : Window
             if (Current.ProgramState == ProgramState.Playing &&
                 Widgets.ButtonText(new Rect(hostRow.x, hostRow.y, 148f, 23f), "RimCoop_RoomBtnResyncAll".Translate()))
             {
+                MirrorWorldBootstrap.SuppressNextHostSyncStartedToast(1500);
                 MirrorWorldBootstrap.ResyncAllReadyPeers();
                 MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
                     Messages.Message("RimCoop_RoomResyncTriggeredMsg".Translate(), MessageTypeDefOf.TaskCompletion, historical: false));
             }
 
             bool prevAuto = s.AutoApproveJoin;
-            Widgets.CheckboxLabeled(new Rect(hostRow.x + 160f, hostRow.y, 240f, 23f), "RimCoop_AutoApproveJoin".Translate(), ref s.AutoApproveJoin);
+            Widgets.CheckboxLabeled(new Rect(hostRow.x + 160f, hostRow.y, 230f, 23f), "RimCoop_AutoApproveJoin".Translate(), ref s.AutoApproveJoin);
             if (prevAuto != s.AutoApproveJoin)
             {
                 MirrorWorldBootstrap.AllowAutomaticSnapshotDisclosure = s.AutoApproveJoin;
                 if (s.AutoApproveJoin)
                     MirrorWorldBootstrap.ApproveAllPendingPeers();
+                s.Write();
+            }
+
+            var autoPauseRect = new Rect(hostRow.x + 402f, hostRow.y, Mathf.Max(140f, hostRow.width - 402f), 23f);
+            bool prevAutoPause = s.AutoPauseHostDuringSync;
+            Widgets.CheckboxLabeled(autoPauseRect, "RimCoop_AutoPauseDuringSync".Translate(), ref s.AutoPauseHostDuringSync);
+            TooltipHandler.TipRegion(autoPauseRect, "RimCoop_AutoPauseDuringSyncTip".Translate());
+            if (prevAutoPause != s.AutoPauseHostDuringSync)
+            {
                 s.Write();
             }
             curY += 28f;

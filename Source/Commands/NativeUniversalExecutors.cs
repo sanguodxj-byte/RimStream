@@ -17,6 +17,8 @@ public static class NativeUniversalExecutors
 {
     private static readonly Func<object, object> CloneDesignator =
         AccessTools.MethodDelegate<Func<object, object>>(AccessTools.Method(typeof(object), "MemberwiseClone"));
+    private static readonly System.Reflection.FieldInfo? DraftControllerDraftedIntField =
+        typeof(Pawn_DraftController).GetField("draftedInt", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
     public static void InstallInto(UniversalIntentRouter router)
     {
@@ -79,22 +81,137 @@ public static class NativeUniversalExecutors
         var matched = options is { Count: > 0 }
             ? IntentIdentity.MatchOption(options, optionLabel, optionKey, languageKey, optionIndex)
             : null;
-        if (matched != null || targetThingId < 0)
+        if (matched != null)
             return matched;
 
-        var fallbackPos = ResolveFloatMenuProbePosition(map, cell, -1, clickX, clickZ);
-        if (fallbackPos == primaryPos)
+        if (targetThingId >= 0)
+        {
+            var fallbackPos = ResolveFloatMenuProbePosition(map, cell, -1, clickX, clickZ);
+            if (fallbackPos != primaryPos)
+            {
+                var fallbackOptions = FloatMenuMakerMap.GetOptions(pawns, fallbackPos, out _);
+                matched = fallbackOptions is { Count: > 0 }
+                    ? IntentIdentity.MatchOption(fallbackOptions, optionLabel, optionKey, languageKey, optionIndex)
+                    : null;
+                if (matched != null)
+                    return matched;
+            }
+
+            // Items stored on multi-cell AdaptiveStorage shelves may visually offset DrawPos into an adjacent cell
+            // while clickPos was on another cell of the shelf; probe the item's logical Position center as well.
+            if (diagTarget is { Spawned: true } && diagTarget.Map == map)
+            {
+                var thingCellCenter = diagTarget.Position.ToVector3Shifted();
+                if (thingCellCenter != primaryPos && thingCellCenter != fallbackPos)
+                {
+                    var cellOptions = FloatMenuMakerMap.GetOptions(pawns, thingCellCenter, out _);
+                    matched = cellOptions is { Count: > 0 }
+                        ? IntentIdentity.MatchOption(cellOptions, optionLabel, optionKey, languageKey, optionIndex)
+                        : null;
+                    if (matched != null)
+                        return matched;
+                }
+            }
+        }
+
+        // Support mods (such as Achtung! with unified drafted/undrafted menus) that expose undrafted options
+        // while drafted (or vice versa) and automatically flip Drafted right before executing the option.
+        return TryResolveFloatMenuWithAlternateDraftState(
+            map, pawns, primaryPos, cell, targetThingId, clickX, clickZ, diagTarget,
+            optionLabel, optionKey, languageKey, optionIndex);
+    }
+
+    private static FloatMenuOption? TryResolveFloatMenuWithAlternateDraftState(
+        Map map,
+        List<Pawn> pawns,
+        UnityEngine.Vector3 primaryPos,
+        IntVec3 cell,
+        int targetThingId,
+        float clickX,
+        float clickZ,
+        Thing? diagTarget,
+        string optionLabel,
+        long optionKey,
+        long languageKey,
+        int optionIndex)
+    {
+        if (DraftControllerDraftedIntField == null || pawns.Count == 0)
             return null;
 
-        var fallbackOptions = FloatMenuMakerMap.GetOptions(pawns, fallbackPos, out _);
-        return fallbackOptions is { Count: > 0 }
-            ? IntentIdentity.MatchOption(fallbackOptions, optionLabel, optionKey, languageKey, optionIndex)
-            : null;
+        List<(Pawn_DraftController Drafter, bool OriginalDrafted)>? toggled = null;
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            var p = pawns[i];
+            if (p?.drafter == null || !p.IsColonistPlayerControlled)
+                continue;
+            bool cur = p.drafter.Drafted;
+            (toggled ??= new List<(Pawn_DraftController, bool)>(pawns.Count)).Add((p.drafter, cur));
+        }
+        if (toggled == null || toggled.Count == 0)
+            return null;
+
+        FloatMenuOption? matched = null;
+        try
+        {
+            for (int i = 0; i < toggled.Count; i++)
+                DraftControllerDraftedIntField.SetValue(toggled[i].Drafter, !toggled[i].OriginalDrafted);
+
+            var altOpts = FloatMenuMakerMap.GetOptions(pawns, primaryPos, out _);
+            matched = altOpts is { Count: > 0 }
+                ? IntentIdentity.MatchOption(altOpts, optionLabel, optionKey, languageKey, optionIndex)
+                : null;
+            if (matched == null && targetThingId >= 0)
+            {
+                var fallbackPos = ResolveFloatMenuProbePosition(map, cell, -1, clickX, clickZ);
+                if (fallbackPos != primaryPos)
+                {
+                    var altFallback = FloatMenuMakerMap.GetOptions(pawns, fallbackPos, out _);
+                    matched = altFallback is { Count: > 0 }
+                        ? IntentIdentity.MatchOption(altFallback, optionLabel, optionKey, languageKey, optionIndex)
+                        : null;
+                }
+                if (matched == null && diagTarget is { Spawned: true } && diagTarget.Map == map)
+                {
+                    var thingCellCenter = diagTarget.Position.ToVector3Shifted();
+                    if (thingCellCenter != primaryPos && thingCellCenter != fallbackPos)
+                    {
+                        var altCell = FloatMenuMakerMap.GetOptions(pawns, thingCellCenter, out _);
+                        matched = altCell is { Count: > 0 }
+                            ? IntentIdentity.MatchOption(altCell, optionLabel, optionKey, languageKey, optionIndex)
+                            : null;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            // Always restore raw field first so Drafted property setter below runs clean side-effects only when matched.
+            for (int i = 0; i < toggled.Count; i++)
+                DraftControllerDraftedIntField.SetValue(toggled[i].Drafter, toggled[i].OriginalDrafted);
+        }
+
+        if (matched == null || matched.Disabled || matched.action == null)
+            return null;
+
+        var innerAction = matched.action;
+        var transitions = toggled.ToArray();
+        matched.action = () =>
+        {
+            for (int i = 0; i < transitions.Length; i++)
+                transitions[i].Drafter.Drafted = !transitions[i].OriginalDrafted;
+            innerAction();
+        };
+        return matched;
     }
 
     public static void ExecuteFloatMenu(int peerId, FloatMenuInvokePayload p)
     {
         if (!UnityData.IsInMainThread || Current.ProgramState != ProgramState.Playing) return;
+        if (p.MapId < 0)
+        {
+            ExecuteWorldFloatMenu(peerId, p);
+            return;
+        }
         var map = FindMap(p.MapId);
         if (map == null) return;
 
@@ -121,6 +238,7 @@ public static class NativeUniversalExecutors
 
         try
         {
+            using var possessionScope = PeerPossessionRegistry.Shared.EnterHostPeerContext(peerId, unmaskGizmoQuery: false);
             using var context = RemoteActionContext.Enter(map, pawns, mouseButton: 1);
             if (context == null) return;
             var matched = ResolveFloatMenuOptionWithFallback(
@@ -172,6 +290,140 @@ public static class NativeUniversalExecutors
         catch (Exception ex)
         {
             Log.Warning($"[RimCoop.Commands] FloatMenuInvoke from peer {peerId} failed: {ex.Message}");
+        }
+    }
+
+    internal static FloatMenuOption? ResolveWorldFloatMenuOption(
+        int peerId,
+        RimWorld.Planet.Caravan caravan,
+        RimWorld.Planet.PlanetTile tile,
+        RimWorld.Planet.WorldObject? targetWo,
+        string optionLabel,
+        long optionKey,
+        long languageKey,
+        int optionIndex)
+    {
+        FloatMenuOption? matched = null;
+        if (tile.Valid && Find.WorldObjects?.AllWorldObjects != null)
+        {
+            var rawTileOpts = RimWorld.Planet.FloatMenuMakerWorld.ChoicesAtFor(tile, caravan);
+            if (rawTileOpts is { Count: > 0 })
+            {
+                List<FloatMenuOption> filteredTileOpts = rawTileOpts;
+                if (peerId > 0 && MirrorCompatibilityRegistry.IsHostPeerAsymmetric(peerId))
+                {
+                    filteredTileOpts = new List<FloatMenuOption>(rawTileOpts.Count);
+                    for (int i = 0; i < rawTileOpts.Count; i++)
+                    {
+                        var opt = rawTileOpts[i];
+                        if (opt == null) continue;
+                        if (opt.revalidateWorldClickTarget != null &&
+                            !MirrorInteractionGuard.CanPeerMutateWorldObjectOnHost(peerId, opt.revalidateWorldClickTarget))
+                        {
+                            continue;
+                        }
+                        filteredTileOpts.Add(opt);
+                    }
+                }
+                if (filteredTileOpts.Count > 0)
+                    matched = IntentIdentity.MatchOption(filteredTileOpts, optionLabel, optionKey, languageKey, optionIndex);
+            }
+        }
+
+        if (matched == null && targetWo is { Destroyed: false, Spawned: true })
+        {
+            var directOpts = targetWo.GetFloatMenuOptions(caravan)?.Where(static o => o != null).ToList();
+            if (directOpts is { Count: > 0 })
+                matched = IntentIdentity.MatchOption(directOpts, optionLabel, optionKey, languageKey, optionIndex);
+        }
+
+        return matched;
+    }
+
+    private static void ExecuteWorldFloatMenu(int peerId, FloatMenuInvokePayload p)
+    {
+        if (p.SelectedPawnIds == null || p.SelectedPawnIds.Length == 0)
+            return;
+
+        int caravanId = p.SelectedPawnIds[0];
+        if (EntityLookup.FindUniqueWorldObject(caravanId) is not RimWorld.Planet.Caravan caravan ||
+            caravan.Destroyed || !caravan.Spawned || !caravan.IsPlayerControlled)
+        {
+            return;
+        }
+        if (!MirrorInteractionGuard.CanPeerMutateWorldObjectOnHost(peerId, caravan))
+        {
+            MirrorCompatibilityRegistry.RecordHostRejectedWrite(peerId);
+            return;
+        }
+
+        RimWorld.Planet.WorldObject? targetWo = p.TargetThingId >= 0
+            ? EntityLookup.FindUniqueWorldObject(p.TargetThingId)
+            : null;
+        if (targetWo != null && !MirrorInteractionGuard.CanPeerMutateWorldObjectOnHost(peerId, targetWo))
+        {
+            MirrorCompatibilityRegistry.RecordHostRejectedWrite(peerId);
+            return;
+        }
+
+        var tile = p.ClickCellX >= 0
+            ? new RimWorld.Planet.PlanetTile(p.ClickCellX, Math.Max(0, p.ClickCellZ))
+            : (targetWo != null && targetWo.Tile.Valid ? targetWo.Tile : RimWorld.Planet.PlanetTile.Invalid);
+
+        var selector = Find.WorldSelector;
+        List<RimWorld.Planet.WorldObject>? prevSelected = selector?.SelectedObjects != null
+            ? new List<RimWorld.Planet.WorldObject>(selector.SelectedObjects)
+            : null;
+        try
+        {
+            using var maplessCtx = RemoteActionContext.EnterMapless();
+            if (selector != null)
+            {
+                selector.ClearSelection();
+                selector.Select(caravan, playSound: false);
+            }
+
+            var matched = ResolveWorldFloatMenuOption(
+                peerId, caravan, tile, targetWo,
+                p.OptionLabel, p.OptionKey, p.LanguageKey, p.OptionIndex);
+            if (matched == null || matched.Disabled || matched.action == null)
+                return;
+
+            using var remoteTradeScope = ColonyStateSync.EnterRemoteTradeOrderScope(peerId);
+            var captureScope = RemotePromptBridge.EnterHostCapture(peerId, p.HostEpoch, -1, p.SelectedPawnIds, sourceFloatMenu: p);
+            try
+            {
+                matched.action();
+            }
+            finally
+            {
+                RemotePromptBridge.FinishCaptureScope(captureScope);
+            }
+
+            if (peerId > 0)
+                ColonyStateSync.TrackPendingRemoteWorldTradeFromCaravan(caravan, peerId);
+
+            if (!RemotePromptBridge.LastCaptureIntercepted)
+            {
+                MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RimCoop.Commands] World FloatMenuInvoke '{p.OptionLabel}' from peer {peerId} failed: {ex.Message}");
+        }
+        finally
+        {
+            if (selector != null && prevSelected != null)
+            {
+                selector.ClearSelection();
+                for (int i = 0; i < prevSelected.Count; i++)
+                {
+                    if (RemoteActionContext.IsSelectionObjectAlive(prevSelected[i]))
+                        selector.Select(prevSelected[i], playSound: false);
+                }
+            }
         }
     }
 
@@ -239,6 +491,7 @@ public static class NativeUniversalExecutors
 
         try
         {
+            using var possessionScope = PeerPossessionRegistry.Shared.EnterHostPeerContext(peerId, unmaskGizmoQuery: true);
             IEnumerable<object> selection = selectedZone != null
                 ? new object[] { selectedZone }
                 : things;
@@ -429,7 +682,12 @@ public static class NativeUniversalExecutors
     private static void ExecuteWorldObjectGizmo(int peerId, GizmoInvokePayload p)
     {
         var selectedIds = p.SelectedThingIds ?? Array.Empty<int>();
-        if (selectedIds.Length == 0) return;
+        if (selectedIds.Length == 0)
+        {
+            if (p.HasTarget && p.TargetCellX >= 0)
+                ExecuteWorldTileGizmo(peerId, p);
+            return;
+        }
 
         var allWorldObjects = Find.WorldObjects?.AllWorldObjects;
         if (allWorldObjects == null) return;
@@ -519,6 +777,84 @@ public static class NativeUniversalExecutors
                     if (RemoteActionContext.IsSelectionObjectAlive(prevSelected[i]))
                         selector.Select(prevSelected[i], playSound: false);
                 }
+            }
+        }
+    }
+
+    private static void ExecuteWorldTileGizmo(int peerId, GizmoInvokePayload p)
+    {
+        if (Current.Game?.World?.grid == null) return;
+        var tile = new RimWorld.Planet.PlanetTile(p.TargetCellX, Math.Max(0, p.TargetCellZ));
+        if (!tile.Valid) return;
+
+        RimWorld.Planet.Tile? worldTile;
+        try { worldTile = tile.Tile; }
+        catch { return; }
+        if (worldTile == null) return;
+
+        var selector = Find.WorldSelector;
+        List<RimWorld.Planet.WorldObject>? prevSelected = selector?.SelectedObjects != null
+            ? new List<RimWorld.Planet.WorldObject>(selector.SelectedObjects)
+            : null;
+        var prevTile = selector?.SelectedTile ?? RimWorld.Planet.PlanetTile.Invalid;
+        try
+        {
+            using var maplessCtx = RemoteActionContext.EnterMapless();
+            if (selector != null)
+            {
+                selector.ClearSelection();
+                selector.SelectedTile = tile;
+            }
+
+            var cmd = MatchIdentifiedCommand(worldTile.GetGizmos(), p);
+            if (cmd == null || (p.IsRightClick && cmd.Disabled)) return;
+
+            var input = new UnityEngine.Event
+            {
+                type = UnityEngine.EventType.MouseDown,
+                button = p.IsRightClick ? 1 : 0
+            };
+
+            var matchedCmds = new List<Command>(1) { cmd };
+            var captureScope = RemotePromptBridge.EnterHostCapture(peerId, p.HostEpoch, -1, Array.Empty<int>(), p);
+            try
+            {
+                using var remoteTradeScope = ColonyStateSync.EnterRemoteTradeOrderScope(peerId);
+                if (HasRightClickMenuOption(p))
+                    ExecuteRightClickGizmoOption(matchedCmds, p);
+                else
+                    ReplayGroup(matchedCmds, input);
+            }
+            finally
+            {
+                RemotePromptBridge.FinishCaptureScope(captureScope);
+            }
+
+            if (!RemotePromptBridge.LastCaptureIntercepted)
+            {
+                MirrorSyncRuntime.HostPublisher.NotifyMapSubstateDirty(null, MapSubstateKind.WorldObjects);
+                MirrorSyncRuntime.HostPublisher.RequestImmediateFlush();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RimCoop.Commands] World Tile GizmoInvoke '{p.GizmoLabel}' from peer {peerId} failed: {ex.Message}");
+        }
+        finally
+        {
+            if (selector != null)
+            {
+                selector.ClearSelection();
+                if (prevSelected != null)
+                {
+                    for (int i = 0; i < prevSelected.Count; i++)
+                    {
+                        if (RemoteActionContext.IsSelectionObjectAlive(prevSelected[i]))
+                            selector.Select(prevSelected[i], playSound: false);
+                    }
+                }
+                if (selector.NumSelectedObjects == 0 && prevTile.Valid)
+                    selector.SelectedTile = prevTile;
             }
         }
     }

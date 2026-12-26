@@ -816,7 +816,19 @@ public static class MirrorSyncPatches
         ref int ___lastDrawFrame,
         ref int ___lastDrawTick)
     {
-        if (!MirrorWorldBootstrap.IsCurrentGameMirror || ___pawn == null) return true;
+        if (___pawn == null) return true;
+        if (RimCoopSession.IsHost &&
+            UniversalDirectMotionRelay.TryGetHostAuthoritativeDirectPose(___pawn, NetClock.NowMs, out float hx, out float hz))
+        {
+            ___lastTickSpringPos = ___tweenedPos;
+            ___tweenedPos = new Vector3(hx, ___tweenedPos.y, hz);
+            ___lastDrawFrame = RealTime.frameCount;
+            ___lastDrawTick = GenTicks.TicksGame;
+            return false;
+        }
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror) return true;
+        if (UniversalDirectMotionRelay.ShouldBypassRemotePoseOverride(___pawn, NetClock.NowMs))
+            return true;
         if (___lastDrawFrame == RealTime.frameCount) return false;
         if (!MirrorSyncRuntime.ClientApplier.TrySampleInterpolatedPose(___pawn, out float x, out float z))
             return true;
@@ -1492,7 +1504,10 @@ public static class MirrorSyncPatches
                 Scribe.mode,
                 MirrorWorldBootstrap.IsHostTrackingCurrentGame))
         {
-            MirrorWorldBootstrap.ResyncAllReadyPeers();
+            if (map.wasSpawnedViaGravShipLanding || map.uniqueID < 0)
+                MirrorWorldBootstrap.ResyncAllReadyPeers();
+            else
+                MirrorWorldBootstrap.RequestIncrementalAddMapForReadyPeers(map.uniqueID);
         }
     }
 

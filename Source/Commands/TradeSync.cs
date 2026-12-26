@@ -169,6 +169,25 @@ public static partial class ColonyStateSync
             new PendingRemoteTradeJob(peerId, jobLoadId, resolvedDef, Environment.TickCount64);
     }
 
+    internal static void TrackPendingRemoteWorldTradeFromCaravan(Caravan? caravan, int peerId)
+    {
+        if (peerId <= 0 || caravan?.pather == null)
+            return;
+        var pawns = caravan.PawnsListForReading;
+        if (pawns == null || pawns.Count == 0)
+            return;
+
+        ClearPendingWorldTradesForPawns(pawns);
+        Settlement? settlement = caravan.pather.ArrivalAction switch
+        {
+            CaravanArrivalAction_Trade tradeAct => CaravanTradeActionSettlementField?.GetValue(tradeAct) as Settlement,
+            CaravanArrivalAction_OfferGifts giftAct => CaravanOfferGiftsActionSettlementField?.GetValue(giftAct) as Settlement,
+            _ => null
+        };
+        if (settlement != null && settlement.ID >= 0)
+            RecordPendingRemoteWorldTradePawns(settlement, pawns, peerId);
+    }
+
     internal static void TrackPendingRemoteWorldTradeFromAction(object? target, object?[]? args, int peerId)
     {
         if (peerId <= 0 || args == null) return;

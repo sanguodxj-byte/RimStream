@@ -350,6 +350,15 @@ public sealed partial class ClientSyncApplier
 							else
 							{
 								applied = ThingScribeSerializer.TryRefreshWorldObjectsInPlace(Find.WorldObjects, msg.XmlPayload, map);
+								if (applied)
+								{
+									var refreshedWorldPawns = new List<Pawn>();
+									ThingScribeSerializer.CollectWorldObjectHeldPawns(Find.WorldObjects, refreshedWorldPawns);
+									for (int wpIdx = 0; wpIdx < refreshedWorldPawns.Count; wpIdx++)
+									{
+										RebindReplacedPawnReferences(refreshedWorldPawns[wpIdx]);
+									}
+								}
 							}
 							RecalculateGoodwillSituationsSafe();
 						}
@@ -1178,45 +1187,60 @@ public sealed partial class ClientSyncApplier
 	}
 
 	internal static bool TryResolveIncomingModComponentXml(IExposable comp, string incomingXml, out string resolvedXml) =>
-		TryResolveComponentChange(comp, incomingXml, out resolvedXml, out _);
+	TryResolveComponentChange(comp, incomingXml, out resolvedXml, out _, preSerializedLocalXml: null);
 
-	private static bool TryResolveComponentChange(IExposable comp, string incomingXml, out string resolvedXml, out bool unchanged)
+	private static bool TryResolveComponentChange(
+	 IExposable comp,
+	string incomingXml,
+	out string resolvedXml,
+	out bool unchanged,
+	string? preSerializedLocalXml = null)
 	{
-		unchanged = false;
-		if (string.IsNullOrEmpty(incomingXml))
-		{
-			resolvedXml = string.Empty;
-			return false;
-		}
-		if (incomingXml.StartsWith("DIFF:", StringComparison.Ordinal))
-		{
-			string filteredDiffXml = incomingXml.Substring("DIFF:".Length);
-			if (!LocalUiScribeFilter.StripLocalUiFieldsFromDiff(filteredDiffXml, out filteredDiffXml))
-			{
-				resolvedXml = string.Empty;
-				return false;
-			}
-			if (!ThingScribeSerializer.TrySerializeExposable(comp, out string xml))
-			{
-				resolvedXml = string.Empty;
-				return false;
-			}
-			if (!ThingScribeSerializer.TryMergeExposableTopLevelDiff(xml, filteredDiffXml, out resolvedXml))
-			{
-				return false;
-			}
-			unchanged = string.Equals(xml, resolvedXml, StringComparison.Ordinal);
-			return !unchanged;
-		}
-		if (ThingScribeSerializer.TrySerializeExposable(comp, out string xml2))
-		{
-			resolvedXml = LocalUiScribeFilter.PreserveRecipientLocalUiFields(incomingXml, xml2);
-			unchanged = string.Equals(xml2, resolvedXml, StringComparison.Ordinal);
-			return !unchanged;
-		}
-		resolvedXml = incomingXml;
-		return true;
+	unchanged = false;
+	if (string.IsNullOrEmpty(incomingXml))
+	{
+	resolvedXml = string.Empty;
+	return false;
 	}
+	if (incomingXml.StartsWith("DIFF:", StringComparison.Ordinal))
+	{
+	string filteredDiffXml = incomingXml.Substring("DIFF:".Length);
+	if (!LocalUiScribeFilter.StripLocalUiFieldsFromDiff(filteredDiffXml, out filteredDiffXml))
+	{
+	resolvedXml = string.Empty;
+	return false;
+	}
+	string? xml = preSerializedLocalXml;
+	if (xml == null && !ThingScribeSerializer.TrySerializeExposable(comp, out xml))
+	{
+	 resolvedXml = string.Empty;
+	 return false;
+	}
+	 if (!ThingScribeSerializer.TryMergeExposableTopLevelDiff(xml, filteredDiffXml, out resolvedXml))
+	 {
+	  return false;
+	}
+	unchanged = string.Equals(xml, resolvedXml, StringComparison.Ordinal);
+	return !unchanged;
+	}
+	if (preSerializedLocalXml == null &&
+	    incomingXml.Length > 65536 &&
+	     !LocalUiScribeFilter.MayContainLocalUiField(incomingXml) &&
+			    !LocalUiScribeFilter.ComponentTypeMayEmitLocalUiXmlTag(comp.GetType()))
+			{
+				resolvedXml = incomingXml;
+				return true;
+			}
+			string? xml2 = preSerializedLocalXml;
+			if (xml2 != null || ThingScribeSerializer.TrySerializeExposable(comp, out xml2))
+			{
+				resolvedXml = LocalUiScribeFilter.PreserveRecipientLocalUiFields(incomingXml, xml2);
+				unchanged = string.Equals(xml2, resolvedXml, StringComparison.Ordinal);
+				return !unchanged;
+			}
+			resolvedXml = incomingXml;
+			return true;
+		}
 
 	private static string ComputeModComponentXmlHash(string xml)
 	{
@@ -1632,6 +1656,7 @@ public sealed partial class ClientSyncApplier
 		bool flag = OverridesComponentFinalizeInit(component);
 		List<(FieldInfo, Dictionary<object, IExposable>)> list = (flag ? SnapshotGizmoDictionaryEntries(component) : null);
 		bool flag2 = flag && (list != null || HasNonNullGizmoReference(component));
+		var compRefSnap = PrepareModComponentNestedReferenceRefresh(component);
 		if (!DynamicDefinitionLifecycle.TryBefore(component, out Func<bool> finish))
 		{
 			return false;
@@ -1644,6 +1669,13 @@ public sealed partial class ClientSyncApplier
 		{
 			return false;
 		}
+		if (!ThingScribeSerializer.TryRefreshLiveCrossRefDomainInPlace(component) &&
+		    ThingScribeSerializer.ShouldInvalidateLiveCrossRefCacheAfterRefresh(component))
+		{
+			ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
+		}
+		ThingScribeSerializer.ClearNegativeCrossReferenceCache();
+		ReconcileModComponentNestedReferencesAfterRefresh(component, compRefSnap, map);
 		if (flag)
 		{
 			bool flag3 = list != null && ReconcilePreservedGizmoDictionaryEntries(component, list, map);
@@ -1678,6 +1710,497 @@ public sealed partial class ClientSyncApplier
 			}
 		}
 		return true;
+	}
+
+	private sealed class ModComponentRefRefreshSnapshot
+	{
+		public HashSet<Type> OwnedRefBaseTypes { get; } = new();
+		public List<(FieldInfo Field, string LoadId)> PriorSingleRefs { get; } = new();
+		public List<(FieldInfo Field, object SetInstance, MethodInfo ClearMethod, MethodInfo AddMethod, List<string> LoadIds)> PriorSelectionSets { get; } = new();
+	}
+
+	private static readonly Dictionary<Type, FieldInfo[]> ModCompInstanceFieldsCache = new();
+	private static readonly Dictionary<Type, (MethodInfo? ClearMethod, MethodInfo? AddMethod, MethodInfo? RemoveMethod)> GenericCollectionMethodsCache = new();
+	private static readonly Dictionary<Type, FieldInfo?> RefOwnerThingFieldCache = new();
+	private static readonly object ModCompRebindCacheLock = new();
+
+	private static FieldInfo[] GetCachedNonCoreFields(Type type)
+	{
+		lock (ModCompRebindCacheLock)
+		{
+			if (ModCompInstanceFieldsCache.TryGetValue(type, out var cached))
+				return cached;
+		}
+		const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+		var list = new List<FieldInfo>(8);
+		for (Type? cur = type;
+		     cur != null && cur != typeof(object) && cur != typeof(GameComponent) && cur != typeof(WorldComponent) &&
+		     cur != typeof(MapComponent) && cur != typeof(ThingComp) && cur != typeof(HediffComp);
+		     cur = cur.BaseType)
+		{
+			if (!ThingScribeSerializer.IsNonCoreModType(cur))
+				break;
+			var fields = cur.GetFields(Flags);
+			for (int i = 0; i < fields.Length; i++)
+			{
+				var ft = fields[i].FieldType;
+				if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string) || typeof(Delegate).IsAssignableFrom(ft))
+					continue;
+				list.Add(fields[i]);
+			}
+		}
+		var arr = list.Count == 0 ? Array.Empty<FieldInfo>() : list.ToArray();
+		lock (ModCompRebindCacheLock)
+		{
+			ModCompInstanceFieldsCache[type] = arr;
+		}
+		return arr;
+	}
+
+	private static (MethodInfo? ClearMethod, MethodInfo? AddMethod, MethodInfo? RemoveMethod) GetGenericCollectionMethods(Type collType, Type elemType)
+	{
+		lock (ModCompRebindCacheLock)
+		{
+			if (GenericCollectionMethodsCache.TryGetValue(collType, out var cached))
+				return cached;
+		}
+		var clear = collType.GetMethod("Clear", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+		var add = collType.GetMethod("Add", BindingFlags.Instance | BindingFlags.Public, null, new[] { elemType }, null);
+		var remove = collType.GetMethod("Remove", BindingFlags.Instance | BindingFlags.Public, null, new[] { elemType }, null);
+		var methods = (clear, add, remove);
+		lock (ModCompRebindCacheLock)
+		{
+			GenericCollectionMethodsCache[collType] = methods;
+		}
+		return methods;
+	}
+
+	private static Type? TryGetNonCoreReferenceableElementType(Type type)
+	{
+		if (typeof(ILoadReferenceable).IsAssignableFrom(type) &&
+		    !typeof(Thing).IsAssignableFrom(type) &&
+		    !typeof(Map).IsAssignableFrom(type) &&
+		    !typeof(WorldObject).IsAssignableFrom(type) &&
+		    ThingScribeSerializer.IsNonCoreModType(type))
+		{
+			return type;
+		}
+		if (!type.IsGenericType)
+			return null;
+		var args = type.GetGenericArguments();
+		for (int i = 0; i < args.Length; i++)
+		{
+			if (TryGetNonCoreReferenceableElementType(args[i]) is { } found)
+				return found;
+		}
+		return null;
+	}
+
+	private static FieldInfo? GetRefOwnerThingField(Type refType)
+	{
+		lock (ModCompRebindCacheLock)
+		{
+			if (RefOwnerThingFieldCache.TryGetValue(refType, out var cached))
+				return cached;
+		}
+		FieldInfo? found = null;
+		for (Type? cur = refType; cur != null && cur != typeof(object); cur = cur.BaseType)
+		{
+			var fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+			for (int i = 0; i < fields.Length; i++)
+			{
+				if (typeof(Thing).IsAssignableFrom(fields[i].FieldType))
+				{
+					if (found == null || string.Equals(fields[i].Name, "hive", StringComparison.OrdinalIgnoreCase) || string.Equals(fields[i].Name, "parent", StringComparison.OrdinalIgnoreCase))
+						found = fields[i];
+				}
+			}
+		}
+		lock (ModCompRebindCacheLock)
+		{
+			RefOwnerThingFieldCache[refType] = found;
+		}
+		return found;
+	}
+
+	/// <summary>
+	/// Prepares a non-core mod component (such as <c>HiveCreatureFramework.GameComponent_UnitGroup</c>)
+	/// for in-place <c>LookMode.Deep</c> refresh: clears derived dictionary lookup caches (e.g. <c>groupsByTag</c>,
+	/// <c>unitWithGroup</c>) that <c>PostLoadInit</c> populates without clearing first, and snapshots single/set
+	/// selection references by <see cref="ILoadReferenceable.GetUniqueLoadID"/> so they rebind cleanly to the
+	/// refreshed instances instead of duplicating or leaking stale references.
+	/// </summary>
+	private static ModComponentRefRefreshSnapshot? PrepareModComponentNestedReferenceRefresh(IExposable? component)
+	{
+		if (component == null) return null;
+		var compType = component.GetType();
+		if (!ThingScribeSerializer.IsNonCoreModType(compType))
+			return null;
+
+		var fields = GetCachedNonCoreFields(compType);
+		if (fields.Length == 0)
+			return null;
+
+		ModComponentRefRefreshSnapshot? snap = null;
+		for (int i = 0; i < fields.Length; i++)
+		{
+			var f = fields[i];
+			var refElemType = TryGetNonCoreReferenceableElementType(f.FieldType);
+			if (refElemType == null)
+				continue;
+
+			snap ??= new ModComponentRefRefreshSnapshot();
+			snap.OwnedRefBaseTypes.Add(refElemType);
+
+			object? val;
+			try { val = f.GetValue(component); }
+			catch { continue; }
+			if (val == null) continue;
+
+			if (typeof(ILoadReferenceable).IsAssignableFrom(f.FieldType) && val is ILoadReferenceable singleLr)
+			{
+				string? uid = null;
+				try { uid = singleLr.GetUniqueLoadID(); } catch { }
+				if (!string.IsNullOrEmpty(uid))
+					snap.PriorSingleRefs.Add((f, uid));
+				continue;
+			}
+
+			// Derived lookup dictionaries (e.g. Dictionary<Pawn, UnitGroup> unitWithGroup,
+			// Dictionary<string, List<UnitGroup>> groupsByTag, targetBaseDrawPositions, targetDrawPositions)
+			// that PostLoadInit appends into without clearing.
+			if (val is System.Collections.IDictionary dict)
+			{
+				// Only clear dictionaries that are non-Gizmo lookup tables (Gizmo dictionaries are handled separately).
+				bool hasGizmo = false;
+				var ftArgs = f.FieldType.IsGenericType ? f.FieldType.GetGenericArguments() : Type.EmptyTypes;
+				for (int a = 0; a < ftArgs.Length; a++)
+				{
+					if (typeof(Gizmo).IsAssignableFrom(ftArgs[a]))
+					{
+						hasGizmo = true;
+						break;
+					}
+				}
+				if (!hasGizmo)
+				{
+					try { dict.Clear(); } catch { }
+				}
+				continue;
+			}
+
+			// Secondary selection / draw sets (e.g. selectedGroups, targetDrawGroups) vs primary deep-scribed collection (e.g. groups).
+			if (val is System.Collections.IEnumerable seq and not string &&
+			    f.FieldType.IsGenericType &&
+			    f.FieldType.GetGenericArguments().Length == 1 &&
+			    f.FieldType.GetGenericArguments()[0] == refElemType)
+			{
+				var (clearMethod, addMethod, _) = GetGenericCollectionMethods(val.GetType(), refElemType);
+				if (clearMethod != null && addMethod != null &&
+				    (f.Name.Contains("select", StringComparison.OrdinalIgnoreCase) ||
+				     f.Name.Contains("draw", StringComparison.OrdinalIgnoreCase) ||
+				     f.Name.Contains("cache", StringComparison.OrdinalIgnoreCase)))
+				{
+					var savedIds = new List<string>();
+					if (f.Name.Contains("select", StringComparison.OrdinalIgnoreCase))
+					{
+						foreach (var item in seq)
+						{
+							if (item is ILoadReferenceable itemLr)
+							{
+								try
+								{
+									string id = itemLr.GetUniqueLoadID();
+									if (!string.IsNullOrEmpty(id))
+										savedIds.Add(id);
+								}
+								catch { }
+							}
+						}
+					}
+					try { clearMethod.Invoke(val, null); } catch { }
+					if (savedIds.Count > 0)
+						snap.PriorSelectionSets.Add((f, val, clearMethod, addMethod, savedIds));
+				}
+			}
+		}
+
+		return snap;
+	}
+
+	private static void ReconcileModComponentNestedReferencesAfterRefresh(
+		IExposable? component,
+		ModComponentRefRefreshSnapshot? snap,
+		Map? targetMap)
+	{
+		if (component == null || snap == null || snap.OwnedRefBaseTypes.Count == 0)
+			return;
+
+		var fields = GetCachedNonCoreFields(component.GetType());
+		var liveByLoadId = new Dictionary<string, ILoadReferenceable>(StringComparer.Ordinal);
+		Dictionary<Thing, List<ILoadReferenceable>>? liveByOwnerThing = null;
+
+		for (int i = 0; i < fields.Length; i++)
+		{
+			object? val;
+			try { val = fields[i].GetValue(component); }
+			catch { continue; }
+			if (val == null || val is System.Collections.IDictionary)
+				continue;
+
+			if (val is System.Collections.IEnumerable seq and not string)
+			{
+				foreach (var elem in seq)
+				{
+					if (elem is not ILoadReferenceable lr) continue;
+					bool matchesOwned = false;
+					foreach (var t in snap.OwnedRefBaseTypes)
+					{
+						if (t.IsInstanceOfType(lr)) { matchesOwned = true; break; }
+					}
+					if (!matchesOwned) continue;
+
+					string? uid = null;
+					try { uid = lr.GetUniqueLoadID(); } catch { }
+					if (!string.IsNullOrEmpty(uid))
+						liveByLoadId[uid] = lr;
+
+					var ownerField = GetRefOwnerThingField(lr.GetType());
+					if (ownerField != null)
+					{
+						try
+						{
+							if (ownerField.GetValue(lr) is Thing ownerThing)
+							{
+								liveByOwnerThing ??= new Dictionary<Thing, List<ILoadReferenceable>>(ReferenceEqualityComparer.Instance);
+								if (!liveByOwnerThing.TryGetValue(ownerThing, out var ownerList))
+									liveByOwnerThing[ownerThing] = ownerList = new List<ILoadReferenceable>(2);
+								if (!ownerList.Contains(lr))
+									ownerList.Add(lr);
+							}
+						}
+						catch { }
+					}
+				}
+			}
+		}
+
+		for (int i = 0; i < snap.PriorSingleRefs.Count; i++)
+		{
+			var (field, uid) = snap.PriorSingleRefs[i];
+			try
+			{
+				if (liveByLoadId.TryGetValue(uid, out var rebound) && field.FieldType.IsInstanceOfType(rebound))
+					field.SetValue(component, rebound);
+				else if (field.GetValue(component) is ILoadReferenceable cur &&
+				         (!TryGetLoadIdSafe(cur, out string curId) || !liveByLoadId.TryGetValue(curId, out var curLive) || !ReferenceEquals(cur, curLive)))
+					field.SetValue(component, null);
+			}
+			catch { }
+		}
+
+		for (int i = 0; i < snap.PriorSelectionSets.Count; i++)
+		{
+			var (_, setObj, clearMethod, addMethod, uids) = snap.PriorSelectionSets[i];
+			try
+			{
+				clearMethod.Invoke(setObj, null);
+				for (int u = 0; u < uids.Count; u++)
+				{
+					if (liveByLoadId.TryGetValue(uids[u], out var rebound))
+						addMethod.Invoke(setObj, new object[] { rebound });
+				}
+			}
+			catch { }
+		}
+
+		if (liveByLoadId.Count == 0)
+			return;
+
+		var maps = Current.Game?.Maps;
+		if (maps != null)
+		{
+			for (int m = 0; m < maps.Count; m++)
+			{
+				var liveMap = maps[m];
+				if (liveMap == null || (targetMap != null && component is MapComponent && !ReferenceEquals(liveMap, targetMap)))
+					continue;
+				RebindOwnedRefsOnMapThings(liveMap, snap.OwnedRefBaseTypes, liveByLoadId, liveByOwnerThing);
+			}
+		}
+	}
+
+	private static bool TryGetLoadIdSafe(ILoadReferenceable lr, out string id)
+	{
+		try
+		{
+			id = lr.GetUniqueLoadID();
+			return !string.IsNullOrEmpty(id);
+		}
+		catch
+		{
+			id = string.Empty;
+			return false;
+		}
+	}
+
+	private static void RebindOwnedRefsOnMapThings(
+		Map map,
+		HashSet<Type> ownedRefBaseTypes,
+		Dictionary<string, ILoadReferenceable> liveByLoadId,
+		Dictionary<Thing, List<ILoadReferenceable>>? liveByOwnerThing)
+	{
+		HashSet<ThingWithComps>? visited = null;
+
+		void ProcessThingWithComps(ThingWithComps? twc)
+		{
+			if (twc == null) return;
+			visited ??= new HashSet<ThingWithComps>(ReferenceEqualityComparer.Instance);
+			if (!visited.Add(twc)) return;
+
+			var comps = twc.AllComps;
+			if (comps != null)
+			{
+				for (int c = 0; c < comps.Count; c++)
+				{
+					var comp = comps[c];
+					if (comp != null && ThingScribeSerializer.IsNonCoreModType(comp.GetType()))
+						RebindOwnedRefsOnHolderObject(comp, twc, ownedRefBaseTypes, liveByLoadId, liveByOwnerThing);
+				}
+			}
+
+			if (twc is Pawn pawn && pawn.health?.hediffSet?.hediffs is { Count: > 0 } hediffs)
+			{
+				for (int h = 0; h < hediffs.Count; h++)
+				{
+					if (hediffs[h] is not HediffWithComps hwc || hwc.comps == null)
+						continue;
+					for (int hc = 0; hc < hwc.comps.Count; hc++)
+					{
+						var hComp = hwc.comps[hc];
+						if (hComp != null && ThingScribeSerializer.IsNonCoreModType(hComp.GetType()))
+							RebindOwnedRefsOnHolderObject(hComp, pawn, ownedRefBaseTypes, liveByLoadId, liveByOwnerThing);
+					}
+				}
+			}
+		}
+
+		var allThings = map.listerThings?.AllThings;
+		if (allThings != null)
+		{
+			for (int i = 0; i < allThings.Count; i++)
+				ProcessThingWithComps(allThings[i] as ThingWithComps);
+		}
+
+		var spawnedPawns = map.mapPawns?.AllPawnsSpawned;
+		if (spawnedPawns != null)
+		{
+			for (int i = 0; i < spawnedPawns.Count; i++)
+				ProcessThingWithComps(spawnedPawns[i]);
+		}
+	}
+
+	private static void RebindOwnedRefsOnHolderObject(
+		object holder,
+		Thing ownerThing,
+		HashSet<Type> ownedRefBaseTypes,
+		Dictionary<string, ILoadReferenceable> liveByLoadId,
+		Dictionary<Thing, List<ILoadReferenceable>>? liveByOwnerThing)
+	{
+		var fields = GetCachedNonCoreFields(holder.GetType());
+		for (int i = 0; i < fields.Length; i++)
+		{
+			var f = fields[i];
+			var refElemType = TryGetNonCoreReferenceableElementType(f.FieldType);
+			if (refElemType == null)
+				continue;
+
+			bool isOwnedType = false;
+			foreach (var t in ownedRefBaseTypes)
+			{
+				if (t.IsAssignableFrom(refElemType) || refElemType.IsAssignableFrom(t))
+				{
+					isOwnedType = true;
+					break;
+				}
+			}
+			if (!isOwnedType) continue;
+
+			object? val;
+			try { val = f.GetValue(holder); }
+			catch { continue; }
+			if (val == null) continue;
+
+			if (typeof(ILoadReferenceable).IsAssignableFrom(f.FieldType) && val is ILoadReferenceable singleLr)
+			{
+				if (TryGetLoadIdSafe(singleLr, out string uid) &&
+				    liveByLoadId.TryGetValue(uid, out var rebound) &&
+				    !ReferenceEquals(singleLr, rebound) &&
+				    f.FieldType.IsInstanceOfType(rebound))
+				{
+					try { f.SetValue(holder, rebound); } catch { }
+				}
+				continue;
+			}
+
+			if (val is System.Collections.IEnumerable seq and not string &&
+			    f.FieldType.IsGenericType &&
+			    f.FieldType.GetGenericArguments().Length == 1)
+			{
+				var elemType = f.FieldType.GetGenericArguments()[0];
+				var (clearMethod, addMethod, _) = GetGenericCollectionMethods(val.GetType(), elemType);
+				if (clearMethod == null || addMethod == null)
+					continue;
+
+				bool needsRewrite = false;
+				var replacementItems = new List<ILoadReferenceable>(4);
+				foreach (var item in seq)
+				{
+					if (item is not ILoadReferenceable itemLr)
+					{
+						needsRewrite = true;
+						continue;
+					}
+					if (TryGetLoadIdSafe(itemLr, out string uid) && liveByLoadId.TryGetValue(uid, out var rebound) && elemType.IsInstanceOfType(rebound))
+					{
+						if (!ReferenceEquals(itemLr, rebound))
+							needsRewrite = true;
+						if (!replacementItems.Contains(rebound))
+							replacementItems.Add(rebound);
+					}
+					else
+					{
+						// Evict transient client-created orphan instance not present in Host's component state.
+						needsRewrite = true;
+					}
+				}
+
+				if (replacementItems.Count == 0 &&
+				    liveByOwnerThing != null &&
+				    liveByOwnerThing.TryGetValue(ownerThing, out var authOwned))
+				{
+					for (int a = 0; a < authOwned.Count; a++)
+					{
+						if (elemType.IsInstanceOfType(authOwned[a]) && !replacementItems.Contains(authOwned[a]))
+						{
+							replacementItems.Add(authOwned[a]);
+							needsRewrite = true;
+						}
+					}
+				}
+
+				if (needsRewrite)
+				{
+					try
+					{
+						clearMethod.Invoke(val, null);
+						for (int r = 0; r < replacementItems.Count; r++)
+							addMethod.Invoke(val, new object[] { replacementItems[r] });
+					}
+					catch { }
+				}
+			}
+		}
 	}
 
 	private static bool ApplyComponentRecord(ModComponentStateEntry entry, IExposable component, Map? map)
@@ -1749,8 +2272,10 @@ public sealed partial class ClientSyncApplier
 		return true;
 		}
 		}
+		string? preSerializedLocalXml = null;
 		if (flag2 && ThingScribeSerializer.TrySerializeExposable(component, out string xml2))
-		{
+			{
+			preSerializedLocalXml = xml2;
 		string text = LocalUiScribeFilter.StripLocalUiFields(xml2);
 		string text2 = LocalUiScribeFilter.StripLocalUiFields(entry.Xml);
 		if (string.Equals(text, text2, StringComparison.Ordinal))
@@ -1795,8 +2320,8 @@ public sealed partial class ClientSyncApplier
 					}
 				}
 			}
-			if (!TryResolveComponentChange(component, entry.Xml, out string resolvedXml, out bool unchanged))
-				return unchanged;
+			if (!TryResolveComponentChange(component, entry.Xml, out string resolvedXml, out bool unchanged, preSerializedLocalXml))
+			return unchanged;
 			if (TryRefreshModComponentPreservingGizmos(component, resolvedXml, map))
 			{
 				NotifyAnomalyMonolithMeshIfChanged(component, prevLevel, prevLevelDef);
@@ -2777,6 +3302,65 @@ public sealed partial class ClientSyncApplier
 		return true;
 	}
 
+	internal static void CollectWorldObjectHeldPawns(
+		WorldObjectsHolder? holder,
+		List<Pawn> destination,
+		HashSet<Pawn>? seen = null) =>
+		ThingScribeSerializer.CollectWorldObjectHeldPawns(holder, destination, seen);
+
+	internal static int RebindSinglePawnIdeoReferences(Pawn? pawn, IdeoManager? im) =>
+		ThingScribeSerializer.RebindSinglePawnIdeoReferences(pawn, im);
+
+	internal static HashSet<int>? CollectReferencedRoleAndLeaderPawnIds(IdeoManager? im, FactionManager? fm)
+	{
+		HashSet<int>? ids = null;
+		List<Ideo>? ideos = im?.IdeosListForReading;
+		if (ideos != null)
+		{
+			for (int i = 0; i < ideos.Count; i++)
+			{
+				List<Precept>? precepts = ideos[i]?.PreceptsListForReading;
+				if (precepts == null) continue;
+				for (int j = 0; j < precepts.Count; j++)
+				{
+					if (precepts[j] is Precept_RoleSingle rs && rs.chosenPawn?.pawn != null)
+					{
+						(ids ??= new HashSet<int>()).Add(rs.chosenPawn.pawn.thingIDNumber);
+					}
+					else if (precepts[j] is Precept_RoleMulti rm)
+					{
+						if (rm.chosenPawns != null)
+						{
+							for (int k = 0; k < rm.chosenPawns.Count; k++)
+							{
+								if (rm.chosenPawns[k]?.pawn != null)
+									(ids ??= new HashSet<int>()).Add(rm.chosenPawns[k].pawn.thingIDNumber);
+							}
+						}
+						if (PreceptRoleMultiChosenPawnsCacheField?.GetValue(rm) is List<IdeoRoleInstance> cached)
+						{
+							for (int k = 0; k < cached.Count; k++)
+							{
+								if (cached[k]?.pawn != null)
+									(ids ??= new HashSet<int>()).Add(cached[k].pawn.thingIDNumber);
+							}
+						}
+					}
+				}
+			}
+		}
+		List<Faction>? factions = fm?.AllFactionsListForReading;
+		if (factions != null)
+		{
+			for (int i = 0; i < factions.Count; i++)
+			{
+				if (factions[i]?.leader != null)
+					(ids ??= new HashSet<int>()).Add(factions[i].leader.thingIDNumber);
+			}
+		}
+		return ids;
+	}
+
 	internal static int ReconcileIdeoReferences(IdeoManager im, bool isHost)
 	{
 		List<Pawn> list = new List<Pawn>();
@@ -2810,6 +3394,10 @@ public sealed partial class ClientSyncApplier
 					list.Add(list3[k]);
 				}
 			}
+		}
+		if (Current.Game?.World != null)
+		{
+			CollectWorldObjectHeldPawns(Find.WorldObjects, list, hashSet);
 		}
 		int rebound = ReconcileIdeoReferences(im, Find.FactionManager?.AllFactionsListForReading, list);
 		List<Ideo> ideosListForReading = im.IdeosListForReading;
@@ -3160,6 +3748,10 @@ public sealed partial class ClientSyncApplier
 		}
 		int targetId = replacementPawn.thingIDNumber;
 		int rebound = 0;
+		if (Current.Game?.World != null)
+		{
+			rebound += RebindSinglePawnIdeoReferences(replacementPawn, Find.IdeoManager);
+		}
 		List<Map> list = Current.Game?.Maps;
 		if (list != null)
 		{
@@ -3196,7 +3788,7 @@ public sealed partial class ClientSyncApplier
 				}
 			}
 		}
-		List<Pawn> list2 = Find.WorldPawns?.AllPawnsAliveOrDead;
+		List<Pawn>? list2 = Current.Game?.World != null ? Find.WorldPawns?.AllPawnsAliveOrDead : null;
 		if (list2 != null)
 		{
 			for (int l = 0; l < list2.Count; l++)
@@ -3204,42 +3796,16 @@ public sealed partial class ClientSyncApplier
 				RebindOnPawn(list2[l]);
 			}
 		}
-		List<Ideo> list3 = Find.IdeoManager?.IdeosListForReading;
-		if (list3 != null)
+		if (Current.Game?.World != null && Find.WorldObjects != null)
 		{
-			for (int m = 0; m < list3.Count; m++)
+			List<Pawn> worldObjPawns = new List<Pawn>();
+			CollectWorldObjectHeldPawns(Find.WorldObjects, worldObjPawns);
+			for (int w = 0; w < worldObjPawns.Count; w++)
 			{
-				List<Precept> list4 = list3[m]?.PreceptsListForReading;
-				if (list4 == null)
-				{
-					continue;
-				}
-				for (int n = 0; n < list4.Count; n++)
-				{
-					if (list4[n] is Precept_RoleSingle precept_RoleSingle && precept_RoleSingle.chosenPawn?.pawn != null && precept_RoleSingle.chosenPawn.pawn.thingIDNumber == targetId && precept_RoleSingle.chosenPawn.pawn != replacementPawn)
-					{
-						precept_RoleSingle.chosenPawn.pawn = replacementPawn;
-						rebound++;
-					}
-					else
-					{
-						if (!(list4[n] is Precept_RoleMulti { chosenPawns: not null } precept_RoleMulti))
-						{
-							continue;
-						}
-						for (int num = 0; num < precept_RoleMulti.chosenPawns.Count; num++)
-						{
-							IdeoRoleInstance ideoRoleInstance = precept_RoleMulti.chosenPawns[num];
-							if (ideoRoleInstance?.pawn != null && ideoRoleInstance.pawn.thingIDNumber == targetId && ideoRoleInstance.pawn != replacementPawn)
-							{
-								ideoRoleInstance.pawn = replacementPawn;
-								rebound++;
-							}
-						}
-					}
-				}
+				RebindOnPawn(worldObjPawns[w]);
 			}
 		}
+		rebound += ThingScribeSerializer.RebindPawnRoleAndLeaderReferences(replacementPawn);
 		return rebound;
 		void RebindBuildingAssignables(IReadOnlyList<Building>? buildings)
 		{

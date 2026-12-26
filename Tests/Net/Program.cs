@@ -994,6 +994,92 @@ passed += Task4PlaceholderMarkerChecks.RunAll();
         liveClient.Pump(liveConn, now);
     }, timeoutMs: 2000) && liveClient.LastRttPreciseMs < 10.0,
         $"R630 hardware QPC LastRttPreciseMs stays single-digit/sub-ms on localhost ({liveClient.LastRttPreciseMs:F3} ms)");
+    Assert(liveClient.LastRttMs >= 1,
+        $"R632 sub-ms loopback Client LastRttMs clamps to >= 1 ms so 0 sentinel never sticks UI on measuring ({liveClient.LastRttMs} ms)");
+
+    // R632: HostHandshakeCoordinator actively measures authenticated peer RTT immediately upon handshake (no permanent 0 ms on Host/Roster)
+    Assert(SpinUntil(() => livePeer!.LastRttMs >= 1 && livePeer.LastRttPreciseMs > 0.0, () =>
+    {
+        long now = NetClock.NowMs;
+        liveHost.Pump(liveServer, now);
+        liveClient.Pump(liveConn, now);
+    }, timeoutMs: 2000) && livePeer!.LastRttMs < 50,
+        $"R632 HostHandshakeCoordinator measures authenticated peer RTT >= 1 ms ({livePeer!.LastRttMs} ms, precise={livePeer.LastRttPreciseMs:F3} ms)");
+}
+
+// 16. R633 Room password lock: SHA-256 wire hash (no plaintext), InvalidPassword rejection on missing/wrong password, success on match, and live unlock
+{
+    string pwHash = HandshakeCodec.ComputePasswordHashHex("SecretRim77!");
+    Assert(pwHash.Length == 64 && HandshakeCodec.ComputePasswordHashHex("   ").Length == 0,
+        "R633a ComputePasswordHashHex produces 64-char SHA-256 hex and empty for blank");
+
+    var unlockedHello = new HelloPayload(HandshakeCodec.CurrentProtocolVersion, Guid.NewGuid(), "OpenUser", hostMods);
+    var lockedHello = new HelloPayload(HandshakeCodec.CurrentProtocolVersion, Guid.NewGuid(), "LockUser", hostMods, Guid.NewGuid(), pwHash);
+    byte[] rawUnlocked = HandshakeCodec.EncodeHello(unlockedHello);
+    byte[] rawLocked = HandshakeCodec.EncodeHello(lockedHello);
+    Assert(rawLocked.Length == rawUnlocked.Length + 33 &&
+           !System.Text.Encoding.UTF8.GetString(rawLocked).Contains("SecretRim77!", StringComparison.Ordinal),
+        "R633b Password-bearing Hello adds 33-byte digest extension and never transmits plaintext password");
+    Assert(HandshakeCodec.TryDecodeHello(rawLocked, out var decLocked) && decLocked != null && decLocked.RoomPasswordHash == pwHash,
+        "R633c Password-bearing Hello round-trips exact SHA-256 digest");
+
+    using var pwServer = new StreamHostServer(0);
+    var pwHost = new HostHandshakeCoordinator(Guid.NewGuid(), 9633, hostMods, roomPassword: "  SecretRim77! ");
+    Assert(pwHost.HasRoomPassword, "R633d HostHandshakeCoordinator reports HasRoomPassword == true");
+
+    // (a) Missing password -> Rejected with InvalidPassword
+    var noPwClient = new ClientHandshakeCoordinator(hostMods, "NoPwGuest");
+    RejectPayload? noPwReject = null;
+    noPwClient.Rejected += r => noPwReject = r;
+    using (var c1 = new StreamClientConnection("127.0.0.1", pwServer.Port))
+    {
+        Assert(SpinUntil(() => noPwReject != null, () =>
+        {
+            long now = NetClock.NowMs;
+            pwHost.Pump(pwServer, now);
+            noPwClient.Pump(c1, now);
+        }, timeoutMs: 3000) && noPwReject!.Reason == RejectReason.InvalidPassword && pwHost.AuthenticatedCount == 0,
+            "R633e Locked host rejects client with missing password (RejectReason.InvalidPassword)");
+    }
+
+    // (b) Wrong password -> Rejected with InvalidPassword
+    var wrongPwClient = new ClientHandshakeCoordinator(hostMods, "WrongPwGuest", roomPassword: "WrongPassword");
+    RejectPayload? wrongPwReject = null;
+    wrongPwClient.Rejected += r => wrongPwReject = r;
+    using (var c2 = new StreamClientConnection("127.0.0.1", pwServer.Port))
+    {
+        Assert(SpinUntil(() => wrongPwReject != null, () =>
+        {
+            long now = NetClock.NowMs;
+            pwHost.Pump(pwServer, now);
+            wrongPwClient.Pump(c2, now);
+        }, timeoutMs: 3000) && wrongPwReject!.Reason == RejectReason.InvalidPassword && pwHost.AuthenticatedCount == 0,
+            "R633f Locked host rejects client with wrong password (RejectReason.InvalidPassword)");
+    }
+
+    // (c) Matching password -> Authenticates cleanly
+    var goodPwClient = new ClientHandshakeCoordinator(hostMods, "GoodPwGuest", roomPassword: "SecretRim77!");
+    using (var c3 = new StreamClientConnection("127.0.0.1", pwServer.Port))
+    {
+        Assert(SpinUntil(() => goodPwClient.IsAuthenticated && pwHost.AuthenticatedCount == 1, () =>
+        {
+            long now = NetClock.NowMs;
+            pwHost.Pump(pwServer, now);
+            goodPwClient.Pump(c3, now);
+        }, timeoutMs: 3000), "R633g Locked host accepts client with matching password");
+
+        // (d) Live unlock via SetRoomPassword("") allows passwordless client to join
+        pwHost.SetRoomPassword("");
+        Assert(!pwHost.HasRoomPassword, "R633h Live SetRoomPassword('') clears room lock");
+        var openClient = new ClientHandshakeCoordinator(hostMods, "AfterUnlockGuest");
+        using var c4 = new StreamClientConnection("127.0.0.1", pwServer.Port);
+        Assert(SpinUntil(() => openClient.IsAuthenticated && pwHost.AuthenticatedCount == 2, () =>
+        {
+            long now = NetClock.NowMs;
+            pwHost.Pump(pwServer, now);
+            openClient.Pump(c4, now);
+        }, timeoutMs: 3000), "R633i Unlocked host accepts passwordless client immediately");
+    }
 }
 
 Console.WriteLine($"ALL {passed} M1 NET CHECKS PASSED.");

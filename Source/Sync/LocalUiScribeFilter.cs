@@ -51,12 +51,15 @@ internal static class LocalUiScribeFilter
         "HiddenRecipe"
     ];
 
-    private static bool ContainsSingularOverlayToken(string name)
+    private static bool ContainsSingularOverlayToken(ReadOnlySpan<char> name)
     {
         int idx = 0;
-        while ((idx = name.IndexOf("Overlay", idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+        while (idx < name.Length)
         {
-            int after = idx + "Overlay".Length;
+            int rel = name.Slice(idx).IndexOf("Overlay".AsSpan(), StringComparison.OrdinalIgnoreCase);
+            if (rel < 0)
+                break;
+            int after = idx + rel + "Overlay".Length;
             if (after >= name.Length || (name[after] != 's' && name[after] != 'S'))
                 return true;
             idx = after;
@@ -64,17 +67,54 @@ internal static class LocalUiScribeFilter
         return false;
     }
 
-    internal static bool IsLocalUiCollectionFieldName(string? name)
+    internal static bool IsLocalUiCollectionFieldName(ReadOnlySpan<char> name)
     {
-        if (string.IsNullOrEmpty(name))
+        if (name.IsEmpty)
             return false;
         for (int i = 0; i < CollectionLocalUiSubstrings.Length; i++)
         {
-            if (name.IndexOf(CollectionLocalUiSubstrings[i], StringComparison.OrdinalIgnoreCase) >= 0)
+            if (name.IndexOf(CollectionLocalUiSubstrings[i].AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0)
                 return true;
         }
         return false;
     }
+
+    internal static bool IsLocalUiCollectionFieldName(string? name) =>
+        !string.IsNullOrEmpty(name) && IsLocalUiCollectionFieldName(name.AsSpan());
+
+    internal static bool IsLocalUiScalarFieldName(ReadOnlySpan<char> name)
+    {
+        if (name.IsEmpty)
+            return false;
+        for (int i = 0; i < ExactLocalUiSpanNames.Length; i++)
+        {
+            if (name.Equals(ExactLocalUiSpanNames[i].AsSpan(), StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        for (int i = 0; i < ScalarLocalUiSubstrings.Length; i++)
+        {
+            if (name.IndexOf(ScalarLocalUiSubstrings[i].AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+        }
+        return ContainsSingularOverlayToken(name);
+    }
+
+    private static readonly string[] ExactLocalUiSpanNames =
+    [
+        "isOpen",
+        "isCollapsed",
+        "isMinimized",
+        "isExpanded",
+        "isHidden",
+        "isPinned",
+        "panelOpen",
+        "windowOpen",
+        "menuOpen",
+        "showWindow",
+        "showPanel",
+        "showHud",
+        "showOverlay"
+    ];
 
     internal static bool IsLocalUiScalarFieldName(string? name)
     {
@@ -82,13 +122,11 @@ internal static class LocalUiScribeFilter
             return false;
         if (ExactLocalUiNames.Contains(name))
             return true;
-        for (int i = 0; i < ScalarLocalUiSubstrings.Length; i++)
-        {
-            if (name.IndexOf(ScalarLocalUiSubstrings[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                return true;
-        }
-        return ContainsSingularOverlayToken(name);
+        return IsLocalUiScalarFieldName(name.AsSpan());
     }
+
+    internal static bool IsLocalUiFieldName(ReadOnlySpan<char> name) =>
+        IsLocalUiCollectionFieldName(name) || IsLocalUiScalarFieldName(name);
 
     internal static bool IsLocalUiFieldName(string? name) =>
         IsLocalUiCollectionFieldName(name) || IsLocalUiScalarFieldName(name);
@@ -115,26 +153,59 @@ internal static class LocalUiScribeFilter
         return !HasChildElements(el) && !el.HasAttribute("IsNull");
     }
 
-    private static bool MayContainLocalUiField(string? xml)
+    internal static bool ComponentTypeMayEmitLocalUiXmlTag(Type? componentType) =>
+        componentType == null || SectorIntegrityReconciler.MayComponentExposeLocalUiXmlTags(componentType);
+
+    internal static bool MayContainLocalUiField(string? xml, bool checkRemovedAttribute = false)
     {
-        if (string.IsNullOrEmpty(xml) || xml.IndexOf('<') < 0)
+        if (string.IsNullOrEmpty(xml))
             return false;
-        if (xml.IndexOf("Overlay", StringComparison.OrdinalIgnoreCase) >= 0)
-            return true;
-        for (int i = 0; i < CollectionLocalUiSubstrings.Length; i++)
+
+        ReadOnlySpan<char> span = xml.AsSpan();
+        int pos = 0;
+        bool checkedRootAttr = !checkRemovedAttribute;
+        while (pos < span.Length)
         {
-            if (xml.IndexOf(CollectionLocalUiSubstrings[i], StringComparison.OrdinalIgnoreCase) >= 0)
+            int lt = span.Slice(pos).IndexOf('<');
+            if (lt < 0)
+                break;
+            int start = pos + lt + 1;
+            if (start >= span.Length)
+                break;
+            char first = span[start];
+            if (first is '/' or '!' or '?')
+            {
+                int closeSkip = span.Slice(start).IndexOf('>');
+                if (closeSkip < 0)
+                    break;
+                pos = start + closeSkip + 1;
+                continue;
+            }
+
+            int nameEnd = start;
+            while (nameEnd < span.Length)
+            {
+                char c = span[nameEnd];
+                if (c is '>' or '/' or ' ' or '\t' or '\r' or '\n')
+                    break;
+                nameEnd++;
+            }
+
+            if (nameEnd > start && IsLocalUiFieldName(span.Slice(start, nameEnd - start)))
                 return true;
-        }
-        for (int i = 0; i < ScalarLocalUiSubstrings.Length; i++)
-        {
-            if (xml.IndexOf(ScalarLocalUiSubstrings[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                return true;
-        }
-        foreach (string exact in ExactLocalUiNames)
-        {
-            if (xml.IndexOf(exact, StringComparison.OrdinalIgnoreCase) >= 0)
-                return true;
+
+            int gt = span.Slice(nameEnd).IndexOf('>');
+            if (gt < 0)
+                break;
+
+            if (!checkedRootAttr)
+            {
+                checkedRootAttr = true;
+                if (gt > 0 && span.Slice(nameEnd, gt).IndexOf("rimcoop_removed".AsSpan(), StringComparison.Ordinal) >= 0)
+                    return true;
+            }
+
+            pos = nameEnd + gt + 1;
         }
         return false;
     }
@@ -182,7 +253,7 @@ internal static class LocalUiScribeFilter
         filteredDiffXml = diffXml;
         if (string.IsNullOrWhiteSpace(diffXml))
             return false;
-        if (!MayContainLocalUiField(diffXml))
+        if (!MayContainLocalUiField(diffXml, checkRemovedAttribute: true))
             return true;
 
         try

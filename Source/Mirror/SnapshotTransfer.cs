@@ -66,6 +66,29 @@ public sealed class SnapshotSender
 
     public bool HasPendingSnapshot(int peerId) => _transfers.ContainsKey(peerId);
 
+    public bool TryGetPeerProgress01(int peerId, out float progress01)
+    {
+        if (_transfers.TryGetValue(peerId, out var t))
+        {
+            progress01 = t.ChunkCount > 0 ? Math.Clamp((float)t.NextChunkIndex / t.ChunkCount, 0f, 1f) : 1f;
+            return true;
+        }
+        progress01 = 0f;
+        return false;
+    }
+
+    public float GetAggregateProgress01()
+    {
+        if (_transfers.Count == 0) return 0f;
+        float sum = 0f;
+        foreach (var kv in _transfers)
+        {
+            var t = kv.Value;
+            sum += t.ChunkCount > 0 ? Math.Clamp((float)t.NextChunkIndex / t.ChunkCount, 0f, 1f) : 1f;
+        }
+        return sum / _transfers.Count;
+    }
+
     public void CancelPeer(int peerId) => _transfers.Remove(peerId);
     public void CancelAll() => _transfers.Clear();
 

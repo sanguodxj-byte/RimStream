@@ -31,6 +31,7 @@ public static class UniversalIntentPatches
         public int TargetThingId = -1;
         public float ClickX = float.NaN;
         public float ClickZ = float.NaN;
+        public string CanonicalLabel = string.Empty;
     }
 
     private sealed class RightClickGizmoOrigin
@@ -310,6 +311,16 @@ public static class UniversalIntentPatches
                     hasLocalSink = true;
                     continue;
                 }
+                if (decl == typeof(Game) && name == "set_CurrentMap")
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
+                if (decl == typeof(CameraDriver) && name == nameof(CameraDriver.JumpToCurrentMapLoc))
+                {
+                    hasLocalSink = true;
+                    continue;
+                }
                 if (decl == typeof(InspectPaneUtility) && name == nameof(InspectPaneUtility.OpenTab))
                 {
                     hasLocalSink = true;
@@ -345,8 +356,10 @@ public static class UniversalIntentPatches
                     continue;
                 }
 
-                // Recurse into small private helpers declared on the same outer type
-                if (depth < 2 && callee is MethodInfo mi && IsTypeOrNestedIn(decl, rootOwner) && visited.Add(mi))
+                // Recurse into small private/internal/static helpers declared on the same outer type or same assembly
+                if (depth < 2 && callee is MethodInfo mi &&
+                    (IsTypeOrNestedIn(decl, rootOwner) || (decl.Assembly == rootOwner.Assembly && (!mi.IsVirtual || mi.IsFinal))) &&
+                    visited.Add(mi))
                 {
                     queue.Enqueue((mi, depth + 1));
                     continue;
@@ -519,6 +532,32 @@ public static class UniversalIntentPatches
         return false;
     }
 
+    private static bool SelectedWorldTileContainsCommand(PlanetTile tile, Command cmd)
+    {
+        if (!tile.Valid || Current.Game?.World?.grid == null) return false;
+        Tile? worldTile;
+        try { worldTile = tile.Tile; }
+        catch { return false; }
+        if (worldTile == null) return false;
+
+        long key = IntentIdentity.CommandKey(cmd);
+        string typeName = cmd.GetType().FullName ?? cmd.GetType().Name;
+        string label = cmd.Label ?? cmd.defaultLabel ?? string.Empty;
+        foreach (var g in worldTile.GetGizmos())
+        {
+            if (g is not Command c) continue;
+            if (ReferenceEquals(c, cmd)) return true;
+            if ((c.GetType().FullName ?? c.GetType().Name) == typeName &&
+                ((key != 0 && IntentIdentity.CommandKey(c) == key) ||
+                 (string.Equals(c.Label ?? c.defaultLabel ?? string.Empty, label, StringComparison.Ordinal) &&
+                  Math.Abs(c.Order - cmd.Order) <= 0.01f)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal static bool IsTypeOrNestedIn(Type? candidate, Type target)
     {
         for (Type? t = candidate; t != null; t = t.DeclaringType)
@@ -558,13 +597,35 @@ public static class UniversalIntentPatches
 
     public static void ApplyAll(Harmony harmony)
     {
-        // 1. FloatMenuMakerMap.GetOptions -> tag generated options with click cell + selected pawns
+        // 1. FloatMenuMakerMap.GetOptions & FloatMenuMakerWorld.ChoicesAtFor -> tag generated options
         var getOptions = AccessTools.Method(typeof(FloatMenuMakerMap), nameof(FloatMenuMakerMap.GetOptions));
         if (getOptions != null)
         {
             harmony.Patch(
                 getOptions,
                 postfix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(FloatMenuMakerMap_GetOptions_Postfix)));
+        }
+
+        var worldChoicesMouse = AccessTools.Method(
+            typeof(FloatMenuMakerWorld),
+            nameof(FloatMenuMakerWorld.ChoicesAtFor),
+            new[] { typeof(Vector2), typeof(Caravan) });
+        if (worldChoicesMouse != null)
+        {
+            harmony.Patch(
+                worldChoicesMouse,
+                postfix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(FloatMenuMakerWorld_ChoicesAtFor_Mouse_Postfix)));
+        }
+
+        var worldChoicesTile = AccessTools.Method(
+            typeof(FloatMenuMakerWorld),
+            nameof(FloatMenuMakerWorld.ChoicesAtFor),
+            new[] { typeof(PlanetTile), typeof(Caravan) });
+        if (worldChoicesTile != null)
+        {
+            harmony.Patch(
+                worldChoicesTile,
+                postfix: new HarmonyMethod(typeof(UniversalIntentPatches), nameof(FloatMenuMakerWorld_ChoicesAtFor_Tile_Postfix)));
         }
 
         // 1b. T6-12a: Guard mirror-client FloatMenuOptionProvider_Trade option generation so missing
@@ -609,6 +670,7 @@ public static class UniversalIntentPatches
         // (CameraJumper.TryShowWorld is consolidated inside RemotePromptBridge.ApplyHostIsolationPatches)
         WindowLifecycleHub.EnsurePatched(harmony);
         WindowLifecycleHub.RegisterAddPrefix("UniversalIntentPatches.PromptIntercept", WindowStack_Add_Prefix);
+        WindowLifecycleHub.RegisterAddPostfix("UniversalIntentPatches.WrappedFloatMenu", WindowStack_Add_WrappedFloatMenu_Postfix);
 
         var worldBeginTargeting = AccessTools.Method(typeof(WorldTargeter), nameof(WorldTargeter.BeginTargeting));
         if (worldBeginTargeting != null)
@@ -929,9 +991,397 @@ public static class UniversalIntentPatches
                 OptionKey = IntentIdentity.OptionKey(opt),
                 TargetThingId = targetThingId,
                 ClickX = clickPos.x,
-                ClickZ = clickPos.z
+                ClickZ = clickPos.z,
+                CanonicalLabel = opt.Label ?? string.Empty
             });
         }
+    }
+
+    private static void FloatMenuMakerWorld_ChoicesAtFor_Mouse_Postfix(
+        Vector2 mousePos,
+        Caravan? caravan,
+        List<FloatMenuOption>? __result)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || RemotePromptBridge.IsCapturingHostPrompt ||
+            caravan == null || caravan.ID < 0 || __result == null || __result.Count == 0)
+        {
+            return;
+        }
+
+        List<WorldObject>? underMouse = null;
+        try { underMouse = GenWorldUI.WorldObjectsUnderMouse(mousePos); }
+        catch { /* headless / partial UI guard */ }
+
+        WorldObject? fallbackWo = null;
+        if (underMouse is { Count: > 0 })
+        {
+            for (int i = 0; i < underMouse.Count; i++)
+            {
+                var candidate = underMouse[i];
+                if (candidate != null && !ReferenceEquals(candidate, caravan))
+                {
+                    fallbackWo = candidate;
+                    break;
+                }
+            }
+            fallbackWo ??= underMouse[0];
+        }
+
+        PlanetTile fallbackTile = fallbackWo != null && fallbackWo.Tile.Valid
+            ? fallbackWo.Tile
+            : PlanetTile.Invalid;
+        if (!fallbackTile.Valid)
+        {
+            try { fallbackTile = GenWorld.MouseTile(); }
+            catch { fallbackTile = caravan.Tile; }
+        }
+
+        TagWorldFloatMenuOptions(caravan, fallbackTile, fallbackWo?.ID ?? -1, __result, mousePos.x, mousePos.y);
+    }
+
+    private static void FloatMenuMakerWorld_ChoicesAtFor_Tile_Postfix(
+        PlanetTile tile,
+        Caravan? caravan,
+        List<FloatMenuOption>? __result)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || RemotePromptBridge.IsCapturingHostPrompt ||
+            caravan == null || caravan.ID < 0 || __result == null || __result.Count == 0)
+        {
+            return;
+        }
+
+        int fallbackWoId = -1;
+        var allWo = Find.WorldObjects?.AllWorldObjects;
+        if (tile.Valid && allWo != null)
+        {
+            for (int i = 0; i < allWo.Count; i++)
+            {
+                var wo = allWo[i];
+                if (wo != null && wo.Tile == tile && !ReferenceEquals(wo, caravan) && wo.ID >= 0)
+                {
+                    fallbackWoId = wo.ID;
+                    break;
+                }
+            }
+        }
+
+        TagWorldFloatMenuOptions(caravan, tile, fallbackWoId, __result, float.NaN, float.NaN);
+    }
+
+    internal static void TagWorldFloatMenuOptionsForTest(
+        Caravan caravan,
+        PlanetTile tile,
+        int fallbackWorldObjectId,
+        List<FloatMenuOption> options) =>
+        TagWorldFloatMenuOptions(caravan, tile, fallbackWorldObjectId, options, float.NaN, float.NaN);
+
+    private static void TagWorldFloatMenuOptions(
+        Caravan caravan,
+        PlanetTile fallbackTile,
+        int fallbackWorldObjectId,
+        List<FloatMenuOption> options,
+        float clickX,
+        float clickZ)
+    {
+        int[] caravanIds = new[] { caravan.ID };
+        for (int i = 0; i < options.Count; i++)
+        {
+            var opt = options[i];
+            if (opt == null) continue;
+
+            var targetWo = opt.revalidateWorldClickTarget;
+            int targetWoId = targetWo is { ID: >= 0 } ? targetWo.ID : fallbackWorldObjectId;
+            PlanetTile effectiveTile = targetWo != null && targetWo.Tile.Valid ? targetWo.Tile : fallbackTile;
+            int tileId = effectiveTile.Valid ? effectiveTile.tileId : -1;
+            int layerId = 0;
+            if (effectiveTile.Valid && Current.Game?.World?.grid != null)
+            {
+                try { layerId = effectiveTile.Layer?.LayerID ?? 0; }
+                catch { layerId = 0; }
+            }
+
+            FloatMenuOrigins.Remove(opt);
+            FloatMenuOrigins.Add(opt, new FloatMenuOrigin
+            {
+                MapId = -1,
+                CellX = tileId,
+                CellZ = layerId,
+                PawnIds = caravanIds,
+                OptionIndex = i,
+                OptionKey = IntentIdentity.OptionKey(opt),
+                TargetThingId = targetWoId,
+                ClickX = clickX,
+                ClickZ = clickZ,
+                CanonicalLabel = opt.Label ?? string.Empty
+            });
+        }
+    }
+
+    private static readonly Dictionary<Type, FieldInfo[]> WrappedOptionInspectFieldsCache = new();
+    private static readonly object WrappedOptionFieldsLock = new();
+
+    private static FieldInfo[] GetWrappedOptionInspectFields(Type type)
+    {
+        lock (WrappedOptionFieldsLock)
+        {
+            if (WrappedOptionInspectFieldsCache.TryGetValue(type, out var cached))
+                return cached;
+        }
+
+        const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var list = new List<FieldInfo>(4);
+        for (Type? cur = type; cur != null && cur != typeof(FloatMenuOption) && cur != typeof(object); cur = cur.BaseType)
+        {
+            var fields = cur.GetFields(Flags);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                var ft = fields[i].FieldType;
+                if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string) || typeof(Delegate).IsAssignableFrom(ft))
+                    continue;
+                list.Add(fields[i]);
+            }
+        }
+
+        var arr = list.Count == 0 ? Array.Empty<FieldInfo>() : list.ToArray();
+        lock (WrappedOptionFieldsLock)
+        {
+            WrappedOptionInspectFieldsCache[type] = arr;
+        }
+        return arr;
+    }
+
+    /// <summary>
+    /// Unwraps third-party map right-click <see cref="FloatMenuOption"/> wrappers (such as Achtung's
+    /// <c>MultiActions.GetOption</c> / <c>ForcedMultiFloatMenuOption</c>) whose instance or closure fields
+    /// hold inner <see cref="FloatMenuOption"/>s previously produced by <see cref="FloatMenuMakerMap.GetOptions"/>.
+    /// Preserves the inner canonical option label (without multi-colonist count suffixes) and merges all
+    /// participating <see cref="Pawn"/> IDs so <see cref="PacketType.FloatMenuInvoke"/> relays pickup, slider,
+    /// sidearm, and prioritized work commands authoritatively to Host with zero hard mod dependencies.
+    /// </summary>
+    private static bool TryResolveWrappedFloatMenuOrigin(FloatMenuOption? wrapperOpt, out FloatMenuOrigin origin)
+    {
+        origin = null!;
+        if (wrapperOpt == null)
+            return false;
+
+        List<(FloatMenuOption InnerOpt, FloatMenuOrigin InnerOrigin)>? matches = null;
+        HashSet<object>? visited = null;
+
+        void HarvestFromObject(object? holder, int depth)
+        {
+            if (holder == null || depth > 4)
+                return;
+            if (holder is FloatMenuOption candidateOpt)
+            {
+                if (!ReferenceEquals(candidateOpt, wrapperOpt) &&
+                    FloatMenuOrigins.TryGetValue(candidateOpt, out var foundOrigin))
+                {
+                    (matches ??= new List<(FloatMenuOption, FloatMenuOrigin)>(4)).Add((candidateOpt, foundOrigin));
+                }
+                return;
+            }
+            if (holder is string or ValueType or Thing or Def or Map or WorldObject)
+                return;
+
+            visited ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+            if (!visited.Add(holder))
+                return;
+
+            if (holder is System.Collections.IEnumerable seq)
+            {
+                int count = 0;
+                foreach (var elem in seq)
+                {
+                    if (++count > 64) break;
+                    HarvestFromObject(elem, depth);
+                }
+                return;
+            }
+
+            var type = holder.GetType();
+            if (!ThingScribeSerializer.IsNonCoreModType(type) && !type.IsDefined(typeof(CompilerGeneratedAttribute), false))
+                return;
+
+            var fields = GetWrappedOptionInspectFields(type);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                object? val;
+                try { val = fields[i].GetValue(holder); }
+                catch { continue; }
+                HarvestFromObject(val, depth + 1);
+            }
+        }
+
+        if (wrapperOpt.GetType() != typeof(FloatMenuOption))
+        {
+            var optFields = GetWrappedOptionInspectFields(wrapperOpt.GetType());
+            for (int i = 0; i < optFields.Length; i++)
+            {
+                object? val;
+                try { val = optFields[i].GetValue(wrapperOpt); }
+                catch { continue; }
+                HarvestFromObject(val, 0);
+            }
+        }
+        if (wrapperOpt.action?.Target is { } target)
+        {
+            HarvestFromObject(target, 0);
+        }
+
+        if (matches == null || matches.Count == 0)
+            return false;
+
+        var primary = matches[0];
+        int[] mergedPawnIds;
+        if (matches.Count == 1)
+        {
+            mergedPawnIds = primary.InnerOrigin.PawnIds;
+        }
+        else
+        {
+            var list = new List<int>(Math.Min(matches.Count * 2, UniversalIntentProtocol.MaxSelectedIds));
+            for (int i = 0; i < matches.Count; i++)
+            {
+                var pids = matches[i].InnerOrigin.PawnIds;
+                for (int p = 0; p < pids.Length && list.Count < UniversalIntentProtocol.MaxSelectedIds; p++)
+                {
+                    if (!list.Contains(pids[p]))
+                        list.Add(pids[p]);
+                }
+            }
+            mergedPawnIds = list.Count > 0 ? list.ToArray() : primary.InnerOrigin.PawnIds;
+        }
+
+        string canonicalLabel = !string.IsNullOrEmpty(primary.InnerOrigin.CanonicalLabel)
+            ? primary.InnerOrigin.CanonicalLabel
+            : (primary.InnerOpt.Label ?? wrapperOpt.Label ?? string.Empty);
+
+        origin = new FloatMenuOrigin
+        {
+            MapId = primary.InnerOrigin.MapId,
+            CellX = primary.InnerOrigin.CellX,
+            CellZ = primary.InnerOrigin.CellZ,
+            PawnIds = mergedPawnIds,
+            OptionIndex = primary.InnerOrigin.OptionIndex,
+            OptionKey = primary.InnerOrigin.OptionKey,
+            TargetThingId = primary.InnerOrigin.TargetThingId,
+            ClickX = primary.InnerOrigin.ClickX,
+            ClickZ = primary.InnerOrigin.ClickZ,
+            CanonicalLabel = canonicalLabel
+        };
+        return true;
+    }
+
+    internal static int PropagateWrappedFloatMenuOrigins(FloatMenu? menu)
+    {
+        if (menu == null || menu is RemotePromptBridge.ClientRemoteFloatMenu)
+            return 0;
+        var options = DropdownOptionCapture.Options(menu);
+        if (options == null || options.Count == 0)
+            return 0;
+
+        int propagated = 0;
+        for (int i = 0; i < options.Count; i++)
+        {
+            var opt = options[i];
+            if (opt == null || FloatMenuOrigins.TryGetValue(opt, out _) || RightClickGizmoOrigins.TryGetValue(opt, out _))
+                continue;
+            if (TryResolveWrappedFloatMenuOrigin(opt, out var resolved))
+            {
+                FloatMenuOrigins.Add(opt, resolved);
+                propagated++;
+            }
+        }
+        return propagated;
+    }
+
+    internal static void TagMapFloatMenuOptionForTest(
+        FloatMenuOption option,
+        int mapId,
+        int cellX,
+        int cellZ,
+        int[] pawnIds,
+        int optionIndex = 0,
+        int targetThingId = -1,
+        float clickX = float.NaN,
+        float clickZ = float.NaN)
+    {
+        FloatMenuOrigins.Remove(option);
+        FloatMenuOrigins.Add(option, new FloatMenuOrigin
+        {
+            MapId = mapId,
+            CellX = cellX,
+            CellZ = cellZ,
+            PawnIds = pawnIds,
+            OptionIndex = optionIndex,
+            OptionKey = IntentIdentity.OptionKey(option),
+            TargetThingId = targetThingId,
+            ClickX = clickX,
+            ClickZ = clickZ,
+            CanonicalLabel = option.Label ?? string.Empty
+        });
+    }
+
+    internal static bool TryGetTaggedMapFloatMenuOriginForTest(
+        FloatMenuOption option,
+        out int mapId,
+        out int[] pawnIds,
+        out string canonicalLabel,
+        out long optionKey)
+    {
+        if (!FloatMenuOrigins.TryGetValue(option, out var found) &&
+            TryResolveWrappedFloatMenuOrigin(option, out found))
+        {
+            FloatMenuOrigins.Add(option, found);
+        }
+        if (found != null)
+        {
+            mapId = found.MapId;
+            pawnIds = found.PawnIds;
+            canonicalLabel = found.CanonicalLabel;
+            optionKey = found.OptionKey;
+            return true;
+        }
+        mapId = -1;
+        pawnIds = Array.Empty<int>();
+        canonicalLabel = string.Empty;
+        optionKey = 0L;
+        return false;
+    }
+
+    internal static bool TryGetTaggedWorldFloatMenuOriginForTest(
+        FloatMenuOption option,
+        out int mapId,
+        out int caravanId,
+        out int targetWorldObjectId,
+        out int tileId,
+        out int layerId,
+        out string canonicalLabel)
+    {
+        if (FloatMenuOrigins.TryGetValue(option, out var found))
+        {
+            mapId = found.MapId;
+            caravanId = found.PawnIds is { Length: > 0 } ? found.PawnIds[0] : -1;
+            targetWorldObjectId = found.TargetThingId;
+            tileId = found.CellX;
+            layerId = found.CellZ;
+            canonicalLabel = found.CanonicalLabel;
+            return true;
+        }
+        mapId = 0;
+        caravanId = -1;
+        targetWorldObjectId = -1;
+        tileId = -1;
+        layerId = 0;
+        canonicalLabel = string.Empty;
+        return false;
+    }
+
+    private static void WindowStack_Add_WrappedFloatMenu_Postfix(Window __0)
+    {
+        if (!MirrorWorldBootstrap.IsCurrentGameMirror || MirrorSyncRuntime.IsApplyingRemote || __0 is not FloatMenu menu)
+            return;
+        PropagateWrappedFloatMenuOrigins(menu);
     }
 
     private static bool WindowStack_Add_Prefix(Window __0)
@@ -975,8 +1425,7 @@ public static class UniversalIntentPatches
         {
             var map = Find.CurrentMap;
             if (map == null) return;
-            selectedIds = CaptureSelectedThingIds();
-            selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
+            ResolveEffectiveMapCommandSelection(map, cmd, out selectedIds, out selectedZoneId);
             if (selectedIds.Length == 0 && selectedZoneId < 0) return;
             targetMapId = map.uniqueID;
         }
@@ -1033,7 +1482,15 @@ public static class UniversalIntentPatches
             return true;
         }
 
-        if (FloatMenuOrigins.TryGetValue(__instance, out var origin))
+        if (!FloatMenuOrigins.TryGetValue(__instance, out var origin) &&
+            !RightClickGizmoOrigins.TryGetValue(__instance, out _) &&
+            TryResolveWrappedFloatMenuOrigin(__instance, out var wrappedOrigin))
+        {
+            FloatMenuOrigins.Add(__instance, wrappedOrigin);
+            origin = wrappedOrigin;
+        }
+
+        if (origin != null)
         {
             if (CoopPresenceManager.IsLocalSpectator || !MirrorWorldBootstrap.IsMirrorWorldReady) return false;
             if (!MirrorInteractionGuard.TryFilterOrBlockClientFloatMenu(
@@ -1045,7 +1502,9 @@ public static class UniversalIntentPatches
             long epoch = RimCoopSession.HostEpoch;
             if (epoch <= 0) return false;
 
-            string label = __instance.Label ?? string.Empty;
+            string label = !string.IsNullOrEmpty(origin.CanonicalLabel)
+                ? origin.CanonicalLabel
+                : (__instance.Label ?? string.Empty);
             if (string.IsNullOrEmpty(label)) return false;
 
             int seq = UniversalIntentRouter.Shared.NextClientSequence();
@@ -1115,6 +1574,74 @@ public static class UniversalIntentPatches
             if (HostInteractionBus.HandleTargetCommand(__instance)) return false;
             if (ShouldAllowLocalOnlyGizmo(__instance))
                 return true;
+
+            // World Map / Caravan / Settlement / Tile gizmos (#7 item 24): branch BEFORE map-only
+            // IsStatefulModCommand so WorldObject/Tile gizmos resolve Find.WorldSelector (MapId = -1)
+            // instead of leaking to Find.CurrentMap Thing selections.
+            if (WorldRendererUtility.WorldSelected)
+            {
+                if (!MirrorWorldBootstrap.IsMirrorWorldReady) return false;
+                if (IsLocalWorldGizmo(__instance))
+                    return true;
+                if (!TryReadMirrorCommandMetadata(__instance, out string worldTypeName, out string worldLabel, out float worldOrder, out bool worldDisabled) || worldDisabled)
+                    return false;
+                if (!Agent.AgentGameplayActions.IsDirectlyInvokableCommand(__instance)) return false;
+
+                bool worldRightClick = __0?.button == 1;
+                int[] worldIds = CaptureSelectedWorldObjectIds();
+                bool hasTargetTile = false;
+                int targetTileId = 0;
+                int targetLayerId = 0;
+
+                if (worldIds.Length > 0)
+                {
+                    if (!SelectedWorldObjectsContainCommand(__instance))
+                        return true;
+                }
+                else if (Find.WorldSelector?.SelectedTile is { Valid: true } selectedTile &&
+                         SelectedWorldTileContainsCommand(selectedTile, __instance))
+                {
+                    hasTargetTile = true;
+                    targetTileId = selectedTile.tileId;
+                    if (Current.Game?.World?.grid != null)
+                    {
+                        try { targetLayerId = selectedTile.Layer?.LayerID ?? 0; }
+                        catch { targetLayerId = 0; }
+                    }
+                }
+                else
+                {
+                    return true;
+                }
+
+                if (CoopPresenceManager.IsLocalSpectator) return false;
+                if (worldIds.Length > 0 &&
+                    !MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, null, worldIds, out worldIds))
+                {
+                    return false;
+                }
+                long worldEpoch = RimCoopSession.HostEpoch;
+                if (worldEpoch <= 0) return false;
+
+                int worldFrame = RealTime.frameCount;
+                string worldDedupKey = hasTargetTile
+                    ? $"WT|{worldTypeName}|{worldLabel}|{worldOrder}|{(worldRightClick ? 1 : 0)}|{targetTileId}:{targetLayerId}"
+                    : $"W|{worldTypeName}|{worldLabel}|{worldOrder}|{(worldRightClick ? 1 : 0)}|{string.Join(",", worldIds)}";
+                if (worldFrame == _lastGizmoFrame && string.Equals(worldDedupKey, _lastGizmoKey, StringComparison.Ordinal))
+                    return false;
+                _lastGizmoFrame = worldFrame;
+                _lastGizmoKey = worldDedupKey;
+
+                int worldSeq = UniversalIntentRouter.Shared.NextClientSequence();
+                var worldPayload = new GizmoInvokePayload(
+                    worldEpoch, -1, worldSeq, worldIds, worldTypeName, worldLabel, worldOrder,
+                    HasTarget: hasTargetTile, TargetCellX: targetTileId, TargetCellZ: targetLayerId, TargetThingId: -1,
+                    IsRightClick: worldRightClick, RightClickOptionIndex: -1, RightClickOptionLabel: string.Empty,
+                    SelectedZoneId: -1, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
+                RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, UniversalIntentProtocol.EncodeGizmo(worldPayload));
+                return false;
+            }
+
             if (UniversalGizmoInteractionObserver.IsStatefulModCommand(__instance))
             {
                 if (CoopPresenceManager.IsLocalSpectator) return false;
@@ -1131,46 +1658,10 @@ public static class UniversalIntentPatches
 
             bool isDirectRightClick = __0?.button == 1;
 
-            // World Map / Caravan gizmos (#7 item 24): branch on WorldRendererUtility.WorldSelected
-            // so WorldObject gizmos resolve Find.WorldSelector.SelectedObjects (MapId = -1) instead of
-            // leaking to empty/stale map Thing selections.
-            if (WorldRendererUtility.WorldSelected)
-            {
-                if (IsLocalWorldGizmo(__instance))
-                    return true;
-
-                int[] worldIds = CaptureSelectedWorldObjectIds();
-                if (worldIds.Length == 0 || !SelectedWorldObjectsContainCommand(__instance))
-                    return true;
-
-                if (CoopPresenceManager.IsLocalSpectator) return false;
-                if (!MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, null, worldIds, out worldIds))
-                    return false;
-                long worldEpoch = RimCoopSession.HostEpoch;
-                if (worldEpoch <= 0) return false;
-
-                int worldFrame = RealTime.frameCount;
-                string worldDedupKey = $"W|{typeName}|{label}|{order}|{(isDirectRightClick ? 1 : 0)}|{string.Join(",", worldIds)}";
-                if (worldFrame == _lastGizmoFrame && string.Equals(worldDedupKey, _lastGizmoKey, StringComparison.Ordinal))
-                    return false;
-                _lastGizmoFrame = worldFrame;
-                _lastGizmoKey = worldDedupKey;
-
-                int worldSeq = UniversalIntentRouter.Shared.NextClientSequence();
-                var worldPayload = new GizmoInvokePayload(
-                    worldEpoch, -1, worldSeq, worldIds, typeName, label, order,
-                    HasTarget: false, TargetCellX: 0, TargetCellZ: 0, TargetThingId: -1,
-                    IsRightClick: isDirectRightClick, RightClickOptionIndex: -1, RightClickOptionLabel: string.Empty,
-                    SelectedZoneId: -1, CommandKey: IntentIdentity.CommandKey(__instance), LanguageKey: IntentIdentity.Language);
-                RimCoopSession.TrySendToHost(PacketType.GizmoInvoke, UniversalIntentProtocol.EncodeGizmo(worldPayload));
-                return false;
-            }
-
             var map = Find.CurrentMap;
             if (map == null) return false;
 
-            int[] selectedIds = CaptureSelectedThingIds();
-            int selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
+            ResolveEffectiveMapCommandSelection(map, __instance, out int[] selectedIds, out int selectedZoneId);
             if (selectedIds.Length == 0 && selectedZoneId < 0) return true;
             if (selectedIds.Length > 0 &&
                 !MirrorInteractionGuard.TryFilterOrBlockClientCommand(__instance, map, selectedIds, out selectedIds))
@@ -1261,6 +1752,58 @@ public static class UniversalIntentPatches
                 ex);
             return false;
         }
+    }
+
+    private static void ResolveEffectiveMapCommandSelection(
+        Map map,
+        Command cmd,
+        out int[] selectedIds,
+        out int selectedZoneId)
+    {
+        selectedIds = CaptureSelectedThingIds();
+        selectedZoneId = selectedIds.Length == 0 ? CaptureSelectedZoneId() : -1;
+
+        if (PeerPossessionRegistry.Shared.GetLocallyPossessedPawnId() is not { } possessedId || possessedId < 0)
+            return;
+        if (selectedIds.Length > 0 && Array.IndexOf(selectedIds, possessedId) >= 0)
+            return;
+        if (selectedIds.Length > 0 && SelectedMapThingsContainCommand(map, selectedIds, cmd))
+            return;
+
+        if (PeerPossessionRegistry.Shared.TryResolveFloatingHudGizmoOwner(map, cmd, out int hudOwnerId))
+        {
+            selectedIds = [hudOwnerId];
+            selectedZoneId = -1;
+        }
+    }
+
+    private static bool SelectedMapThingsContainCommand(Map map, int[] selectedIds, Command cmd)
+    {
+        string typeName = cmd.GetType().FullName ?? cmd.GetType().Name;
+        string label = cmd.Label ?? cmd.defaultLabel ?? string.Empty;
+        long key = IntentIdentity.CommandKey(cmd);
+
+        for (int i = 0; i < selectedIds.Length; i++)
+        {
+            if (EntityLookup.FindThingOnMap(map, selectedIds[i]) is not { Spawned: true } t)
+                continue;
+            foreach (var g in t.GetGizmos())
+            {
+                if (g is not Command c) continue;
+                if (ReferenceEquals(c, cmd))
+                    return true;
+                if (key != 0L && IntentIdentity.CommandKey(c) == key)
+                    return true;
+                string cType = c.GetType().FullName ?? c.GetType().Name;
+                string cLabel = c.Label ?? c.defaultLabel ?? string.Empty;
+                if (string.Equals(cType, typeName, StringComparison.Ordinal) &&
+                    string.Equals(cLabel, label, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static Exception? Command_ProcessInput_Finalizer(object? __state, Exception? __exception)

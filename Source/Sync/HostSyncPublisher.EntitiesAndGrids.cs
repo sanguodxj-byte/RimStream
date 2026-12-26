@@ -1556,14 +1556,54 @@ public sealed partial class HostSyncPublisher
 		{
 			return;
 		}
+		_nonReadyPeersScratch.Clear();
+		bool hasReady = false;
+		for (int i = 0; i < peers.Count; i++)
+		{
+			if (MirrorWorldBootstrap.IsPeerReady(peers[i].PeerId))
+			{
+				hasReady = true;
+			}
+			else
+			{
+				_nonReadyPeersScratch.Add(peers[i]);
+			}
+		}
 		foreach (KeyValuePair<int, List<VisualEventEntry>> pendingVisual in _pendingVisuals)
 		{
-			if (pendingVisual.Value.Count != 0)
+			List<VisualEventEntry> events = pendingVisual.Value;
+			if (events.Count == 0)
 			{
-				byte[] payload = SyncWireCodec.EncodeVisualEventBatch(new VisualEventBatchMessage(epoch, pendingVisual.Key, pendingVisual.Value));
-				Broadcast(peers, PacketType.VisualEventBatch, payload, dropIfFull: true);
-				pendingVisual.Value.Clear();
+				continue;
 			}
+			if (_nonReadyPeersScratch.Count == 0)
+			{
+				byte[] payload = SyncWireCodec.EncodeVisualEventBatch(new VisualEventBatchMessage(epoch, pendingVisual.Key, events));
+				Broadcast(peers, PacketType.VisualEventBatch, payload, dropIfFull: true);
+			}
+			else
+			{
+				if (hasReady)
+				{
+					byte[] fullPayload = SyncWireCodec.EncodeVisualEventBatch(new VisualEventBatchMessage(epoch, pendingVisual.Key, events));
+					Broadcast(_readyVisualPeersScratch, PacketType.VisualEventBatch, fullPayload, dropIfFull: true);
+				}
+				_nonTransientVisualsScratch.Clear();
+				for (int i = 0; i < events.Count; i++)
+				{
+					VisualEventEntry ev = events[i];
+					if (!ClientSyncApplier.ShouldSkipTransientVisualEventDuringCatchup(ev.Kind, isReplayingDeferred: true))
+					{
+						_nonTransientVisualsScratch.Add(ev);
+					}
+				}
+				if (_nonTransientVisualsScratch.Count > 0)
+				{
+					byte[] filteredPayload = SyncWireCodec.EncodeVisualEventBatch(new VisualEventBatchMessage(epoch, pendingVisual.Key, _nonTransientVisualsScratch));
+					Broadcast(_nonReadyPeersScratch, PacketType.VisualEventBatch, filteredPayload, dropIfFull: true);
+				}
+			}
+			events.Clear();
 		}
 	}
 

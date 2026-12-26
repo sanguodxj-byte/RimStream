@@ -24,11 +24,15 @@ public sealed class Dialog_Multiplayer : Window
         AdvancedDirect = 2
     }
 
-    private static readonly Color CardBg = new(0.11f, 0.13f, 0.16f, 0.82f);
-    private static readonly Color CardOutline = new(0.28f, 0.33f, 0.40f, 0.88f);
-    private static readonly Color ActiveTabBg = new(0.20f, 0.30f, 0.44f, 0.92f);
-    private static readonly Color ActiveTabOutline = new(0.42f, 0.62f, 0.88f, 0.95f);
-    private static readonly Color SubtleText = new(0.76f, 0.80f, 0.86f, 1f);
+    internal static readonly Color CardBg = new(0.12f, 0.13f, 0.15f, 0.90f);
+    internal static readonly Color InsetBg = new(0.08f, 0.09f, 0.10f, 0.86f);
+    internal static readonly Color CardOutline = new(0.32f, 0.34f, 0.37f, 0.90f);
+    private static readonly Color SelectedRowBg = new(1.00f, 0.86f, 0.42f, 0.15f);
+    private static readonly Color SelectedRowOutline = new(0.92f, 0.76f, 0.34f, 0.78f);
+    private static readonly Color ActiveChoiceOverlay = new(1.00f, 0.86f, 0.44f, 0.12f);
+    private static readonly Color ActiveChoiceOutline = new(0.94f, 0.78f, 0.36f, 0.95f);
+    private static readonly Color SubtleText = new(0.76f, 0.78f, 0.80f, 1f);
+    private static readonly Color PlaceholderText = new(0.55f, 0.57f, 0.60f, 0.90f);
     private static readonly Color DotGreen = new(0.35f, 0.82f, 0.46f, 1f);
     private static readonly Color DotAmber = new(0.92f, 0.72f, 0.28f, 1f);
     private static readonly Color DotRed = new(0.88f, 0.36f, 0.34f, 1f);
@@ -37,9 +41,11 @@ public sealed class Dialog_Multiplayer : Window
     private static readonly int[] DisconnectWaitChoices = { 0, 15, 30, 60, 120 };
 
     private IdleTab _tab;
+    private readonly List<TabRecord> _idleTabs = new(3);
     private bool _showHostSettings;
     private string _playerName;
     private string _roomTitle;
+    private string _roomPassword;
     private int _lobbyVisibility;
     private int _maxPlayers;
     private string _lobbyIdInput = string.Empty;
@@ -53,7 +59,7 @@ public sealed class Dialog_Multiplayer : Window
     private Vector2 _roomsScrollPos;
     private Vector2 _peersScrollPos;
 
-    public override Vector2 InitialSize => new(580f, 540f);
+    public override Vector2 InitialSize => new(580f, 568f);
 
     internal static void Open()
     {
@@ -72,6 +78,7 @@ public sealed class Dialog_Multiplayer : Window
         _roomTitle = string.IsNullOrWhiteSpace(RimCoopMod.Settings.SteamRoomTitle)
             ? _playerName
             : RimCoopMod.Settings.SteamRoomTitle;
+        _roomPassword = RimCoopSession.IsHost ? RimCoopSession.ActiveHostPassword : string.Empty;
         _lobbyVisibility = Math.Clamp(RimCoopMod.Settings.SteamLobbyVisibility, 0, 2);
         _maxPlayers = Math.Clamp(RimCoopMod.Settings.MaxPlayers, 2, 16);
         _hostAddress = InitialJoinAddress(RimCoopMod.Settings.HostAddress);
@@ -141,51 +148,45 @@ public sealed class Dialog_Multiplayer : Window
         string badgeText = (steamAvailable ? "RimCoop_SteamOnlineBadge" : "RimCoop_SteamOfflineBadge").Translate();
         float badgeW = Text.CalcSize(badgeText).x + 22f;
         var badgeRect = new Rect(rect.x + titleW + 6f, rect.y + 6f, badgeW, 20f);
-        Widgets.DrawBoxSolidWithOutline(badgeRect, new Color(0.12f, 0.14f, 0.18f, 0.9f), CardOutline, 1);
+        Widgets.DrawBoxSolidWithOutline(badgeRect, CardBg, CardOutline, 1);
         var dotRect = new Rect(badgeRect.x + 6f, badgeRect.y + 6f, 8f, 8f);
         Widgets.DrawBoxSolid(dotRect, steamAvailable ? DotGreen : DotAmber);
         GUI.color = SubtleText;
         Widgets.Label(new Rect(badgeRect.x + 17f, badgeRect.y, badgeRect.width - 20f, badgeRect.height), badgeText);
         GUI.color = Color.white;
 
-        // Right-aligned compact utility buttons
-        float rightX = rect.xMax;
-        var compRect = new Rect(rightX - 80f, rect.y + 4f, 80f, 24f);
-        if (Widgets.ButtonText(compRect, "RimCoop_RoomBtnCompanion".Translate()))
-            Window_RimCoopCompanion.Open();
-        rightX -= 86f;
-
-        if (RimCoopMod.Settings.ShowPlayerListPanel)
-        {
-            var panelRect = new Rect(rightX - 78f, rect.y + 4f, 78f, 24f);
-            if (Widgets.ButtonText(panelRect, "RimCoop_OpenRoomPanelShortBtn".Translate()))
-                RimCoopTabOverlay.OpenRoomPanel(forceEvenIfInactive: true);
-        }
-
         Text.Anchor = TextAnchor.UpperLeft;
         Text.Font = GameFont.Small;
     }
 
     // =========================================================================
-    // Idle View (Join Steam | Host Steam | Advanced Direct IP)
+    // Idle View (Join Steam | Host Steam | Direct)
     // =========================================================================
 
     private void DrawIdleView(Rect bodyRect, Rect footerRect)
     {
-        // Primary 2 Steam tabs + subtle right-side Direct IP tab
-        float tabH = 30f;
-        float gap = 6f;
-        float directTabW = 108f;
-        float primaryTabW = (bodyRect.width - directTabW - gap * 2f) * 0.5f;
+        var cardRect = new Rect(
+            bodyRect.x,
+            bodyRect.y + TabDrawer.TabHeight,
+            bodyRect.width,
+            bodyRect.height - TabDrawer.TabHeight);
+        Widgets.DrawMenuSection(cardRect);
 
-        DrawModeTab(new Rect(bodyRect.x, bodyRect.y, primaryTabW, tabH), IdleTab.JoinSteam, "RimCoop_TabJoinRoom".Translate(), muted: false);
-        DrawModeTab(new Rect(bodyRect.x + primaryTabW + gap, bodyRect.y, primaryTabW, tabH), IdleTab.HostSteam, "RimCoop_TabCreateRoom".Translate(), muted: false);
-        DrawModeTab(new Rect(bodyRect.xMax - directTabW, bodyRect.y, directTabW, tabH), IdleTab.AdvancedDirect, "RimCoop_TabAdvancedDirect".Translate(), muted: true);
+        _idleTabs.Clear();
+        _idleTabs.Add(new TabRecord(
+            "RimCoop_TabJoinRoom".Translate(),
+            () => SwitchIdleTab(IdleTab.JoinSteam),
+            _tab == IdleTab.JoinSteam));
+        _idleTabs.Add(new TabRecord(
+            "RimCoop_TabCreateRoom".Translate(),
+            () => SwitchIdleTab(IdleTab.HostSteam),
+            _tab == IdleTab.HostSteam));
+        _idleTabs.Add(new TabRecord(
+            "RimCoop_TabAdvancedDirect".Translate(),
+            () => SwitchIdleTab(IdleTab.AdvancedDirect),
+            _tab == IdleTab.AdvancedDirect));
+        TabDrawer.DrawTabs(cardRect, _idleTabs);
 
-        float contentY = bodyRect.y + tabH + 10f;
-        float contentH = bodyRect.yMax - contentY;
-        var cardRect = new Rect(bodyRect.x, contentY, bodyRect.width, contentH);
-        Widgets.DrawBoxSolidWithOutline(cardRect, CardBg, CardOutline, 1);
         var inner = cardRect.ContractedBy(14f);
 
         // Optional inline reject banner from previous attempt
@@ -221,39 +222,45 @@ public sealed class Dialog_Multiplayer : Window
         DrawIdleFooter(footerRect);
     }
 
-    private void DrawModeTab(Rect rect, IdleTab tab, string label, bool muted)
+    private void SwitchIdleTab(IdleTab tab)
     {
-        bool active = _tab == tab;
-        Widgets.DrawBoxSolidWithOutline(
+        if (_tab == tab) return;
+        _tab = tab;
+        _validationError = null;
+        if (tab == IdleTab.JoinSteam && SteamRoomService.IsSteamAvailable)
+            SteamRoomService.RequestRoomList();
+    }
+
+    private static bool DrawChoiceButton(Rect rect, string label, bool active, string? tooltip = null)
+    {
+        GameFont prevFont = Text.Font;
+        Text.Font = GameFont.Tiny;
+        bool clicked = Widgets.ButtonText(
             rect,
-            active ? ActiveTabBg : new Color(0.11f, 0.13f, 0.16f, 0.65f),
-            active ? ActiveTabOutline : new Color(0.26f, 0.30f, 0.36f, 0.7f),
-            1);
-        if (Mouse.IsOver(rect) && !active)
-            Widgets.DrawHighlight(rect);
-
-        Text.Font = muted && !active ? GameFont.Tiny : GameFont.Small;
-        Text.Anchor = TextAnchor.MiddleCenter;
-        GUI.color = active ? Color.white : (muted ? new Color(0.72f, 0.76f, 0.82f, 0.9f) : SubtleText);
-        Widgets.Label(rect, label);
-        GUI.color = Color.white;
-        Text.Anchor = TextAnchor.UpperLeft;
-        Text.Font = GameFont.Small;
-
-        if (Widgets.ButtonInvisible(rect) && _tab != tab)
+            label,
+            drawBackground: true,
+            doMouseoverSound: true,
+            textColor: active ? Color.white : SubtleText,
+            active: true);
+        if (active)
         {
-            _tab = tab;
-            _validationError = null;
-            if (tab == IdleTab.JoinSteam && SteamRoomService.IsSteamAvailable)
-                SteamRoomService.RequestRoomList();
+            Widgets.DrawBoxSolid(rect.ContractedBy(1f), ActiveChoiceOverlay);
+            Color prev = GUI.color;
+            GUI.color = ActiveChoiceOutline;
+            Widgets.DrawBox(rect, 1);
+            GUI.color = prev;
         }
+        if (!string.IsNullOrEmpty(tooltip))
+            TooltipHandler.TipRegion(rect, tooltip);
+        Text.Font = prevFont;
+        return clicked;
     }
 
     private void DrawIdleJoinSteamTab(Rect rect)
     {
         float y = rect.y;
         DrawLabeledTextRow(new Rect(rect.x, y, rect.width, 28f), "RimCoop_PlayerName".Translate(), ref _playerName, OnPlayerNameEdited);
-        y += 38f;
+        y += 36f;
 
         if (!SteamRoomService.IsSteamAvailable)
         {
@@ -264,7 +271,7 @@ public sealed class Dialog_Multiplayer : Window
         if (RimCoopSession.LastReject is { } reject)
         {
             float rejH = DrawRejectBanner(new Rect(rect.x, y, rect.width, 54f), reject);
-            y += rejH + 10f;
+            y += rejH + 8f;
         }
 
         // Room browser header
@@ -283,11 +290,11 @@ public sealed class Dialog_Multiplayer : Window
         Text.Font = GameFont.Small;
         y += 28f;
 
-        // Room browser list (flexible height)
-        float joinByIdH = 54f;
-        float listH = Mathf.Max(80f, rect.yMax - y - joinByIdH - 12f);
+        // Room browser list (flexible height above password + lobby ID rows)
+        float bottomFormH = 88f;
+        float listH = Mathf.Max(76f, rect.yMax - y - bottomFormH - 10f);
         var listBox = new Rect(rect.x, y, rect.width, listH);
-        Widgets.DrawBoxSolidWithOutline(listBox, new Color(0.08f, 0.10f, 0.12f, 0.78f), CardOutline, 1);
+        Widgets.DrawBoxSolidWithOutline(listBox, InsetBg, CardOutline, 1);
         var listInner = listBox.ContractedBy(6f);
 
         if (rooms.Count == 0)
@@ -313,15 +320,17 @@ public sealed class Dialog_Multiplayer : Window
                 var rowRect = new Rect(0f, i * rowH, view.width, rowH - 2f);
                 bool selected = _selectedLobbyId == room.LobbyId;
                 if (selected)
-                    Widgets.DrawBoxSolid(rowRect, ActiveTabBg);
+                    Widgets.DrawBoxSolidWithOutline(rowRect, SelectedRowBg, SelectedRowOutline, 1);
                 else if (i % 2 == 1)
                     Widgets.DrawBoxSolid(rowRect, new Color(1f, 1f, 1f, 0.025f));
                 if (Mouse.IsOver(rowRect) && !selected)
                     Widgets.DrawHighlight(rowRect);
 
-                string rowLabel = room.IsCompatibleProtocol
-                    ? "RimCoop_SteamRoomRow".Translate(room.RoomName, room.MemberCount, room.MemberLimit, room.ModCount)
-                    : "RimCoop_SteamRoomRowIncompatible".Translate(room.RoomName, room.MemberCount, room.MemberLimit);
+                string rowLabel = !room.IsCompatibleProtocol
+                    ? "RimCoop_SteamRoomRowIncompatible".Translate(room.RoomName, room.MemberCount, room.MemberLimit)
+                    : (room.HasPassword
+                        ? "RimCoop_SteamRoomRowLocked".Translate(room.RoomName, room.MemberCount, room.MemberLimit, room.ModCount)
+                        : "RimCoop_SteamRoomRow".Translate(room.RoomName, room.MemberCount, room.MemberLimit, room.ModCount));
 
                 var labelRect = new Rect(rowRect.x + 8f, rowRect.y, rowRect.width - 78f, rowRect.height);
                 Text.Font = GameFont.Tiny;
@@ -350,8 +359,16 @@ public sealed class Dialog_Multiplayer : Window
             Widgets.EndScrollView();
         }
 
-        // Join by Lobby ID / Host SteamID row
-        float idY = listBox.yMax + 12f;
+        // Room Password + Join by Lobby ID / Host SteamID rows
+        float pwY = listBox.yMax + 10f;
+        DrawLabeledTextRow(
+            new Rect(rect.x, pwY, rect.width, 28f),
+            "RimCoop_RoomPassword".Translate(),
+            ref _roomPassword,
+            null,
+            placeholder: "RimCoop_RoomPasswordJoinHint".Translate());
+
+        float idY = pwY + 34f;
         Text.Font = GameFont.Tiny;
         GUI.color = SubtleText;
         Widgets.Label(new Rect(rect.x, idY, rect.width, 18f), "RimCoop_SteamJoinByIdHeader".Translate());
@@ -374,7 +391,7 @@ public sealed class Dialog_Multiplayer : Window
     {
         float y = rect.y;
         DrawLabeledTextRow(new Rect(rect.x, y, rect.width, 28f), "RimCoop_PlayerName".Translate(), ref _playerName, OnPlayerNameEdited);
-        y += 38f;
+        y += 36f;
 
         if (!SteamRoomService.IsSteamAvailable)
         {
@@ -383,9 +400,17 @@ public sealed class Dialog_Multiplayer : Window
         }
 
         DrawLabeledTextRow(new Rect(rect.x, y, rect.width, 28f), "RimCoop_SteamRoomTitle".Translate(), ref _roomTitle, null);
-        y += 38f;
+        y += 36f;
 
-        // Visibility segmented buttons
+        DrawLabeledTextRow(
+            new Rect(rect.x, y, rect.width, 28f),
+            "RimCoop_RoomPassword".Translate(),
+            ref _roomPassword,
+            null,
+            placeholder: "RimCoop_RoomPasswordHostHint".Translate());
+        y += 36f;
+
+        // Visibility segmented buttons (unified native RimWorld ButtonText style)
         float labelW = 128f;
         Text.Font = GameFont.Small;
         Text.Anchor = TextAnchor.MiddleLeft;
@@ -398,7 +423,7 @@ public sealed class Dialog_Multiplayer : Window
         DrawVisibilityButton(new Rect(fieldX, y + 1f, visW, 26f), 0, "RimCoop_SteamVisFriends".Translate());
         DrawVisibilityButton(new Rect(fieldX + visW + 6f, y + 1f, visW, 26f), 1, "RimCoop_SteamVisPublic".Translate());
         DrawVisibilityButton(new Rect(fieldX + (visW + 6f) * 2f, y + 1f, visW, 26f), 2, "RimCoop_SteamVisInvite".Translate());
-        y += 38f;
+        y += 36f;
 
         // Max players stepper
         GUI.color = SubtleText;
@@ -419,15 +444,15 @@ public sealed class Dialog_Multiplayer : Window
             RimCoopMod.Settings.MaxPlayers = _maxPlayers;
             RimCoopMod.Settings.Write();
         }
-        y += 42f;
+        y += 38f;
 
         Widgets.DrawLineHorizontal(rect.x, y, rect.width);
-        y += 12f;
+        y += 10f;
 
         DrawAutoApproveToggle(new Rect(rect.x, y, rect.width, 26f));
-        y += 34f;
+        y += 32f;
 
-        DrawPausePolicyCompact(new Rect(rect.x, y, rect.width, 64f));
+        DrawPausePolicyCompact(new Rect(rect.x, y, rect.width, 60f));
     }
 
     private void DrawIdleAdvancedDirectTab(Rect rect)
@@ -436,34 +461,42 @@ public sealed class Dialog_Multiplayer : Window
         if (!SteamRoomService.IsSteamAvailable)
         {
             DrawInlineNotice(new Rect(rect.x, y, rect.width, 30f), "RimCoop_SteamOfflineDirectHint".Translate(), DotAmber);
-            y += 40f;
+            y += 38f;
         }
 
         if (RimCoopSession.LastReject is { } reject)
         {
             float rejH = DrawRejectBanner(new Rect(rect.x, y, rect.width, 54f), reject);
-            y += rejH + 10f;
+            y += rejH + 8f;
         }
 
         DrawLabeledTextRow(new Rect(rect.x, y, rect.width, 28f), "RimCoop_PlayerName".Translate(), ref _playerName, OnPlayerNameEdited);
-        y += 38f;
+        y += 34f;
 
         DrawLabeledTextRow(new Rect(rect.x, y, rect.width, 28f), "RimCoop_HostAddress".Translate(), ref _hostAddress, null);
-        y += 38f;
+        y += 34f;
 
         DrawLabeledTextRow(new Rect(rect.x, y, rect.width, 28f), "RimCoop_Port".Translate(), ref _portBuffer, null);
-        y += 38f;
+        y += 34f;
+
+        DrawLabeledTextRow(
+            new Rect(rect.x, y, rect.width, 28f),
+            "RimCoop_RoomPassword".Translate(),
+            ref _roomPassword,
+            null,
+            placeholder: "RimCoop_RoomPasswordDirectHint".Translate());
+        y += 34f;
 
         bool prevLoop = _loopbackOnly;
-        Widgets.CheckboxLabeled(new Rect(rect.x, y, rect.width, 26f), "RimCoop_LoopbackOnly".Translate(), ref _loopbackOnly);
+        Widgets.CheckboxLabeled(new Rect(rect.x, y, rect.width, 24f), "RimCoop_LoopbackOnly".Translate(), ref _loopbackOnly);
         if (_loopbackOnly != prevLoop)
         {
             RimCoopMod.Settings.LoopbackOnly = _loopbackOnly;
             RimCoopMod.Settings.Write();
         }
-        y += 32f;
+        y += 28f;
 
-        DrawAutoApproveToggle(new Rect(rect.x, y, rect.width, 26f));
+        DrawAutoApproveToggle(new Rect(rect.x, y, rect.width, 24f));
     }
 
     private void DrawIdleFooter(Rect rect)
@@ -532,6 +565,8 @@ public sealed class Dialog_Multiplayer : Window
         string hostLine = isSteamHost
             ? "RimCoop_SteamHostingLine".Translate(RimCoopSession.AuthenticatedPeerCount)
             : "RimCoop_HostingLine".Translate(server.Port, RimCoopSession.AuthenticatedPeerCount);
+        if (RimCoopSession.IsHostPasswordProtected)
+            hostLine += "  [" + "RimCoop_RoomLockedBadge".Translate() + "]";
         Widgets.Label(new Rect(inner.x + 14f, inner.y, inner.width - 14f, 20f), hostLine);
 
         var stats = server.Stats;
@@ -603,14 +638,18 @@ public sealed class Dialog_Multiplayer : Window
         }
 
         // 3. Optional collapsible Room Settings card (default collapsed to stay uncluttered)
-        float settingsH = _showHostSettings ? 114f : 0f;
+        float settingsH = _showHostSettings ? 144f : 0f;
         var toggleRect = new Rect(bodyRect.x, bodyRect.yMax - 24f - (settingsH > 0 ? settingsH + 6f : 0f), bodyRect.width, 24f);
         float peersH = Mathf.Max(80f, toggleRect.y - y - 8f);
         DrawHostPeersPanel(new Rect(bodyRect.x, y, bodyRect.width, peersH));
 
         Text.Font = GameFont.Tiny;
         if (Widgets.ButtonText(toggleRect, (_showHostSettings ? "RimCoop_HostRoomSettingsHide" : "RimCoop_HostRoomSettingsToggle").Translate()))
+        {
             _showHostSettings = !_showHostSettings;
+            if (_showHostSettings)
+                _roomPassword = RimCoopSession.ActiveHostPassword;
+        }
         Text.Font = GameFont.Small;
 
         if (_showHostSettings)
@@ -618,8 +657,29 @@ public sealed class Dialog_Multiplayer : Window
             var settingsCard = new Rect(bodyRect.x, toggleRect.yMax + 6f, bodyRect.width, settingsH);
             Widgets.DrawBoxSolidWithOutline(settingsCard, CardBg, CardOutline, 1);
             var sInner = settingsCard.ContractedBy(10f);
-            DrawAutoApproveToggle(new Rect(sInner.x, sInner.y, sInner.width, 24f));
-            DrawPausePolicyCompact(new Rect(sInner.x, sInner.y + 28f, sInner.width, 52f));
+
+            var pwRow = new Rect(sInner.x, sInner.y, sInner.width - 78f, 24f);
+            DrawLabeledTextRow(
+                pwRow,
+                "RimCoop_RoomPassword".Translate(),
+                ref _roomPassword,
+                null,
+                placeholder: "RimCoop_RoomPasswordHostHint".Translate());
+            Text.Font = GameFont.Tiny;
+            if (Widgets.ButtonText(new Rect(sInner.xMax - 72f, sInner.y, 72f, 24f), "RimCoop_BtnApplyPassword".Translate()))
+            {
+                RimCoopSession.SetHostRoomPassword(_roomPassword);
+                _roomPassword = RimCoopSession.ActiveHostPassword;
+                string feedback = RimCoopSession.IsHostPasswordProtected
+                    ? "RimCoop_PasswordUpdatedMsg".Translate()
+                    : "RimCoop_PasswordClearedMsg".Translate();
+                Sync.MirrorSyncRuntime.RunAsLocalOnlyFeedback(() =>
+                    Messages.Message(feedback, MessageTypeDefOf.TaskCompletion, historical: false));
+            }
+            Text.Font = GameFont.Small;
+
+            DrawAutoApproveToggle(new Rect(sInner.x, sInner.y + 30f, sInner.width, 24f));
+            DrawPausePolicyCompact(new Rect(sInner.x, sInner.y + 58f, sInner.width, 52f));
 
             var hostCompat = MirrorCompatibilityRegistry.GetSessionMetricsSnapshot(isHost: true);
             if (hostCompat.MissingModCount > 0 || hostCompat.VersionMismatchModCount > 0 || hostCompat.RejectedWriteCount > 0)
@@ -760,7 +820,7 @@ public sealed class Dialog_Multiplayer : Window
     // Shared Clean Components
     // =========================================================================
 
-    private void DrawLabeledTextRow(Rect rect, string label, ref string value, Action<string>? onChanged)
+    private void DrawLabeledTextRow(Rect rect, string label, ref string value, Action<string>? onChanged, string? placeholder = null)
     {
         float labelW = 128f;
         Text.Font = GameFont.Small;
@@ -770,11 +830,26 @@ public sealed class Dialog_Multiplayer : Window
         GUI.color = Color.white;
         Text.Anchor = TextAnchor.UpperLeft;
 
-        string edited = Widgets.TextField(new Rect(rect.x + labelW + 8f, rect.y + 1f, rect.width - labelW - 8f, rect.height - 2f), value);
+        var fieldRect = new Rect(rect.x + labelW + 8f, rect.y + 1f, rect.width - labelW - 8f, rect.height - 2f);
+        string edited = Widgets.TextField(fieldRect, value);
         if (!string.Equals(edited, value, StringComparison.Ordinal))
         {
             value = edited;
             onChanged?.Invoke(edited);
+        }
+
+        if (string.IsNullOrEmpty(value) && !string.IsNullOrEmpty(placeholder) && Event.current?.type == EventType.Repaint)
+        {
+            GameFont prevFont = Text.Font;
+            TextAnchor prevAnchor = Text.Anchor;
+            Color prevColor = GUI.color;
+            Text.Font = GameFont.Tiny;
+            Text.Anchor = TextAnchor.MiddleLeft;
+            GUI.color = PlaceholderText;
+            Widgets.Label(new Rect(fieldRect.x + 6f, fieldRect.y, fieldRect.width - 10f, fieldRect.height), placeholder);
+            GUI.color = prevColor;
+            Text.Anchor = prevAnchor;
+            Text.Font = prevFont;
         }
     }
 
@@ -805,21 +880,7 @@ public sealed class Dialog_Multiplayer : Window
 
     private void DrawVisibilityButton(Rect rect, int value, string label)
     {
-        bool active = _lobbyVisibility == value;
-        Widgets.DrawBoxSolidWithOutline(
-            rect,
-            active ? ActiveTabBg : new Color(0.09f, 0.11f, 0.14f, 0.8f),
-            active ? ActiveTabOutline : CardOutline,
-            1);
-        Text.Font = GameFont.Tiny;
-        Text.Anchor = TextAnchor.MiddleCenter;
-        GUI.color = active ? Color.white : SubtleText;
-        Widgets.Label(rect, label);
-        GUI.color = Color.white;
-        Text.Anchor = TextAnchor.UpperLeft;
-        Text.Font = GameFont.Small;
-
-        if (Widgets.ButtonInvisible(rect))
+        if (DrawChoiceButton(rect, label, active: _lobbyVisibility == value))
         {
             _lobbyVisibility = value;
             RimCoopMod.Settings.SteamLobbyVisibility = value;
@@ -833,28 +894,52 @@ public sealed class Dialog_Multiplayer : Window
         float labelW = 128f;
         Text.Font = GameFont.Tiny;
         Text.Anchor = TextAnchor.MiddleLeft;
+        var labelRect = new Rect(rect.x, rect.y, labelW, 22f);
         GUI.color = SubtleText;
-        Widgets.Label(new Rect(rect.x, rect.y, labelW, 22f), "RimCoop_TimePolicyLabel".Translate());
+        Widgets.Label(labelRect, "RimCoop_TimePolicyLabel".Translate());
         GUI.color = Color.white;
+        if (Mouse.IsOver(labelRect))
+            Widgets.DrawHighlight(labelRect);
+        TooltipHandler.TipRegion(labelRect, "RimCoop_TimePolicyTip".Translate());
 
         float bx = rect.x + labelW + 8f;
         float bw = (rect.width - labelW - 8f - 12f) / 3f;
-        DrawPolicyButton(new Rect(bx, rect.y, bw, 22f), Sync.CoopPausePolicy.FreeControl, "RimCoop_TimePolicyFree".Translate(), snap.Policy);
-        DrawPolicyButton(new Rect(bx + bw + 6f, rect.y, bw, 22f), Sync.CoopPausePolicy.PausePriority, "RimCoop_TimePolicyPausePriority".Translate(), snap.Policy);
-        DrawPolicyButton(new Rect(bx + (bw + 6f) * 2f, rect.y, bw, 22f), Sync.CoopPausePolicy.CoopPause, "RimCoop_TimePolicyCoop".Translate(), snap.Policy);
+        DrawPolicyButton(
+            new Rect(bx, rect.y, bw, 22f),
+            Sync.CoopPausePolicy.FreeControl,
+            "RimCoop_TimePolicyFree".Translate(),
+            "RimCoop_TimePolicyFreeTip".Translate(),
+            snap.Policy);
+        DrawPolicyButton(
+            new Rect(bx + bw + 6f, rect.y, bw, 22f),
+            Sync.CoopPausePolicy.PausePriority,
+            "RimCoop_TimePolicyPausePriority".Translate(),
+            "RimCoop_TimePolicyPausePriorityTip".Translate(),
+            snap.Policy);
+        DrawPolicyButton(
+            new Rect(bx + (bw + 6f) * 2f, rect.y, bw, 22f),
+            Sync.CoopPausePolicy.CoopPause,
+            "RimCoop_TimePolicyCoop".Translate(),
+            "RimCoop_TimePolicyCoopTip".Translate(),
+            snap.Policy);
 
         if (snap.Policy == Sync.CoopPausePolicy.CoopPause)
         {
             var optRow = new Rect(rect.x, rect.y + 28f, rect.width, 22f);
             bool waitStart = Sync.CoopPresenceManager.WaitForDesignatedOnStart;
             bool prevWait = waitStart;
-            Widgets.CheckboxLabeled(new Rect(optRow.x, optRow.y, 178f, 22f), "RimCoop_TimePolicyWaitDesignated".Translate(), ref waitStart);
+            var waitRect = new Rect(optRow.x, optRow.y, 178f, 22f);
+            Widgets.CheckboxLabeled(waitRect, "RimCoop_TimePolicyWaitDesignated".Translate(), ref waitStart);
+            TooltipHandler.TipRegion(waitRect, "RimCoop_TimePolicyWaitDesignatedTip".Translate());
             if (waitStart != prevWait)
                 Sync.CoopPresenceManager.WaitForDesignatedOnStart = waitStart;
 
-            Widgets.Label(new Rect(optRow.x + 188f, optRow.y, 62f, 22f), "RimCoop_TimePolicyDcWaitLabel".Translate());
+            var dcLabelRect = new Rect(optRow.x + 188f, optRow.y, 62f, 22f);
+            Widgets.Label(dcLabelRect, "RimCoop_TimePolicyDcWaitLabel".Translate());
             int curTimeout = Sync.CoopPresenceManager.DisconnectWaitTimeoutSeconds;
-            if (Widgets.ButtonText(new Rect(optRow.x + 252f, optRow.y + 1f, 56f, 20f), "RimCoop_TimePolicyTimeoutSec".Translate(curTimeout)))
+            var dcBtnRect = new Rect(optRow.x + 252f, optRow.y + 1f, 56f, 20f);
+            TooltipHandler.TipRegion(new Rect(dcLabelRect.x, optRow.y, dcBtnRect.xMax - dcLabelRect.x, 22f), "RimCoop_TimePolicyDcWaitTip".Translate());
+            if (Widgets.ButtonText(dcBtnRect, "RimCoop_TimePolicyTimeoutSec".Translate(curTimeout)))
             {
                 int idx = Array.IndexOf(DisconnectWaitChoices, curTimeout);
                 int next = DisconnectWaitChoices[(idx + 1) % DisconnectWaitChoices.Length];
@@ -871,21 +956,9 @@ public sealed class Dialog_Multiplayer : Window
         Text.Font = GameFont.Small;
     }
 
-    private static void DrawPolicyButton(Rect rect, Sync.CoopPausePolicy target, string label, Sync.CoopPausePolicy current)
+    private static void DrawPolicyButton(Rect rect, Sync.CoopPausePolicy target, string label, string tooltip, Sync.CoopPausePolicy current)
     {
-        bool active = current == target;
-        Widgets.DrawBoxSolidWithOutline(
-            rect,
-            active ? ActiveTabBg : new Color(0.09f, 0.11f, 0.14f, 0.8f),
-            active ? ActiveTabOutline : CardOutline,
-            1);
-        Text.Anchor = TextAnchor.MiddleCenter;
-        GUI.color = active ? Color.white : SubtleText;
-        Widgets.Label(rect, label);
-        GUI.color = Color.white;
-        Text.Anchor = TextAnchor.UpperLeft;
-
-        if (Widgets.ButtonInvisible(rect))
+        if (DrawChoiceButton(rect, label, active: current == target, tooltip: tooltip))
         {
             Sync.CoopPresenceManager.PausePolicy = target;
             if (target == Sync.CoopPausePolicy.FreeControl)
@@ -1017,7 +1090,8 @@ public sealed class Dialog_Multiplayer : Window
             RimCoopSession.StartSteamHost(
                 _roomTitle,
                 (SteamLobbyVisibility)Math.Clamp(_lobbyVisibility, 0, 2),
-                Math.Clamp(_maxPlayers, 2, 16));
+                Math.Clamp(_maxPlayers, 2, 16),
+                roomPassword: _roomPassword);
             _validationError = null;
         }
         catch (Exception ex)
@@ -1040,9 +1114,9 @@ public sealed class Dialog_Multiplayer : Window
         try
         {
             if (SteamRoomService.IsIndividualSteamId(id))
-                RimCoopSession.StartSteamClientByHostId(id, _selectedLobbyLabel);
+                RimCoopSession.StartSteamClientByHostId(id, _selectedLobbyLabel, _roomPassword);
             else
-                RimCoopSession.StartSteamClientByLobby(id, _selectedLobbyLabel);
+                RimCoopSession.StartSteamClientByLobby(id, _selectedLobbyLabel, _roomPassword);
             _validationError = null;
         }
         catch (Exception ex)
@@ -1059,7 +1133,7 @@ public sealed class Dialog_Multiplayer : Window
         try
         {
             MirrorWorldBootstrap.AllowAutomaticSnapshotDisclosure = _autoApproveJoin;
-            RimCoopSession.StartHost(port, _loopbackOnly);
+            RimCoopSession.StartHost(port, _loopbackOnly, _roomPassword);
             _validationError = null;
         }
         catch (Exception ex)
@@ -1077,7 +1151,7 @@ public sealed class Dialog_Multiplayer : Window
         SaveInputs(_playerName, host, port, _loopbackOnly, _autoApproveJoin);
         try
         {
-            RimCoopSession.StartClient(host, port);
+            RimCoopSession.StartClient(host, port, _roomPassword);
             _validationError = null;
         }
         catch (Exception ex)

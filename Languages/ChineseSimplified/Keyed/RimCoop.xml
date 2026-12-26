@@ -64,6 +64,7 @@
   <RimCoop_RejectServerBusy>房间人数已满</RimCoop_RejectServerBusy>
   <RimCoop_RejectHostStopping>房主已关闭房间</RimCoop_RejectHostStopping>
   <RimCoop_RejectDefDatabaseMismatch>模组设置或定义不一致</RimCoop_RejectDefDatabaseMismatch>
+  <RimCoop_RejectInvalidPassword>房间已上锁或密码错误</RimCoop_RejectInvalidPassword>
   <RimCoop_MissingModPlaceholder>未安装对应模组（占位显示）</RimCoop_MissingModPlaceholder>
   <RimCoop_CompatMissingMods>缺少 {0} 个房主模组（相关内容已以占位显示）</RimCoop_CompatMissingMods>
   <RimCoop_CompatMissingModNamed>未安装对应模组：{0}（只读占位）</RimCoop_CompatMissingModNamed>
@@ -125,6 +126,9 @@
   <RimCoop_TabPingMeasuring>测速中...</RimCoop_TabPingMeasuring>
   <RimCoop_TabPingMs>{0} ms</RimCoop_TabPingMs>
   <RimCoop_TabHoldHint>按住 {0} 键查看 · 松开关闭</RimCoop_TabHoldHint>
+  <RimCoop_PresenceSelectedBadge>选中：{0}</RimCoop_PresenceSelectedBadge>
+  <RimCoop_PresenceMapBadge>地图：{0}</RimCoop_PresenceMapBadge>
+  <RimCoop_PresenceMapAndSelectedBadge>地图：{0} · 选中：{1}</RimCoop_PresenceMapAndSelectedBadge>
   <RimCoop_SelectionTooLarge>所选范围过大，请分次框选。</RimCoop_SelectionTooLarge>
   <RimCoop_SendFailed>操作发送失败，请检查联机状态后重试。</RimCoop_SendFailed>
   <RimCoop_TradeWaiting>交易已提交，正在等待主机确认。</RimCoop_TradeWaiting>
@@ -305,11 +309,17 @@
   <RimCoop_DialogTipVersionMismatch>版本不一致: {0}</RimCoop_DialogTipVersionMismatch>
   <RimCoop_DialogTipCompatStats>拒绝写入: {0}, 目录重试: {1}, 恢复次数: {2} ({3})</RimCoop_DialogTipCompatStats>
   <RimCoop_TimePolicyLabel>时间策略:</RimCoop_TimePolicyLabel>
+  <RimCoop_TimePolicyTip>设置多人联机时暂停、恢复倍速与读档/掉线等待的协同方式。将鼠标悬停在右侧各模式上可查看具体规则。</RimCoop_TimePolicyTip>
   <RimCoop_TimePolicyFree>自由</RimCoop_TimePolicyFree>
+  <RimCoop_TimePolicyFreeTip>自由：任意有控制权的玩家都可随时暂停或切换时间倍速，不互相锁定暂停状态。</RimCoop_TimePolicyFreeTip>
   <RimCoop_TimePolicyPausePriority>暂停优先</RimCoop_TimePolicyPausePriority>
+  <RimCoop_TimePolicyPausePriorityTip>暂停优先：只要有任意玩家按下暂停或触发事件强制暂停，全员保持暂停；待所有暂停解除后自动恢复此前倍速。</RimCoop_TimePolicyPausePriorityTip>
   <RimCoop_TimePolicyCoop>协作暂停</RimCoop_TimePolicyCoop>
+  <RimCoop_TimePolicyCoopTip>协作暂停：包含“暂停优先”规则，并在开局等待指定队友加载完成、或队友意外掉线时自动暂停等待重连。</RimCoop_TimePolicyCoopTip>
   <RimCoop_TimePolicyWaitDesignated>等待指定玩家</RimCoop_TimePolicyWaitDesignated>
+  <RimCoop_TimePolicyWaitDesignatedTip>开启后，在在线玩家列表中被标记为“等待*”的队友尚未完成世界同步前，殖民地自动保持暂停。</RimCoop_TimePolicyWaitDesignatedTip>
   <RimCoop_TimePolicyDcWaitLabel>掉线等待:</RimCoop_TimePolicyDcWaitLabel>
+  <RimCoop_TimePolicyDcWaitTip>队友意外掉线时自动暂停等待其重连的最长时间（点击可切换秒数，设为 0 秒则不等待）。</RimCoop_TimePolicyDcWaitTip>
   <RimCoop_TimePolicyTimeoutSec>{0}秒</RimCoop_TimePolicyTimeoutSec>
   <RimCoop_TimePolicyReleaseWaits>释放等待</RimCoop_TimePolicyReleaseWaits>
   <RimCoop_PeerWaitSkip>跳过</RimCoop_PeerWaitSkip>
@@ -364,6 +374,7 @@
   <RimCoop_SteamNoRooms>暂未发现可加入的房间。</RimCoop_SteamNoRooms>
   <RimCoop_SteamRoomsHeader>可加入房间（{0}）</RimCoop_SteamRoomsHeader>
   <RimCoop_SteamRoomRow>{0} · {1}/{2}人 · {3}模组</RimCoop_SteamRoomRow>
+  <RimCoop_SteamRoomRowLocked>{0} [已上锁] · {1}/{2}人 · {3}模组</RimCoop_SteamRoomRowLocked>
   <RimCoop_SteamRoomRowIncompatible>{0} · {1}/{2}人 · 版本不符</RimCoop_SteamRoomRowIncompatible>
   <RimCoop_SteamHostingLine>Steam 房间已开启 | 玩家：{0}</RimCoop_SteamHostingLine>
   <RimCoop_SteamLobbyCreating>正在创建 Steam 房间...</RimCoop_SteamLobbyCreating>
@@ -375,7 +386,15 @@
   <RimCoop_BtnDirectJoin>直连加入</RimCoop_BtnDirectJoin>
   <RimCoop_TabJoinRoom>加入房间</RimCoop_TabJoinRoom>
   <RimCoop_TabCreateRoom>创建房间</RimCoop_TabCreateRoom>
-  <RimCoop_TabAdvancedDirect>高级直连</RimCoop_TabAdvancedDirect>
+  <RimCoop_TabAdvancedDirect>直连</RimCoop_TabAdvancedDirect>
+  <RimCoop_RoomPassword>房间密码</RimCoop_RoomPassword>
+  <RimCoop_RoomPasswordHostHint>留空则不上锁</RimCoop_RoomPasswordHostHint>
+  <RimCoop_RoomPasswordJoinHint>无密码可留空</RimCoop_RoomPasswordJoinHint>
+  <RimCoop_RoomPasswordDirectHint>留空则不上锁；加入上锁房间时填写</RimCoop_RoomPasswordDirectHint>
+  <RimCoop_RoomLockedBadge>已上锁</RimCoop_RoomLockedBadge>
+  <RimCoop_BtnApplyPassword>应用</RimCoop_BtnApplyPassword>
+  <RimCoop_PasswordUpdatedMsg>房间密码已更新。</RimCoop_PasswordUpdatedMsg>
+  <RimCoop_PasswordClearedMsg>已取消房间密码上锁。</RimCoop_PasswordClearedMsg>
   <RimCoop_SteamOnlineBadge>Steam 在线</RimCoop_SteamOnlineBadge>
   <RimCoop_SteamOfflineBadge>Steam 离线</RimCoop_SteamOfflineBadge>
   <RimCoop_SteamOfflineDirectHint>未检测到在线 Steam，已切换为 IP / 端口直连。</RimCoop_SteamOfflineDirectHint>
@@ -388,4 +407,11 @@
   <RimCoop_HostRoomSettingsHide>收起房间设置</RimCoop_HostRoomSettingsHide>
   <RimCoop_TrafficCompactHost>上传 {0} KB/s · 下载 {1} KB/s · {2} 包/秒</RimCoop_TrafficCompactHost>
   <RimCoop_TrafficCompactClient>下载 {0} KB/s · 上传 {1} KB/s · 延迟 {2} ms</RimCoop_TrafficCompactClient>
+  <RimCoop_HostSyncStartedMsg>正在向 {0} 同步世界...</RimCoop_HostSyncStartedMsg>
+  <RimCoop_HostSyncMultiStartedMsg>正在向 {0} 位玩家同步世界...</RimCoop_HostSyncMultiStartedMsg>
+  <RimCoop_HostSyncCompletedMsg>玩家 {0} 已完成世界同步。</RimCoop_HostSyncCompletedMsg>
+  <RimCoop_HostSyncingBanner>正在向玩家同步世界：{0}%</RimCoop_HostSyncingBanner>
+  <RimCoop_HostWaitingPeerLoadBanner>世界数据已发送，等待玩家载入...</RimCoop_HostWaitingPeerLoadBanner>
+  <RimCoop_AutoPauseDuringSync>同步期间自动暂停</RimCoop_AutoPauseDuringSync>
+  <RimCoop_AutoPauseDuringSyncTip>向玩家同步世界或新地图时自动暂停时间，完成后恢复原倍速；若此前已手动暂停或同步中手动解除暂停，则保持你的选择。</RimCoop_AutoPauseDuringSyncTip>
 </LanguageData>

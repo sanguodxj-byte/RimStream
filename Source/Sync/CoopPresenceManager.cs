@@ -1091,7 +1091,7 @@ public static class CoopPresenceManager
                 for (int i = 0; i < RemoteRoster.Count; i++)
                 {
                     var e = RemoteRoster[i];
-                    if (e.PeerId == localId && localRtt > 0 && e.RttMs == 0)
+                    if (e.PeerId == localId && localRtt > 0)
                         e = e with { RttMs = localRtt };
                     copy.Add(e);
                 }

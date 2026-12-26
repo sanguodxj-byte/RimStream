@@ -1618,6 +1618,7 @@ internal static class AgentPerception
             hitchArr.Add(new JsonObject
             {
                 ["tick"] = h.ObservedAtTick,
+                ["wallMs"] = h.ObservedAtWallMs,
                 ["frameMs"] = h.FrameMs,
                 ["pumpMs"] = h.NetworkPumpMs,
                 ["scribeSaveMs"] = h.ScribeSaveMs,
@@ -1627,6 +1628,19 @@ internal static class AgentPerception
                 ["gc1"] = h.GcGen1Delta,
                 ["gc2"] = h.GcGen2Delta,
                 ["label"] = h.Label
+            });
+        }
+        var slowSavesArr = new JsonArray();
+        foreach (var s in FrameHitchMonitor.GetSlowScribeSavesSnapshot())
+        {
+            slowSavesArr.Add(new JsonObject
+            {
+                ["label"] = s.Label,
+                ["count"] = s.Count,
+                ["totalMs"] = Math.Round(s.TotalMs, 3),
+                ["maxMs"] = Math.Round(s.MaxMs, 3),
+                ["maxChars"] = s.MaxChars,
+                ["lastWallMs"] = s.LastWallMs
             });
         }
         var perfPeaksObj = new JsonObject
@@ -1665,6 +1679,7 @@ internal static class AgentPerception
                 ["maxSaveLabel"] = saveSnap.MaxSaveLabel,
                 ["peakSaveAllocBytes"] = saveSnap.PeakSaveAllocBytes
             },
+            ["slowScribeSaves"] = slowSavesArr,
             ["recentHitches"] = hitchArr
         };
 

@@ -1115,12 +1115,16 @@ public static class MirrorClientPatches
         UniversalConfigDialogRelay.ResetSessionTracking();
         UniversalFilterRelay.ResetSessionTracking();
         GlobalAndDlcDialogSync.ResetSessionTracking();
+        UniversalDirectMotionRelay.ResetSessionState();
+        UniversalDirectCombatAndJobRelay.ResetSessionState();
+        UniversalContainerMutationRelay.ResetSessionState();
         ClientAnimationDriver.Reset();
         ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
         MirrorWorldBootstrap.ResetGravshipCutsceneState();
         if (MirrorWorldBootstrap.IsMirrorWorldLoading)
         {
             MirrorWorldBootstrap.NotifyMirrorLoadFinished(__instance);
+            PeerPossessionRegistry.Shared.OnClientMirrorWorldLoaded();
         }
         else if (!MirrorWorldBootstrap.IsCurrentGameMirror)
         {

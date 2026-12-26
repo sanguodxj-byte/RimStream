@@ -79,8 +79,10 @@ internal static class SteamRoomServiceChecks
     private static void RoomEntryProtocolCompatibility()
     {
         var same = new SteamRoomEntry(1, 2, "A", "HostA", HandshakeCodec.CurrentProtocolVersion, "1.7", 12, "AABBCC", 1, 8);
+        var locked = new SteamRoomEntry(5, 6, "LockedRoom", "HostC", HandshakeCodec.CurrentProtocolVersion, "1.7", 12, "AABBCC", 1, 8, HasPassword: true);
         var diff = new SteamRoomEntry(3, 4, "B", "HostB", (ushort)(HandshakeCodec.CurrentProtocolVersion + 1), "1.7", 12, "AABBCC", 2, 8);
-        Require(same.IsCompatibleProtocol, "Matching protocol version must be marked compatible.");
+        Require(same.IsCompatibleProtocol && !same.HasPassword, "Matching protocol version must be marked compatible and unlocked by default.");
+        Require(locked.IsCompatibleProtocol && locked.HasPassword, "Locked SteamRoomEntry must preserve HasPassword == true.");
         Require(!diff.IsCompatibleProtocol, "Mismatched protocol version must be marked incompatible.");
     }
 }

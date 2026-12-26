@@ -23,6 +23,10 @@ public static class CommandSessionBridge
 
         NativeUniversalExecutors.InstallInto(UniversalIntentRouter.Shared);
         DeclarativeHudAndStaticSync.EnsureChannelsRegistered();
+        PeerPossessionRegistry.EnsureChannelsRegistered();
+        UniversalDirectMotionRelay.EnsureChannelsRegistered();
+        UniversalDirectCombatAndJobRelay.EnsureChannelsRegistered();
+        UniversalContainerMutationRelay.EnsureChannelsRegistered();
         Task3Session.Initialize();
 
         RimCoopSession.HostPeerAuthenticated += OnHostPeerAuthenticated;
@@ -83,6 +87,10 @@ public static class CommandSessionBridge
         UI.MirrorPlaceholderRenderer.ClearAll();
         MirrorCompatibilityRegistry.ResetAll();
         DeclarativeHudAndStaticSync.ResetSessionState();
+        PeerPossessionRegistry.Shared.ResetSessionState();
+        UniversalDirectMotionRelay.ResetSessionState();
+        UniversalDirectCombatAndJobRelay.ResetSessionState();
+        UniversalContainerMutationRelay.ResetSessionState();
         SessionReset?.Invoke();
     }
 
@@ -99,6 +107,9 @@ public static class CommandSessionBridge
         UniversalIntentPatches.ClearMirrorSelection();
         RemotePromptBridge.ClearPendingMenuGizmoOrigins();
         DeclarativeHudAndStaticSync.ResetSessionState();
+        UniversalDirectMotionRelay.ResetSessionState();
+        UniversalDirectCombatAndJobRelay.ResetSessionState();
+        UniversalContainerMutationRelay.ResetSessionState();
         Task3Session.SuspendClientForResume();
     }
 
@@ -113,6 +124,7 @@ public static class CommandSessionBridge
     private static void OnHostPeerAuthenticated(AuthenticatedPeer peer)
     {
         BindPeer(peer.PeerId);
+        PeerPossessionRegistry.Shared.OnHostPeerAuthenticated(peer.PeerId);
     }
 
     private static void OnHostPeerDisconnected(int peerId)
@@ -122,6 +134,8 @@ public static class CommandSessionBridge
         WorldEventSync.OnPeerDisconnected(peerId);
         UniversalIntentRouter.Shared.OnPeerDisconnected(peerId);
         MirrorCompatibilityRegistry.ClearHostPeer(peerId);
+        PeerPossessionRegistry.Shared.ReleasePeerOnHost(peerId);
+        UniversalDirectMotionRelay.OnHostPeerDisconnected(peerId);
     }
 
     private static void OnHostPacketReceived(AuthenticatedPeer peer, IncomingPacket packet)

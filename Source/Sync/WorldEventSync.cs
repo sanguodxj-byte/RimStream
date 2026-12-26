@@ -825,7 +825,6 @@ public static class WorldEventSync
                 return;
             }
             foreach (var old in oldQuests) Find.SignalManager.DeregisterReceiver(old);
-            if (bundled) ThingScribeSerializer.InvalidateLiveCrossReferenceCache();
             var liveQuests = Find.QuestManager.QuestsListForReading;
             RebindLettersToLiveQuests(letters, liveQuests, ClientLetterQuestIds);
             RebindOpenQuestsWindowSelection(liveQuests);

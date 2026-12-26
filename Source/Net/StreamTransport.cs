@@ -131,6 +131,7 @@ public sealed class StreamPeer : IDisposable
     public const int NormalQueueCapacity = 256;
     public const long MaxTotalQueuedRawBytes = 64L * 1024 * 1024;
     public const long MaxNormalQueuedRawBytes = 4L * 1024 * 1024;
+    public const long MaxSnapshotStreamQueuedRawBytes = 8L * 1024 * 1024;
     public const int HighBurstLimitBeforeNormal = 8;
     public const long DefaultNormalMaxAgeMs = 1500;
 
@@ -174,7 +175,7 @@ public sealed class StreamPeer : IDisposable
     }
 
     internal bool CanStreamSnapshot => CanEnqueue(dropIfFull: true) &&
-        QueuedRawBytes < 2L * 1024 * 1024;
+        QueuedRawBytes < MaxSnapshotStreamQueuedRawBytes;
 
     private readonly CancellationTokenSource _cts = new();
     private readonly Func<IncomingPacket, CancellationToken, ValueTask> _onPacket;
@@ -747,6 +748,8 @@ public sealed class StreamHostServer : IDisposable
     private readonly ConcurrentDictionary<int, StreamPeer> _peers = new();
     private readonly HostPacketInbox _inbox = new();
     private readonly ConcurrentQueue<int> _keepaliveTouchPeers = new();
+    private readonly ConcurrentQueue<ReceivedHostPong> _receivedPongs = new();
+    internal readonly record struct ReceivedHostPong(int PeerId, byte[] Payload, long ReceivedAtMs, long ReceivedTimestamp);
     public (int Count, int Bytes, long Waits) InboxStats => _inbox.Stats;
     private readonly object _lifecycle = new();
     private readonly record struct PeerNotice(int Id, bool Joined);
@@ -839,15 +842,30 @@ public sealed class StreamHostServer : IDisposable
     internal bool TryDequeueKeepaliveTouch(out int peerId) =>
         _keepaliveTouchPeers.TryDequeue(out peerId);
 
+    internal bool TryDequeueReceivedPong(out ReceivedHostPong pong) =>
+        _receivedPongs.TryDequeue(out pong);
+
     private ValueTask HandlePeerPacketAsync(StreamPeer peer, IncomingPacket packet, CancellationToken ct)
     {
-        if (packet.Type == PacketType.Ping &&
-            peer.IsKeepaliveAuthenticated &&
-            HandshakeCodec.TryDecodePingPong(packet.Payload, out var ping))
+        if (peer.IsKeepaliveAuthenticated)
         {
-            peer.TryEnqueue(PacketType.Pong, HandshakeCodec.EncodePingPong(ping), dropIfFull: false);
-            _keepaliveTouchPeers.Enqueue(peer.PeerId);
-            return ValueTask.CompletedTask;
+            if (packet.Type == PacketType.Ping &&
+                HandshakeCodec.TryDecodePingPong(packet.Payload, out var ping))
+            {
+                peer.TryEnqueue(PacketType.Pong, HandshakeCodec.EncodePingPong(ping), dropIfFull: false);
+                _keepaliveTouchPeers.Enqueue(peer.PeerId);
+                return ValueTask.CompletedTask;
+            }
+
+            if (packet.Type == PacketType.Pong)
+            {
+                _receivedPongs.Enqueue(new ReceivedHostPong(
+                    peer.PeerId,
+                    packet.Payload,
+                    NetClock.NowMs,
+                    NetClock.Timestamp));
+                return ValueTask.CompletedTask;
+            }
         }
         return _inbox.EnqueueAsync(packet, ct);
     }
@@ -1055,6 +1073,37 @@ public sealed class StreamClientConnection : IDisposable
     private SocketError _lastConnectError = SocketError.Success;
     private string _lastConnectErrorDetail = string.Empty;
 
+    private static int _simulatedWireRttMs;
+    private static int _simulatedWireJitterMs;
+    private readonly record struct DelayedOutboundFrame(int Generation, PacketType Type, byte[] Payload, bool DropIfFull, long DueMs);
+    private readonly record struct DelayedInboundFrame(ConcurrentQueue<IncomingPacket> Inbox, IncomingPacket Packet, long DueMs);
+    private Channel<DelayedOutboundFrame>? _outboundDelayPipe;
+    private Channel<DelayedInboundFrame>? _inboundDelayPipe;
+    private long _lastOutboundDueMs;
+    private long _lastInboundDueMs;
+
+    public static int SimulatedWireRttMs => Volatile.Read(ref _simulatedWireRttMs);
+    public static int SimulatedWireJitterMs => Volatile.Read(ref _simulatedWireJitterMs);
+
+    public static void SetSimulatedWireLatency(int rttMs, int jitterMs = 0)
+    {
+        Volatile.Write(ref _simulatedWireRttMs, Math.Clamp(rttMs, 0, 2_000));
+        Volatile.Write(ref _simulatedWireJitterMs, Math.Clamp(jitterMs, 0, 500));
+    }
+
+    private static long ComputeMonotonicWireDueMs(ref long lastDueMs, int oneWayMs, int oneWayJitterMs)
+    {
+        long now = NetClock.NowMs;
+        int jitterOffset = oneWayJitterMs > 0
+            ? Random.Shared.Next(-oneWayJitterMs, oneWayJitterMs + 1)
+            : 0;
+        long candidate = now + Math.Max(1, oneWayMs + jitterOffset);
+        long prev = Interlocked.Read(ref lastDueMs);
+        long next = Math.Max(prev, candidate);
+        Interlocked.Exchange(ref lastDueMs, next);
+        return next;
+    }
+
     public NetStats Stats { get; } = new();
     public bool IsCustomTransport => _customConnector != null;
     public string TargetLabel => _targetLabel;
@@ -1089,9 +1138,96 @@ public sealed class StreamClientConnection : IDisposable
 
     internal bool TrySendOn(int generation, PacketType type, ReadOnlySpan<byte> payload, bool dropIfFull = false)
     {
+        int simRtt = Volatile.Read(ref _simulatedWireRttMs);
+        int simJitter = Volatile.Read(ref _simulatedWireJitterMs);
+        if (simRtt <= 0 && simJitter <= 0)
+        {
+            lock (_gate)
+                return !InboxOverflowed && _active is { } link && link.Generation == generation &&
+                    link.Peer.TryEnqueue(type, payload, dropIfFull);
+        }
+
+        Channel<DelayedOutboundFrame> pipe;
+        long dueMs;
+        byte[] copy;
         lock (_gate)
-            return !InboxOverflowed && _active is { } link && link.Generation == generation &&
-                link.Peer.TryEnqueue(type, payload, dropIfFull);
+        {
+            if (_disposed || InboxOverflowed || _active is not { } link || link.Generation != generation)
+                return false;
+            if (!link.Peer.CanEnqueue(1, payload.Length, dropIfFull))
+                return false;
+            copy = payload.ToArray();
+            dueMs = ComputeMonotonicWireDueMs(ref _lastOutboundDueMs, (simRtt + 1) / 2, (simJitter + 1) / 2);
+            if (_outboundDelayPipe == null)
+            {
+                _outboundDelayPipe = Channel.CreateUnbounded<DelayedOutboundFrame>(
+                    new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+                _ = Task.Run(() => RunOutboundDelayPipeAsync(_outboundDelayPipe.Reader, _cts.Token));
+            }
+            pipe = _outboundDelayPipe;
+        }
+        return pipe.Writer.TryWrite(new DelayedOutboundFrame(generation, type, copy, dropIfFull, dueMs));
+    }
+
+    private async Task RunOutboundDelayPipeAsync(ChannelReader<DelayedOutboundFrame> reader, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var item in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                long waitMs = item.DueMs - NetClock.NowMs;
+                if (waitMs > 0)
+                    await Task.Delay((int)Math.Min(waitMs, 5_000), ct).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    if (!_disposed && !InboxOverflowed && _active is { } link && link.Generation == item.Generation)
+                        link.Peer.TryEnqueue(item.Type, item.Payload, item.DropIfFull);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    private void DispatchInboundWithWireLatency(ConcurrentQueue<IncomingPacket> inbox, IncomingPacket packet)
+    {
+        int simRtt = Volatile.Read(ref _simulatedWireRttMs);
+        int simJitter = Volatile.Read(ref _simulatedWireJitterMs);
+        if (simRtt <= 0 && simJitter <= 0)
+        {
+            Receive(inbox, packet);
+            return;
+        }
+
+        Channel<DelayedInboundFrame>? pipe;
+        long dueMs;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            dueMs = ComputeMonotonicWireDueMs(ref _lastInboundDueMs, simRtt / 2, simJitter / 2);
+            if (_inboundDelayPipe == null)
+            {
+                _inboundDelayPipe = Channel.CreateUnbounded<DelayedInboundFrame>(
+                    new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+                _ = Task.Run(() => RunInboundDelayPipeAsync(_inboundDelayPipe.Reader, _cts.Token));
+            }
+            pipe = _inboundDelayPipe;
+        }
+        pipe.Writer.TryWrite(new DelayedInboundFrame(inbox, packet, dueMs));
+    }
+
+    private async Task RunInboundDelayPipeAsync(ChannelReader<DelayedInboundFrame> reader, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var item in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                long waitMs = item.DueMs - NetClock.NowMs;
+                if (waitMs > 0)
+                    await Task.Delay((int)Math.Min(waitMs, 5_000), ct).ConfigureAwait(false);
+                Receive(item.Inbox, item.Packet);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     internal void SetKeepaliveAuthenticated(int generation, bool authenticated)
@@ -1331,7 +1467,7 @@ public sealed class StreamClientConnection : IDisposable
                             stream,
                             isConnectedCheck,
                             verifiedSteamId: 0,
-                            (packet, _) => { Receive(inbox, packet); return ValueTask.CompletedTask; },
+                            (packet, _) => { DispatchInboundWithWireLatency(inbox, packet); return ValueTask.CompletedTask; },
                             OnClosed,
                             Stats);
                         _generation = gen;
@@ -1357,7 +1493,7 @@ public sealed class StreamClientConnection : IDisposable
                     int gen = checked(_generation + 1);
                     var inbox = new ConcurrentQueue<IncomingPacket>();
                     var controlInbox = new ConcurrentQueue<ReceivedControlPacket>();
-                    var peer = new StreamPeer(gen, candidate, packet => Receive(inbox, packet), OnClosed, Stats);
+                    var peer = new StreamPeer(gen, candidate, packet => DispatchInboundWithWireLatency(inbox, packet), OnClosed, Stats);
                     _generation = gen;
                     Interlocked.Exchange(ref _inboxBytes, 0);
                     Interlocked.Exchange(ref _inboxOverflowed, 0);

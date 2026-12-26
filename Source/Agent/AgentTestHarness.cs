@@ -67,8 +67,9 @@ internal static class AgentTestHarness
             "gas_probe" => HandleGasProbe(args),
             "map_vfx_probe" => HandleMapVfxProbe(args),
             "latency_probe" => HandleLatencyProbe(args),
+            "possession_probe" => HandlePossessionProbe(args),
             _ => AgentHttpMcpServer.ErrorJson(
-                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe | map_vfx_probe | latency_probe.")
+                $"Unknown test_fault_harness action '{action}'. Expected: status | reset | configure | inject_client_drift | inject_feature_fault | clear_feature_fault | drop_client_socket | slider_candidates | suppress_inspect | notify_host_refresh | gas_probe | map_vfx_probe | latency_probe | possession_probe.")
         };
     }
 
@@ -95,6 +96,8 @@ internal static class AgentTestHarness
         {
             ["ok"] = true,
             ["simulatedRttMs"] = RimCoopSession.TestSimulatedClientRttMs,
+            ["simulatedWireRttMs"] = StreamClientConnection.SimulatedWireRttMs,
+            ["simulatedWireJitterMs"] = StreamClientConnection.SimulatedWireJitterMs,
             ["enableActionPrediction"] = RimCoopMod.Settings?.EnableActionPrediction ?? true,
             ["enableFeatureFaultIsolation"] = RimCoopMod.Settings?.EnableFeatureFaultIsolation ?? true,
             ["enableOperationTracer"] = ModOperationTracer.Shared.Enabled,
@@ -108,6 +111,7 @@ internal static class AgentTestHarness
     private static JsonObject ResetAll(JsonObject args)
     {
         RimCoopSession.SetTestSimulatedClientRttMs(0);
+        StreamClientConnection.SetSimulatedWireLatency(0, 0);
         lock (FaultGate)
         {
             ArmedFaults.Clear();
@@ -153,6 +157,19 @@ internal static class AgentTestHarness
         {
             int rtt = Math.Clamp(AgentPerception.ReadInt(args, "simulatedRttMs", 0), 0, 1_000);
             RimCoopSession.SetTestSimulatedClientRttMs(rtt);
+        }
+        if ((args.ContainsKey("simulatedWireRttMs") && args["simulatedWireRttMs"] != null) ||
+            (args.ContainsKey("simulatedWireJitterMs") && args["simulatedWireJitterMs"] != null))
+        {
+            int wireRtt = args.ContainsKey("simulatedWireRttMs") && args["simulatedWireRttMs"] != null
+                ? Math.Clamp(AgentPerception.ReadInt(args, "simulatedWireRttMs", 0), 0, 2_000)
+                : StreamClientConnection.SimulatedWireRttMs;
+            int wireJitter = args.ContainsKey("simulatedWireJitterMs") && args["simulatedWireJitterMs"] != null
+                ? Math.Clamp(AgentPerception.ReadInt(args, "simulatedWireJitterMs", 0), 0, 500)
+                : StreamClientConnection.SimulatedWireJitterMs;
+            StreamClientConnection.SetSimulatedWireLatency(wireRtt, wireJitter);
+            if (wireRtt > 0 && !(args.ContainsKey("simulatedRttMs") && args["simulatedRttMs"] != null))
+                RimCoopSession.SetTestSimulatedClientRttMs(0);
         }
         if (RimCoopMod.Settings != null)
         {
@@ -1500,6 +1517,79 @@ internal static class AgentTestHarness
             ["intentResolvedMainThreadMs"] = cur.IntentResolvedMainThreadMs is double iMs ? Math.Round(iMs, 4) : null,
             ["stateConvergedMainThreadMs"] = cur.StateConvergedMainThreadMs is double cMs ? Math.Round(cMs, 4) : null,
             ["clientFramesElapsed"] = cur.ClientFramesElapsed
+        };
+    }
+
+    private static JsonObject HandlePossessionProbe(JsonObject args)
+    {
+        string mode = AgentPerception.ReadString(args, "mode", "status").Trim().ToLowerInvariant();
+        string moveDetail = string.Empty;
+        bool moveOk = true;
+
+        if (mode == "move")
+        {
+            float dx = args["dirX"] != null && float.TryParse(args["dirX"]!.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float px) ? px : 0f;
+            float dz = args["dirZ"] != null && float.TryParse(args["dirZ"]!.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float pz) ? pz : 0f;
+            int durationMs = AgentPerception.ReadInt(args, "durationMs", 1000);
+            moveOk = DeclarativeStaticPossessionProvider.TryArmTestMoveInput(
+                new UnityEngine.Vector3(dx, 0f, dz),
+                durationMs,
+                out moveDetail);
+        }
+        else if (mode == "stop")
+        {
+            moveOk = DeclarativeStaticPossessionProvider.TryArmTestMoveInput(
+                UnityEngine.Vector3.zero,
+                0L,
+                out moveDetail);
+        }
+
+        bool active = DeclarativeStaticPossessionProvider.TryCaptureActiveAvatarDiagnostics(
+            out int pawnId,
+            out string pawnLabel,
+            out IntVec3 cell,
+            out UnityEngine.Vector3 drawPos,
+            out int interactingDoorId,
+            out UnityEngine.Rect gizmoBounds);
+
+        UnityEngine.Rect pill = RimCoopStatusHud.ActivePillScreenRect;
+        float topClearanceRight = RimCoopStatusHud.GetTopCornerClearanceY(isRightCorner: true);
+
+        return new JsonObject
+        {
+            ["ok"] = moveOk,
+            ["mode"] = mode,
+            ["detail"] = moveDetail,
+            ["hasActiveAvatar"] = active,
+            ["pawnId"] = pawnId,
+            ["pawnLabel"] = pawnLabel,
+            ["cellX"] = active ? cell.x : null,
+            ["cellZ"] = active ? cell.z : null,
+            ["drawX"] = active ? Math.Round(drawPos.x, 3) : null,
+            ["drawZ"] = active ? Math.Round(drawPos.z, 3) : null,
+            ["interactingDoorId"] = interactingDoorId,
+            ["screenWidthLogical"] = Verse.UI.screenWidth,
+            ["screenHeightLogical"] = Verse.UI.screenHeight,
+            ["uiScale"] = Math.Round((double)Prefs.UIScale, 3),
+            ["topClearanceRightY"] = Math.Round((double)topClearanceRight, 2),
+            ["statusPillRect"] = new JsonObject
+            {
+                ["x"] = Math.Round(pill.x, 2),
+                ["y"] = Math.Round(pill.y, 2),
+                ["width"] = Math.Round(pill.width, 2),
+                ["height"] = Math.Round(pill.height, 2),
+                ["xMax"] = Math.Round(pill.xMax, 2),
+                ["yMax"] = Math.Round(pill.yMax, 2)
+            },
+            ["gizmoBounds"] = new JsonObject
+            {
+                ["x"] = Math.Round(gizmoBounds.x, 2),
+                ["y"] = Math.Round(gizmoBounds.y, 2),
+                ["width"] = Math.Round(gizmoBounds.width, 2),
+                ["height"] = Math.Round(gizmoBounds.height, 2),
+                ["xMax"] = Math.Round(gizmoBounds.xMax, 2),
+                ["yMax"] = Math.Round(gizmoBounds.yMax, 2)
+            }
         };
     }
 }

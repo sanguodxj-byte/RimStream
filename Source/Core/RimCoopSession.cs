@@ -36,6 +36,9 @@ public static class RimCoopSession
     private static bool _clientNeedsDefsHash;
     private static Guid _preservedClientResumeKey;
     private static string _preservedClientEndpoint = string.Empty;
+    private static string _activeHostPassword = string.Empty;
+    private static string _lastClientPassword = string.Empty;
+    private static string _lastClientPasswordEndpoint = string.Empty;
     private static long _lastClientConnectInitiatedMs;
     public const long InFlightConnectDebounceMs = 3_000L;
     private static int _testSimulatedClientOutboundDelayMs;
@@ -73,6 +76,28 @@ public static class RimCoopSession
     public static int HostPort => HostServer?.Port ?? 0;
     public static int HostPeerCount => HostServer?.PeerCount ?? 0;
     public static int AuthenticatedPeerCount => _hostHandshake?.AuthenticatedCount ?? 0;
+    public static bool IsHostPasswordProtected => _hostHandshake?.HasRoomPassword == true;
+    public static string ActiveHostPassword
+    {
+        get { lock (Gate) return _activeHostPassword; }
+    }
+
+    public static void SetHostRoomPassword(string? password)
+    {
+        string clean = (password ?? string.Empty).Trim();
+        if (clean.Length > HandshakeCodec.MaxRoomPasswordChars)
+            clean = clean[..HandshakeCodec.MaxRoomPasswordChars];
+        bool isSteamHost;
+        lock (Gate)
+        {
+            _activeHostPassword = clean;
+            _hostHandshake?.SetRoomPassword(clean);
+            isSteamHost = IsHost && ActiveTransportMode == RimCoopTransportMode.Steam;
+        }
+        if (isSteamHost)
+            SteamRoomService.UpdateHostLobbyLockState(clean.Length > 0);
+    }
+
     public static ClientHandshakePhase ClientHandshakePhase => _clientHandshake?.Phase ?? ClientHandshakePhase.Disconnected;
     public static RejectPayload? LastReject => _clientHandshake?.LastReject;
     public static long ClientRttMs => _clientHandshake?.LastRttMs ?? 0;
@@ -227,7 +252,7 @@ public static class RimCoopSession
         Volatile.Write(ref _testSimulatedClientOutboundDelayMs, clampedRtt / 2);
     }
 
-    public static void StartHost(int port, bool loopbackOnly = false)
+    public static void StartHost(int port, bool loopbackOnly = false, string? roomPassword = null)
     {
         lock (Gate)
         {
@@ -236,6 +261,10 @@ public static class RimCoopSession
             StopAllLocked(preserveClientMirrorResume: false);
             try
             {
+                string cleanPassword = (roomPassword ?? string.Empty).Trim();
+                if (cleanPassword.Length > HandshakeCodec.MaxRoomPasswordChars)
+                    cleanPassword = cleanPassword[..HandshakeCodec.MaxRoomPasswordChars];
+
                 var manifest = CaptureLocalModManifest();
                 var bindAddr = loopbackOnly ? IPAddress.Loopback : IPAddress.Any;
                 HostServer = new StreamHostServer(port, bindAddr);
@@ -243,16 +272,18 @@ public static class RimCoopSession
                 var serverId = Guid.NewGuid();
                 long epoch = NextHostEpoch();
                 _hostNeedsDefsHash = string.IsNullOrEmpty(manifest.DefsHash);
-                var coordinator = new HostHandshakeCoordinator(serverId, epoch, manifest);
+                var coordinator = new HostHandshakeCoordinator(serverId, epoch, manifest, roomPassword: cleanPassword);
                 coordinator.PeerAuthenticated += OnHostPeerAuthenticated;
+                coordinator.PeerFirstRttMeasured += OnHostPeerFirstRttMeasured;
                 coordinator.PeerRejected += OnHostPeerRejected;
                 coordinator.PeerDisconnected += OnHostPeerDisconnected;
                 coordinator.PacketReceived += OnHostPacketReceived;
 
                 _hostHandshake = coordinator;
+                _activeHostPassword = cleanPassword;
                 ActiveTransportMode = RimCoopTransportMode.DirectTcp;
                 Role = RimCoopRole.Host;
-                Log.Message($"[RimCoop] Host started on {bindAddr}:{HostServer.Port} (epoch={epoch}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
+                Log.Message($"[RimCoop] Host started on {bindAddr}:{HostServer.Port} (epoch={epoch}, locked={coordinator.HasRoomPassword}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
             }
             catch
             {
@@ -268,7 +299,8 @@ public static class RimCoopSession
         int maxPlayers = 8,
         bool alsoListenTcp = false,
         int tcpPort = 0,
-        bool loopbackOnly = false)
+        bool loopbackOnly = false,
+        string? roomPassword = null)
     {
         lock (Gate)
         {
@@ -280,6 +312,10 @@ public static class RimCoopSession
                 if (!SteamRoomService.IsSteamAvailable)
                     throw new InvalidOperationException("Steam is not running or not signed in.");
 
+                string cleanPassword = (roomPassword ?? string.Empty).Trim();
+                if (cleanPassword.Length > HandshakeCodec.MaxRoomPasswordChars)
+                    cleanPassword = cleanPassword[..HandshakeCodec.MaxRoomPasswordChars];
+
                 var manifest = CaptureLocalModManifest();
                 var bindAddr = loopbackOnly ? IPAddress.Loopback : IPAddress.Any;
                 var server = new StreamHostServer(startTcpListener: alsoListenTcp, port: tcpPort, bindAddress: bindAddr);
@@ -288,8 +324,9 @@ public static class RimCoopSession
                 var serverId = Guid.NewGuid();
                 long epoch = NextHostEpoch();
                 _hostNeedsDefsHash = string.IsNullOrEmpty(manifest.DefsHash);
-                var coordinator = new HostHandshakeCoordinator(serverId, epoch, manifest);
+                var coordinator = new HostHandshakeCoordinator(serverId, epoch, manifest, roomPassword: cleanPassword);
                 coordinator.PeerAuthenticated += OnHostPeerAuthenticated;
+                coordinator.PeerFirstRttMeasured += OnHostPeerFirstRttMeasured;
                 coordinator.PeerRejected += OnHostPeerRejected;
                 coordinator.PeerDisconnected += OnHostPeerDisconnected;
                 coordinator.PacketReceived += OnHostPacketReceived;
@@ -312,15 +349,17 @@ public static class RimCoopSession
                             if (acceptedId <= 0)
                                 steamStream.Dispose();
                         },
-                        out string failure))
+                        out string failure,
+                        hasPassword: coordinator.HasRoomPassword))
                 {
                     throw new InvalidOperationException(failure);
                 }
 
                 _hostHandshake = coordinator;
+                _activeHostPassword = cleanPassword;
                 ActiveTransportMode = RimCoopTransportMode.Steam;
                 Role = RimCoopRole.Host;
-                Log.Message($"[RimCoop] Steam host started (visibility={visibility}, maxPlayers={maxPlayers}, epoch={epoch}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
+                Log.Message($"[RimCoop] Steam host started (visibility={visibility}, maxPlayers={maxPlayers}, locked={coordinator.HasRoomPassword}, epoch={epoch}, mods={manifest.ActiveMods.Count}, fp={manifest.FingerprintHex[..12]}).");
             }
             catch
             {
@@ -330,12 +369,12 @@ public static class RimCoopSession
         }
     }
 
-    public static void StartSteamClientByLobby(ulong lobbyId, string? roomLabel = null)
+    public static void StartSteamClientByLobby(ulong lobbyId, string? roomLabel = null, string? roomPassword = null)
     {
         if (lobbyId == 0)
             throw new ArgumentOutOfRangeException(nameof(lobbyId), "Lobby ID must be non-zero.");
         string label = string.IsNullOrWhiteSpace(roomLabel) ? $"Steam {lobbyId}" : roomLabel.Trim();
-        StartSteamClientCore($"steam:{lobbyId}", label, lobbyId, hostSteamId: 0,
+        StartSteamClientCore($"steam:{lobbyId}", label, lobbyId, hostSteamId: 0, roomPassword,
             async ct =>
             {
                 var (stream, ownerId, resolvedLabel) = await SteamRoomService.ConnectToLobbyAsync(lobbyId, ct).ConfigureAwait(false);
@@ -346,12 +385,12 @@ public static class RimCoopSession
             });
     }
 
-    public static void StartSteamClientByHostId(ulong hostSteamId, string? roomLabel = null)
+    public static void StartSteamClientByHostId(ulong hostSteamId, string? roomLabel = null, string? roomPassword = null)
     {
         if (hostSteamId == 0)
             throw new ArgumentOutOfRangeException(nameof(hostSteamId), "Host Steam ID must be non-zero.");
         string label = string.IsNullOrWhiteSpace(roomLabel) ? $"Steam {hostSteamId}" : roomLabel.Trim();
-        StartSteamClientCore($"steamid:{hostSteamId}", label, lobbyId: 0, hostSteamId,
+        StartSteamClientCore($"steamid:{hostSteamId}", label, lobbyId: 0, hostSteamId, roomPassword,
             async ct =>
             {
                 var (stream, resolvedOwner, resolvedLabel) = await SteamRoomService.ConnectToHostSteamIdAsync(hostSteamId, ct).ConfigureAwait(false);
@@ -360,11 +399,28 @@ public static class RimCoopSession
             });
     }
 
+    private static string ResolveClientJoinPasswordLocked(string targetEndpoint, string? explicitPassword)
+    {
+        if (explicitPassword != null)
+        {
+            string clean = explicitPassword.Trim();
+            if (clean.Length > HandshakeCodec.MaxRoomPasswordChars)
+                clean = clean[..HandshakeCodec.MaxRoomPasswordChars];
+            _lastClientPassword = clean;
+            _lastClientPasswordEndpoint = targetEndpoint;
+            return clean;
+        }
+        if (string.Equals(_lastClientPasswordEndpoint, targetEndpoint, StringComparison.OrdinalIgnoreCase))
+            return _lastClientPassword;
+        return string.Empty;
+    }
+
     private static void StartSteamClientCore(
         string targetEndpoint,
         string roomLabel,
         ulong lobbyId,
         ulong hostSteamId,
+        string? roomPassword,
         Func<CancellationToken, Task<(Stream Stream, Func<bool>? IsConnected, string ConnectedLabel)>> connector)
     {
         lock (Gate)
@@ -373,8 +429,10 @@ public static class RimCoopSession
                 throw new InvalidOperationException("Steam is not running or not signed in.");
 
             long nowMs = NetClock.NowMs;
-            if (ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
+            if (roomPassword == null && ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
                 return;
+
+            string effectivePassword = ResolveClientJoinPasswordLocked(targetEndpoint, roomPassword);
 
             bool sameMirrorSessionEndpoint =
                 MirrorWorldBootstrap.IsCurrentGameMirror &&
@@ -401,7 +459,8 @@ public static class RimCoopSession
                 var coordinator = new ClientHandshakeCoordinator(
                     manifest,
                     GetLocalPlayerName(),
-                    resumeKey: resumeKey);
+                    resumeKey: resumeKey,
+                    roomPassword: effectivePassword);
                 coordinator.Authenticated += OnClientAuthenticated;
                 coordinator.Rejected += OnClientRejected;
                 coordinator.Disconnected += OnClientDisconnected;
@@ -428,15 +487,17 @@ public static class RimCoopSession
         }
     }
 
-    public static void StartClient(string host, int port)
+    public static void StartClient(string host, int port, string? roomPassword = null)
     {
         lock (Gate)
         {
             string trimmedHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim();
             string targetEndpoint = $"{trimmedHost}:{port}";
             long nowMs = NetClock.NowMs;
-            if (ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
+            if (roomPassword == null && ShouldIgnoreDuplicateInFlightConnectLocked(targetEndpoint, nowMs))
                 return;
+
+            string effectivePassword = ResolveClientJoinPasswordLocked(targetEndpoint, roomPassword);
 
             bool sameMirrorSessionEndpoint =
                 MirrorWorldBootstrap.IsCurrentGameMirror &&
@@ -465,7 +526,8 @@ public static class RimCoopSession
                 var coordinator = new ClientHandshakeCoordinator(
                     manifest,
                     GetLocalPlayerName(),
-                    resumeKey: resumeKey);
+                    resumeKey: resumeKey,
+                    roomPassword: effectivePassword);
                 coordinator.Authenticated += OnClientAuthenticated;
                 coordinator.Rejected += OnClientRejected;
                 coordinator.Disconnected += OnClientDisconnected;
@@ -672,6 +734,11 @@ public static class RimCoopSession
         HostPeerAuthenticated?.Invoke(peer);
     }
 
+    private static void OnHostPeerFirstRttMeasured(AuthenticatedPeer _)
+    {
+        Sync.CoopPresenceManager.NotifyRosterChanged();
+    }
+
     private static void OnHostPeerRejected(int peerId, RejectPayload reject)
     {
         Log.Warning($"[RimCoop] Rejected peer {peerId}: {reject.Reason} - {reject.Detail}");
@@ -772,6 +839,7 @@ public static class RimCoopSession
         _lastClientConnectInitiatedMs = 0;
         _hostNeedsDefsHash = false;
         _clientNeedsDefsHash = false;
+        _activeHostPassword = string.Empty;
 
         bool wasClient = Role == RimCoopRole.Client;
         if (wasClient && preserveClientMirrorResume && !Sync.ShortDisconnectReplayService.Shared.HasResumableClientTicket)
@@ -811,6 +879,7 @@ public static class RimCoopSession
         if (_hostHandshake != null)
         {
             _hostHandshake.PeerAuthenticated -= OnHostPeerAuthenticated;
+            _hostHandshake.PeerFirstRttMeasured -= OnHostPeerFirstRttMeasured;
             _hostHandshake.PeerRejected -= OnHostPeerRejected;
             _hostHandshake.PeerDisconnected -= OnHostPeerDisconnected;
             _hostHandshake.PacketReceived -= OnHostPacketReceived;

@@ -139,8 +139,24 @@ public sealed partial class ClientSyncApplier
                     continue;
                 }
 
-                if (!_poseInterpolator.PushSample(entry.ThingId, msg.HostTick, nowSec, entry.DrawX, entry.DrawZ, out bool snapped))
+                if (!_poseInterpolator.PushSample(entry.ThingId, msg.HostTick, nowSec, entry.DrawX, entry.DrawZ, out bool snapped, resetAndSnap: MirrorWorldBootstrap.IsReplayingDeferredUpdates))
                     continue;
+
+                if (Commands.UniversalDirectMotionRelay.ShouldSkipRemotePoseApplication(
+                        entry.ThingId,
+                        entry.DrawX,
+                        entry.DrawZ,
+                        entry.Flags,
+                        NetClock.NowMs))
+                {
+                    if (pawn.drafter != null)
+                    {
+                        bool drafted = (entry.Flags & PawnPoseFlags.Drafted) != 0;
+                        if (pawn.drafter.Drafted != drafted)
+                            pawn.drafter.Drafted = drafted;
+                    }
+                    continue;
+                }
 
                 var cell = new IntVec3(entry.CellX, 0, entry.CellZ);
                 if (cell.InBounds(map) && pawn.Position != cell)
@@ -370,8 +386,9 @@ public sealed partial class ClientSyncApplier
                     if (AffectsResourceCounter(spawned)) _dirtyResourceMapIds.Add(map.uniqueID);
                     if (spawned is Pawn spawnedPawn)
                     {
-                        if (hadPriorPawnInstance)
-                            RebindReplacedPawnReferences(spawnedPawn);
+                        ThingScribeSerializer.ForgetRecentlyDespawnedPawn(spawnedPawn.GetUniqueLoadID());
+                        ThingScribeSerializer.RegisterLiveCrossRefObject(spawnedPawn);
+                        RebindReplacedPawnReferences(spawnedPawn);
                         InitializeRuntimeSpawnedPawnOnMainThread(spawnedPawn, map);
                         if (spawnedPawn.RaceProps?.Humanlike == true && spawnedPawn.ideo?.Ideo != null)
                             ThingScribeSerializer.TryRecacheIdeoBelieverCount(spawnedPawn.ideo.Ideo, isHost: false);
@@ -1165,7 +1182,7 @@ public sealed partial class ClientSyncApplier
         ReconcileMapTooltipGiverList(map);
     }
 
-    private static void CaptureEntityConfirmedBaselines(int mapId, Thing entity)
+    internal static void CaptureEntityConfirmedBaselines(int mapId, Thing entity)
     {
         if (!MirrorWorldBootstrap.IsCurrentGameMirror || !MirrorCompatibilityRegistry.IsClientCompatibilityActive)
             return;
@@ -1434,6 +1451,15 @@ public sealed partial class ClientSyncApplier
         return new ClientApplyResult(ClientApplyOutcome.Applied, msg.MapId);
     }
 
+    internal static bool ShouldSkipTransientVisualEventDuringCatchup(VisualEventKind kind, bool isReplayingDeferred) =>
+        isReplayingDeferred && kind is VisualEventKind.Fleck
+            or VisualEventKind.Sound
+            or VisualEventKind.Explosion
+            or VisualEventKind.ProjectileLaunch
+            or VisualEventKind.FeedbackMote
+            or VisualEventKind.FloatingText
+            or VisualEventKind.Particle;
+
     private static ClientApplyResult ApplyVisualEventBatch(VisualEventBatchMessage msg)
     {
         Map? map = FindMapById(msg.MapId);
@@ -1442,9 +1468,12 @@ public sealed partial class ClientSyncApplier
 
         MirrorSyncRuntime.RunVisualPlayback(() =>
         {
+            bool isReplayingDeferred = MirrorWorldBootstrap.IsReplayingDeferredUpdates;
             for (int i = 0; i < msg.Events.Count; i++)
             {
                 var e = msg.Events[i];
+                if (ShouldSkipTransientVisualEventDuringCatchup(e.Kind, isReplayingDeferred))
+                    continue;
                 switch (e.Kind)
                 {
                     case VisualEventKind.FloatingText:

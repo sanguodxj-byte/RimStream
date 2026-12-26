@@ -25,6 +25,7 @@ public static class MirrorSurrogateDefRegistry
     private static readonly Dictionary<string, string[]> HostClassAncestry = new(StringComparer.Ordinal);
     private static readonly HashSet<string> OmittedDefNames = new(StringComparer.Ordinal);
     private static readonly List<string> ActiveMissingModNames = new();
+    private static bool _hasGridShortHashMismatch;
 
     private static readonly Func<object, object> CloneObj =
         AccessTools.MethodDelegate<Func<object, object>>(AccessTools.Method(typeof(object), "MemberwiseClone"));
@@ -40,11 +41,14 @@ public static class MirrorSurrogateDefRegistry
                 return ActiveMissingModNames.Count > 0 ||
                        CatalogEntries.Count > 0 ||
                        OmittedDefNames.Count > 0 ||
-                       HostShortHashToDefName.Count > 0 ||
+                       HostClassAncestry.Count > 0 ||
+                       _hasGridShortHashMismatch ||
                        MirrorCompatibilityRegistry.IsClientCompatibilityActive;
             }
         }
     }
+
+    public static bool RequiresSnapshotXmlSanitization => HasActiveCatalog;
 
     public static int ActiveSurrogateCount
     {
@@ -108,6 +112,21 @@ public static class MirrorSurrogateDefRegistry
         // accurately distinguishes already-installed same-named version-mismatched Defs from missing Defs!
         MirrorCompatibilityRegistry.ApplyClientCatalog(catalog, DoesNonSurrogateDefExistLocally);
 
+        // Pre-scan outside lock whether any Host grid shortHash actually diverges from local DefDatabase.
+        bool anyGridShortHashMismatch = false;
+        string? firstGridMismatchDetail = null;
+        for (int i = 0; i < catalog.GridHashTable.Count; i++)
+        {
+            var g = catalog.GridHashTable[i];
+            if (g.HostShortHash != 0 && !string.IsNullOrEmpty(g.DefName) &&
+                !DoesLocalGridShortHashMatch(g.Kind, g.DefName, g.HostShortHash, out ushort localHash, out bool foundLocal))
+            {
+                anyGridShortHashMismatch = true;
+                firstGridMismatchDetail = $"{g.Kind}:{g.DefName}(host={g.HostShortHash},local={(foundLocal ? localHash.ToString() : "missing")})";
+                break;
+            }
+        }
+
         var dirtyDefTypes = new HashSet<Type>();
         lock (Gate)
         {
@@ -115,13 +134,19 @@ public static class MirrorSurrogateDefRegistry
             {
                 ActiveMissingModNames.Clear();
                 ActiveMissingModNames.AddRange(catalog.MissingModNames);
+                _hasGridShortHashMismatch = anyGridShortHashMismatch;
             }
-            else if (catalog.MissingModNames.Count > 0)
+            else
             {
-                foreach (string m in catalog.MissingModNames)
+                if (anyGridShortHashMismatch)
+                    _hasGridShortHashMismatch = true;
+                if (catalog.MissingModNames.Count > 0)
                 {
-                    if (!ActiveMissingModNames.Contains(m))
-                        ActiveMissingModNames.Add(m);
+                    foreach (string m in catalog.MissingModNames)
+                    {
+                        if (!ActiveMissingModNames.Contains(m))
+                            ActiveMissingModNames.Add(m);
+                    }
                 }
             }
 
@@ -181,7 +206,10 @@ public static class MirrorSurrogateDefRegistry
 
         if (catalog.IsFullSnapshotCatalog)
         {
-            Log.Message($"[RimCoop.Mirror] Applied Host DefCatalog (missingMods={catalog.MissingModNames.Count}, versionDiffMods={catalog.VersionMismatchModNames?.Count ?? 0}, entries={catalog.Entries.Count}, surrogates={ActiveSurrogateCount}, omitted={catalog.OmittedDefNames.Count}, extensions={catalog.AffectedDefExtensions?.Count ?? 0}, trunc={catalog.Truncation}).");
+            string gridNote = anyGridShortHashMismatch
+                ? $"mismatch({firstGridMismatchDetail})"
+                : "exact";
+            Log.Message($"[RimCoop.Mirror] Applied Host DefCatalog (missingMods={catalog.MissingModNames.Count}, versionDiffMods={catalog.VersionMismatchModNames?.Count ?? 0}, entries={catalog.Entries.Count}, surrogates={ActiveSurrogateCount}, omitted={catalog.OmittedDefNames.Count}, extensions={catalog.AffectedDefExtensions?.Count ?? 0}, gridHashes={catalog.GridHashTable.Count}:{gridNote}, trunc={catalog.Truncation}).");
         }
     }
 
@@ -191,6 +219,23 @@ public static class MirrorSurrogateDefRegistry
         if (defType == null || string.IsNullOrEmpty(defName)) return false;
         var existing = GenDefDatabase.GetDefSilentFail(defType, defName, specialCaseForSoundDefs: false);
         return existing != null && !IsSurrogate(existing);
+    }
+
+    private static bool DoesLocalGridShortHashMatch(SurrogateDefKind kind, string defName, ushort hostShortHash, out ushort localShortHash, out bool foundLocal)
+    {
+        localShortHash = 0;
+        foundLocal = false;
+        if (!PlayDataLoader.Loaded)
+            return false;
+        var defType = KindToDefType(kind);
+        if (defType == null || string.IsNullOrEmpty(defName))
+            return false;
+        var existing = GenDefDatabase.GetDefSilentFail(defType, defName, specialCaseForSoundDefs: false);
+        if (existing == null || IsSurrogate(existing))
+            return false;
+        foundLocal = true;
+        localShortHash = existing.shortHash;
+        return existing.shortHash == hostShortHash;
     }
 
     public static void ClearAll()
@@ -214,6 +259,7 @@ public static class MirrorSurrogateDefRegistry
             HostClassAncestry.Clear();
             OmittedDefNames.Clear();
             ActiveMissingModNames.Clear();
+            _hasGridShortHashMismatch = false;
         }
 
         foreach (var kv in snapshot)
@@ -725,7 +771,7 @@ public static class MirrorSurrogateDefRegistry
         }
     }
 
-    private static Type? KindToDefType(SurrogateDefKind kind) => kind switch
+    internal static Type? KindToDefType(SurrogateDefKind kind) => kind switch
     {
         SurrogateDefKind.Thing => typeof(ThingDef),
         SurrogateDefKind.Terrain => typeof(TerrainDef),
@@ -735,6 +781,10 @@ public static class MirrorSurrogateDefRegistry
         SurrogateDefKind.Color => typeof(ColorDef),
         SurrogateDefKind.Roof => typeof(RoofDef),
         SurrogateDefKind.WorldObject => typeof(WorldObjectDef),
+        SurrogateDefKind.Biome => typeof(BiomeDef),
+        SurrogateDefKind.Road => typeof(RoadDef),
+        SurrogateDefKind.River => typeof(RiverDef),
+        SurrogateDefKind.TileMutator => typeof(TileMutatorDef),
         _ => null
     };
 

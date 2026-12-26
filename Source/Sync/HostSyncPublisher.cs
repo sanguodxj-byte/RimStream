@@ -354,6 +354,12 @@ public sealed partial class HostSyncPublisher
 
 	private readonly List<AuthenticatedPeer> _readyPeersScratch = new List<AuthenticatedPeer>(8);
 
+	private readonly List<AuthenticatedPeer> _readyVisualPeersScratch = new List<AuthenticatedPeer>(8);
+
+	private readonly List<AuthenticatedPeer> _nonReadyPeersScratch = new List<AuthenticatedPeer>(8);
+
+	private readonly List<VisualEventEntry> _nonTransientVisualsScratch = new List<VisualEventEntry>(16);
+
 	private readonly LoadAdaptiveBudgetController _budgetController = new LoadAdaptiveBudgetController();
 
 	private readonly PeerViewportScheduler _viewportScheduler = new PeerViewportScheduler();
@@ -939,6 +945,12 @@ public sealed partial class HostSyncPublisher
 		ShortDisconnectReplayService.Shared.NotifyHostMapTopologyChanged(ResolveCurrentSingleMapId());
 	}
 
+	internal void DiscardPendingForAddedMapBeforeIncrementalSnapshot(int addedMapId)
+	{
+		NotifyMapRemoved(addedMapId);
+		_pendingMapSubstates.Remove((-1, MapSubstateKind.WorldObjects));
+	}
+
 	private void RecordReliableQueueOverflow(string queueName, int cap)
 	{
 		ReliableQueueOverflows++;
@@ -1200,6 +1212,7 @@ public sealed partial class HostSyncPublisher
 		SyncHostReplayWorldBinding();
 		_publishPeersScratch.Clear();
 		_readyPeersScratch.Clear();
+		_readyVisualPeersScratch.Clear();
 		IReadOnlyList<AuthenticatedPeer> authenticatedPeersSnapshot = RimCoopSession.GetAuthenticatedPeersSnapshot();
 		for (int i = 0; i < authenticatedPeersSnapshot.Count; i++)
 		{
@@ -1207,6 +1220,10 @@ public sealed partial class HostSyncPublisher
 			if (MirrorWorldBootstrap.CanPublish(peer.PeerId))
 			{
 				_publishPeersScratch.Add(peer);
+				if (MirrorWorldBootstrap.IsPeerReady(peer.PeerId))
+				{
+					_readyVisualPeersScratch.Add(peer);
+				}
 			}
 			if (MirrorWorldBootstrap.CanControl(peer.PeerId))
 			{
@@ -1237,9 +1254,9 @@ public sealed partial class HostSyncPublisher
 		TotalPeerCount: _publishPeersScratch.Count,
 		HasMetrics: LastPublishMs > 0.0));
 		_mapVisuals.Draws.SampleIntervalMs = CurrentBudget.MapDrawIntervalMs;
-		if (_publishPeersScratch.Count > 0)
+		if (_readyVisualPeersScratch.Count > 0)
 		{
-		FlushTickSync(_publishPeersScratch, hostEpoch, nowMs);
+		FlushTickSync(_readyVisualPeersScratch, hostEpoch, nowMs);
 		}
 		FlushThingDespawns(_publishPeersScratch, drainLifecycle ? _pendingDespawns.Count : 64);
 		if (PublishReferences(_publishPeersScratch, hostEpoch, nowMs, drainLifecycle))
@@ -1299,9 +1316,9 @@ public sealed partial class HostSyncPublisher
 							PollWorkProgressBars(nowMs);
 						}
 					FlushVisualEvents(_publishPeersScratch, hostEpoch);
-					if (!drainLifecycle)
+					if (!drainLifecycle && _readyVisualPeersScratch.Count > 0)
 					{
-						_mapVisuals.Flush(_publishPeersScratch, hostEpoch, nowMs);
+						_mapVisuals.Flush(_readyVisualPeersScratch, hostEpoch, nowMs);
 					}
 				}
 			if (!drainLifecycle && _readyPeersScratch.Count > 0)
@@ -1329,6 +1346,21 @@ public sealed partial class HostSyncPublisher
 			return 1;
 		}
 		return (byte)curTimeSpeed;
+	}
+
+	internal void SendCurrentTickSyncToPeer(int peerId)
+	{
+		TickManager tickManager = Current.Game?.tickManager;
+		if (!ShouldPublish || tickManager == null || peerId <= 0)
+		{
+			return;
+		}
+		TimeSlower slower = tickManager.slower;
+		bool forcedNormalSpeed = slower != null && slower.ForcedNormalSpeed && tickManager.TickRateMultiplier <= 1.05f;
+		byte b = ComputeEffectiveSyncedTimeSpeed(tickManager.CurTimeSpeed, tickManager.Paused, forcedNormalSpeed);
+		int num = Current.Game.CurrentMap?.uniqueID ?? (-1);
+		byte[] payload = SyncWireCodec.EncodeTickSync(new TickSyncMessage(RimCoopSession.HostEpoch, tickManager.TicksGame, b, num));
+		RimCoopSession.TrySendToPeer(peerId, PacketType.TickSync, payload, dropIfFull: true);
 	}
 
 	private void FlushTickSync(IReadOnlyList<AuthenticatedPeer> peers, long epoch, long nowMs)

@@ -26,7 +26,8 @@ public sealed record SteamRoomEntry(
     int ModCount,
     string FingerprintShort,
     int MemberCount,
-    int MemberLimit)
+    int MemberLimit,
+    bool HasPassword = false)
 {
     public bool IsCompatibleProtocol => ProtocolVersion == HandshakeCodec.CurrentProtocolVersion;
 }
@@ -54,6 +55,7 @@ public static class SteamRoomService
     internal const string KeyGameVersion = "rimcoop_gver";
     internal const string KeyModCount = "rimcoop_mods";
     internal const string KeyFingerprint = "rimcoop_fp";
+    internal const string KeyLocked = "rimcoop_lock";
     internal const string JoinArgPrefix = "+rimcoop_join";
 
     private static readonly object Gate = new();
@@ -78,6 +80,7 @@ public static class SteamRoomService
     private static string _activeHostFingerprint = string.Empty;
     private static int _activeHostModCount;
     private static int _activeHostMaxPlayers = 8;
+    private static bool _activeHostHasPassword;
     private static SteamLobbyVisibility _activeHostVisibility = SteamLobbyVisibility.FriendsOnly;
     private static Action<SteamRelayStream, ulong>? _onIncomingPeer;
     private static string _lastHostStatus = string.Empty;
@@ -189,7 +192,8 @@ public static class SteamRoomService
         int maxPlayers,
         SteamLobbyVisibility visibility,
         Action<SteamRelayStream, ulong> onIncomingPeer,
-        out string failureReason)
+        out string failureReason,
+        bool hasPassword = false)
     {
         ArgumentNullException.ThrowIfNull(onIncomingPeer);
         if (!IsSteamAvailable)
@@ -209,6 +213,7 @@ public static class SteamRoomService
                 modCount,
                 Math.Clamp(maxPlayers, 2, 16),
                 visibility,
+                hasPassword,
                 onIncomingPeer,
                 out failureReason);
         }
@@ -218,6 +223,21 @@ public static class SteamRoomService
             failureReason = ex.Message;
             SetLastError(failureReason);
             return false;
+        }
+    }
+
+    public static void UpdateHostLobbyLockState(bool hasPassword)
+    {
+        lock (Gate) _activeHostHasPassword = hasPassword;
+        ulong lobbyId = ActiveHostLobbyId;
+        if (lobbyId == 0 || !IsSteamAvailable)
+            return;
+        try
+        {
+            SetLobbyLockedFlagNoInline(lobbyId, hasPassword);
+        }
+        catch
+        {
         }
     }
 
@@ -430,6 +450,10 @@ public static class SteamRoomService
     private static void OpenInviteOverlayNoInline(ulong lobbyId) => SteamFriends.ActivateGameOverlayInviteDialog(new CSteamID(lobbyId));
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SetLobbyLockedFlagNoInline(ulong lobbyId, bool hasPassword) =>
+        SteamMatchmaking.SetLobbyData(new CSteamID(lobbyId), KeyLocked, hasPassword ? "1" : "0");
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void EnsureRelayAccessNoInline()
     {
         if (_relayInitialized) return;
@@ -480,6 +504,7 @@ public static class SteamRoomService
         int modCount,
         int maxPlayers,
         SteamLobbyVisibility visibility,
+        bool hasPassword,
         Action<SteamRelayStream, ulong> onIncomingPeer,
         out string failureReason)
     {
@@ -506,6 +531,7 @@ public static class SteamRoomService
             _activeHostModCount = modCount;
             _activeHostMaxPlayers = maxPlayers;
             _activeHostVisibility = visibility;
+            _activeHostHasPassword = hasPassword;
             _onIncomingPeer = onIncomingPeer;
             _lastError = string.Empty;
             _lastHostStatus = "Creating Steam lobby...";
@@ -705,6 +731,7 @@ public static class SteamRoomService
         string fp;
         string modCount;
         string roomIdHex;
+        bool hasPassword;
         lock (Gate)
         {
             roomName = PackageContentStamp.TruncateUtf8(string.IsNullOrWhiteSpace(_activeHostRoomTitle) ? hostName : _activeHostRoomTitle, 64);
@@ -712,6 +739,7 @@ public static class SteamRoomService
             fp = _activeHostFingerprint;
             modCount = _activeHostModCount.ToString(CultureInfo.InvariantCulture);
             roomIdHex = _activeHostRoomId.ToString("N");
+            hasPassword = _activeHostHasPassword;
             _lastHostStatus = $"Lobby {lobbyId}";
             _lastError = string.Empty;
             _pendingLobbyCreate = null;
@@ -726,6 +754,7 @@ public static class SteamRoomService
         SteamMatchmaking.SetLobbyData(steamLobby, KeyGameVersion, gameVersion);
         SteamMatchmaking.SetLobbyData(steamLobby, KeyModCount, modCount);
         SteamMatchmaking.SetLobbyData(steamLobby, KeyFingerprint, fp);
+        SteamMatchmaking.SetLobbyData(steamLobby, KeyLocked, hasPassword ? "1" : "0");
         SteamMatchmaking.SetLobbyJoinable(steamLobby, true);
 
         SteamFriends.SetRichPresence("connect", $"{JoinArgPrefix} {lobbyId}");
@@ -759,6 +788,7 @@ public static class SteamRoomService
             string hostName = SteamMatchmaking.GetLobbyData(id, KeyHostName);
             string gameVer = SteamMatchmaking.GetLobbyData(id, KeyGameVersion);
             string fp = SteamMatchmaking.GetLobbyData(id, KeyFingerprint);
+            bool hasPassword = string.Equals(SteamMatchmaking.GetLobbyData(id, KeyLocked), "1", StringComparison.Ordinal);
             int members = SteamMatchmaking.GetNumLobbyMembers(id);
             int limit = SteamMatchmaking.GetLobbyMemberLimit(id);
             ulong owner = SteamMatchmaking.GetLobbyOwner(id).m_SteamID;
@@ -766,7 +796,7 @@ public static class SteamRoomService
             if (string.IsNullOrWhiteSpace(roomName))
                 roomName = string.IsNullOrWhiteSpace(hostName) ? id.m_SteamID.ToString(CultureInfo.InvariantCulture) : hostName;
 
-            results.Add(new SteamRoomEntry(id.m_SteamID, owner, roomName, hostName, proto, gameVer, modCount, fp, members, limit));
+            results.Add(new SteamRoomEntry(id.m_SteamID, owner, roomName, hostName, proto, gameVer, modCount, fp, members, limit, hasPassword));
         }
 
         results.Sort(static (a, b) =>

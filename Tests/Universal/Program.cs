@@ -5364,6 +5364,10 @@ Task7MultiClientFaultChecks.Run(RunTest);
 RimCoop.UniversalTests.R605TargetedFixesChecks.Run(RunTest);
 RimCoop.UniversalTests.SteamRoomServiceChecks.Run(RunTest);
 RimCoop.UniversalTests.LocalizationParityChecks.Run(RunTest);
+RimCoop.UniversalTests.R634PlaytestBugFixesChecks.Run(RunTest);
+RimCoop.UniversalTests.R635WorldSiteEntryChecks.Run(RunTest);
+RimCoop.UniversalTests.R636SubMapSyncOptimizationChecks.Run(RunTest);
+RimCoop.UniversalTests.R637UniversalDirectControlChecks.Run(RunTest);
 Console.WriteLine($"UniversalChecks summary: {passed} passed, {failed} failed.");
 Environment.Exit(failed > 0 ? 1 : 0);
 
